@@ -1,0 +1,79 @@
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -148,15 +148,48 @@ tu_darwin_bo_cache_stats(uint64_t out[8])
+ static NativeAdrenoAbiPriority dw_priority;
+ static bool dw_priority_known;
+ 
++/* Transport. Direct selectors (selector = ABI method) are used whenever the process's sandbox admits them. XNU applies the sandbox's
++ * IOKit filter to every external-method selector before the driver sees it, so a sandboxed process whose profile lists only other
++ * selectors falls back to the tunnel: {'NTNL', method, payload} through one admitted selector (NativeAdrenoPublish.cpp). The kernel's
++ * ELDEN-METAL-DIAG tunnel= count shows how much traffic still needs it. */
++#define DW_TUNNEL_MAGIC 0x4e544e4cu
++static bool dw_tunnel;
++static uint32_t dw_tunnel_selector;
++
+ static kern_return_t
+ dw_call(uint32_t method, const void *in, size_t in_size, void *out,
+         size_t out_size)
+ {
+    size_t out_bytes = out_size;
+-   return IOConnectCallStructMethod(dw.conn, method, in, in_size, out_size ? out : NULL,
++   if (!dw_tunnel)
++      return IOConnectCallStructMethod(dw.conn, method, in, in_size, out_size ? out : NULL,
++                                       out_size ? &out_bytes : NULL);
++   /* The largest record is SubmitSync (3368 bytes); with the header it stays in-band (<= 4096). */
++   uint8_t buffer[8 + sizeof(NativeAdrenoAbiSubmitSync)];
++   if (in_size > sizeof(NativeAdrenoAbiSubmitSync))
++      return kIOReturnBadArgument;
++   const uint32_t header[2] = {DW_TUNNEL_MAGIC, method};
++   memcpy(buffer, header, sizeof(header));
++   if (in_size)
++      memcpy(buffer + sizeof(header), in, in_size);
++   return IOConnectCallStructMethod(dw.conn, dw_tunnel_selector, buffer, sizeof(header) + in_size, out_size ? out : NULL,
+                                     out_size ? &out_bytes : NULL);
+ }
+ 
++/* Finds an admitted selector: the driver answers a tunnel probe (method 0xffffffff) with success for every selector the sandbox lets through. */
++static bool
++dw_probe_tunnel(void)
++{
++   const uint32_t header[2] = {DW_TUNNEL_MAGIC, 0xffffffffu};
++   for (uint32_t s = 0; s < 256; s++) {
++      if (IOConnectCallStructMethod(dw.conn, s, header, sizeof(header), NULL, NULL) == KERN_SUCCESS) {
++         dw_tunnel_selector = s;
++         return true;
++      }
++   }
++   return false;
++}
++
+ static VkResult
+ dw_open_connection(struct tu_instance *instance)
+ {
+@@ -182,12 +215,20 @@ dw_open_connection(struct tu_instance *instance)
+                                "IOServiceOpen(%s, 0x%x) failed: 0x%x", service_name, open_type, kr);
+    }
+ 
++   dw_tunnel = false;
+    kr = dw_call(NativeAdrenoMethodQuery, NULL, 0, &dw.params, sizeof(dw.params));
+-   if (kr == kIOReturnNotPermitted) {
+-      IOServiceClose(dw.conn);
+-      dw.conn = 0;
+-      return vk_startup_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
+-                               "sandbox refused selector %u", NativeAdrenoMethodQuery);
++   if (kr != KERN_SUCCESS) {
++      /* Direct selector refused (the sandbox filter) or unknown: retry through the tunnel. */
++      const kern_return_t direct_kr = kr;
++      if (!dw_probe_tunnel()) {
++         IOServiceClose(dw.conn);
++         dw.conn = 0;
++         return vk_startup_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
++                                  "selector %u refused (0x%x) and no tunnel selector is admitted",
++                                  NativeAdrenoMethodQuery, direct_kr);
++      }
++      dw_tunnel = true;
++      kr = dw_call(NativeAdrenoMethodQuery, NULL, 0, &dw.params, sizeof(dw.params));
+    }
+    if (kr == KERN_SUCCESS && dw.params.abi_version != NativeAdrenoAbiVersion)
+       kr = kIOReturnUnsupported;

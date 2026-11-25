@@ -1,0 +1,112 @@
+diff -ruN a/EldenBattery24B156/pmic/FatVolume.c b/EldenBattery24B156/pmic/FatVolume.c
+--- a/EldenBattery24B156/pmic/FatVolume.c	2026-11-22 09:54:27
++++ b/EldenBattery24B156/pmic/FatVolume.c	2026-11-25 11:06:08
+@@ -30,11 +30,16 @@
+     const uint64_t data_sector = reserved + (uint64_t)fats * fat_sectors + root_sectors;
+     if (total <= data_sector || (uint64_t)total * bps > size) return FatNotFat;
+     const uint64_t clusters = (total - data_sector) / spc;
+-    if (clusters < 4085) return FatNotFat;  /* FAT12 */
++    if (!clusters || clusters > 0x0ffffff0) return FatNotFat;
++    v->fat12 = clusters < 4085;
+     v->fat32 = clusters >= 65525;
+     if (v->fat32 ? root != 0 : root == 0) return FatNotFat;
+     /* the table must hold an entry for every cluster */
+-    if ((uint64_t)fat_sectors * bps / (v->fat32 ? 4 : 2) < clusters + 2 || clusters > 0x0ffffff0) return FatNotFat;
++    const uint64_t fat_bytes = (uint64_t)fat_sectors * bps;
++    const uint64_t fat_need = v->fat32 ? (clusters + 2) * 4
++                            : v->fat12 ? ((clusters + 2) * 3 + 1) / 2
++                            :            (clusters + 2) * 2;
++    if (fat_bytes < fat_need) return FatNotFat;
+     v->sector_bytes = bps;
+     v->cluster_bytes = bps * spc;
+     v->clusters = (uint32_t)clusters;
+@@ -49,17 +54,42 @@
+ static int valid(const FatVolume *v, uint32_t cluster) {return cluster >= 2 && cluster - 2 < v->clusters;}
+ static uint64_t cluster_offset(const FatVolume *v, uint32_t cluster) {return v->data_offset + (uint64_t)(cluster - 2) * v->cluster_bytes;}
+ 
++static int load_sector(FatVolume *v, uint64_t sector)
++{
++    if (sector == v->cached_sector) return FatOk;
++    v->cached_sector = UINT64_MAX;
++    const int rc = vread(v, sector * v->sector_bytes, v->sector, v->sector_bytes);
++    if (rc) return rc;
++    v->cached_sector = sector;
++    return FatOk;
++}
++
+ /* The table entry of cluster (valid), through the one-sector cache. */
+ static int next_cluster(FatVolume *v, uint32_t cluster, uint32_t *next)
+ {
+-    const uint64_t at = v->fat_offset + (uint64_t)cluster * (v->fat32 ? 4 : 2);
+-    const uint64_t sector = at / v->sector_bytes;
+-    if (sector != v->cached_sector) {
+-        v->cached_sector = UINT64_MAX;
+-        const int rc = vread(v, sector * v->sector_bytes, v->sector, v->sector_bytes);
++    if (v->fat12) {
++        const uint64_t at = v->fat_offset + (uint64_t)cluster + ((uint64_t)cluster >> 1);
++        const uint64_t sector0 = at / v->sector_bytes;
++        const uint32_t off0 = (uint32_t)(at % v->sector_bytes);
++        int rc = load_sector(v, sector0);
+         if (rc) return rc;
+-        v->cached_sector = sector;
++        const uint8_t lo = v->sector[off0];
++        uint8_t hi;
++        if (off0 + 1u < v->sector_bytes) {
++            hi = v->sector[off0 + 1u];
++        } else {
++            rc = load_sector(v, sector0 + 1u);
++            if (rc) return rc;
++            hi = v->sector[0];
++        }
++        const uint16_t raw = (uint16_t)(lo | ((uint16_t)hi << 8));
++        *next = (cluster & 1u) ? (uint32_t)(raw >> 4) : (uint32_t)(raw & 0x0fffu);
++        return FatOk;
+     }
++    const uint64_t at = v->fat_offset + (uint64_t)cluster * (v->fat32 ? 4 : 2);
++    const uint64_t sector = at / v->sector_bytes;
++    const int rc = load_sector(v, sector);
++    if (rc) return rc;
+     const uint8_t *e = v->sector + at % v->sector_bytes;
+     *next = v->fat32 ? le32(e) & 0x0fffffff : le16(e);
+     return FatOk;
+@@ -117,7 +147,7 @@
+     return 1;
+ }
+ 
+-/* Looks for a name in a directory (the FAT16 fixed root for cluster 0, else a cluster chain): its long name, or its short name. */
++/* Looks for a name in a directory (the FAT12/FAT16 fixed root for cluster 0, else a cluster chain): its long name, or its short name. */
+ static int find(FatVolume *v, uint32_t cluster, const char *name, size_t length, FatFile *file)
+ {
+     uint8_t chunk[512], want[11];
+diff -ruN a/EldenBattery24B156/pmic/FatVolume.h b/EldenBattery24B156/pmic/FatVolume.h
+--- a/EldenBattery24B156/pmic/FatVolume.h	2026-11-22 09:54:27
++++ b/EldenBattery24B156/pmic/FatVolume.h	2026-11-25 11:06:08
+@@ -1,5 +1,5 @@
+ /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+-/* A read-only FAT16/FAT32 volume over a byte read callback: enough to find a file by its long or short (8.3) name in a directory path and read
++/* A read-only FAT12/FAT16/FAT32 volume over a byte read callback: enough to find a file by its long or short (8.3) name in a directory path and read
+  * any range of it. Used to take the device's own firmware files from its firmware partition in place. No allocation: the one sector of
+  * the allocation table in use is cached in the volume. The volume's metadata is untrusted: every cluster number and chain is bounds
+  * checked and every chain walk is bounded, so a damaged volume gives an error, never a loop or a read outside the partition. */
+@@ -17,7 +17,7 @@
+ enum {
+     FatOk = 0,
+     FatReadError = -1,
+-    FatNotFat = -2,     /* no boot sector of a FAT16 or FAT32 volume */
++    FatNotFat = -2,     /* no boot sector of a FAT12, FAT16 or FAT32 volume */
+     FatNotFound = -3,
+     FatNotDirectory = -4,
+     FatIsDirectory = -5,
+@@ -30,9 +30,10 @@
+     void *context;
+     uint64_t size;                                    /* partition bytes */
+     uint8_t fat32;
++    uint8_t fat12;
+     uint32_t sector_bytes, cluster_bytes, clusters;   /* clusters: data clusters, numbered 2 .. clusters + 1 */
+-    uint64_t fat_offset, root_offset, data_offset;    /* bytes from the partition start; root_offset is FAT16 only */
+-    uint32_t root_entries, root_cluster;              /* root_entries: FAT16 fixed root; root_cluster: FAT32 */
++    uint64_t fat_offset, root_offset, data_offset;    /* bytes from the partition start; root_offset is FAT12/FAT16 only */
++    uint32_t root_entries, root_cluster;              /* root_entries: FAT12/FAT16 fixed root; root_cluster: FAT32 */
+     uint64_t cached_sector;                           /* UINT64_MAX: nothing cached */
+     uint8_t sector[4096];
+ } FatVolume;

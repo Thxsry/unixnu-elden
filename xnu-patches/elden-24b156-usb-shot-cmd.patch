@@ -1,0 +1,172 @@
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -294,7 +294,7 @@
+ static void
+ pump(unsigned budget)
+ {
+-	uint8_t buf[512];
++	uint8_t buf[2048];
+ 	if (!active || dwc3_poll(dev(), budget) < 0) {
+ 		return;
+ 	}
+@@ -1326,6 +1326,140 @@
+ 	    elden_cpugov.gpu_deci / 10, (elden_cpugov.gpu_deci < 0 ? -elden_cpugov.gpu_deci : elden_cpugov.gpu_deci) % 10,
+ 	    elden_cpugov.cur[0], elden_cpugov.cur[1]);
+ 	printf("ELDEN-TOP: end\n");
++}
++
++extern int elden_display_capture_rgb565(unsigned div, uint16_t *out, uint32_t max_pixels,
++    uint32_t *out_w, uint32_t *out_h, uint32_t *orig_w, uint32_t *orig_h) __attribute__((weak_import));
++static char elden_shot_args[16];
++
++static uint32_t
++elden_crc32_update(uint32_t crc, const uint8_t *data, size_t len)
++{
++	crc = ~crc;
++	for (size_t i = 0; i < len; i++) {
++		crc ^= data[i];
++		for (int b = 0; b < 8; b++) {
++			crc = (crc >> 1) ^ (0xedb88320u & (uint32_t)-(int32_t)(crc & 1u));
++		}
++	}
++	return ~crc;
++}
++
++static bool
++elden_shot_puts_paced(const char *s, uint64_t deadline_ms)
++{
++	static int shot_pace_ev;
++	while ((ring_end - tx_cursor) > (ELDEN_RING_BYTES / 2u)) {
++		if (elden_cpugov_now_ms() >= deadline_ms) {
++			return false;
++		}
++		assert_wait_timeout((event_t)&shot_pace_ev, THREAD_UNINT, 2, NSEC_PER_MSEC);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++	ring_puts(s);
++	return true;
++}
++
++static void
++elden_shot_command(void)
++{
++	if (!elden_display_capture_rgb565) {
++		printf("ELDEN-SHOT: error unavailable\n");
++		return;
++	}
++	unsigned div = 4;
++	const char *p = elden_shot_args;
++	while (*p == ' ') p++;
++	if (*p >= '0' && *p <= '9') {
++		unsigned v = 0;
++		while (*p >= '0' && *p <= '9') { v = v * 10u + (unsigned)(*p++ - '0'); }
++		if (v >= 2 && v <= 8) div = v;
++	}
++	const uint32_t max_pixels = (div == 2) ? 1600000u : (div == 3 ? 750000u : 420000u);
++	const size_t pix_bytes = (size_t)max_pixels * sizeof(uint16_t);
++	const size_t rle_cap = (size_t)max_pixels * 2u + (size_t)(max_pixels / 64u) + 64u;
++	uint16_t *pixels = kalloc_data(pix_bytes, Z_WAITOK);
++	uint8_t *rle = kalloc_data(rle_cap, Z_WAITOK);
++	if (!pixels || !rle) {
++		printf("ELDEN-SHOT: error nomem\n");
++		goto out;
++	}
++	uint32_t ow = 0, oh = 0, origw = 0, origh = 0;
++	int rc = elden_display_capture_rgb565(div, pixels, max_pixels, &ow, &oh, &origw, &origh);
++	if (rc != 0 || !ow || !oh) {
++		printf("ELDEN-SHOT: error capture=%d\n", rc);
++		goto out;
++	}
++	const uint32_t total = ow * oh;
++	size_t rlen = 0;
++	for (uint32_t i = 0; i < total;) {
++		uint32_t run = 1;
++		while (run < 128u && i + run < total && pixels[i + run] == pixels[i]) {
++			run++;
++		}
++		if (run >= 3u) {
++			uint16_t px = pixels[i];
++			rle[rlen++] = (uint8_t)(0x80u | (run - 1u));
++			rle[rlen++] = (uint8_t)(px & 0xffu);
++			rle[rlen++] = (uint8_t)(px >> 8);
++			i += run;
++		} else {
++			uint32_t lit = 1;
++			while (lit < 128u && i + lit < total) {
++				if (i + lit + 2u < total &&
++				    pixels[i + lit] == pixels[i + lit + 1u] &&
++				    pixels[i + lit] == pixels[i + lit + 2u]) {
++					break;
++				}
++				lit++;
++			}
++			rle[rlen++] = (uint8_t)(lit - 1u);
++			for (uint32_t k = 0; k < lit; k++) {
++				uint16_t px = pixels[i + k];
++				rle[rlen++] = (uint8_t)(px & 0xffu);
++				rle[rlen++] = (uint8_t)(px >> 8);
++			}
++			i += lit;
++		}
++	}
++	const uint32_t crc = elden_crc32_update(0, rle, rlen);
++	const uint64_t deadline_ms = elden_cpugov_now_ms() + 20000ull;
++	char line[256];
++	snprintf(line, sizeof(line),
++	    "\r\nELDEN-SHOT: begin w=%u h=%u div=%u origw=%u origh=%u fmt=rgb565rle bytes=%zu\r\n",
++	    ow, oh, div, origw, origh, rlen);
++	if (!elden_shot_puts_paced(line, deadline_ms)) {
++		printf("ELDEN-SHOT: error timeout\n");
++		goto out;
++	}
++	static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++	for (size_t off = 0; off < rlen;) {
++		size_t chunk = (rlen - off > 144u) ? 144u : (rlen - off);
++		size_t pos = (size_t)snprintf(line, sizeof(line), "ELDEN-SHOT: D ");
++		for (size_t j = 0; j < chunk; j += 3u) {
++			uint32_t a = rle[off + j];
++			uint32_t b = (j + 1u < chunk) ? rle[off + j + 1u] : 0u;
++			uint32_t c = (j + 2u < chunk) ? rle[off + j + 2u] : 0u;
++			uint32_t tri = (a << 16) | (b << 8) | c;
++			line[pos++] = b64[(tri >> 18) & 63u];
++			line[pos++] = b64[(tri >> 12) & 63u];
++			line[pos++] = (j + 1u < chunk) ? b64[(tri >> 6) & 63u] : '=';
++			line[pos++] = (j + 2u < chunk) ? b64[tri & 63u] : '=';
++		}
++		line[pos++] = '\r';
++		line[pos++] = '\n';
++		line[pos] = 0;
++		if (!elden_shot_puts_paced(line, deadline_ms)) {
++			printf("ELDEN-SHOT: error timeout\n");
++			goto out;
++		}
++		off += chunk;
++	}
++	snprintf(line, sizeof(line), "ELDEN-SHOT: end crc=%08x bytes=%zu\r\n", crc, rlen);
++	(void)elden_shot_puts_paced(line, deadline_ms);
++out:
++	if (rle) kfree_data(rle, rle_cap);
++	if (pixels) kfree_data(pixels, pix_bytes);
+ }
+ 
+ static void
+@@ -1353,6 +1487,8 @@
+ 		elden_top_command();
+ 	} else if ((uintptr_t)arg == 12) {
+ 		elden_bsd_bt_report(elden_bt_args);
++	} else if ((uintptr_t)arg == 13) {
++		elden_shot_command();
+ 	} else if ((uintptr_t)arg == 8) {
+ 		char out[320];
+ 		if (elden_display_color_command) {
+@@ -1440,6 +1576,10 @@
+ 		strlcpy(elden_bt_args, cmd + 3, sizeof(elden_bt_args));
+ 		elden_display_report_request = 12;
+ 		(void)dwc3_queue(dev(), "\r\nELDEN BT queued\r\n", 19);
++	} else if (!cmd_overflow && !strncmp(cmd, "shot", 4) && (cmd[4] == 0 || cmd[4] == ' ')) {
++		strlcpy(elden_shot_args, cmd[4] ? cmd + 5 : "", sizeof(elden_shot_args));
++		elden_display_report_request = 13;
++		(void)dwc3_queue(dev(), "\r\nELDEN SHOT queued\r\n", 21);
+ 	} else if (!cmd_overflow && !strncmp(cmd, "exittrace ", 10)) {
+ 		int on = (cmd[10] == '1') ? 1 : 0;
+ 		__atomic_store_n(&elden_exit_trace_live, on, __ATOMIC_RELEASE);

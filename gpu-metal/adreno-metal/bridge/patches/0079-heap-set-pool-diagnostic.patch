@@ -1,0 +1,114 @@
+--- a/crates/metal2vulkan-runtime/src/heap_sets.rs
++++ b/crates/metal2vulkan-runtime/src/heap_sets.rs
+@@ -153,8 +153,8 @@
+ use std::any::Any;
+ use std::borrow::Cow;
+ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+-use std::sync::{Arc, OnceLock, Weak};
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
++use std::sync::{Arc, Mutex, OnceLock, Weak};
+ 
+ /// The heap's set number.
+ pub(super) const HEAP_SET: u32 = 1;
+@@ -1977,8 +1977,44 @@
+         // SAFETY: every set of the layout went (each version holds it).
+         unsafe { release::object(self.device.shared().vk(), self.raw) };
+     }
++}
++
++/// The heap set pools made so far, the bytes of descriptors they hold by [`pool_bytes`], and the
++/// largest of them (`heap_set_pool_stats`).
++static POOLS_MADE: AtomicU64 = AtomicU64::new(0);
++static POOL_BYTES_MADE: AtomicU64 = AtomicU64::new(0);
++static POOL_BYTES_LARGEST: AtomicU64 = AtomicU64::new(0);
++/// The heap sets whose layout was logged ([`SetEntry::unplaced`]), by key.
++static LOGGED_LAYOUTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
++
++/// The bytes of descriptors a pool of one set of `needs` holds, estimated at the sizes Turnip's
++/// A6xx and A7xx use: 64 for an image or texel buffer, 16 for a sampler or a buffer. The
++/// driver's own pool may add to it; what it takes is what the descriptors do.
++fn pool_bytes(needs: &SetNeeds) -> u64 {
++    (needs.sizes(1).iter())
++        .map(|size| {
++            let each = match size.ty {
++                vk::DescriptorType::SAMPLER
++                | vk::DescriptorType::STORAGE_BUFFER
++                | vk::DescriptorType::UNIFORM_BUFFER => 16,
++                _ => 64,
++            };
++            u64::from(size.descriptor_count) * each
++        })
++        .sum()
+ }
+ 
++/// The heap set pools made so far (cumulative): how many, the bytes of their descriptors
++/// ([`pool_bytes`]'s estimate), and the largest one's bytes. Process-wide, for the frontend's
++/// status (no Metal counterpart).
++pub fn heap_set_pool_stats() -> [u64; 3] {
++    [
++        POOLS_MADE.load(Ordering::Relaxed),
++        POOL_BYTES_MADE.load(Ordering::Relaxed),
++        POOL_BYTES_LARGEST.load(Ordering::Relaxed),
++    ]
++}
++
+ /// One version of a heap set: a pool and the one set allocated from it (the module docs).
+ pub(crate) struct SetVersion {
+     device: Device,
+@@ -2006,6 +2042,10 @@
+     ) -> Result<SetVersion, Error> {
+         let raw = device.shared().vk();
+         let sizes = needs.sizes(1);
++        let bytes = pool_bytes(needs);
++        POOLS_MADE.fetch_add(1, Ordering::Relaxed);
++        POOL_BYTES_MADE.fetch_add(bytes, Ordering::Relaxed);
++        POOL_BYTES_LARGEST.fetch_max(bytes, Ordering::Relaxed);
+         let info = vk::DescriptorPoolCreateInfo::default()
+             .flags(needs.flags)
+             .max_sets(1)
+@@ -2249,6 +2289,18 @@
+         null_words: vk::DescriptorBufferInfo,
+     ) -> Result<SetEntry, Error> {
+         let needs = set_needs(layout)?;
++        // Once per layout, in the memory log: what its pool holds (the cost of a heap set).
++        if !(lock(&LOGGED_LAYOUTS).contains(&key)) {
++            lock(&LOGGED_LAYOUTS).push(key);
++            let arrays: Vec<String> = (layout.bindings.iter())
++                .map(|binding| format!("{:?}x{} {:?}", binding.source, binding.count, binding.ty))
++                .collect();
++            lock(&device.shared().memory).say(format!(
++                "heap set {key:x}: {} bytes of descriptors in one pool, {}",
++                pool_bytes(&needs),
++                arrays.join(", ")
++            ));
++        }
+         let raw_layout = Arc::new(RawLayout::create(device, layout)?);
+         // The one version every command binds, where the device lets a pending one's set be
+         // written; else each command buffer makes its own ([`bind`]).
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -3047,6 +3047,13 @@
+         self.frees = Some(frees);
+     }
+ 
++    /// Say `text` in the memory log, where the device has one (`memory_log.rs`).
++    pub(super) fn say(&self, text: String) {
++        if let Some(log) = &self.log {
++            log.line(text);
++        }
++    }
++
+     /// Let go of the device's parked images and buffers through `reclaim` as a block fails to be
+     /// made ([`reclaim_idle`]).
+     pub(super) fn reclaim_through(&mut self, reclaim: Arc<Reclaim>) {
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -405,6 +405,7 @@
+ pub use resource_ids::{IdPlacement, ResourceId, ResourceIdKind};
+ pub use sampler::{sampler_border_color, SamplerState, SamplerStateOptions};
+ pub use creation::{allocation_sites, last_out_of_memory, AllocationSite};
++pub use heap_sets::heap_set_pool_stats;
+ pub use memory::{MemoryKinds, MEMORY_KIND_CLASSES};
+ pub use shader_cache::system::{
+     set_cache_readable_by_all, set_system_layer, system_layer, SystemLayer, SystemLayerCounts,

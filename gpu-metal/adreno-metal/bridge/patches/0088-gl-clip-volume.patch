@@ -1,0 +1,153 @@
+diff --git a/crates/metal2vulkan/src/lower/stage_io/mod.rs b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+index f3cd0d0..6043f79 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/mod.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+@@ -1967,6 +1967,11 @@ pub fn emit_return(
+                         true => metal_point_size(fb, part)?,
+                         false => part,
+                     };
++                // An OpenGL ES vertex function's clip volume, before any compensation reads it.
++                let part = match gl_clip_position(cx, &o.link) {
++                    true => gl_clip_z(fb, part)?,
++                    false => part,
++                };
+                 let part = match compensation.filter(|c| c.position == o.link.object) {
+                     Some(c) => compensate(cx, fb, c, part, selected)?,
+                     None => part,
+@@ -2127,6 +2132,54 @@ pub(crate) fn metal_point_size(fb: &mut FunctionBuilder<'_>, size: SValue) -> BR
+ /// constant.
+ pub(crate) const POINT_SIZE_WORDS: u64 = 3;
+ 
++/// Whether `object` is a vertex function's `Position` output.
++pub(crate) fn position_output_object(objects: &[IoObject], object: usize) -> bool {
++    matches!(
++        objects.get(object),
++        Some(IoObject::Builtin {
++            builtin: crate::spv::BuiltIn::Position,
++            dir: IoDir::Output,
++            ..
++        })
++    )
++}
++
++/// Whether the output `link` takes OpenGL's clip volume ([`gl_clip_z`]): the whole `Position` of
++/// a vertex function of Apple's OpenGL ES front end (`Entry::opengl`).
++fn gl_clip_position(cx: &EmitCx<'_>, link: &Link) -> bool {
++    cx.entry.opengl
++        && cx.plan.stage == Stage::Vertex
++        && matches!(link.place, Place::Whole)
++        && position_output_object(&cx.plan.families.stage_io.objects, link.object)
++}
++
++/// OpenGL's clip volume for a vertex function of Apple's OpenGL ES front end. Its position is
++/// OpenGL's clip coordinates, `-w <= z <= w` (the GL IR keeps the shader's `gl_Position`; nothing
++/// remaps the depth), and Apple's renderer draws it so: every pipeline it makes sets the private
++/// `openGLModeEnabled`, and it gives the viewport the depth range `n = (a + b) / 2`, `f = b` for
++/// `glDepthRange(a, b)`, Metal's `n + (f - n) z / w` taking OpenGL's `z / w` in `[-1, 1]` to
++/// `[a, b]`. Vulkan clips `0 <= z <= w`, which cut every primitive in front of `z = 0` (an
++/// orthographic video quad at `z = -w`, the near plane, drew nothing). The position is stored with
++/// `z' = (z + w) / 2`, OpenGL's volume in Vulkan's; the consumer gives such a pipeline the depth
++/// range `[2n - f, f]` (`[a, b]`) for Metal's `[n, f]`, so the window depth stays `n + (f - n) z / w`.
++pub(crate) fn gl_clip_z(fb: &mut FunctionBuilder<'_>, position: SValue) -> BResult<SValue> {
++    let f32_ = fb.module().ty(SType::Float { width: 32 })?;
++    let half = fb.module().constant(Constant::Scalar {
++        ty: f32_,
++        bits: ConstBits(u64::from(0.5f32.to_bits())),
++    })?;
++    let half = fb.module().const_value(half)?;
++    let z = fb.composite_extract(position, &[2])?;
++    let w = fb.composite_extract(position, &[3])?;
++    let sum = fb.binary(BinOp::FAdd, z, w)?;
++    let z = fb.binary(BinOp::FMul, sum, half)?;
++    fb.composite_insert(z, position, &[2])
++}
++
++/// The words [`gl_clip_z`] adds to a store: two extracts, the add, the product, the insert and
++/// the constant.
++pub(crate) const GL_CLIP_WORDS: u64 = 6;
++
+ /// Store the window depth `z / w` of position `position`, as the vertex function stores it, to
+ /// its varying ([`WindowDepth`]): the division of the measured form, unfused.
+ fn store_window_depth(
+diff --git a/crates/metal2vulkan/src/lower/stage_io/plan.rs b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+index 301f2ef..66ab037 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/plan.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+@@ -3658,6 +3658,8 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+     // amplification's offset added; an amplified output is a store, an add and a count's, and a
+     // region's viewport a load and a store.
+     let params = param_words(cx);
++    // An OpenGL ES vertex function's position takes OpenGL's clip volume (`gl_clip_z`).
++    let gl_vertex = cx.entry.opengl && cx.stage == Stage::Vertex;
+     let sp = &mut cx.families.stage_io;
+     let stores: u64 = sp
+         .outputs
+@@ -3669,6 +3671,12 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+             };
+             elements
+                 + super::POINT_SIZE_WORDS * u64::from(super::point_size_object(&sp.objects, o.link.object))
++                + super::GL_CLIP_WORDS
++                    * u64::from(
++                        gl_vertex
++                            && matches!(o.link.place, Place::Whole)
++                            && super::position_output_object(&sp.objects, o.link.object),
++                    )
+                 + u64::from(o.below.is_some())
+                 + u64::from(o.offset.is_some())
+                 + u64::from(o.rotated)
+diff --git a/crates/metal2vulkan/src/tests/glir_front_end.rs b/crates/metal2vulkan/src/tests/glir_front_end.rs
+index 700b854..ed0e0c5 100644
+--- a/crates/metal2vulkan/src/tests/glir_front_end.rs
++++ b/crates/metal2vulkan/src/tests/glir_front_end.rs
+@@ -85,6 +85,51 @@ fn sampler_argument_phis_compile_to_valid_spirv() {
+     assert!(failed.is_empty(), "{}", failed.join("\n"));
+ }
+ 
++/// OpenGL's clip volume (`lower::stage_io::gl_clip_z`): a vertex function of Apple's OpenGL ES
++/// front end stores its position with `z' = (z + w) / 2` (OpenGL's `-w <= z <= w` in Vulkan's
++/// `0 <= z <= w`; a video app's orthographic quad at `z = -w` drew nothing without it): the words
++/// add `z` and `w`, multiply the sum by the constant 1/2 and insert the product as component 2.
++/// A fragment function stores no position and has no such insert.
++#[test]
++fn opengl_vertex_positions_take_opengl_s_clip_volume() {
++    const OP_TYPE_FLOAT: u32 = 22;
++    const OP_CONSTANT: u32 = 43;
++    const OP_COMPOSITE_INSERT: u32 = 82;
++    const OP_FADD: u32 = 129;
++    const OP_FMUL: u32 = 133;
++    let profiles = committed_profiles().expect("profiles");
++    for (name, bytes) in blobs(Some(&["01-const-red", "13-vs-matrix", "14-vs-attribs"])) {
++        let vertex = name.ends_with("-vs");
++        for (stem, p) in profiles.iter().take(3) {
++            let a = compile(&bytes, "#main", p).expect("compile");
++            let (_, words) = link_and_validate(&a, p).expect("valid");
++            let mut at = 5;
++            let (mut f32s, mut halves, mut sums, mut halved, mut inserted) =
++                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), false);
++            while at < words.len() {
++                let (count, op) = ((words[at] >> 16) as usize, words[at] & 0xffff);
++                let w = &words[at..at + count];
++                match op {
++                    OP_TYPE_FLOAT if w[2] == 32 => f32s.push(w[1]),
++                    OP_CONSTANT if f32s.contains(&w[1]) && w[3] == 0.5f32.to_bits() => halves.push(w[2]),
++                    OP_FADD => sums.push(w[2]),
++                    OP_FMUL if (sums.contains(&w[3]) && halves.contains(&w[4]))
++                        || (sums.contains(&w[4]) && halves.contains(&w[3])) =>
++                    {
++                        halved.push(w[2])
++                    }
++                    OP_COMPOSITE_INSERT if count == 6 && halved.contains(&w[3]) && w[5] == 2 => {
++                        inserted = true
++                    }
++                    _ => {}
++                }
++                at += count.max(1);
++            }
++            assert_eq!(inserted, vertex, "{name} on {stem}: (z + w) / 2 inserted as z: {inserted}");
++        }
++    }
++}
++
+ /// A GL IR blob is a bare module as far as `Library` goes: it lists `#main` with the stage its
+ /// metadata states, like `newFunctionWithGLESIR:` would name it.
+ #[test]

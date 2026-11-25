@@ -1,0 +1,304 @@
+diff --git a/bsd/kern/appsync_trust.inc b/bsd/kern/appsync_trust.inc
+new file mode 100644
+--- /dev/null
++++ b/bsd/kern/appsync_trust.inc
+@@ -0,0 +1,151 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++/*
++ * Dynamic per-CDHash engineering trust-cache registration for user applications
++ * on /private/var/.../.app trees, gated by boot-arg appsync (default enabled;
++ * appsync=0 disables). Included from bsd/kern/kern_trustcache.c and tested
++ * directly on the host by UniXNU scripts/appsync/test-trust.c.
++ */
++
++#ifndef APPSYNC_MAX_DYNAMIC_MODULES
++#define APPSYNC_MAX_DYNAMIC_MODULES 65536u
++#endif
++
++static uint32_t appsync_module_count;
++
++kern_return_t appsync_trust_user_code(const char *path, const uint8_t *cdhash, uint8_t hash_type);
++bool appsync_should_clear_platform(const char *path);
++
++static bool
++appsync_enabled(void)
++{
++	uint32_t enabled = 1;
++	(void)PE_parse_boot_argn("appsync", &enabled, sizeof(enabled));
++	return enabled != 0;
++}
++
++static bool
++appsync_is_user_app_path(const char *path)
++{
++	const char *p = NULL;
++	bool found_app = false;
++
++	if (path == NULL) {
++		return false;
++	}
++	if (strncmp(path, "/private/var/", 13) == 0) {
++		p = path + 13;
++	} else if (strncmp(path, "/var/", 5) == 0) {
++		p = path + 5;
++	} else {
++		return false;
++	}
++
++	while (*p != '\0') {
++		while (*p == '/') {
++			p++;
++		}
++		if (*p == '\0') {
++			break;
++		}
++		const char *start = p;
++		while (*p != '\0' && *p != '/') {
++			p++;
++		}
++		size_t len = (size_t)(p - start);
++		if (len == 2 && start[0] == '.' && start[1] == '.') {
++			return false;
++		}
++		if (len > 4 && memcmp(start + len - 4, ".app", 4) == 0) {
++			found_app = true;
++		}
++	}
++	return found_app;
++}
++
++bool
++appsync_should_clear_platform(const char *path)
++{
++	return appsync_enabled() && appsync_is_user_app_path(path);
++}
++
++kern_return_t
++appsync_trust_user_code(const char *path, const uint8_t *cdhash, uint8_t hash_type)
++{
++	if (path == NULL || cdhash == NULL || hash_type == 0) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	if (!appsync_enabled() || !appsync_is_user_app_path(path)) {
++		return KERN_SUCCESS;
++	}
++	if (trust_cache_rt == NULL || amfi == NULL) {
++		return KERN_NOT_SUPPORTED;
++	}
++
++	TrustCacheQueryToken_t token;
++	memset(&token, 0, sizeof(token));
++	if (xnu_query_trust_cache(kTCQueryTypeAll, cdhash, &token) == KERN_SUCCESS) {
++		return KERN_SUCCESS;
++	}
++
++	const size_t module_size = sizeof(TrustCacheModule2_t) + sizeof(TrustCacheEntry2_t);
++	TrustCache_t *cache = kalloc_type(TrustCache_t, Z_WAITOK_ZERO);
++	if (cache == NULL) {
++		return KERN_RESOURCE_SHORTAGE;
++	}
++	TrustCacheModule2_t *module = kalloc_data(module_size, Z_WAITOK_ZERO);
++	if (module == NULL) {
++		kfree_type(TrustCache_t, cache);
++		return KERN_RESOURCE_SHORTAGE;
++	}
++
++	module->version = 2;
++	memcpy(module->uuid, cdhash, sizeof(module->uuid));
++	for (size_t i = 0; i < 4; ++i) {
++		module->uuid[i] ^= cdhash[16 + i];
++	}
++	module->uuid[6] = (uint8_t)((module->uuid[6] & 0x0f) | 0x50);
++	module->uuid[8] = (uint8_t)((module->uuid[8] & 0x3f) | 0x80);
++	module->numEntries = 1;
++	memcpy(module->entries[0].CDHash, cdhash, sizeof(module->entries[0].CDHash));
++	module->entries[0].hashType = hash_type;
++	module->entries[0].flags = 0;
++	module->entries[0].constraintCategory = 0;
++	module->entries[0].reserved0 = 0;
++
++	lck_rw_lock_exclusive(&trust_cache_rt_lock);
++	TCReturn_t qret = amfi->TrustCache.query(trust_cache_rt, kTCQueryTypeAll, cdhash, &token);
++	if (qret.error == kTCReturnSuccess) {
++		lck_rw_unlock_exclusive(&trust_cache_rt_lock);
++		kfree_data(module, module_size);
++		kfree_type(TrustCache_t, cache);
++		return KERN_SUCCESS;
++	}
++	if (qret.error != kTCReturnNotFound) {
++		lck_rw_unlock_exclusive(&trust_cache_rt_lock);
++		kfree_data(module, module_size);
++		kfree_type(TrustCache_t, cache);
++		return KERN_FAILURE;
++	}
++	if (appsync_module_count >= APPSYNC_MAX_DYNAMIC_MODULES) {
++		lck_rw_unlock_exclusive(&trust_cache_rt_lock);
++		kfree_data(module, module_size);
++		kfree_type(TrustCache_t, cache);
++		return KERN_RESOURCE_SHORTAGE;
++	}
++	TCReturn_t lret = amfi->TrustCache.loadModule(
++	    trust_cache_rt, kTCTypeEngineering, cache, (uintptr_t)module, module_size);
++	if (lret.error != kTCReturnSuccess) {
++		lck_rw_unlock_exclusive(&trust_cache_rt_lock);
++		kfree_data(module, module_size);
++		kfree_type(TrustCache_t, cache);
++		return KERN_FAILURE;
++	}
++	uint32_t seq = ++appsync_module_count;
++	lck_rw_unlock_exclusive(&trust_cache_rt_lock);
++#ifdef XNU_KERNEL_PRIVATE
++	printf("APPSYNC-TRUST: registered #%u path=%s\n", seq, path);
++#else
++	(void)seq;
++#endif
++	return KERN_SUCCESS;
++}
+diff --git a/bsd/sys/trust_caches.h b/bsd/sys/trust_caches.h
+--- a/bsd/sys/trust_caches.h
++++ b/bsd/sys/trust_caches.h
+@@ -83,6 +83,12 @@
+ void
+ load_static_trust_cache(void);
+ 
++kern_return_t
++appsync_trust_user_code(const char *path, const uint8_t *cdhash, uint8_t hash_type);
++
++bool
++appsync_should_clear_platform(const char *path);
++
+ #endif /* XNU_KERNEL_PRIVATE */
+ 
+ /**
+diff --git a/bsd/sys/codesign.h b/bsd/sys/codesign.h
+--- a/bsd/sys/codesign.h
++++ b/bsd/sys/codesign.h
+@@ -126,6 +126,7 @@
+ unsigned int    csblob_get_signer_type(struct cs_blob *);
+ #if DEVELOPMENT || DEBUG
+ void            csproc_clear_platform_binary(struct proc *);
++void            csvnode_clear_platform_binary(struct vnode *, off_t);
+ #endif
+ 
+ #define XNU_CSBLOB_HAS_VALIDATION_CATEGORY 1
+diff --git a/bsd/kern/kern_cs.c b/bsd/kern/kern_cs.c
+--- a/bsd/kern/kern_cs.c
++++ b/bsd/kern/kern_cs.c
+@@ -987,6 +987,24 @@
+ 	    &platform_flags);
+ 
+ 	task_set_platform_binary(proc_task(p), FALSE);
++}
++
++void
++csvnode_clear_platform_binary(struct vnode *vp, off_t offset)
++{
++	struct cs_blob *csblob = (vp != NULLVP) ? csvnode_get_blob(vp, offset) : NULL;
++	struct cs_blob_platform_flags platform_flags;
++
++	if (csblob == NULL || (!csblob->csb_platform_binary && !csblob->csb_platform_path)) {
++		return;
++	}
++
++	platform_flags = csblob->csb_platform_flags;
++	platform_flags.csb_platform_binary = 0;
++	platform_flags.csb_platform_path = 0;
++
++	zalloc_ro_update_field(ZONE_ID_CS_BLOB, csblob, csb_platform_flags,
++	    &platform_flags);
+ }
+ #endif
+ 
+diff --git a/bsd/kern/kern_trustcache.c b/bsd/kern/kern_trustcache.c
+--- a/bsd/kern/kern_trustcache.c
++++ b/bsd/kern/kern_trustcache.c
+@@ -560,8 +560,8 @@
+ LCK_GRP_DECLARE(trust_cache_lck_grp, "trust_cache_lck_grp");
+ decl_lck_rw_data(, trust_cache_rt_lock);
+ 
+-/* Immutable part of the runtime */
+-SECURITY_READ_ONLY_LATE(TrustCacheRuntime_t) trust_cache_rt_storage;
++/* Runtime storage: keep writable so runtime engineering trust-cache loads can update engineeringTCHead */
++TrustCacheRuntime_t trust_cache_rt_storage;
+ SECURITY_READ_ONLY_LATE(TrustCacheRuntime_t*) trust_cache_rt = &trust_cache_rt_storage;
+ 
+ /* Mutable part of the runtime */
+@@ -794,6 +794,8 @@
+ 
+ 	return ret;
+ }
++
++#include "appsync_trust.inc"
+ 
+ static kern_return_t
+ xnu_check_trust_cache_runtime_for_uuid(
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -50,6 +50,7 @@
+ #include <sys/buf.h>
+ #include <sys/user.h>
+ #include <sys/codesign.h>
++#include <sys/trust_caches.h>
+ #include <sys/codedir_internal.h>
+ #include <sys/fsevents.h>
+ #include <sys/fcntl.h>
+@@ -4874,6 +4875,24 @@
+ 		goto out;
+ 	}
+ 
++	{
++		char *as_path = zalloc(ZV_NAMEI);
++		int as_len = MAXPATHLEN;
++		if (as_path != NULL) {
++			if (vn_getpath(vp, as_path, &as_len) == 0 && tmp_blob.csb_hashtype != NULL) {
++				kern_return_t as_kr = appsync_trust_user_code(as_path,
++				    tmp_blob.csb_cdhash, tmp_blob.csb_hashtype->cs_type);
++				if (as_kr != KERN_SUCCESS) {
++					printf("APPSYNC: trust register failed kr=%d path=%s\n", as_kr, as_path);
++					zfree(ZV_NAMEI, as_path);
++					error = (as_kr == KERN_RESOURCE_SHORTAGE) ? ENOMEM : EPERM;
++					goto out;
++				}
++			}
++			zfree(ZV_NAMEI, as_path);
++		}
++	}
++
+ #if CONFIG_MACF
+ 	unsigned int cs_flags = tmp_blob.csb_flags;
+ 	unsigned int signer_type = tmp_blob.csb_signer_type;
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -116,6 +116,7 @@
+ #include <sys/spawn_internal.h>
+ #include <sys/process_policy.h>
+ #include <sys/codesign.h>
++#include <sys/trust_caches.h>
+ #include <sys/random.h>
+ #include <crypto/sha1.h>
+ 
+@@ -2104,6 +2105,22 @@
+ 
+ 	assert(imgp->ip_free_map == NULL);
+ 
++	if (load_result.platform_binary && imgp->ip_vp != NULLVP) {
++		char *as_path = zalloc(ZV_NAMEI);
++		int as_len = MAXPATHLEN;
++		if (as_path != NULL) {
++			if (vn_getpath(imgp->ip_vp, as_path, &as_len) == 0 &&
++			    appsync_should_clear_platform(as_path)) {
++				load_result.platform_binary = FALSE;
++				load_result.csflags &= ~(CS_PLATFORM_BINARY | CS_PLATFORM_PATH);
++#if DEVELOPMENT || DEBUG
++				csvnode_clear_platform_binary(imgp->ip_vp, imgp->ip_arch_offset);
++#endif
++			}
++			zfree(ZV_NAMEI, as_path);
++		}
++	}
++
+ 	/*
+ 	 * ERROR RECOVERY
+ 	 *

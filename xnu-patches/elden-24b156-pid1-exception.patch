@@ -1,0 +1,46 @@
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -155,6 +155,27 @@
+ 
+ static void sleh_interrupt_handler_prologue(arm_saved_state_t *, unsigned int type);
+ static void sleh_interrupt_handler_epilogue(void);
++
++/* Report a fatal PID 1 exception before the usual signal path. */
++extern int proc_selfpid(void);
++
++static void
++elden_pid1_fault(const char *kind, arm_saved_state_t *state, uint64_t esr,
++	uint64_t far, uint64_t detail)
++{
++	unsigned enabled = 0;
++	if (proc_selfpid() != 1 ||
++		!PE_parse_boot_argn("elden-pid1-fault", &enabled, sizeof(enabled)) || !enabled) {
++		return;
++	}
++	printf("ELDEN_PID1_FAULT: %s esr=%llx far=%llx pc=%llx lr=%llx sp=%llx detail=%llx\n",
++		kind, esr, far, (uint64_t)get_saved_state_pc(state),
++		(uint64_t)get_saved_state_lr(state), (uint64_t)get_saved_state_sp(state), detail);
++	printf("ELDEN_PID1_REGS: x0=%llx x1=%llx x16=%llx x17=%llx x19=%llx x20=%llx\n",
++		(uint64_t)get_saved_state_reg(state, 0), (uint64_t)get_saved_state_reg(state, 1),
++		(uint64_t)get_saved_state_reg(state, 16), (uint64_t)get_saved_state_reg(state, 17),
++		(uint64_t)get_saved_state_reg(state, 19), (uint64_t)get_saved_state_reg(state, 20));
++}
+ 
+ static void handle_svc(arm_saved_state_t *);
+ static void handle_mach_absolute_time_trap(arm_saved_state_t *);
+@@ -2081,6 +2102,7 @@
+ 	}
+ #endif /* __has_feature(ptrauth_calls) */
+ 
++	elden_pid1_fault("abort", state, esr, fault_addr, codes[0]);
+ 	boot_progress_user_abort(state, esr, fault_addr);
+ 	const self_restrict_mode_t self_restrict_mode = user_fault_in_self_restrict_mode(thread);
+ 	if ((self_restrict_mode != SELF_RESTRICT_NONE) &&
+@@ -2925,6 +2947,7 @@
+ 		panic_with_thread_kernel_state(msg, state);
+ 	}
+ 
++	elden_pid1_fault("PAC", state, esr, 0, instr);
+ 	codes[1] = instr;
+ 
+ 	exception_triage(exception, codes, numcodes);

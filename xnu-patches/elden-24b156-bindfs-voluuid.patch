@@ -1,0 +1,47 @@
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -75,6 +75,7 @@
+ #include <sys/param.h>
+ 
+ #include <IOKit/IOBSD.h>
++#include <libkern/crypto/sha2.h>
+ 
+ #include "bindfs.h"
+ 
+@@ -494,13 +495,13 @@
+ 		vol_attributes_attr_t * volattr = &vfap->f_attributes;
+ 
+ 		volattr->validattr.commonattr = 0;
+-		volattr->validattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES;
++		volattr->validattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_UUID | ATTR_VOL_ATTRIBUTES;
+ 		volattr->validattr.dirattr    = 0;
+ 		volattr->validattr.fileattr   = 0;
+ 		volattr->validattr.forkattr   = 0;
+ 
+ 		volattr->nativeattr.commonattr = 0;
+-		volattr->nativeattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES;
++		volattr->nativeattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_UUID | ATTR_VOL_ATTRIBUTES;
+ 		volattr->nativeattr.dirattr    = 0;
+ 		volattr->nativeattr.fileattr   = 0;
+ 		volattr->nativeattr.forkattr   = 0;
+@@ -508,6 +509,20 @@
+ 		VFSATTR_SET_SUPPORTED(vfap, f_attributes);
+ 	}
+ 
++	if (VFSATTR_IS_ACTIVE(vfap, f_uuid)) {
++		SHA256_CTX sha;
++		uint8_t digest[SHA256_DIGEST_LENGTH];
++		static const char tag[] = "elden-bindfs:";
++		SHA256_Init(&sha);
++		SHA256_Update(&sha, tag, sizeof(tag) - 1);
++		SHA256_Update(&sha, sp->f_mntonname, strnlen(sp->f_mntonname, sizeof(sp->f_mntonname)));
++		SHA256_Final(digest, &sha);
++		digest[6] = (digest[6] & 0x0fu) | 0x50u;
++		digest[8] = (digest[8] & 0x3fu) | 0x80u;
++		memcpy(vfap->f_uuid, digest, sizeof(vfap->f_uuid));
++		VFSATTR_SET_SUPPORTED(vfap, f_uuid);
++	}
++
+ 	if (VFSATTR_IS_ACTIVE(vfap, f_vol_name)) {
+ 		/* The name of the volume is the same as the directory we mounted on */
+ 		coveredvp = vfs_vnodecovered(mp);

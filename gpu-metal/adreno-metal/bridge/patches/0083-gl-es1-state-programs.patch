@@ -1,0 +1,3194 @@
+# Source-only distribution note: 54 binary `.bc`/`.state` ES1 state-program
+# test fixtures (`crates/metal2vulkan-air/tests/glir/es1/*.{bc,state}`) were
+# stripped from this patch to comply with the repository source-only policy.
+# All Rust ABI/compiler sources, text `.ll` printouts, and test code remain intact;
+# generate local ES1 `.bc`/`.state` fixtures to run `es1_state_programs_compile_to_valid_spirv`.
+
+diff --git a/crates/metal2vulkan-air/src/abi/args.rs b/crates/metal2vulkan-air/src/abi/args.rs
+index 8ce1d89..b42c1aa 100644
+--- a/crates/metal2vulkan-air/src/abi/args.rs
++++ b/crates/metal2vulkan-air/src/abi/args.rs
+@@ -1074,8 +1074,16 @@ impl<'m> Cx<'m, '_> {
+             Ok(role)
+         };
+         Ok(match n.role {
++            // Apple's OpenGL ES fixed-function generator (`OpenGL ES Program`) restates
++            // `air.perspective air.center` on the position and the point size as on its user
++            // outputs. As there, a vertex stage neither interpolates nor observes them: read and
++            // carried nowhere.
+             Key::Position => {
+-                a.allow(self.meter, site, &[&[Key::Invariant, Key::Shared]])?;
++                a.allow(
++                    self.meter,
++                    site,
++                    &[&[Key::Invariant, Key::Shared], INTERPOLATION],
++                )?;
+                 OutputRole::Position {
+                     invariant: a.invariant,
+                 }
+@@ -1095,7 +1103,10 @@ impl<'m> Cx<'m, '_> {
+                 let key = kept_bytes(n.word.as_deref().unwrap_or_default(), self.meter)?;
+                 OutputRole::VertexOutput(UserKey(key))
+             }
+-            Key::PointSize => simple(self.meter, OutputRole::PointSize)?,
++            Key::PointSize => {
++                a.allow(self.meter, site, &[&[Key::Shared], INTERPOLATION])?;
++                OutputRole::PointSize
++            }
+             Key::ClipDistance => {
+                 a.allow(
+                     self.meter,
+diff --git a/crates/metal2vulkan-air/src/abi/mod.rs b/crates/metal2vulkan-air/src/abi/mod.rs
+index c64c57b..8c22f69 100644
+--- a/crates/metal2vulkan-air/src/abi/mod.rs
++++ b/crates/metal2vulkan-air/src/abi/mod.rs
+@@ -107,7 +107,8 @@ pub struct AirAbi {
+     /// `!air.language_version` (`None`: the module does not state it).
+     pub language: Option<LanguageVersion>,
+     /// `!air.language_version` names Apple's OpenGL ES front end (`OpenGL ES GLSL`, the `glir`
+-    /// replay) rather than Metal: a fragment function's window position, point coordinate and
++    /// replay, or `OpenGL ES Program`, an OpenGL ES 1 fixed-function state program) rather than
++    /// Metal: a fragment function's window position, point coordinate and
+     /// `dfdy` follow the render encoder's window flip (`metal2vulkan`'s `PushField::WindowFlip`).
+     pub opengl: bool,
+     /// `!air.compile_options`.
+diff --git a/crates/metal2vulkan-air/src/abi/module.rs b/crates/metal2vulkan-air/src/abi/module.rs
+index ad34ead..3c8497f 100644
+--- a/crates/metal2vulkan-air/src/abi/module.rs
++++ b/crates/metal2vulkan-air/src/abi/module.rs
+@@ -107,6 +107,17 @@ pub(super) fn decode(
+         meter.reserve(&mut lists, 1)?;
+         lists.push((kind, &named.ops));
+     }
++    // Apple's OpenGL ES fixed-function generator states fast math disabled and then enabled; its
++    // later statement holds. Its language is read before the options, whatever the lists' order.
++    let gl_module = lists
++        .iter()
++        .filter(|&&(kind, _)| kind == Named::LanguageVersion)
++        .any(|&(_, ops)| {
++            let [one] = ops else { return false };
++            Ops::node(m, *one, Site::module())
++                .and_then(|mut n| n.string(Some("air.language_version")).map(opengl_language))
++                .unwrap_or(false)
++        });
+     let mut abi = AirAbi {
+         air_version: None,
+         language: None,
+@@ -136,11 +147,14 @@ pub(super) fn decode(
+             Named::Version => abi.air_version = Some(version(m, single(ops, &site)?, &site)?),
+             Named::LanguageVersion => {
+                 let mut n = Ops::node(m, single(ops, &site)?, site.clone())?;
+-                // Apple's OpenGL ES front end (`glir`) names its language `OpenGL ES GLSL`, with
+-                // version 1.0.0: before MSL 2.3, so its discards end the invocation, as GL's do.
++                // Apple's OpenGL ES front end names its language `OpenGL ES GLSL` (the `glir`
++                // replay of a GLSL shader) or `OpenGL ES Program` (the fixed-function vertex and
++                // fragment state programs of OpenGL ES 1, which Apple's GLVM plugin generates),
++                // with version 1.0.0: before MSL 2.3, so its discards end the invocation, as GL's
++                // do.
+                 match n.string(Some("air.language_version"))? {
+                     b"Metal" => {}
+-                    b"OpenGL ES GLSL" => abi.opengl = true,
++                    l if opengl_language(l) => abi.opengl = true,
+                     _ => return Err(site.err(AbiError::BadValue, Some("air.language_version"))),
+                 }
+                 abi.language = Some(LanguageVersion(Version {
+@@ -150,7 +164,9 @@ pub(super) fn decode(
+                 }));
+                 n.finish()?;
+             }
+-            Named::CompileOptions => abi.compile = compile_options(m, ops, &site, cx.meter)?,
++            Named::CompileOptions => {
++                abi.compile = compile_options(m, ops, &site, cx.meter, gl_module)?;
++            }
+             Named::ModuleFlags => abi.limits = module_flags(m, ops, &site, cx.meter)?,
+             Named::Ident => {
+                 // Only the first producer is kept, so only it is allocated and charged.
+@@ -322,15 +338,23 @@ fn version(m: &Module, id: MdId, site: &Site) -> Result<Version, Error> {
+     Ok(v)
+ }
+ 
++/// Whether `!air.language_version` names Apple's OpenGL ES front end.
++fn opengl_language(language: &[u8]) -> bool {
++    matches!(language, b"OpenGL ES GLSL" | b"OpenGL ES Program")
++}
++
+ /// `!air.compile_options`: a closed set of single-string nodes. An option may repeat (a module
+ /// Metal links at run time merges its modules' lists, Core Image's kernels among them); a repeat
+ /// states nothing new. An option stated both enabled and disabled is refused: the format gives
+-/// neither precedence.
++/// neither precedence. In a module of Apple's OpenGL ES front end (`opengl`) a later statement
++/// holds: its fixed-function generator states `air.compile.fast_math_disable` and then
++/// `air.compile.fast_math_enable` in every vertex state program.
+ fn compile_options(
+     m: &Module,
+     ops: &[MdId],
+     site: &Site,
+     meter: &mut Meter,
++    opengl: bool,
+ ) -> Result<CompileOptions, Error> {
+     let key = Some("air.compile_options");
+     let mut c = CompileOptions::default();
+@@ -353,7 +377,7 @@ fn compile_options(
+             b"air.compile.native_double_disable" => continue,
+             _ => return Err(site.unknown(key, saw_str(option))),
+         };
+-        if slot.is_some_and(|stated| stated != value) {
++        if !opengl && slot.is_some_and(|stated| stated != value) {
+             return Err(site.err(AbiError::BadValue, key));
+         }
+         *slot = Some(value);
+diff --git a/crates/metal2vulkan-air/src/abi/tests.rs b/crates/metal2vulkan-air/src/abi/tests.rs
+index 97ef18b..fc30549 100644
+--- a/crates/metal2vulkan-air/src/abi/tests.rs
++++ b/crates/metal2vulkan-air/src/abi/tests.rs
+@@ -2997,6 +2997,42 @@ fn a_repeated_compile_option_states_it_once() {
+     );
+ }
+ 
++/// Apple's OpenGL ES front end names its language `OpenGL ES GLSL` (GL IR) or `OpenGL ES Program`
++/// (an OpenGL ES 1 fixed-function state program of its GLVM plugin); either marks the module
++/// `opengl`. Its fixed-function vertex programs state fast math disabled and then enabled: in such
++/// a module the later statement holds, whatever the order of the named lists, where a Metal module
++/// is still refused for it.
++#[test]
++fn an_opengl_es_module_takes_its_later_compile_option() {
++    let module = |language: &str, language_first: bool| {
++        module_with(|b| {
++            let lang = node(b, &[S(language), I(1), I(0), I(0)]);
++            let options: Vec<_> = [
++                "air.compile.fast_math_disable",
++                "air.compile.fast_math_enable",
++            ]
++            .iter()
++            .map(|&o| node(b, &[S(o)]))
++            .collect();
++            if language_first {
++                b.named_md("air.language_version", &[lang]);
++                b.named_md("air.compile_options", &options);
++            } else {
++                b.named_md("air.compile_options", &options);
++                b.named_md("air.language_version", &[lang]);
++            }
++        })
++    };
++    for language in ["OpenGL ES GLSL", "OpenGL ES Program"] {
++        for first in [false, true] {
++            let abi = module(language, first).expect(language);
++            assert!(abi.opengl, "{language}");
++            assert_eq!(abi.compile.fast_math, Some(true), "{language}");
++        }
++    }
++    expect_abi(module("Metal", false), AbiError::BadValue);
++}
++
+ #[test]
+ fn closed_module_level_sets() {
+     // Unknown named metadata.
+diff --git a/crates/metal2vulkan-air/src/intrinsics/math.rs b/crates/metal2vulkan-air/src/intrinsics/math.rs
+index 53998d2..8e4e415 100644
+--- a/crates/metal2vulkan-air/src/intrinsics/math.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/math.rs
+@@ -368,7 +368,14 @@ impl Math {
+             None => (false, rest),
+         };
+         let mut tokens = rest.split('.');
+-        let stem = tokens.next()?;
++        let stem = match tokens.next()? {
++            // Apple's OpenGL ES front end spells a multiply-add `air.mad.<float type>`, which is
++            // no Metal stem: its fixed-function state programs (`OpenGL ES Program`) reach the
++            // translator as Apple's GLVM plugin writes them, unlike its GL IR, whose replay
++            // (`glir`) renames it. It is `fma`, a multiply-add the device may fuse.
++            "mad" => "fma",
++            stem => stem,
++        };
+         let (sign, ty) = match (tokens.next()?, tokens.next(), tokens.next()) {
+             (ty, None, _) => (None, ty),
+             (sign, Some(ty), None) => (Some(Sign::parse(sign)?), ty),
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/clip-plane-vs.ll b/crates/metal2vulkan-air/tests/glir/es1/clip-plane-vs.ll
+new file mode 100644
+index 0000000..efb9c0b
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/clip-plane-vs.ll
+@@ -0,0 +1,83 @@
++; ModuleID = 'Vertex_State_Program'
++source_filename = "Vertex_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++; Function Attrs: nounwind
++define { <4 x float>, <4 x float>, float, <4 x float> } @"#main"(<4 x float> %0, <4 x float> %1, <4 x float> addrspace(2)* %2) #0 {
++allocaBlock:
++  %3 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %3, align 16
++  %4 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %4, align 16
++  %5 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %5, align 16
++  %6 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %6, align 16
++  %7 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %7, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  store <4 x float> %0, <4 x float>* %3, align 16
++  store <4 x float> %0, <4 x float>* %4, align 16
++  store <4 x float> %1, <4 x float>* %5, align 16
++  %8 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 0
++  %9 = load <4 x float>, <4 x float> addrspace(2)* %8, align 16
++  %10 = load <4 x float>, <4 x float>* %6, align 16
++  %11 = extractelement <4 x float> %9, i32 0
++  %12 = insertelement <4 x float> %10, float %11, i32 0
++  store <4 x float> %12, <4 x float>* %6, align 16
++  %13 = load <4 x float>, <4 x float>* %3, align 16
++  %14 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 1
++  %15 = load <4 x float>, <4 x float> addrspace(2)* %14, align 16
++  %16 = call nsz arcp float @air.dot.v4f32(<4 x float> %13, <4 x float> %15)
++  %17 = insertelement <4 x float> undef, float %16, i32 0
++  %18 = insertelement <4 x float> %17, float %16, i32 1
++  %19 = insertelement <4 x float> %18, float %16, i32 2
++  %20 = insertelement <4 x float> %19, float %16, i32 3
++  %21 = load <4 x float>, <4 x float>* %7, align 16
++  %22 = extractelement <4 x float> %20, i32 0
++  %23 = insertelement <4 x float> %21, float %22, i32 0
++  store <4 x float> %23, <4 x float>* %7, align 16
++  %24 = load <4 x float>, <4 x float>* %5, align 16
++  %25 = call nsz arcp <4 x float> @air.clamp.v4f32(<4 x float> %24, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  %returnValue = insertvalue { <4 x float>, <4 x float>, float, <4 x float> } undef, <4 x float> %25, 0
++  %26 = load <4 x float>, <4 x float>* %4, align 16
++  %returnValue1 = insertvalue { <4 x float>, <4 x float>, float, <4 x float> } %returnValue, <4 x float> %26, 1
++  %27 = load <4 x float>, <4 x float>* %6, align 16
++  %28 = extractelement <4 x float> %27, i32 0
++  %returnValue2 = insertvalue { <4 x float>, <4 x float>, float, <4 x float> } %returnValue1, float %28, 2
++  %29 = load <4 x float>, <4 x float>* %7, align 16
++  %returnValue3 = insertvalue { <4 x float>, <4 x float>, float, <4 x float> } %returnValue2, <4 x float> %29, 3
++  ret { <4 x float>, <4 x float>, float, <4 x float> } %returnValue3
++}
++
++; Function Attrs: nounwind readonly
++declare float @air.dot.v4f32(<4 x float>, <4 x float>) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.clamp.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readonly }
++
++!air.compile_options = !{!0, !1, !2, !3}
++!air.vertex = !{!4}
++!air.language_version = !{!14}
++
++!0 = !{!"air.compile.fast_math_disable"}
++!1 = !{!"air.compile.fast_math_enable"}
++!2 = !{!"air.compile.denorms_disable"}
++!3 = !{!"air.compile.native_double_disable"}
++!4 = !{{ <4 x float>, <4 x float>, float, <4 x float> } (<4 x float>, <4 x float>, <4 x float> addrspace(2)*)* @"#main", !5, !10}
++!5 = !{!6, !7, !8, !9}
++!6 = !{!"air.vertex_output", !"user(front_color)", !"air.perspective", !"air.center"}
++!7 = !{!"air.position", !"air.perspective", !"air.center"}
++!8 = !{!"air.point_size", !"air.perspective", !"air.center"}
++!9 = !{!"air.clip_distance", i32 0, !"air.location", i32 0, !"air.perspective", !"air.center"}
++!10 = !{!11, !12, !13}
++!11 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib0"}
++!12 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib1"}
++!13 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 32, !"air.location_index", i32 12, i32 1, !"air.read"}
++!14 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/color-const-fs.ll b/crates/metal2vulkan-air/tests/glir/es1/color-const-fs.ll
+new file mode 100644
+index 0000000..62e5568
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/color-const-fs.ll
+@@ -0,0 +1,35 @@
++; ModuleID = 'Fragment_State_Program'
++source_filename = "Fragment_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++; Function Attrs: nounwind
++define { <4 x float> } @"#main"(<4 x float> %0, <4 x float> addrspace(2)* %1) #0 {
++allocaBlock:
++  %2 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %2, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  store <4 x float> %0, <4 x float>* %2, align 16
++  %3 = load <4 x float>, <4 x float>* %2, align 16
++  %returnValue = insertvalue { <4 x float> } undef, <4 x float> %3, 0
++  ret { <4 x float> } %returnValue
++}
++
++attributes #0 = { nounwind }
++
++!air.fragment = !{!0}
++!air.language_version = !{!6}
++!air.compile_options = !{!7, !8, !9}
++
++!0 = !{{ <4 x float> } (<4 x float>, <4 x float> addrspace(2)*)* @"#main", !1, !3}
++!1 = !{!2}
++!2 = !{!"air.render_target", i32 0, i32 0}
++!3 = !{!4, !5}
++!4 = !{i32 0, !"air.fragment_input", !"user(front_color)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float4"}
++!5 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 0, !"air.location_index", i32 12, i32 1, !"air.read"}
++!6 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
++!7 = !{!"air.compile.fast_math_enable"}
++!8 = !{!"air.compile.denorms_disable"}
++!9 = !{!"air.compile.native_double_disable"}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/color-const-vs.ll b/crates/metal2vulkan-air/tests/glir/es1/color-const-vs.ll
+new file mode 100644
+index 0000000..2a29ecf
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/color-const-vs.ll
+@@ -0,0 +1,60 @@
++; ModuleID = 'Vertex_State_Program'
++source_filename = "Vertex_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++; Function Attrs: nounwind
++define { <4 x float>, <4 x float>, float } @"#main"(<4 x float> %0, <4 x float> %1, <4 x float> addrspace(2)* %2) #0 {
++allocaBlock:
++  %3 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %3, align 16
++  %4 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %4, align 16
++  %5 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %5, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  store <4 x float> %0, <4 x float>* %3, align 16
++  store <4 x float> %1, <4 x float>* %4, align 16
++  %6 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 0
++  %7 = load <4 x float>, <4 x float> addrspace(2)* %6, align 16
++  %8 = load <4 x float>, <4 x float>* %5, align 16
++  %9 = extractelement <4 x float> %7, i32 0
++  %10 = insertelement <4 x float> %8, float %9, i32 0
++  store <4 x float> %10, <4 x float>* %5, align 16
++  %11 = load <4 x float>, <4 x float>* %4, align 16
++  %12 = call nsz arcp <4 x float> @air.clamp.v4f32(<4 x float> %11, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  %returnValue = insertvalue { <4 x float>, <4 x float>, float } undef, <4 x float> %12, 0
++  %13 = load <4 x float>, <4 x float>* %3, align 16
++  %returnValue1 = insertvalue { <4 x float>, <4 x float>, float } %returnValue, <4 x float> %13, 1
++  %14 = load <4 x float>, <4 x float>* %5, align 16
++  %15 = extractelement <4 x float> %14, i32 0
++  %returnValue2 = insertvalue { <4 x float>, <4 x float>, float } %returnValue1, float %15, 2
++  ret { <4 x float>, <4 x float>, float } %returnValue2
++}
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.clamp.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readonly }
++
++!air.compile_options = !{!0, !1, !2, !3}
++!air.vertex = !{!4}
++!air.language_version = !{!13}
++
++!0 = !{!"air.compile.fast_math_disable"}
++!1 = !{!"air.compile.fast_math_enable"}
++!2 = !{!"air.compile.denorms_disable"}
++!3 = !{!"air.compile.native_double_disable"}
++!4 = !{{ <4 x float>, <4 x float>, float } (<4 x float>, <4 x float>, <4 x float> addrspace(2)*)* @"#main", !5, !9}
++!5 = !{!6, !7, !8}
++!6 = !{!"air.vertex_output", !"user(front_color)", !"air.perspective", !"air.center"}
++!7 = !{!"air.position", !"air.perspective", !"air.center"}
++!8 = !{!"air.point_size", !"air.perspective", !"air.center"}
++!9 = !{!10, !11, !12}
++!10 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib0"}
++!11 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib1"}
++!12 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 12, i32 1, !"air.read"}
++!13 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/device-es1-control-fs.ll b/crates/metal2vulkan-air/tests/glir/es1/device-es1-control-fs.ll
+new file mode 100644
+index 0000000..62e5568
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/device-es1-control-fs.ll
+@@ -0,0 +1,35 @@
++; ModuleID = 'Fragment_State_Program'
++source_filename = "Fragment_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++; Function Attrs: nounwind
++define { <4 x float> } @"#main"(<4 x float> %0, <4 x float> addrspace(2)* %1) #0 {
++allocaBlock:
++  %2 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %2, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  store <4 x float> %0, <4 x float>* %2, align 16
++  %3 = load <4 x float>, <4 x float>* %2, align 16
++  %returnValue = insertvalue { <4 x float> } undef, <4 x float> %3, 0
++  ret { <4 x float> } %returnValue
++}
++
++attributes #0 = { nounwind }
++
++!air.fragment = !{!0}
++!air.language_version = !{!6}
++!air.compile_options = !{!7, !8, !9}
++
++!0 = !{{ <4 x float> } (<4 x float>, <4 x float> addrspace(2)*)* @"#main", !1, !3}
++!1 = !{!2}
++!2 = !{!"air.render_target", i32 0, i32 0}
++!3 = !{!4, !5}
++!4 = !{i32 0, !"air.fragment_input", !"user(front_color)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float4"}
++!5 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 0, !"air.location_index", i32 12, i32 1, !"air.read"}
++!6 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
++!7 = !{!"air.compile.fast_math_enable"}
++!8 = !{!"air.compile.denorms_disable"}
++!9 = !{!"air.compile.native_double_disable"}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/device-es1-control-vs.ll b/crates/metal2vulkan-air/tests/glir/es1/device-es1-control-vs.ll
+new file mode 100644
+index 0000000..2a29ecf
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/device-es1-control-vs.ll
+@@ -0,0 +1,60 @@
++; ModuleID = 'Vertex_State_Program'
++source_filename = "Vertex_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++; Function Attrs: nounwind
++define { <4 x float>, <4 x float>, float } @"#main"(<4 x float> %0, <4 x float> %1, <4 x float> addrspace(2)* %2) #0 {
++allocaBlock:
++  %3 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %3, align 16
++  %4 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %4, align 16
++  %5 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %5, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  store <4 x float> %0, <4 x float>* %3, align 16
++  store <4 x float> %1, <4 x float>* %4, align 16
++  %6 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 0
++  %7 = load <4 x float>, <4 x float> addrspace(2)* %6, align 16
++  %8 = load <4 x float>, <4 x float>* %5, align 16
++  %9 = extractelement <4 x float> %7, i32 0
++  %10 = insertelement <4 x float> %8, float %9, i32 0
++  store <4 x float> %10, <4 x float>* %5, align 16
++  %11 = load <4 x float>, <4 x float>* %4, align 16
++  %12 = call nsz arcp <4 x float> @air.clamp.v4f32(<4 x float> %11, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  %returnValue = insertvalue { <4 x float>, <4 x float>, float } undef, <4 x float> %12, 0
++  %13 = load <4 x float>, <4 x float>* %3, align 16
++  %returnValue1 = insertvalue { <4 x float>, <4 x float>, float } %returnValue, <4 x float> %13, 1
++  %14 = load <4 x float>, <4 x float>* %5, align 16
++  %15 = extractelement <4 x float> %14, i32 0
++  %returnValue2 = insertvalue { <4 x float>, <4 x float>, float } %returnValue1, float %15, 2
++  ret { <4 x float>, <4 x float>, float } %returnValue2
++}
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.clamp.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readonly }
++
++!air.compile_options = !{!0, !1, !2, !3}
++!air.vertex = !{!4}
++!air.language_version = !{!13}
++
++!0 = !{!"air.compile.fast_math_disable"}
++!1 = !{!"air.compile.fast_math_enable"}
++!2 = !{!"air.compile.denorms_disable"}
++!3 = !{!"air.compile.native_double_disable"}
++!4 = !{{ <4 x float>, <4 x float>, float } (<4 x float>, <4 x float>, <4 x float> addrspace(2)*)* @"#main", !5, !9}
++!5 = !{!6, !7, !8}
++!6 = !{!"air.vertex_output", !"user(front_color)", !"air.perspective", !"air.center"}
++!7 = !{!"air.position", !"air.perspective", !"air.center"}
++!8 = !{!"air.point_size", !"air.perspective", !"air.center"}
++!9 = !{!10, !11, !12}
++!10 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib0"}
++!11 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib1"}
++!12 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 12, i32 1, !"air.read"}
++!13 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/flat-fs.ll b/crates/metal2vulkan-air/tests/glir/es1/flat-fs.ll
+new file mode 100644
+index 0000000..179ca51
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/flat-fs.ll
+@@ -0,0 +1,35 @@
++; ModuleID = 'Fragment_State_Program'
++source_filename = "Fragment_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++; Function Attrs: nounwind
++define { <4 x float> } @"#main"(<4 x float> %0, <4 x float> addrspace(2)* %1) #0 {
++allocaBlock:
++  %2 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %2, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  store <4 x float> %0, <4 x float>* %2, align 16
++  %3 = load <4 x float>, <4 x float>* %2, align 16
++  %returnValue = insertvalue { <4 x float> } undef, <4 x float> %3, 0
++  ret { <4 x float> } %returnValue
++}
++
++attributes #0 = { nounwind }
++
++!air.fragment = !{!0}
++!air.language_version = !{!6}
++!air.compile_options = !{!7, !8, !9}
++
++!0 = !{{ <4 x float> } (<4 x float>, <4 x float> addrspace(2)*)* @"#main", !1, !3}
++!1 = !{!2}
++!2 = !{!"air.render_target", i32 0, i32 0}
++!3 = !{!4, !5}
++!4 = !{i32 0, !"air.fragment_input", !"user(front_color)", !"air.flat", !"air.center", !"air.arg_type_name", !"float4"}
++!5 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 0, !"air.location_index", i32 12, i32 1, !"air.read"}
++!6 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
++!7 = !{!"air.compile.fast_math_enable"}
++!8 = !{!"air.compile.denorms_disable"}
++!9 = !{!"air.compile.native_double_disable"}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/flat-vs.ll b/crates/metal2vulkan-air/tests/glir/es1/flat-vs.ll
+new file mode 100644
+index 0000000..eadc4ce
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/flat-vs.ll
+@@ -0,0 +1,60 @@
++; ModuleID = 'Vertex_State_Program'
++source_filename = "Vertex_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++; Function Attrs: nounwind
++define { <4 x float>, <4 x float>, float } @"#main"(<4 x float> %0, <4 x float> %1, <4 x float> addrspace(2)* %2) #0 {
++allocaBlock:
++  %3 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %3, align 16
++  %4 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %4, align 16
++  %5 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %5, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  store <4 x float> %0, <4 x float>* %3, align 16
++  store <4 x float> %1, <4 x float>* %4, align 16
++  %6 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 0
++  %7 = load <4 x float>, <4 x float> addrspace(2)* %6, align 16
++  %8 = load <4 x float>, <4 x float>* %5, align 16
++  %9 = extractelement <4 x float> %7, i32 0
++  %10 = insertelement <4 x float> %8, float %9, i32 0
++  store <4 x float> %10, <4 x float>* %5, align 16
++  %11 = load <4 x float>, <4 x float>* %4, align 16
++  %12 = call nsz arcp <4 x float> @air.clamp.v4f32(<4 x float> %11, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  %returnValue = insertvalue { <4 x float>, <4 x float>, float } undef, <4 x float> %12, 0
++  %13 = load <4 x float>, <4 x float>* %3, align 16
++  %returnValue1 = insertvalue { <4 x float>, <4 x float>, float } %returnValue, <4 x float> %13, 1
++  %14 = load <4 x float>, <4 x float>* %5, align 16
++  %15 = extractelement <4 x float> %14, i32 0
++  %returnValue2 = insertvalue { <4 x float>, <4 x float>, float } %returnValue1, float %15, 2
++  ret { <4 x float>, <4 x float>, float } %returnValue2
++}
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.clamp.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readonly }
++
++!air.compile_options = !{!0, !1, !2, !3}
++!air.vertex = !{!4}
++!air.language_version = !{!13}
++
++!0 = !{!"air.compile.fast_math_disable"}
++!1 = !{!"air.compile.fast_math_enable"}
++!2 = !{!"air.compile.denorms_disable"}
++!3 = !{!"air.compile.native_double_disable"}
++!4 = !{{ <4 x float>, <4 x float>, float } (<4 x float>, <4 x float>, <4 x float> addrspace(2)*)* @"#main", !5, !9}
++!5 = !{!6, !7, !8}
++!6 = !{!"air.vertex_output", !"user(front_color)", !"air.flat", !"air.center"}
++!7 = !{!"air.position", !"air.perspective", !"air.center"}
++!8 = !{!"air.point_size", !"air.perspective", !"air.center"}
++!9 = !{!10, !11, !12}
++!10 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib0"}
++!11 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib1"}
++!12 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 12, i32 1, !"air.read"}
++!13 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/fog-exp2-vs.ll b/crates/metal2vulkan-air/tests/glir/es1/fog-exp2-vs.ll
+new file mode 100644
+index 0000000..f857b18
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/fog-exp2-vs.ll
+@@ -0,0 +1,106 @@
++; ModuleID = 'Vertex_State_Program'
++source_filename = "Vertex_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++; Function Attrs: nounwind
++define { <4 x float>, <2 x float>, <4 x float>, float } @"#main"(<4 x float> %0, <4 x float> %1, <4 x float> addrspace(2)* %2) #0 {
++allocaBlock:
++  %3 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %3, align 16
++  %4 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %4, align 16
++  %5 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %5, align 16
++  %6 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %6, align 16
++  %7 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %7, align 16
++  %8 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %8, align 16
++  %9 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %9, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  store <4 x float> %0, <4 x float>* %3, align 16
++  store <4 x float> %0, <4 x float>* %4, align 16
++  store <4 x float> %1, <4 x float>* %5, align 16
++  %10 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 0
++  %11 = load <4 x float>, <4 x float> addrspace(2)* %10, align 16
++  %12 = load <4 x float>, <4 x float>* %6, align 16
++  %13 = extractelement <4 x float> %11, i32 0
++  %14 = insertelement <4 x float> %12, float %13, i32 0
++  store <4 x float> %14, <4 x float>* %6, align 16
++  %15 = load <4 x float>, <4 x float>* %3, align 16
++  %16 = shufflevector <4 x float> %15, <4 x float> %15, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
++  store <4 x float> %16, <4 x float>* %7, align 16
++  %17 = load <4 x float>, <4 x float>* %7, align 16
++  %18 = shufflevector <4 x float> %17, <4 x float> %17, <4 x i32> zeroinitializer
++  %19 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 1
++  %20 = load <4 x float>, <4 x float> addrspace(2)* %19, align 16
++  %21 = shufflevector <4 x float> %20, <4 x float> %20, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
++  %22 = fmul nsz arcp <4 x float> %18, %21
++  store <4 x float> %22, <4 x float>* %8, align 16
++  %23 = load <4 x float>, <4 x float>* %8, align 16
++  %24 = load <4 x float>, <4 x float>* %8, align 16
++  %25 = fmul nsz arcp <4 x float> %23, %24
++  store <4 x float> %25, <4 x float>* %8, align 16
++  %26 = load <4 x float>, <4 x float>* %8, align 16
++  %27 = shufflevector <4 x float> %26, <4 x float> %26, <4 x i32> zeroinitializer
++  %28 = fneg nsz arcp <4 x float> %27
++  %29 = extractelement <4 x float> %28, i32 0
++  %30 = call nsz arcp float @air.fast_exp2.f32(float %29)
++  %31 = insertelement <4 x float> undef, float %30, i32 0
++  %32 = insertelement <4 x float> %31, float %30, i32 1
++  %33 = insertelement <4 x float> %32, float %30, i32 2
++  %34 = insertelement <4 x float> %33, float %30, i32 3
++  %35 = load <4 x float>, <4 x float>* %9, align 16
++  %36 = extractelement <4 x float> %34, i32 1
++  %37 = insertelement <4 x float> %35, float %36, i32 1
++  store <4 x float> %37, <4 x float>* %9, align 16
++  %38 = load <4 x float>, <4 x float>* %5, align 16
++  %39 = call nsz arcp <4 x float> @air.clamp.v4f32(<4 x float> %38, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  %returnValue = insertvalue { <4 x float>, <2 x float>, <4 x float>, float } undef, <4 x float> %39, 0
++  %40 = load <4 x float>, <4 x float>* %9, align 16
++  %41 = extractelement <4 x float> %40, i32 0
++  %42 = insertelement <2 x float> undef, float %41, i32 0
++  %43 = extractelement <4 x float> %40, i32 1
++  %44 = insertelement <2 x float> %42, float %43, i32 1
++  %returnValue1 = insertvalue { <4 x float>, <2 x float>, <4 x float>, float } %returnValue, <2 x float> %44, 1
++  %45 = load <4 x float>, <4 x float>* %4, align 16
++  %returnValue2 = insertvalue { <4 x float>, <2 x float>, <4 x float>, float } %returnValue1, <4 x float> %45, 2
++  %46 = load <4 x float>, <4 x float>* %6, align 16
++  %47 = extractelement <4 x float> %46, i32 0
++  %returnValue3 = insertvalue { <4 x float>, <2 x float>, <4 x float>, float } %returnValue2, float %47, 3
++  ret { <4 x float>, <2 x float>, <4 x float>, float } %returnValue3
++}
++
++; Function Attrs: nounwind readonly
++declare float @air.fast_exp2.f32(float) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.clamp.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readonly }
++
++!air.compile_options = !{!0, !1, !2, !3}
++!air.vertex = !{!4}
++!air.language_version = !{!14}
++
++!0 = !{!"air.compile.fast_math_disable"}
++!1 = !{!"air.compile.fast_math_enable"}
++!2 = !{!"air.compile.denorms_disable"}
++!3 = !{!"air.compile.native_double_disable"}
++!4 = !{{ <4 x float>, <2 x float>, <4 x float>, float } (<4 x float>, <4 x float>, <4 x float> addrspace(2)*)* @"#main", !5, !10}
++!5 = !{!6, !7, !8, !9}
++!6 = !{!"air.vertex_output", !"user(front_color)", !"air.perspective", !"air.center"}
++!7 = !{!"air.vertex_output", !"user(slot5)", !"air.perspective", !"air.center"}
++!8 = !{!"air.position", !"air.perspective", !"air.center"}
++!9 = !{!"air.point_size", !"air.perspective", !"air.center"}
++!10 = !{!11, !12, !13}
++!11 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib0"}
++!12 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib1"}
++!13 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 32, !"air.location_index", i32 12, i32 1, !"air.read"}
++!14 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/fog-linear-fs.ll b/crates/metal2vulkan-air/tests/glir/es1/fog-linear-fs.ll
+new file mode 100644
+index 0000000..150b607
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/fog-linear-fs.ll
+@@ -0,0 +1,51 @@
++; ModuleID = 'Fragment_State_Program'
++source_filename = "Fragment_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++; Function Attrs: nounwind
++define { <4 x float> } @"#main"(<4 x float> %0, <2 x float> %1, <4 x float> addrspace(2)* %2) #0 {
++allocaBlock:
++  %3 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %3, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  store <4 x float> %0, <4 x float>* %3, align 16
++  %4 = shufflevector <2 x float> %1, <2 x float> %1, <4 x i32> <i32 0, i32 1, i32 0, i32 0>
++  %5 = shufflevector <4 x float> %4, <4 x float> %4, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
++  %6 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 0
++  %7 = load <4 x float>, <4 x float> addrspace(2)* %6, align 16
++  %8 = fsub reassoc nsz arcp contract afn <4 x float> %0, %7
++  %9 = fmul reassoc nsz arcp contract afn <4 x float> %5, %8
++  %10 = fadd reassoc nsz arcp contract afn <4 x float> %9, %7
++  %11 = load <4 x float>, <4 x float>* %3, align 16
++  %12 = extractelement <4 x float> %10, i32 0
++  %13 = insertelement <4 x float> %11, float %12, i32 0
++  %14 = extractelement <4 x float> %10, i32 1
++  %15 = insertelement <4 x float> %13, float %14, i32 1
++  %16 = extractelement <4 x float> %10, i32 2
++  %17 = insertelement <4 x float> %15, float %16, i32 2
++  store <4 x float> %17, <4 x float>* %3, align 16
++  %18 = load <4 x float>, <4 x float>* %3, align 16
++  %returnValue = insertvalue { <4 x float> } undef, <4 x float> %18, 0
++  ret { <4 x float> } %returnValue
++}
++
++attributes #0 = { nounwind }
++
++!air.fragment = !{!0}
++!air.language_version = !{!7}
++!air.compile_options = !{!8, !9, !10}
++
++!0 = !{{ <4 x float> } (<4 x float>, <2 x float>, <4 x float> addrspace(2)*)* @"#main", !1, !3}
++!1 = !{!2}
++!2 = !{!"air.render_target", i32 0, i32 0}
++!3 = !{!4, !5, !6}
++!4 = !{i32 0, !"air.fragment_input", !"user(front_color)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float4"}
++!5 = !{i32 1, !"air.fragment_input", !"user(slot5)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float2"}
++!6 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 12, i32 1, !"air.read"}
++!7 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
++!8 = !{!"air.compile.fast_math_enable"}
++!9 = !{!"air.compile.denorms_disable"}
++!10 = !{!"air.compile.native_double_disable"}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/fog-linear-vs.ll b/crates/metal2vulkan-air/tests/glir/es1/fog-linear-vs.ll
+new file mode 100644
+index 0000000..2f92a64
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/fog-linear-vs.ll
+@@ -0,0 +1,114 @@
++; ModuleID = 'Vertex_State_Program'
++source_filename = "Vertex_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++; Function Attrs: nounwind
++define { <4 x float>, <2 x float>, <4 x float>, float } @"#main"(<4 x float> %0, <4 x float> %1, <4 x float> addrspace(2)* %2) #0 {
++allocaBlock:
++  %3 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %3, align 16
++  %4 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %4, align 16
++  %5 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %5, align 16
++  %6 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %6, align 16
++  %7 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %7, align 16
++  %8 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %8, align 16
++  %9 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %9, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  store <4 x float> %0, <4 x float>* %3, align 16
++  store <4 x float> %0, <4 x float>* %4, align 16
++  store <4 x float> %1, <4 x float>* %5, align 16
++  %10 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 0
++  %11 = load <4 x float>, <4 x float> addrspace(2)* %10, align 16
++  %12 = load <4 x float>, <4 x float>* %6, align 16
++  %13 = extractelement <4 x float> %11, i32 0
++  %14 = insertelement <4 x float> %12, float %13, i32 0
++  store <4 x float> %14, <4 x float>* %6, align 16
++  %15 = load <4 x float>, <4 x float>* %3, align 16
++  %16 = shufflevector <4 x float> %15, <4 x float> %15, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
++  store <4 x float> %16, <4 x float>* %7, align 16
++  %17 = load <4 x float>, <4 x float>* %7, align 16
++  %18 = shufflevector <4 x float> %17, <4 x float> %17, <4 x i32> zeroinitializer
++  %19 = call nsz arcp <4 x float> @air.fabs.v4f32(<4 x float> %18)
++  store <4 x float> %19, <4 x float>* %8, align 16
++  %20 = load <4 x float>, <4 x float>* %8, align 16
++  %21 = fneg nsz arcp <4 x float> %20
++  %22 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 1
++  %23 = load <4 x float>, <4 x float> addrspace(2)* %22, align 16
++  %24 = shufflevector <4 x float> %23, <4 x float> %23, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
++  %25 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 2
++  %26 = load <4 x float>, <4 x float> addrspace(2)* %25, align 16
++  %27 = shufflevector <4 x float> %26, <4 x float> %26, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
++  %28 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %21, <4 x float> %24, <4 x float> %27)
++  store <4 x float> %28, <4 x float>* %8, align 16
++  %29 = load <4 x float>, <4 x float>* %8, align 16
++  %30 = call nsz arcp <4 x float> @air.fast_fmax.v4f32(<4 x float> %29, <4 x float> zeroinitializer)
++  store <4 x float> %30, <4 x float>* %8, align 16
++  %31 = load <4 x float>, <4 x float>* %8, align 16
++  %32 = call nsz arcp <4 x float> @air.fast_fmin.v4f32(<4 x float> %31, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  %33 = load <4 x float>, <4 x float>* %9, align 16
++  %34 = extractelement <4 x float> %32, i32 1
++  %35 = insertelement <4 x float> %33, float %34, i32 1
++  store <4 x float> %35, <4 x float>* %9, align 16
++  %36 = load <4 x float>, <4 x float>* %5, align 16
++  %37 = call nsz arcp <4 x float> @air.clamp.v4f32(<4 x float> %36, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  %returnValue = insertvalue { <4 x float>, <2 x float>, <4 x float>, float } undef, <4 x float> %37, 0
++  %38 = load <4 x float>, <4 x float>* %9, align 16
++  %39 = extractelement <4 x float> %38, i32 0
++  %40 = insertelement <2 x float> undef, float %39, i32 0
++  %41 = extractelement <4 x float> %38, i32 1
++  %42 = insertelement <2 x float> %40, float %41, i32 1
++  %returnValue1 = insertvalue { <4 x float>, <2 x float>, <4 x float>, float } %returnValue, <2 x float> %42, 1
++  %43 = load <4 x float>, <4 x float>* %4, align 16
++  %returnValue2 = insertvalue { <4 x float>, <2 x float>, <4 x float>, float } %returnValue1, <4 x float> %43, 2
++  %44 = load <4 x float>, <4 x float>* %6, align 16
++  %45 = extractelement <4 x float> %44, i32 0
++  %returnValue3 = insertvalue { <4 x float>, <2 x float>, <4 x float>, float } %returnValue2, float %45, 3
++  ret { <4 x float>, <2 x float>, <4 x float>, float } %returnValue3
++}
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.fabs.v4f32(<4 x float>) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.mad.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.fast_fmax.v4f32(<4 x float>, <4 x float>) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.fast_fmin.v4f32(<4 x float>, <4 x float>) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.clamp.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readonly }
++
++!air.compile_options = !{!0, !1, !2, !3}
++!air.vertex = !{!4}
++!air.language_version = !{!14}
++
++!0 = !{!"air.compile.fast_math_disable"}
++!1 = !{!"air.compile.fast_math_enable"}
++!2 = !{!"air.compile.denorms_disable"}
++!3 = !{!"air.compile.native_double_disable"}
++!4 = !{{ <4 x float>, <2 x float>, <4 x float>, float } (<4 x float>, <4 x float>, <4 x float> addrspace(2)*)* @"#main", !5, !10}
++!5 = !{!6, !7, !8, !9}
++!6 = !{!"air.vertex_output", !"user(front_color)", !"air.perspective", !"air.center"}
++!7 = !{!"air.vertex_output", !"user(slot5)", !"air.perspective", !"air.center"}
++!8 = !{!"air.position", !"air.perspective", !"air.center"}
++!9 = !{!"air.point_size", !"air.perspective", !"air.center"}
++!10 = !{!11, !12, !13}
++!11 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib0"}
++!12 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib1"}
++!13 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 48, !"air.location_index", i32 12, i32 1, !"air.read"}
++!14 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/light-colormat-vs.ll b/crates/metal2vulkan-air/tests/glir/es1/light-colormat-vs.ll
+new file mode 100644
+index 0000000..9824cb4
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/light-colormat-vs.ll
+@@ -0,0 +1,241 @@
++; ModuleID = 'Vertex_State_Program'
++source_filename = "Vertex_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++; Function Attrs: nounwind
++define { <4 x float>, <4 x float>, float } @"#main"(<4 x float> %0, <4 x float> %1, <4 x float> %2, <4 x float> addrspace(2)* %3) #0 {
++allocaBlock:
++  %4 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %4, align 16
++  %5 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %5, align 16
++  %6 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %6, align 16
++  %7 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %7, align 16
++  %8 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %8, align 16
++  %9 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %9, align 16
++  %10 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %10, align 16
++  %11 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %11, align 16
++  %12 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %12, align 16
++  %13 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %13, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  store <4 x float> %0, <4 x float>* %4, align 16
++  %14 = load <4 x float>, <4 x float>* %4, align 16
++  %15 = load <4 x float>, <4 x float>* %4, align 16
++  %16 = extractelement <4 x float> %14, i32 0
++  %17 = insertelement <3 x float> undef, float %16, i32 0
++  %18 = extractelement <4 x float> %14, i32 1
++  %19 = insertelement <3 x float> %17, float %18, i32 1
++  %20 = extractelement <4 x float> %14, i32 2
++  %21 = insertelement <3 x float> %19, float %20, i32 2
++  %22 = extractelement <4 x float> %15, i32 0
++  %23 = insertelement <3 x float> undef, float %22, i32 0
++  %24 = extractelement <4 x float> %15, i32 1
++  %25 = insertelement <3 x float> %23, float %24, i32 1
++  %26 = extractelement <4 x float> %15, i32 2
++  %27 = insertelement <3 x float> %25, float %26, i32 2
++  %28 = call nsz arcp float @air.dot.v3f32(<3 x float> %21, <3 x float> %27)
++  %29 = insertelement <4 x float> undef, float %28, i32 0
++  %30 = insertelement <4 x float> %29, float %28, i32 1
++  %31 = insertelement <4 x float> %30, float %28, i32 2
++  %32 = insertelement <4 x float> %31, float %28, i32 3
++  store <4 x float> %32, <4 x float>* %5, align 16
++  %33 = load <4 x float>, <4 x float>* %5, align 16
++  %34 = extractelement <4 x float> %33, i32 0
++  %35 = call nsz arcp float @air.fabs.f32(float %34)
++  %36 = call nsz arcp float @air.fast_rsqrt.f32(float %35)
++  %37 = insertelement <4 x float> undef, float %36, i32 0
++  %38 = insertelement <4 x float> %37, float %36, i32 1
++  %39 = insertelement <4 x float> %38, float %36, i32 2
++  %40 = insertelement <4 x float> %39, float %36, i32 3
++  store <4 x float> %40, <4 x float>* %5, align 16
++  %41 = load <4 x float>, <4 x float>* %4, align 16
++  %42 = load <4 x float>, <4 x float>* %5, align 16
++  %43 = fmul nsz arcp <4 x float> %41, %42
++  store <4 x float> %43, <4 x float>* %4, align 16
++  store <4 x float> %1, <4 x float>* %6, align 16
++  %44 = getelementptr <4 x float>, <4 x float> addrspace(2)* %3, i32 0
++  %45 = load <4 x float>, <4 x float> addrspace(2)* %44, align 16
++  %46 = load <4 x float>, <4 x float>* %7, align 16
++  %47 = extractelement <4 x float> %45, i32 0
++  %48 = insertelement <4 x float> %46, float %47, i32 0
++  store <4 x float> %48, <4 x float>* %7, align 16
++  %49 = getelementptr <4 x float>, <4 x float> addrspace(2)* %3, i32 1
++  %50 = load <4 x float>, <4 x float> addrspace(2)* %49, align 16
++  %51 = getelementptr <4 x float>, <4 x float> addrspace(2)* %3, i32 2
++  %52 = load <4 x float>, <4 x float> addrspace(2)* %51, align 16
++  %53 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %50, <4 x float> %2, <4 x float> %52)
++  store <4 x float> %53, <4 x float>* %8, align 16
++  %54 = getelementptr <4 x float>, <4 x float> addrspace(2)* %3, i32 3
++  %55 = load <4 x float>, <4 x float> addrspace(2)* %54, align 16
++  store <4 x float> %55, <4 x float>* %9, align 16
++  %56 = load <4 x float>, <4 x float>* %4, align 16
++  %57 = load <4 x float>, <4 x float>* %9, align 16
++  %58 = extractelement <4 x float> %56, i32 0
++  %59 = insertelement <3 x float> undef, float %58, i32 0
++  %60 = extractelement <4 x float> %56, i32 1
++  %61 = insertelement <3 x float> %59, float %60, i32 1
++  %62 = extractelement <4 x float> %56, i32 2
++  %63 = insertelement <3 x float> %61, float %62, i32 2
++  %64 = extractelement <4 x float> %57, i32 0
++  %65 = insertelement <3 x float> undef, float %64, i32 0
++  %66 = extractelement <4 x float> %57, i32 1
++  %67 = insertelement <3 x float> %65, float %66, i32 1
++  %68 = extractelement <4 x float> %57, i32 2
++  %69 = insertelement <3 x float> %67, float %68, i32 2
++  %70 = call nsz arcp float @air.dot.v3f32(<3 x float> %63, <3 x float> %69)
++  %71 = insertelement <4 x float> undef, float %70, i32 0
++  %72 = insertelement <4 x float> %71, float %70, i32 1
++  %73 = insertelement <4 x float> %72, float %70, i32 2
++  %74 = insertelement <4 x float> %73, float %70, i32 3
++  store <4 x float> %74, <4 x float>* %10, align 16
++  %75 = getelementptr <4 x float>, <4 x float> addrspace(2)* %3, i32 4
++  %76 = load <4 x float>, <4 x float> addrspace(2)* %75, align 16
++  store <4 x float> %76, <4 x float>* %11, align 16
++  %77 = load <4 x float>, <4 x float>* %4, align 16
++  %78 = load <4 x float>, <4 x float>* %11, align 16
++  %79 = extractelement <4 x float> %77, i32 0
++  %80 = insertelement <3 x float> undef, float %79, i32 0
++  %81 = extractelement <4 x float> %77, i32 1
++  %82 = insertelement <3 x float> %80, float %81, i32 1
++  %83 = extractelement <4 x float> %77, i32 2
++  %84 = insertelement <3 x float> %82, float %83, i32 2
++  %85 = extractelement <4 x float> %78, i32 0
++  %86 = insertelement <3 x float> undef, float %85, i32 0
++  %87 = extractelement <4 x float> %78, i32 1
++  %88 = insertelement <3 x float> %86, float %87, i32 1
++  %89 = extractelement <4 x float> %78, i32 2
++  %90 = insertelement <3 x float> %88, float %89, i32 2
++  %91 = call nsz arcp float @air.dot.v3f32(<3 x float> %84, <3 x float> %90)
++  %92 = insertelement <4 x float> undef, float %91, i32 0
++  %93 = insertelement <4 x float> %92, float %91, i32 1
++  %94 = insertelement <4 x float> %93, float %91, i32 2
++  %95 = insertelement <4 x float> %94, float %91, i32 3
++  %96 = load <4 x float>, <4 x float>* %10, align 16
++  %97 = extractelement <4 x float> %95, i32 1
++  %98 = insertelement <4 x float> %96, float %97, i32 1
++  store <4 x float> %98, <4 x float>* %10, align 16
++  %99 = load <4 x float>, <4 x float>* %10, align 16
++  %100 = shufflevector <4 x float> %99, <4 x float> %99, <4 x i32> <i32 1, i32 0, i32 2, i32 3>
++  %101 = call nsz arcp <4 x float> @air.fast_fmax.v4f32(<4 x float> %100, <4 x float> zeroinitializer)
++  store <4 x float> %101, <4 x float>* %10, align 16
++  %102 = load <4 x float>, <4 x float>* %10, align 16
++  %103 = shufflevector <4 x float> %102, <4 x float> %102, <4 x i32> zeroinitializer
++  %104 = getelementptr <4 x float>, <4 x float> addrspace(2)* %3, i32 5
++  %105 = load <4 x float>, <4 x float> addrspace(2)* %104, align 16
++  %106 = shufflevector <4 x float> %105, <4 x float> %105, <4 x i32> zeroinitializer
++  %107 = extractelement <4 x float> %103, i32 0
++  %108 = extractelement <4 x float> %106, i32 0
++  %109 = call nsz arcp float @air.fast_powr.f32(float %107, float %108)
++  %110 = fcmp nsz arcp oeq float %107, 0.000000e+00
++  %111 = select nsz arcp i1 %110, float 0.000000e+00, float %109
++  %112 = insertelement <4 x float> undef, float %111, i32 0
++  %113 = insertelement <4 x float> %112, float %111, i32 1
++  %114 = insertelement <4 x float> %113, float %111, i32 2
++  %115 = insertelement <4 x float> %114, float %111, i32 3
++  %116 = load <4 x float>, <4 x float>* %10, align 16
++  %117 = extractelement <4 x float> %115, i32 2
++  %118 = insertelement <4 x float> %116, float %117, i32 2
++  store <4 x float> %118, <4 x float>* %10, align 16
++  %119 = load <4 x float>, <4 x float>* %10, align 16
++  %120 = shufflevector <4 x float> %119, <4 x float> %119, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
++  %121 = fneg nsz arcp <4 x float> %120
++  %122 = load <4 x float>, <4 x float>* %10, align 16
++  %123 = fcmp nsz arcp olt <4 x float> %121, zeroinitializer
++  %124 = select nsz arcp <4 x i1> %123, <4 x float> %122, <4 x float> zeroinitializer
++  store <4 x float> %124, <4 x float>* %10, align 16
++  %125 = getelementptr <4 x float>, <4 x float> addrspace(2)* %3, i32 6
++  %126 = load <4 x float>, <4 x float> addrspace(2)* %125, align 16
++  %127 = fmul nsz arcp <4 x float> %126, %2
++  store <4 x float> %127, <4 x float>* %5, align 16
++  %128 = getelementptr <4 x float>, <4 x float> addrspace(2)* %3, i32 7
++  %129 = load <4 x float>, <4 x float> addrspace(2)* %128, align 16
++  %130 = fmul nsz arcp <4 x float> %129, %2
++  store <4 x float> %130, <4 x float>* %12, align 16
++  %131 = load <4 x float>, <4 x float>* %10, align 16
++  %132 = shufflevector <4 x float> %131, <4 x float> %131, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
++  %133 = load <4 x float>, <4 x float>* %12, align 16
++  %134 = load <4 x float>, <4 x float>* %5, align 16
++  %135 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %132, <4 x float> %133, <4 x float> %134)
++  store <4 x float> %135, <4 x float>* %5, align 16
++  %136 = load <4 x float>, <4 x float>* %10, align 16
++  %137 = shufflevector <4 x float> %136, <4 x float> %136, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
++  %138 = getelementptr <4 x float>, <4 x float> addrspace(2)* %3, i32 8
++  %139 = load <4 x float>, <4 x float> addrspace(2)* %138, align 16
++  %140 = load <4 x float>, <4 x float>* %5, align 16
++  %141 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %137, <4 x float> %139, <4 x float> %140)
++  store <4 x float> %141, <4 x float>* %5, align 16
++  %142 = load <4 x float>, <4 x float>* %5, align 16
++  %143 = load <4 x float>, <4 x float>* %8, align 16
++  %144 = fadd nsz arcp <4 x float> %142, %143
++  store <4 x float> %144, <4 x float>* %8, align 16
++  %145 = load <4 x float>, <4 x float>* %8, align 16
++  %146 = extractelement <4 x float> %2, i32 3
++  %147 = insertelement <4 x float> %145, float %146, i32 3
++  store <4 x float> %147, <4 x float>* %8, align 16
++  %148 = load <4 x float>, <4 x float>* %8, align 16
++  store <4 x float> %148, <4 x float>* %13, align 16
++  %149 = load <4 x float>, <4 x float>* %13, align 16
++  %150 = call nsz arcp <4 x float> @air.clamp.v4f32(<4 x float> %149, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  %returnValue = insertvalue { <4 x float>, <4 x float>, float } undef, <4 x float> %150, 0
++  %151 = load <4 x float>, <4 x float>* %6, align 16
++  %returnValue1 = insertvalue { <4 x float>, <4 x float>, float } %returnValue, <4 x float> %151, 1
++  %152 = load <4 x float>, <4 x float>* %7, align 16
++  %153 = extractelement <4 x float> %152, i32 0
++  %returnValue2 = insertvalue { <4 x float>, <4 x float>, float } %returnValue1, float %153, 2
++  ret { <4 x float>, <4 x float>, float } %returnValue2
++}
++
++; Function Attrs: nounwind readonly
++declare float @air.dot.v3f32(<3 x float>, <3 x float>) #1
++
++; Function Attrs: nounwind readonly
++declare float @air.fabs.f32(float) #1
++
++; Function Attrs: nounwind readonly
++declare float @air.fast_rsqrt.f32(float) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.mad.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.fast_fmax.v4f32(<4 x float>, <4 x float>) #1
++
++; Function Attrs: nounwind readonly
++declare float @air.fast_powr.f32(float, float) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.clamp.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readonly }
++
++!air.compile_options = !{!0, !1, !2, !3}
++!air.vertex = !{!4}
++!air.language_version = !{!14}
++
++!0 = !{!"air.compile.fast_math_disable"}
++!1 = !{!"air.compile.fast_math_enable"}
++!2 = !{!"air.compile.denorms_disable"}
++!3 = !{!"air.compile.native_double_disable"}
++!4 = !{{ <4 x float>, <4 x float>, float } (<4 x float>, <4 x float>, <4 x float>, <4 x float> addrspace(2)*)* @"#main", !5, !9}
++!5 = !{!6, !7, !8}
++!6 = !{!"air.vertex_output", !"user(front_color)", !"air.perspective", !"air.center"}
++!7 = !{!"air.position", !"air.perspective", !"air.center"}
++!8 = !{!"air.point_size", !"air.perspective", !"air.center"}
++!9 = !{!10, !11, !12, !13}
++!10 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib0"}
++!11 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib1"}
++!12 = !{i32 2, !"air.vertex_input", !"air.location_index", i32 2, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib2"}
++!13 = !{i32 3, !"air.buffer", !"air.buffer_size", i32 144, !"air.location_index", i32 12, i32 1, !"air.read"}
++!14 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/light-two-side-fs.ll b/crates/metal2vulkan-air/tests/glir/es1/light-two-side-fs.ll
+new file mode 100644
+index 0000000..d7745b4
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/light-two-side-fs.ll
+@@ -0,0 +1,38 @@
++; ModuleID = 'Fragment_State_Program'
++source_filename = "Fragment_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++; Function Attrs: nounwind
++define { <4 x float> } @"#main"(<4 x float> %0, <4 x float> %1, i1 %2, <4 x float> addrspace(2)* %3) #0 {
++allocaBlock:
++  %4 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %4, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  %5 = select reassoc nsz arcp contract afn i1 %2, <4 x float> %0, <4 x float> %1
++  store <4 x float> %5, <4 x float>* %4, align 16
++  %6 = load <4 x float>, <4 x float>* %4, align 16
++  %returnValue = insertvalue { <4 x float> } undef, <4 x float> %6, 0
++  ret { <4 x float> } %returnValue
++}
++
++attributes #0 = { nounwind }
++
++!air.fragment = !{!0}
++!air.language_version = !{!8}
++!air.compile_options = !{!9, !10, !11}
++
++!0 = !{{ <4 x float> } (<4 x float>, <4 x float>, i1, <4 x float> addrspace(2)*)* @"#main", !1, !3}
++!1 = !{!2}
++!2 = !{!"air.render_target", i32 0, i32 0}
++!3 = !{!4, !5, !6, !7}
++!4 = !{i32 0, !"air.fragment_input", !"user(front_color)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float4"}
++!5 = !{i32 1, !"air.fragment_input", !"user(back_color)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float4"}
++!6 = !{i32 2, !"air.front_facing", !"air.arg_type_name", !"bool"}
++!7 = !{i32 3, !"air.buffer", !"air.buffer_size", i32 0, !"air.location_index", i32 12, i32 1, !"air.read"}
++!8 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
++!9 = !{!"air.compile.fast_math_enable"}
++!10 = !{!"air.compile.denorms_disable"}
++!11 = !{!"air.compile.native_double_disable"}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/light-two-side-vs.ll b/crates/metal2vulkan-air/tests/glir/es1/light-two-side-vs.ll
+new file mode 100644
+index 0000000..1269c8a
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/light-two-side-vs.ll
+@@ -0,0 +1,565 @@
++; ModuleID = 'Vertex_State_Program'
++source_filename = "Vertex_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++; Function Attrs: nounwind
++define { <4 x float>, <4 x float>, <4 x float>, float } @"#main"(<4 x float> %0, <4 x float> %1, <4 x float> addrspace(2)* %2) #0 {
++allocaBlock:
++  %3 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %3, align 16
++  %4 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %4, align 16
++  %5 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %5, align 16
++  %6 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %6, align 16
++  %7 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %7, align 16
++  %8 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %8, align 16
++  %9 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %9, align 16
++  %10 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %10, align 16
++  %11 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %11, align 16
++  %12 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %12, align 16
++  %13 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %13, align 16
++  %14 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %14, align 16
++  %15 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %15, align 16
++  %16 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %16, align 16
++  %17 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %17, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  store <4 x float> %0, <4 x float>* %3, align 16
++  store <4 x float> %1, <4 x float>* %4, align 16
++  store <4 x float> %0, <4 x float>* %5, align 16
++  %18 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 0
++  %19 = load <4 x float>, <4 x float> addrspace(2)* %18, align 16
++  %20 = load <4 x float>, <4 x float>* %6, align 16
++  %21 = extractelement <4 x float> %19, i32 0
++  %22 = insertelement <4 x float> %20, float %21, i32 0
++  store <4 x float> %22, <4 x float>* %6, align 16
++  %23 = load <4 x float>, <4 x float>* %3, align 16
++  %24 = shufflevector <4 x float> %23, <4 x float> %23, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
++  %25 = extractelement <4 x float> %24, i32 0
++  %26 = fdiv nsz arcp float 1.000000e+00, %25
++  %27 = insertelement <4 x float> undef, float %26, i32 0
++  %28 = insertelement <4 x float> %27, float %26, i32 1
++  %29 = insertelement <4 x float> %28, float %26, i32 2
++  %30 = insertelement <4 x float> %29, float %26, i32 3
++  %31 = load <4 x float>, <4 x float>* %3, align 16
++  %32 = extractelement <4 x float> %30, i32 3
++  %33 = insertelement <4 x float> %31, float %32, i32 3
++  store <4 x float> %33, <4 x float>* %3, align 16
++  %34 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 1
++  %35 = load <4 x float>, <4 x float> addrspace(2)* %34, align 16
++  store <4 x float> %35, <4 x float>* %7, align 16
++  %36 = load <4 x float>, <4 x float>* %3, align 16
++  %37 = load <4 x float>, <4 x float>* %3, align 16
++  %38 = shufflevector <4 x float> %37, <4 x float> %37, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
++  %39 = fneg nsz arcp <4 x float> %38
++  %40 = fmul nsz arcp <4 x float> %36, %39
++  store <4 x float> %40, <4 x float>* %3, align 16
++  %41 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 2
++  %42 = load <4 x float>, <4 x float> addrspace(2)* %41, align 16
++  store <4 x float> %42, <4 x float>* %8, align 16
++  %43 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 3
++  %44 = load <4 x float>, <4 x float> addrspace(2)* %43, align 16
++  store <4 x float> %44, <4 x float>* %9, align 16
++  %45 = load <4 x float>, <4 x float>* %4, align 16
++  %46 = load <4 x float>, <4 x float>* %9, align 16
++  %47 = extractelement <4 x float> %45, i32 0
++  %48 = insertelement <3 x float> undef, float %47, i32 0
++  %49 = extractelement <4 x float> %45, i32 1
++  %50 = insertelement <3 x float> %48, float %49, i32 1
++  %51 = extractelement <4 x float> %45, i32 2
++  %52 = insertelement <3 x float> %50, float %51, i32 2
++  %53 = extractelement <4 x float> %46, i32 0
++  %54 = insertelement <3 x float> undef, float %53, i32 0
++  %55 = extractelement <4 x float> %46, i32 1
++  %56 = insertelement <3 x float> %54, float %55, i32 1
++  %57 = extractelement <4 x float> %46, i32 2
++  %58 = insertelement <3 x float> %56, float %57, i32 2
++  %59 = call nsz arcp float @air.dot.v3f32(<3 x float> %52, <3 x float> %58)
++  %60 = insertelement <4 x float> undef, float %59, i32 0
++  %61 = insertelement <4 x float> %60, float %59, i32 1
++  %62 = insertelement <4 x float> %61, float %59, i32 2
++  %63 = insertelement <4 x float> %62, float %59, i32 3
++  store <4 x float> %63, <4 x float>* %10, align 16
++  %64 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 4
++  %65 = load <4 x float>, <4 x float> addrspace(2)* %64, align 16
++  store <4 x float> %65, <4 x float>* %11, align 16
++  %66 = load <4 x float>, <4 x float>* %4, align 16
++  %67 = load <4 x float>, <4 x float>* %11, align 16
++  %68 = extractelement <4 x float> %66, i32 0
++  %69 = insertelement <3 x float> undef, float %68, i32 0
++  %70 = extractelement <4 x float> %66, i32 1
++  %71 = insertelement <3 x float> %69, float %70, i32 1
++  %72 = extractelement <4 x float> %66, i32 2
++  %73 = insertelement <3 x float> %71, float %72, i32 2
++  %74 = extractelement <4 x float> %67, i32 0
++  %75 = insertelement <3 x float> undef, float %74, i32 0
++  %76 = extractelement <4 x float> %67, i32 1
++  %77 = insertelement <3 x float> %75, float %76, i32 1
++  %78 = extractelement <4 x float> %67, i32 2
++  %79 = insertelement <3 x float> %77, float %78, i32 2
++  %80 = call nsz arcp float @air.dot.v3f32(<3 x float> %73, <3 x float> %79)
++  %81 = insertelement <4 x float> undef, float %80, i32 0
++  %82 = insertelement <4 x float> %81, float %80, i32 1
++  %83 = insertelement <4 x float> %82, float %80, i32 2
++  %84 = insertelement <4 x float> %83, float %80, i32 3
++  %85 = load <4 x float>, <4 x float>* %10, align 16
++  %86 = extractelement <4 x float> %84, i32 1
++  %87 = insertelement <4 x float> %85, float %86, i32 1
++  store <4 x float> %87, <4 x float>* %10, align 16
++  %88 = load <4 x float>, <4 x float>* %10, align 16
++  %89 = fneg nsz arcp <4 x float> %88
++  store <4 x float> %89, <4 x float>* %12, align 16
++  %90 = load <4 x float>, <4 x float>* %10, align 16
++  %91 = shufflevector <4 x float> %90, <4 x float> %90, <4 x i32> <i32 1, i32 0, i32 2, i32 3>
++  %92 = call nsz arcp <4 x float> @air.fast_fmax.v4f32(<4 x float> %91, <4 x float> zeroinitializer)
++  store <4 x float> %92, <4 x float>* %10, align 16
++  %93 = load <4 x float>, <4 x float>* %10, align 16
++  %94 = shufflevector <4 x float> %93, <4 x float> %93, <4 x i32> zeroinitializer
++  %95 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 5
++  %96 = load <4 x float>, <4 x float> addrspace(2)* %95, align 16
++  %97 = shufflevector <4 x float> %96, <4 x float> %96, <4 x i32> zeroinitializer
++  %98 = extractelement <4 x float> %94, i32 0
++  %99 = extractelement <4 x float> %97, i32 0
++  %100 = call nsz arcp float @air.fast_powr.f32(float %98, float %99)
++  %101 = fcmp nsz arcp oeq float %98, 0.000000e+00
++  %102 = select nsz arcp i1 %101, float 0.000000e+00, float %100
++  %103 = insertelement <4 x float> undef, float %102, i32 0
++  %104 = insertelement <4 x float> %103, float %102, i32 1
++  %105 = insertelement <4 x float> %104, float %102, i32 2
++  %106 = insertelement <4 x float> %105, float %102, i32 3
++  %107 = load <4 x float>, <4 x float>* %10, align 16
++  %108 = extractelement <4 x float> %106, i32 2
++  %109 = insertelement <4 x float> %107, float %108, i32 2
++  store <4 x float> %109, <4 x float>* %10, align 16
++  %110 = load <4 x float>, <4 x float>* %10, align 16
++  %111 = shufflevector <4 x float> %110, <4 x float> %110, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
++  %112 = fneg nsz arcp <4 x float> %111
++  %113 = load <4 x float>, <4 x float>* %10, align 16
++  %114 = fcmp nsz arcp olt <4 x float> %112, zeroinitializer
++  %115 = select nsz arcp <4 x i1> %114, <4 x float> %113, <4 x float> zeroinitializer
++  store <4 x float> %115, <4 x float>* %10, align 16
++  %116 = load <4 x float>, <4 x float>* %12, align 16
++  %117 = shufflevector <4 x float> %116, <4 x float> %116, <4 x i32> <i32 1, i32 0, i32 2, i32 3>
++  %118 = call nsz arcp <4 x float> @air.fast_fmax.v4f32(<4 x float> %117, <4 x float> zeroinitializer)
++  store <4 x float> %118, <4 x float>* %12, align 16
++  %119 = load <4 x float>, <4 x float>* %12, align 16
++  %120 = shufflevector <4 x float> %119, <4 x float> %119, <4 x i32> zeroinitializer
++  %121 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 6
++  %122 = load <4 x float>, <4 x float> addrspace(2)* %121, align 16
++  %123 = shufflevector <4 x float> %122, <4 x float> %122, <4 x i32> zeroinitializer
++  %124 = extractelement <4 x float> %120, i32 0
++  %125 = extractelement <4 x float> %123, i32 0
++  %126 = call nsz arcp float @air.fast_powr.f32(float %124, float %125)
++  %127 = fcmp nsz arcp oeq float %124, 0.000000e+00
++  %128 = select nsz arcp i1 %127, float 0.000000e+00, float %126
++  %129 = insertelement <4 x float> undef, float %128, i32 0
++  %130 = insertelement <4 x float> %129, float %128, i32 1
++  %131 = insertelement <4 x float> %130, float %128, i32 2
++  %132 = insertelement <4 x float> %131, float %128, i32 3
++  %133 = load <4 x float>, <4 x float>* %12, align 16
++  %134 = extractelement <4 x float> %132, i32 2
++  %135 = insertelement <4 x float> %133, float %134, i32 2
++  store <4 x float> %135, <4 x float>* %12, align 16
++  %136 = load <4 x float>, <4 x float>* %12, align 16
++  %137 = shufflevector <4 x float> %136, <4 x float> %136, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
++  %138 = fneg nsz arcp <4 x float> %137
++  %139 = load <4 x float>, <4 x float>* %12, align 16
++  %140 = fcmp nsz arcp olt <4 x float> %138, zeroinitializer
++  %141 = select nsz arcp <4 x i1> %140, <4 x float> %139, <4 x float> zeroinitializer
++  store <4 x float> %141, <4 x float>* %12, align 16
++  %142 = load <4 x float>, <4 x float>* %10, align 16
++  %143 = shufflevector <4 x float> %142, <4 x float> %142, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
++  %144 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 7
++  %145 = load <4 x float>, <4 x float> addrspace(2)* %144, align 16
++  %146 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 8
++  %147 = load <4 x float>, <4 x float> addrspace(2)* %146, align 16
++  %148 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %143, <4 x float> %145, <4 x float> %147)
++  store <4 x float> %148, <4 x float>* %13, align 16
++  %149 = load <4 x float>, <4 x float>* %12, align 16
++  %150 = shufflevector <4 x float> %149, <4 x float> %149, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
++  %151 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 9
++  %152 = load <4 x float>, <4 x float> addrspace(2)* %151, align 16
++  %153 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 10
++  %154 = load <4 x float>, <4 x float> addrspace(2)* %153, align 16
++  %155 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %150, <4 x float> %152, <4 x float> %154)
++  store <4 x float> %155, <4 x float>* %14, align 16
++  %156 = load <4 x float>, <4 x float>* %10, align 16
++  %157 = shufflevector <4 x float> %156, <4 x float> %156, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
++  %158 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 11
++  %159 = load <4 x float>, <4 x float> addrspace(2)* %158, align 16
++  %160 = load <4 x float>, <4 x float>* %13, align 16
++  %161 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %157, <4 x float> %159, <4 x float> %160)
++  store <4 x float> %161, <4 x float>* %13, align 16
++  %162 = load <4 x float>, <4 x float>* %12, align 16
++  %163 = shufflevector <4 x float> %162, <4 x float> %162, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
++  %164 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 12
++  %165 = load <4 x float>, <4 x float> addrspace(2)* %164, align 16
++  %166 = load <4 x float>, <4 x float>* %14, align 16
++  %167 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %163, <4 x float> %165, <4 x float> %166)
++  store <4 x float> %167, <4 x float>* %14, align 16
++  %168 = load <4 x float>, <4 x float>* %13, align 16
++  %169 = load <4 x float>, <4 x float>* %7, align 16
++  %170 = fadd nsz arcp <4 x float> %168, %169
++  store <4 x float> %170, <4 x float>* %7, align 16
++  %171 = load <4 x float>, <4 x float>* %14, align 16
++  %172 = load <4 x float>, <4 x float>* %8, align 16
++  %173 = fadd nsz arcp <4 x float> %171, %172
++  store <4 x float> %173, <4 x float>* %8, align 16
++  %174 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 13
++  %175 = load <4 x float>, <4 x float> addrspace(2)* %174, align 16
++  %176 = load <4 x float>, <4 x float>* %3, align 16
++  %177 = fadd nsz arcp <4 x float> %175, %176
++  store <4 x float> %177, <4 x float>* %9, align 16
++  %178 = load <4 x float>, <4 x float>* %9, align 16
++  %179 = load <4 x float>, <4 x float>* %9, align 16
++  %180 = extractelement <4 x float> %178, i32 0
++  %181 = insertelement <3 x float> undef, float %180, i32 0
++  %182 = extractelement <4 x float> %178, i32 1
++  %183 = insertelement <3 x float> %181, float %182, i32 1
++  %184 = extractelement <4 x float> %178, i32 2
++  %185 = insertelement <3 x float> %183, float %184, i32 2
++  %186 = extractelement <4 x float> %179, i32 0
++  %187 = insertelement <3 x float> undef, float %186, i32 0
++  %188 = extractelement <4 x float> %179, i32 1
++  %189 = insertelement <3 x float> %187, float %188, i32 1
++  %190 = extractelement <4 x float> %179, i32 2
++  %191 = insertelement <3 x float> %189, float %190, i32 2
++  %192 = call nsz arcp float @air.dot.v3f32(<3 x float> %185, <3 x float> %191)
++  %193 = insertelement <4 x float> undef, float %192, i32 0
++  %194 = insertelement <4 x float> %193, float %192, i32 1
++  %195 = insertelement <4 x float> %194, float %192, i32 2
++  %196 = insertelement <4 x float> %195, float %192, i32 3
++  store <4 x float> %196, <4 x float>* %13, align 16
++  %197 = load <4 x float>, <4 x float>* %13, align 16
++  %198 = extractelement <4 x float> %197, i32 0
++  %199 = call nsz arcp float @air.fabs.f32(float %198)
++  %200 = call nsz arcp float @air.fast_rsqrt.f32(float %199)
++  %201 = insertelement <4 x float> undef, float %200, i32 0
++  %202 = insertelement <4 x float> %201, float %200, i32 1
++  %203 = insertelement <4 x float> %202, float %200, i32 2
++  %204 = insertelement <4 x float> %203, float %200, i32 3
++  store <4 x float> %204, <4 x float>* %14, align 16
++  %205 = load <4 x float>, <4 x float>* %9, align 16
++  %206 = load <4 x float>, <4 x float>* %14, align 16
++  %207 = fmul nsz arcp <4 x float> %205, %206
++  store <4 x float> %207, <4 x float>* %9, align 16
++  %208 = load <4 x float>, <4 x float>* %4, align 16
++  %209 = load <4 x float>, <4 x float>* %9, align 16
++  %210 = extractelement <4 x float> %208, i32 0
++  %211 = insertelement <3 x float> undef, float %210, i32 0
++  %212 = extractelement <4 x float> %208, i32 1
++  %213 = insertelement <3 x float> %211, float %212, i32 1
++  %214 = extractelement <4 x float> %208, i32 2
++  %215 = insertelement <3 x float> %213, float %214, i32 2
++  %216 = extractelement <4 x float> %209, i32 0
++  %217 = insertelement <3 x float> undef, float %216, i32 0
++  %218 = extractelement <4 x float> %209, i32 1
++  %219 = insertelement <3 x float> %217, float %218, i32 1
++  %220 = extractelement <4 x float> %209, i32 2
++  %221 = insertelement <3 x float> %219, float %220, i32 2
++  %222 = call nsz arcp float @air.dot.v3f32(<3 x float> %215, <3 x float> %221)
++  %223 = insertelement <4 x float> undef, float %222, i32 0
++  %224 = insertelement <4 x float> %223, float %222, i32 1
++  %225 = insertelement <4 x float> %224, float %222, i32 2
++  %226 = insertelement <4 x float> %225, float %222, i32 3
++  store <4 x float> %226, <4 x float>* %10, align 16
++  %227 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 14
++  %228 = load <4 x float>, <4 x float> addrspace(2)* %227, align 16
++  store <4 x float> %228, <4 x float>* %13, align 16
++  %229 = load <4 x float>, <4 x float>* %13, align 16
++  %230 = load <4 x float>, <4 x float>* %9, align 16
++  %231 = fneg nsz arcp <4 x float> %230
++  %232 = extractelement <4 x float> %229, i32 0
++  %233 = insertelement <3 x float> undef, float %232, i32 0
++  %234 = extractelement <4 x float> %229, i32 1
++  %235 = insertelement <3 x float> %233, float %234, i32 1
++  %236 = extractelement <4 x float> %229, i32 2
++  %237 = insertelement <3 x float> %235, float %236, i32 2
++  %238 = extractelement <4 x float> %231, i32 0
++  %239 = insertelement <3 x float> undef, float %238, i32 0
++  %240 = extractelement <4 x float> %231, i32 1
++  %241 = insertelement <3 x float> %239, float %240, i32 1
++  %242 = extractelement <4 x float> %231, i32 2
++  %243 = insertelement <3 x float> %241, float %242, i32 2
++  %244 = call nsz arcp float @air.dot.v3f32(<3 x float> %237, <3 x float> %243)
++  %245 = insertelement <4 x float> undef, float %244, i32 0
++  %246 = insertelement <4 x float> %245, float %244, i32 1
++  %247 = insertelement <4 x float> %246, float %244, i32 2
++  %248 = insertelement <4 x float> %247, float %244, i32 3
++  store <4 x float> %248, <4 x float>* %14, align 16
++  %249 = load <4 x float>, <4 x float>* %14, align 16
++  %250 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 15
++  %251 = load <4 x float>, <4 x float> addrspace(2)* %250, align 16
++  %252 = shufflevector <4 x float> %251, <4 x float> %251, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
++  %253 = fcmp nsz arcp oge <4 x float> %249, %252
++  %254 = select nsz arcp <4 x i1> %253, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>, <4 x float> zeroinitializer
++  store <4 x float> %254, <4 x float>* %15, align 16
++  %255 = load <4 x float>, <4 x float>* %14, align 16
++  %256 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 16
++  %257 = load <4 x float>, <4 x float> addrspace(2)* %256, align 16
++  %258 = shufflevector <4 x float> %257, <4 x float> %257, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
++  %259 = extractelement <4 x float> %255, i32 0
++  %260 = extractelement <4 x float> %258, i32 0
++  %261 = call nsz arcp float @air.fast_powr.f32(float %259, float %260)
++  %262 = fcmp nsz arcp oeq float %259, 0.000000e+00
++  %263 = select nsz arcp i1 %262, float 0.000000e+00, float %261
++  %264 = insertelement <4 x float> undef, float %263, i32 0
++  %265 = insertelement <4 x float> %264, float %263, i32 1
++  %266 = insertelement <4 x float> %265, float %263, i32 2
++  %267 = insertelement <4 x float> %266, float %263, i32 3
++  store <4 x float> %267, <4 x float>* %13, align 16
++  %268 = load <4 x float>, <4 x float>* %15, align 16
++  %269 = load <4 x float>, <4 x float>* %13, align 16
++  %270 = fmul nsz arcp <4 x float> %268, %269
++  store <4 x float> %270, <4 x float>* %15, align 16
++  %271 = load <4 x float>, <4 x float>* %7, align 16
++  store <4 x float> <float 0.000000e+00, float 0.000000e+00, float 1.000000e+00, float 0.000000e+00>, <4 x float>* %13, align 16
++  %272 = load <4 x float>, <4 x float>* %13, align 16
++  %273 = load <4 x float>, <4 x float>* %9, align 16
++  %274 = fadd nsz arcp <4 x float> %272, %273
++  store <4 x float> %274, <4 x float>* %11, align 16
++  %275 = load <4 x float>, <4 x float>* %11, align 16
++  %276 = load <4 x float>, <4 x float>* %11, align 16
++  %277 = extractelement <4 x float> %275, i32 0
++  %278 = insertelement <3 x float> undef, float %277, i32 0
++  %279 = extractelement <4 x float> %275, i32 1
++  %280 = insertelement <3 x float> %278, float %279, i32 1
++  %281 = extractelement <4 x float> %275, i32 2
++  %282 = insertelement <3 x float> %280, float %281, i32 2
++  %283 = extractelement <4 x float> %276, i32 0
++  %284 = insertelement <3 x float> undef, float %283, i32 0
++  %285 = extractelement <4 x float> %276, i32 1
++  %286 = insertelement <3 x float> %284, float %285, i32 1
++  %287 = extractelement <4 x float> %276, i32 2
++  %288 = insertelement <3 x float> %286, float %287, i32 2
++  %289 = call nsz arcp float @air.dot.v3f32(<3 x float> %282, <3 x float> %288)
++  %290 = insertelement <4 x float> undef, float %289, i32 0
++  %291 = insertelement <4 x float> %290, float %289, i32 1
++  %292 = insertelement <4 x float> %291, float %289, i32 2
++  %293 = insertelement <4 x float> %292, float %289, i32 3
++  store <4 x float> %293, <4 x float>* %13, align 16
++  %294 = load <4 x float>, <4 x float>* %13, align 16
++  %295 = extractelement <4 x float> %294, i32 0
++  %296 = call nsz arcp float @air.fabs.f32(float %295)
++  %297 = call nsz arcp float @air.fast_rsqrt.f32(float %296)
++  %298 = insertelement <4 x float> undef, float %297, i32 0
++  %299 = insertelement <4 x float> %298, float %297, i32 1
++  %300 = insertelement <4 x float> %299, float %297, i32 2
++  %301 = insertelement <4 x float> %300, float %297, i32 3
++  store <4 x float> %301, <4 x float>* %13, align 16
++  %302 = load <4 x float>, <4 x float>* %11, align 16
++  %303 = load <4 x float>, <4 x float>* %13, align 16
++  %304 = fmul nsz arcp <4 x float> %302, %303
++  store <4 x float> %304, <4 x float>* %11, align 16
++  %305 = load <4 x float>, <4 x float>* %4, align 16
++  %306 = load <4 x float>, <4 x float>* %11, align 16
++  %307 = extractelement <4 x float> %305, i32 0
++  %308 = insertelement <3 x float> undef, float %307, i32 0
++  %309 = extractelement <4 x float> %305, i32 1
++  %310 = insertelement <3 x float> %308, float %309, i32 1
++  %311 = extractelement <4 x float> %305, i32 2
++  %312 = insertelement <3 x float> %310, float %311, i32 2
++  %313 = extractelement <4 x float> %306, i32 0
++  %314 = insertelement <3 x float> undef, float %313, i32 0
++  %315 = extractelement <4 x float> %306, i32 1
++  %316 = insertelement <3 x float> %314, float %315, i32 1
++  %317 = extractelement <4 x float> %306, i32 2
++  %318 = insertelement <3 x float> %316, float %317, i32 2
++  %319 = call nsz arcp float @air.dot.v3f32(<3 x float> %312, <3 x float> %318)
++  %320 = insertelement <4 x float> undef, float %319, i32 0
++  %321 = insertelement <4 x float> %320, float %319, i32 1
++  %322 = insertelement <4 x float> %321, float %319, i32 2
++  %323 = insertelement <4 x float> %322, float %319, i32 3
++  %324 = load <4 x float>, <4 x float>* %10, align 16
++  %325 = extractelement <4 x float> %323, i32 1
++  %326 = insertelement <4 x float> %324, float %325, i32 1
++  store <4 x float> %326, <4 x float>* %10, align 16
++  %327 = load <4 x float>, <4 x float>* %10, align 16
++  %328 = fneg nsz arcp <4 x float> %327
++  store <4 x float> %328, <4 x float>* %12, align 16
++  %329 = load <4 x float>, <4 x float>* %10, align 16
++  %330 = shufflevector <4 x float> %329, <4 x float> %329, <4 x i32> <i32 1, i32 0, i32 2, i32 3>
++  %331 = call nsz arcp <4 x float> @air.fast_fmax.v4f32(<4 x float> %330, <4 x float> zeroinitializer)
++  store <4 x float> %331, <4 x float>* %10, align 16
++  %332 = load <4 x float>, <4 x float>* %10, align 16
++  %333 = shufflevector <4 x float> %332, <4 x float> %332, <4 x i32> zeroinitializer
++  %334 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 5
++  %335 = load <4 x float>, <4 x float> addrspace(2)* %334, align 16
++  %336 = shufflevector <4 x float> %335, <4 x float> %335, <4 x i32> zeroinitializer
++  %337 = extractelement <4 x float> %333, i32 0
++  %338 = extractelement <4 x float> %336, i32 0
++  %339 = call nsz arcp float @air.fast_powr.f32(float %337, float %338)
++  %340 = fcmp nsz arcp oeq float %337, 0.000000e+00
++  %341 = select nsz arcp i1 %340, float 0.000000e+00, float %339
++  %342 = insertelement <4 x float> undef, float %341, i32 0
++  %343 = insertelement <4 x float> %342, float %341, i32 1
++  %344 = insertelement <4 x float> %343, float %341, i32 2
++  %345 = insertelement <4 x float> %344, float %341, i32 3
++  %346 = load <4 x float>, <4 x float>* %10, align 16
++  %347 = extractelement <4 x float> %345, i32 2
++  %348 = insertelement <4 x float> %346, float %347, i32 2
++  store <4 x float> %348, <4 x float>* %10, align 16
++  %349 = load <4 x float>, <4 x float>* %10, align 16
++  %350 = shufflevector <4 x float> %349, <4 x float> %349, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
++  %351 = fneg nsz arcp <4 x float> %350
++  %352 = load <4 x float>, <4 x float>* %10, align 16
++  %353 = fcmp nsz arcp olt <4 x float> %351, zeroinitializer
++  %354 = select nsz arcp <4 x i1> %353, <4 x float> %352, <4 x float> zeroinitializer
++  store <4 x float> %354, <4 x float>* %10, align 16
++  %355 = load <4 x float>, <4 x float>* %12, align 16
++  %356 = shufflevector <4 x float> %355, <4 x float> %355, <4 x i32> <i32 1, i32 0, i32 2, i32 3>
++  %357 = call nsz arcp <4 x float> @air.fast_fmax.v4f32(<4 x float> %356, <4 x float> zeroinitializer)
++  store <4 x float> %357, <4 x float>* %12, align 16
++  %358 = load <4 x float>, <4 x float>* %12, align 16
++  %359 = shufflevector <4 x float> %358, <4 x float> %358, <4 x i32> zeroinitializer
++  %360 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 6
++  %361 = load <4 x float>, <4 x float> addrspace(2)* %360, align 16
++  %362 = shufflevector <4 x float> %361, <4 x float> %361, <4 x i32> zeroinitializer
++  %363 = extractelement <4 x float> %359, i32 0
++  %364 = extractelement <4 x float> %362, i32 0
++  %365 = call nsz arcp float @air.fast_powr.f32(float %363, float %364)
++  %366 = fcmp nsz arcp oeq float %363, 0.000000e+00
++  %367 = select nsz arcp i1 %366, float 0.000000e+00, float %365
++  %368 = insertelement <4 x float> undef, float %367, i32 0
++  %369 = insertelement <4 x float> %368, float %367, i32 1
++  %370 = insertelement <4 x float> %369, float %367, i32 2
++  %371 = insertelement <4 x float> %370, float %367, i32 3
++  %372 = load <4 x float>, <4 x float>* %12, align 16
++  %373 = extractelement <4 x float> %371, i32 2
++  %374 = insertelement <4 x float> %372, float %373, i32 2
++  store <4 x float> %374, <4 x float>* %12, align 16
++  %375 = load <4 x float>, <4 x float>* %12, align 16
++  %376 = shufflevector <4 x float> %375, <4 x float> %375, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
++  %377 = fneg nsz arcp <4 x float> %376
++  %378 = load <4 x float>, <4 x float>* %12, align 16
++  %379 = fcmp nsz arcp olt <4 x float> %377, zeroinitializer
++  %380 = select nsz arcp <4 x i1> %379, <4 x float> %378, <4 x float> zeroinitializer
++  store <4 x float> %380, <4 x float>* %12, align 16
++  %381 = load <4 x float>, <4 x float>* %10, align 16
++  %382 = shufflevector <4 x float> %381, <4 x float> %381, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
++  %383 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 17
++  %384 = load <4 x float>, <4 x float> addrspace(2)* %383, align 16
++  %385 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 18
++  %386 = load <4 x float>, <4 x float> addrspace(2)* %385, align 16
++  %387 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %382, <4 x float> %384, <4 x float> %386)
++  store <4 x float> %387, <4 x float>* %13, align 16
++  %388 = load <4 x float>, <4 x float>* %12, align 16
++  %389 = shufflevector <4 x float> %388, <4 x float> %388, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
++  %390 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 19
++  %391 = load <4 x float>, <4 x float> addrspace(2)* %390, align 16
++  %392 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 20
++  %393 = load <4 x float>, <4 x float> addrspace(2)* %392, align 16
++  %394 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %389, <4 x float> %391, <4 x float> %393)
++  store <4 x float> %394, <4 x float>* %14, align 16
++  %395 = load <4 x float>, <4 x float>* %10, align 16
++  %396 = shufflevector <4 x float> %395, <4 x float> %395, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
++  %397 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 21
++  %398 = load <4 x float>, <4 x float> addrspace(2)* %397, align 16
++  %399 = load <4 x float>, <4 x float>* %13, align 16
++  %400 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %396, <4 x float> %398, <4 x float> %399)
++  store <4 x float> %400, <4 x float>* %13, align 16
++  %401 = load <4 x float>, <4 x float>* %12, align 16
++  %402 = shufflevector <4 x float> %401, <4 x float> %401, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
++  %403 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 22
++  %404 = load <4 x float>, <4 x float> addrspace(2)* %403, align 16
++  %405 = load <4 x float>, <4 x float>* %14, align 16
++  %406 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %402, <4 x float> %404, <4 x float> %405)
++  store <4 x float> %406, <4 x float>* %14, align 16
++  %407 = load <4 x float>, <4 x float>* %15, align 16
++  %408 = load <4 x float>, <4 x float>* %13, align 16
++  %409 = load <4 x float>, <4 x float>* %7, align 16
++  %410 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %407, <4 x float> %408, <4 x float> %409)
++  store <4 x float> %410, <4 x float>* %7, align 16
++  %411 = load <4 x float>, <4 x float>* %15, align 16
++  %412 = load <4 x float>, <4 x float>* %14, align 16
++  %413 = load <4 x float>, <4 x float>* %8, align 16
++  %414 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %411, <4 x float> %412, <4 x float> %413)
++  store <4 x float> %414, <4 x float>* %8, align 16
++  %415 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 1
++  %416 = load <4 x float>, <4 x float> addrspace(2)* %415, align 16
++  %417 = load <4 x float>, <4 x float>* %7, align 16
++  %418 = extractelement <4 x float> %416, i32 3
++  %419 = insertelement <4 x float> %417, float %418, i32 3
++  store <4 x float> %419, <4 x float>* %7, align 16
++  %420 = load <4 x float>, <4 x float>* %7, align 16
++  store <4 x float> %420, <4 x float>* %16, align 16
++  %421 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 2
++  %422 = load <4 x float>, <4 x float> addrspace(2)* %421, align 16
++  %423 = load <4 x float>, <4 x float>* %8, align 16
++  %424 = extractelement <4 x float> %422, i32 3
++  %425 = insertelement <4 x float> %423, float %424, i32 3
++  store <4 x float> %425, <4 x float>* %8, align 16
++  %426 = load <4 x float>, <4 x float>* %8, align 16
++  store <4 x float> %426, <4 x float>* %17, align 16
++  %427 = load <4 x float>, <4 x float>* %16, align 16
++  %428 = call nsz arcp <4 x float> @air.clamp.v4f32(<4 x float> %427, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  %returnValue = insertvalue { <4 x float>, <4 x float>, <4 x float>, float } undef, <4 x float> %428, 0
++  %429 = load <4 x float>, <4 x float>* %17, align 16
++  %430 = call nsz arcp <4 x float> @air.clamp.v4f32(<4 x float> %429, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  %returnValue1 = insertvalue { <4 x float>, <4 x float>, <4 x float>, float } %returnValue, <4 x float> %430, 1
++  %431 = load <4 x float>, <4 x float>* %5, align 16
++  %returnValue2 = insertvalue { <4 x float>, <4 x float>, <4 x float>, float } %returnValue1, <4 x float> %431, 2
++  %432 = load <4 x float>, <4 x float>* %6, align 16
++  %433 = extractelement <4 x float> %432, i32 0
++  %returnValue3 = insertvalue { <4 x float>, <4 x float>, <4 x float>, float } %returnValue2, float %433, 3
++  ret { <4 x float>, <4 x float>, <4 x float>, float } %returnValue3
++}
++
++; Function Attrs: nounwind readonly
++declare float @air.dot.v3f32(<3 x float>, <3 x float>) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.fast_fmax.v4f32(<4 x float>, <4 x float>) #1
++
++; Function Attrs: nounwind readonly
++declare float @air.fast_powr.f32(float, float) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.mad.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++; Function Attrs: nounwind readonly
++declare float @air.fabs.f32(float) #1
++
++; Function Attrs: nounwind readonly
++declare float @air.fast_rsqrt.f32(float) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.clamp.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readonly }
++
++!air.compile_options = !{!0, !1, !2, !3}
++!air.vertex = !{!4}
++!air.language_version = !{!14}
++
++!0 = !{!"air.compile.fast_math_disable"}
++!1 = !{!"air.compile.fast_math_enable"}
++!2 = !{!"air.compile.denorms_disable"}
++!3 = !{!"air.compile.native_double_disable"}
++!4 = !{{ <4 x float>, <4 x float>, <4 x float>, float } (<4 x float>, <4 x float>, <4 x float> addrspace(2)*)* @"#main", !5, !10}
++!5 = !{!6, !7, !8, !9}
++!6 = !{!"air.vertex_output", !"user(front_color)", !"air.perspective", !"air.center"}
++!7 = !{!"air.vertex_output", !"user(back_color)", !"air.perspective", !"air.center"}
++!8 = !{!"air.position", !"air.perspective", !"air.center"}
++!9 = !{!"air.point_size", !"air.perspective", !"air.center"}
++!10 = !{!11, !12, !13}
++!11 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib0"}
++!12 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib1"}
++!13 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 368, !"air.location_index", i32 12, i32 1, !"air.read"}
++!14 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/light-vs.ll b/crates/metal2vulkan-air/tests/glir/es1/light-vs.ll
+new file mode 100644
+index 0000000..56f0a16
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/light-vs.ll
+@@ -0,0 +1,192 @@
++; ModuleID = 'Vertex_State_Program'
++source_filename = "Vertex_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++; Function Attrs: nounwind
++define { <4 x float>, <4 x float>, float } @"#main"(<4 x float> %0, <4 x float> %1, <4 x float> addrspace(2)* %2) #0 {
++allocaBlock:
++  %3 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %3, align 16
++  %4 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %4, align 16
++  %5 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %5, align 16
++  %6 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %6, align 16
++  %7 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %7, align 16
++  %8 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %8, align 16
++  %9 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %9, align 16
++  %10 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %10, align 16
++  %11 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %11, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  store <4 x float> %0, <4 x float>* %3, align 16
++  store <4 x float> %1, <4 x float>* %4, align 16
++  %12 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 0
++  %13 = load <4 x float>, <4 x float> addrspace(2)* %12, align 16
++  %14 = load <4 x float>, <4 x float>* %5, align 16
++  %15 = extractelement <4 x float> %13, i32 0
++  %16 = insertelement <4 x float> %14, float %15, i32 0
++  store <4 x float> %16, <4 x float>* %5, align 16
++  %17 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 1
++  %18 = load <4 x float>, <4 x float> addrspace(2)* %17, align 16
++  store <4 x float> %18, <4 x float>* %6, align 16
++  %19 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 2
++  %20 = load <4 x float>, <4 x float> addrspace(2)* %19, align 16
++  store <4 x float> %20, <4 x float>* %7, align 16
++  %21 = load <4 x float>, <4 x float>* %3, align 16
++  %22 = load <4 x float>, <4 x float>* %7, align 16
++  %23 = extractelement <4 x float> %21, i32 0
++  %24 = insertelement <3 x float> undef, float %23, i32 0
++  %25 = extractelement <4 x float> %21, i32 1
++  %26 = insertelement <3 x float> %24, float %25, i32 1
++  %27 = extractelement <4 x float> %21, i32 2
++  %28 = insertelement <3 x float> %26, float %27, i32 2
++  %29 = extractelement <4 x float> %22, i32 0
++  %30 = insertelement <3 x float> undef, float %29, i32 0
++  %31 = extractelement <4 x float> %22, i32 1
++  %32 = insertelement <3 x float> %30, float %31, i32 1
++  %33 = extractelement <4 x float> %22, i32 2
++  %34 = insertelement <3 x float> %32, float %33, i32 2
++  %35 = call nsz arcp float @air.dot.v3f32(<3 x float> %28, <3 x float> %34)
++  %36 = insertelement <4 x float> undef, float %35, i32 0
++  %37 = insertelement <4 x float> %36, float %35, i32 1
++  %38 = insertelement <4 x float> %37, float %35, i32 2
++  %39 = insertelement <4 x float> %38, float %35, i32 3
++  store <4 x float> %39, <4 x float>* %8, align 16
++  %40 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 3
++  %41 = load <4 x float>, <4 x float> addrspace(2)* %40, align 16
++  store <4 x float> %41, <4 x float>* %9, align 16
++  %42 = load <4 x float>, <4 x float>* %3, align 16
++  %43 = load <4 x float>, <4 x float>* %9, align 16
++  %44 = extractelement <4 x float> %42, i32 0
++  %45 = insertelement <3 x float> undef, float %44, i32 0
++  %46 = extractelement <4 x float> %42, i32 1
++  %47 = insertelement <3 x float> %45, float %46, i32 1
++  %48 = extractelement <4 x float> %42, i32 2
++  %49 = insertelement <3 x float> %47, float %48, i32 2
++  %50 = extractelement <4 x float> %43, i32 0
++  %51 = insertelement <3 x float> undef, float %50, i32 0
++  %52 = extractelement <4 x float> %43, i32 1
++  %53 = insertelement <3 x float> %51, float %52, i32 1
++  %54 = extractelement <4 x float> %43, i32 2
++  %55 = insertelement <3 x float> %53, float %54, i32 2
++  %56 = call nsz arcp float @air.dot.v3f32(<3 x float> %49, <3 x float> %55)
++  %57 = insertelement <4 x float> undef, float %56, i32 0
++  %58 = insertelement <4 x float> %57, float %56, i32 1
++  %59 = insertelement <4 x float> %58, float %56, i32 2
++  %60 = insertelement <4 x float> %59, float %56, i32 3
++  %61 = load <4 x float>, <4 x float>* %8, align 16
++  %62 = extractelement <4 x float> %60, i32 1
++  %63 = insertelement <4 x float> %61, float %62, i32 1
++  store <4 x float> %63, <4 x float>* %8, align 16
++  %64 = load <4 x float>, <4 x float>* %8, align 16
++  %65 = shufflevector <4 x float> %64, <4 x float> %64, <4 x i32> <i32 1, i32 0, i32 2, i32 3>
++  %66 = call nsz arcp <4 x float> @air.fast_fmax.v4f32(<4 x float> %65, <4 x float> zeroinitializer)
++  store <4 x float> %66, <4 x float>* %8, align 16
++  %67 = load <4 x float>, <4 x float>* %8, align 16
++  %68 = shufflevector <4 x float> %67, <4 x float> %67, <4 x i32> zeroinitializer
++  %69 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 4
++  %70 = load <4 x float>, <4 x float> addrspace(2)* %69, align 16
++  %71 = shufflevector <4 x float> %70, <4 x float> %70, <4 x i32> zeroinitializer
++  %72 = extractelement <4 x float> %68, i32 0
++  %73 = extractelement <4 x float> %71, i32 0
++  %74 = call nsz arcp float @air.fast_powr.f32(float %72, float %73)
++  %75 = fcmp nsz arcp oeq float %72, 0.000000e+00
++  %76 = select nsz arcp i1 %75, float 0.000000e+00, float %74
++  %77 = insertelement <4 x float> undef, float %76, i32 0
++  %78 = insertelement <4 x float> %77, float %76, i32 1
++  %79 = insertelement <4 x float> %78, float %76, i32 2
++  %80 = insertelement <4 x float> %79, float %76, i32 3
++  %81 = load <4 x float>, <4 x float>* %8, align 16
++  %82 = extractelement <4 x float> %80, i32 2
++  %83 = insertelement <4 x float> %81, float %82, i32 2
++  store <4 x float> %83, <4 x float>* %8, align 16
++  %84 = load <4 x float>, <4 x float>* %8, align 16
++  %85 = shufflevector <4 x float> %84, <4 x float> %84, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
++  %86 = fneg nsz arcp <4 x float> %85
++  %87 = load <4 x float>, <4 x float>* %8, align 16
++  %88 = fcmp nsz arcp olt <4 x float> %86, zeroinitializer
++  %89 = select nsz arcp <4 x i1> %88, <4 x float> %87, <4 x float> zeroinitializer
++  store <4 x float> %89, <4 x float>* %8, align 16
++  %90 = load <4 x float>, <4 x float>* %8, align 16
++  %91 = shufflevector <4 x float> %90, <4 x float> %90, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
++  %92 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 5
++  %93 = load <4 x float>, <4 x float> addrspace(2)* %92, align 16
++  %94 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 6
++  %95 = load <4 x float>, <4 x float> addrspace(2)* %94, align 16
++  %96 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %91, <4 x float> %93, <4 x float> %95)
++  store <4 x float> %96, <4 x float>* %10, align 16
++  %97 = load <4 x float>, <4 x float>* %8, align 16
++  %98 = shufflevector <4 x float> %97, <4 x float> %97, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
++  %99 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 7
++  %100 = load <4 x float>, <4 x float> addrspace(2)* %99, align 16
++  %101 = load <4 x float>, <4 x float>* %10, align 16
++  %102 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %98, <4 x float> %100, <4 x float> %101)
++  store <4 x float> %102, <4 x float>* %10, align 16
++  %103 = load <4 x float>, <4 x float>* %10, align 16
++  %104 = load <4 x float>, <4 x float>* %6, align 16
++  %105 = fadd nsz arcp <4 x float> %103, %104
++  store <4 x float> %105, <4 x float>* %6, align 16
++  %106 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 1
++  %107 = load <4 x float>, <4 x float> addrspace(2)* %106, align 16
++  %108 = load <4 x float>, <4 x float>* %6, align 16
++  %109 = extractelement <4 x float> %107, i32 3
++  %110 = insertelement <4 x float> %108, float %109, i32 3
++  store <4 x float> %110, <4 x float>* %6, align 16
++  %111 = load <4 x float>, <4 x float>* %6, align 16
++  store <4 x float> %111, <4 x float>* %11, align 16
++  %112 = load <4 x float>, <4 x float>* %11, align 16
++  %113 = call nsz arcp <4 x float> @air.clamp.v4f32(<4 x float> %112, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  %returnValue = insertvalue { <4 x float>, <4 x float>, float } undef, <4 x float> %113, 0
++  %114 = load <4 x float>, <4 x float>* %4, align 16
++  %returnValue1 = insertvalue { <4 x float>, <4 x float>, float } %returnValue, <4 x float> %114, 1
++  %115 = load <4 x float>, <4 x float>* %5, align 16
++  %116 = extractelement <4 x float> %115, i32 0
++  %returnValue2 = insertvalue { <4 x float>, <4 x float>, float } %returnValue1, float %116, 2
++  ret { <4 x float>, <4 x float>, float } %returnValue2
++}
++
++; Function Attrs: nounwind readonly
++declare float @air.dot.v3f32(<3 x float>, <3 x float>) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.fast_fmax.v4f32(<4 x float>, <4 x float>) #1
++
++; Function Attrs: nounwind readonly
++declare float @air.fast_powr.f32(float, float) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.mad.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.clamp.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readonly }
++
++!air.compile_options = !{!0, !1, !2, !3}
++!air.vertex = !{!4}
++!air.language_version = !{!13}
++
++!0 = !{!"air.compile.fast_math_disable"}
++!1 = !{!"air.compile.fast_math_enable"}
++!2 = !{!"air.compile.denorms_disable"}
++!3 = !{!"air.compile.native_double_disable"}
++!4 = !{{ <4 x float>, <4 x float>, float } (<4 x float>, <4 x float>, <4 x float> addrspace(2)*)* @"#main", !5, !9}
++!5 = !{!6, !7, !8}
++!6 = !{!"air.vertex_output", !"user(front_color)", !"air.perspective", !"air.center"}
++!7 = !{!"air.position", !"air.perspective", !"air.center"}
++!8 = !{!"air.point_size", !"air.perspective", !"air.center"}
++!9 = !{!10, !11, !12}
++!10 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib0"}
++!11 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib1"}
++!12 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 128, !"air.location_index", i32 12, i32 1, !"air.read"}
++!13 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/matrix-vs.ll b/crates/metal2vulkan-air/tests/glir/es1/matrix-vs.ll
+new file mode 100644
+index 0000000..0dfcafa
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/matrix-vs.ll
+@@ -0,0 +1,87 @@
++; ModuleID = 'Vertex_State_Program'
++source_filename = "Vertex_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++; Function Attrs: nounwind
++define { <4 x float>, <4 x float>, float } @"#main"(<4 x float> %0, <4 x float> %1, <4 x float> addrspace(2)* %2) #0 {
++allocaBlock:
++  %3 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %3, align 16
++  %4 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %4, align 16
++  %5 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %5, align 16
++  %6 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %6, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  %7 = shufflevector <4 x float> %0, <4 x float> %0, <4 x i32> zeroinitializer
++  %8 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 0
++  %9 = load <4 x float>, <4 x float> addrspace(2)* %8, align 16
++  %10 = fmul nsz arcp <4 x float> %7, %9
++  store <4 x float> %10, <4 x float>* %3, align 16
++  %11 = shufflevector <4 x float> %0, <4 x float> %0, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
++  %12 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 1
++  %13 = load <4 x float>, <4 x float> addrspace(2)* %12, align 16
++  %14 = load <4 x float>, <4 x float>* %3, align 16
++  %15 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %11, <4 x float> %13, <4 x float> %14)
++  store <4 x float> %15, <4 x float>* %3, align 16
++  %16 = shufflevector <4 x float> %0, <4 x float> %0, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
++  %17 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 2
++  %18 = load <4 x float>, <4 x float> addrspace(2)* %17, align 16
++  %19 = load <4 x float>, <4 x float>* %3, align 16
++  %20 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %16, <4 x float> %18, <4 x float> %19)
++  store <4 x float> %20, <4 x float>* %3, align 16
++  %21 = shufflevector <4 x float> %0, <4 x float> %0, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
++  %22 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 3
++  %23 = load <4 x float>, <4 x float> addrspace(2)* %22, align 16
++  %24 = load <4 x float>, <4 x float>* %3, align 16
++  %25 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %21, <4 x float> %23, <4 x float> %24)
++  store <4 x float> %25, <4 x float>* %4, align 16
++  store <4 x float> %1, <4 x float>* %5, align 16
++  %26 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 4
++  %27 = load <4 x float>, <4 x float> addrspace(2)* %26, align 16
++  %28 = load <4 x float>, <4 x float>* %6, align 16
++  %29 = extractelement <4 x float> %27, i32 0
++  %30 = insertelement <4 x float> %28, float %29, i32 0
++  store <4 x float> %30, <4 x float>* %6, align 16
++  %31 = load <4 x float>, <4 x float>* %5, align 16
++  %32 = call nsz arcp <4 x float> @air.clamp.v4f32(<4 x float> %31, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  %returnValue = insertvalue { <4 x float>, <4 x float>, float } undef, <4 x float> %32, 0
++  %33 = load <4 x float>, <4 x float>* %4, align 16
++  %returnValue1 = insertvalue { <4 x float>, <4 x float>, float } %returnValue, <4 x float> %33, 1
++  %34 = load <4 x float>, <4 x float>* %6, align 16
++  %35 = extractelement <4 x float> %34, i32 0
++  %returnValue2 = insertvalue { <4 x float>, <4 x float>, float } %returnValue1, float %35, 2
++  ret { <4 x float>, <4 x float>, float } %returnValue2
++}
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.mad.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.clamp.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readonly }
++
++!air.compile_options = !{!0, !1, !2, !3}
++!air.vertex = !{!4}
++!air.language_version = !{!13}
++
++!0 = !{!"air.compile.fast_math_disable"}
++!1 = !{!"air.compile.fast_math_enable"}
++!2 = !{!"air.compile.denorms_disable"}
++!3 = !{!"air.compile.native_double_disable"}
++!4 = !{{ <4 x float>, <4 x float>, float } (<4 x float>, <4 x float>, <4 x float> addrspace(2)*)* @"#main", !5, !9}
++!5 = !{!6, !7, !8}
++!6 = !{!"air.vertex_output", !"user(front_color)", !"air.perspective", !"air.center"}
++!7 = !{!"air.position", !"air.perspective", !"air.center"}
++!8 = !{!"air.point_size", !"air.perspective", !"air.center"}
++!9 = !{!10, !11, !12}
++!10 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib0"}
++!11 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib1"}
++!12 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 80, !"air.location_index", i32 12, i32 1, !"air.read"}
++!13 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/point-size-array-vs.ll b/crates/metal2vulkan-air/tests/glir/es1/point-size-array-vs.ll
+new file mode 100644
+index 0000000..0ad3820
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/point-size-array-vs.ll
+@@ -0,0 +1,94 @@
++; ModuleID = 'Vertex_State_Program'
++source_filename = "Vertex_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++; Function Attrs: nounwind
++define { <4 x float>, <4 x float>, <4 x float>, float } @"#main"(<4 x float> %0, <4 x float> %1, <4 x float> %2, <4 x float> %3, <4 x float> addrspace(2)* %4) #0 {
++allocaBlock:
++  %5 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %5, align 16
++  %6 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %6, align 16
++  %7 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %7, align 16
++  %8 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %8, align 16
++  %9 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %9, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  store <4 x float> %0, <4 x float>* %5, align 16
++  store <4 x float> %1, <4 x float>* %6, align 16
++  %10 = shufflevector <4 x float> %2, <4 x float> %2, <4 x i32> zeroinitializer
++  %11 = load <4 x float>, <4 x float>* %7, align 16
++  %12 = extractelement <4 x float> %10, i32 0
++  %13 = insertelement <4 x float> %11, float %12, i32 0
++  store <4 x float> %13, <4 x float>* %7, align 16
++  %14 = shufflevector <4 x float> %3, <4 x float> %3, <4 x i32> zeroinitializer
++  %15 = getelementptr <4 x float>, <4 x float> addrspace(2)* %4, i32 0
++  %16 = load <4 x float>, <4 x float> addrspace(2)* %15, align 16
++  %17 = fmul nsz arcp <4 x float> %14, %16
++  store <4 x float> %17, <4 x float>* %8, align 16
++  %18 = shufflevector <4 x float> %3, <4 x float> %3, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
++  %19 = getelementptr <4 x float>, <4 x float> addrspace(2)* %4, i32 1
++  %20 = load <4 x float>, <4 x float> addrspace(2)* %19, align 16
++  %21 = load <4 x float>, <4 x float>* %8, align 16
++  %22 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %18, <4 x float> %20, <4 x float> %21)
++  store <4 x float> %22, <4 x float>* %8, align 16
++  %23 = shufflevector <4 x float> %3, <4 x float> %3, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
++  %24 = getelementptr <4 x float>, <4 x float> addrspace(2)* %4, i32 2
++  %25 = load <4 x float>, <4 x float> addrspace(2)* %24, align 16
++  %26 = load <4 x float>, <4 x float>* %8, align 16
++  %27 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %23, <4 x float> %25, <4 x float> %26)
++  store <4 x float> %27, <4 x float>* %8, align 16
++  %28 = shufflevector <4 x float> %3, <4 x float> %3, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
++  %29 = getelementptr <4 x float>, <4 x float> addrspace(2)* %4, i32 3
++  %30 = load <4 x float>, <4 x float> addrspace(2)* %29, align 16
++  %31 = load <4 x float>, <4 x float>* %8, align 16
++  %32 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %28, <4 x float> %30, <4 x float> %31)
++  store <4 x float> %32, <4 x float>* %9, align 16
++  %33 = load <4 x float>, <4 x float>* %6, align 16
++  %34 = call nsz arcp <4 x float> @air.clamp.v4f32(<4 x float> %33, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  %returnValue = insertvalue { <4 x float>, <4 x float>, <4 x float>, float } undef, <4 x float> %34, 0
++  %35 = load <4 x float>, <4 x float>* %9, align 16
++  %returnValue1 = insertvalue { <4 x float>, <4 x float>, <4 x float>, float } %returnValue, <4 x float> %35, 1
++  %36 = load <4 x float>, <4 x float>* %5, align 16
++  %returnValue2 = insertvalue { <4 x float>, <4 x float>, <4 x float>, float } %returnValue1, <4 x float> %36, 2
++  %37 = load <4 x float>, <4 x float>* %7, align 16
++  %38 = extractelement <4 x float> %37, i32 0
++  %returnValue3 = insertvalue { <4 x float>, <4 x float>, <4 x float>, float } %returnValue2, float %38, 3
++  ret { <4 x float>, <4 x float>, <4 x float>, float } %returnValue3
++}
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.mad.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.clamp.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readonly }
++
++!air.compile_options = !{!0, !1, !2, !3}
++!air.vertex = !{!4}
++!air.language_version = !{!16}
++
++!0 = !{!"air.compile.fast_math_disable"}
++!1 = !{!"air.compile.fast_math_enable"}
++!2 = !{!"air.compile.denorms_disable"}
++!3 = !{!"air.compile.native_double_disable"}
++!4 = !{{ <4 x float>, <4 x float>, <4 x float>, float } (<4 x float>, <4 x float>, <4 x float>, <4 x float>, <4 x float> addrspace(2)*)* @"#main", !5, !10}
++!5 = !{!6, !7, !8, !9}
++!6 = !{!"air.vertex_output", !"user(front_color)", !"air.perspective", !"air.center"}
++!7 = !{!"air.vertex_output", !"user(tex_coord0)", !"air.perspective", !"air.center"}
++!8 = !{!"air.position", !"air.perspective", !"air.center"}
++!9 = !{!"air.point_size", !"air.perspective", !"air.center"}
++!10 = !{!11, !12, !13, !14, !15}
++!11 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib0"}
++!12 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib1"}
++!13 = !{i32 2, !"air.vertex_input", !"air.location_index", i32 2, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib2"}
++!14 = !{i32 3, !"air.vertex_input", !"air.location_index", i32 3, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib3"}
++!15 = !{i32 4, !"air.buffer", !"air.buffer_size", i32 64, !"air.location_index", i32 12, i32 1, !"air.read"}
++!16 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/point-sprite-fs.ll b/crates/metal2vulkan-air/tests/glir/es1/point-sprite-fs.ll
+new file mode 100644
+index 0000000..1bce1b0
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/point-sprite-fs.ll
+@@ -0,0 +1,65 @@
++; ModuleID = 'Fragment_State_Program'
++source_filename = "Fragment_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++%struct._texture_2d_t = type opaque
++%struct._sampler_t = type opaque
++
++; Function Attrs: nounwind
++define { <4 x float> } @"#main"(<4 x float> %0, <4 x float> %1, <2 x float> %2, <4 x float> addrspace(2)* %3, %struct._texture_2d_t addrspace(1)* %4, %struct._sampler_t addrspace(2)* %5) #0 {
++allocaBlock:
++  %6 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %6, align 16
++  %7 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %7, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  %8 = shufflevector <2 x float> %2, <2 x float> %2, <4 x i32> <i32 0, i32 1, i32 0, i32 0>
++  %9 = getelementptr <4 x float>, <4 x float> addrspace(2)* %3, i32 0
++  %10 = load <4 x float>, <4 x float> addrspace(2)* %9, align 16
++  %11 = extractelement <4 x float> %8, i32 0
++  %12 = insertelement <2 x float> undef, float %11, i32 0
++  %13 = extractelement <4 x float> %8, i32 1
++  %14 = insertelement <2 x float> %12, float %13, i32 1
++  %15 = extractelement <4 x float> %10, i32 0
++  %16 = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)* %4, %struct._sampler_t addrspace(2)* %5, <2 x float> %14, i1 false, <2 x i32> zeroinitializer, i1 false, float %15, float 0.000000e+00, i32 0)
++  %texVal = extractvalue { <4 x float>, i8 } %16, 0
++  %17 = call reassoc nsz arcp contract afn <4 x float> @air.clamp.v4f32(<4 x float> %texVal, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  store <4 x float> %17, <4 x float>* %6, align 16
++  %18 = load <4 x float>, <4 x float>* %6, align 16
++  %19 = fmul reassoc nsz arcp contract afn <4 x float> %0, %18
++  store <4 x float> %19, <4 x float>* %7, align 16
++  %20 = load <4 x float>, <4 x float>* %7, align 16
++  %returnValue = insertvalue { <4 x float> } undef, <4 x float> %20, 0
++  ret { <4 x float> } %returnValue
++}
++
++; Function Attrs: nounwind readonly
++declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*, <2 x float>, i1, <2 x i32>, i1, float, float, i32) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.clamp.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readonly }
++
++!air.fragment = !{!0}
++!air.language_version = !{!10}
++!air.compile_options = !{!11, !12, !13}
++
++!0 = !{{ <4 x float> } (<4 x float>, <4 x float>, <2 x float>, <4 x float> addrspace(2)*, %struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*)* @"#main", !1, !3}
++!1 = !{!2}
++!2 = !{!"air.render_target", i32 0, i32 0}
++!3 = !{!4, !5, !6, !7, !8, !9}
++!4 = !{i32 0, !"air.fragment_input", !"user(front_color)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float4"}
++!5 = !{i32 1, !"air.fragment_input", !"user(tex_coord0)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float4"}
++!6 = !{i32 2, !"air.point_coord", !"air.arg_type_name", !"float2"}
++!7 = !{i32 3, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 12, i32 1, !"air.read"}
++!8 = !{i32 4, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>"}
++!9 = !{i32 5, !"air.sampler", !"air.location_index", i32 0, i32 1}
++!10 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
++!11 = !{!"air.compile.fast_math_enable"}
++!12 = !{!"air.compile.denorms_disable"}
++!13 = !{!"air.compile.native_double_disable"}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/tex-add-fs.ll b/crates/metal2vulkan-air/tests/glir/es1/tex-add-fs.ll
+new file mode 100644
+index 0000000..2bd2a66
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/tex-add-fs.ll
+@@ -0,0 +1,77 @@
++; ModuleID = 'Fragment_State_Program'
++source_filename = "Fragment_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++%struct._texture_2d_t = type opaque
++%struct._sampler_t = type opaque
++
++; Function Attrs: nounwind
++define { <4 x float> } @"#main"(<4 x float> %0, <4 x float> %1, <4 x float> addrspace(2)* %2, %struct._texture_2d_t addrspace(1)* %3, %struct._sampler_t addrspace(2)* %4) #0 {
++allocaBlock:
++  %5 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %5, align 16
++  %6 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %6, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  %7 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 0
++  %8 = load <4 x float>, <4 x float> addrspace(2)* %7, align 16
++  %9 = extractelement <4 x float> %1, i32 0
++  %10 = insertelement <2 x float> undef, float %9, i32 0
++  %11 = extractelement <4 x float> %1, i32 1
++  %12 = insertelement <2 x float> %10, float %11, i32 1
++  %13 = extractelement <4 x float> %8, i32 0
++  %14 = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)* %3, %struct._sampler_t addrspace(2)* %4, <2 x float> %12, i1 false, <2 x i32> zeroinitializer, i1 false, float %13, float 0.000000e+00, i32 0)
++  %texVal = extractvalue { <4 x float>, i8 } %14, 0
++  %15 = call reassoc nsz arcp contract afn <4 x float> @air.clamp.v4f32(<4 x float> %texVal, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  store <4 x float> %15, <4 x float>* %5, align 16
++  %16 = load <4 x float>, <4 x float>* %5, align 16
++  %17 = fadd reassoc nsz arcp contract afn <4 x float> %16, %0
++  %18 = call reassoc nsz arcp contract afn <4 x float> @air.clamp.v4f32(<4 x float> %17, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  %19 = load <4 x float>, <4 x float>* %6, align 16
++  %20 = extractelement <4 x float> %18, i32 0
++  %21 = insertelement <4 x float> %19, float %20, i32 0
++  %22 = extractelement <4 x float> %18, i32 1
++  %23 = insertelement <4 x float> %21, float %22, i32 1
++  %24 = extractelement <4 x float> %18, i32 2
++  %25 = insertelement <4 x float> %23, float %24, i32 2
++  store <4 x float> %25, <4 x float>* %6, align 16
++  %26 = load <4 x float>, <4 x float>* %5, align 16
++  %27 = fmul reassoc nsz arcp contract afn <4 x float> %0, %26
++  %28 = load <4 x float>, <4 x float>* %6, align 16
++  %29 = extractelement <4 x float> %27, i32 3
++  %30 = insertelement <4 x float> %28, float %29, i32 3
++  store <4 x float> %30, <4 x float>* %6, align 16
++  %31 = load <4 x float>, <4 x float>* %6, align 16
++  %returnValue = insertvalue { <4 x float> } undef, <4 x float> %31, 0
++  ret { <4 x float> } %returnValue
++}
++
++; Function Attrs: nounwind readonly
++declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*, <2 x float>, i1, <2 x i32>, i1, float, float, i32) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.clamp.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readonly }
++
++!air.fragment = !{!0}
++!air.language_version = !{!9}
++!air.compile_options = !{!10, !11, !12}
++
++!0 = !{{ <4 x float> } (<4 x float>, <4 x float>, <4 x float> addrspace(2)*, %struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*)* @"#main", !1, !3}
++!1 = !{!2}
++!2 = !{!"air.render_target", i32 0, i32 0}
++!3 = !{!4, !5, !6, !7, !8}
++!4 = !{i32 0, !"air.fragment_input", !"user(front_color)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float4"}
++!5 = !{i32 1, !"air.fragment_input", !"user(tex_coord0)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float4"}
++!6 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 12, i32 1, !"air.read"}
++!7 = !{i32 3, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>"}
++!8 = !{i32 4, !"air.sampler", !"air.location_index", i32 0, i32 1}
++!9 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
++!10 = !{!"air.compile.fast_math_enable"}
++!11 = !{!"air.compile.denorms_disable"}
++!12 = !{!"air.compile.native_double_disable"}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/tex-blend-fs.ll b/crates/metal2vulkan-air/tests/glir/es1/tex-blend-fs.ll
+new file mode 100644
+index 0000000..fca7389
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/tex-blend-fs.ll
+@@ -0,0 +1,82 @@
++; ModuleID = 'Fragment_State_Program'
++source_filename = "Fragment_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++%struct._texture_2d_t = type opaque
++%struct._sampler_t = type opaque
++
++; Function Attrs: nounwind
++define { <4 x float> } @"#main"(<4 x float> %0, <4 x float> %1, <4 x float> addrspace(2)* %2, %struct._texture_2d_t addrspace(1)* %3, %struct._sampler_t addrspace(2)* %4) #0 {
++allocaBlock:
++  %5 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %5, align 16
++  %6 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %6, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  %7 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 0
++  %8 = load <4 x float>, <4 x float> addrspace(2)* %7, align 16
++  %9 = extractelement <4 x float> %1, i32 0
++  %10 = insertelement <2 x float> undef, float %9, i32 0
++  %11 = extractelement <4 x float> %1, i32 1
++  %12 = insertelement <2 x float> %10, float %11, i32 1
++  %13 = extractelement <4 x float> %8, i32 0
++  %14 = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)* %3, %struct._sampler_t addrspace(2)* %4, <2 x float> %12, i1 false, <2 x i32> zeroinitializer, i1 false, float %13, float 0.000000e+00, i32 0)
++  %texVal = extractvalue { <4 x float>, i8 } %14, 0
++  %15 = call reassoc nsz arcp contract afn <4 x float> @air.clamp.v4f32(<4 x float> %texVal, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  store <4 x float> %15, <4 x float>* %5, align 16
++  %16 = shufflevector <4 x float> %0, <4 x float> %0, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
++  %17 = load <4 x float>, <4 x float>* %5, align 16
++  %18 = shufflevector <4 x float> %17, <4 x float> %17, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
++  %19 = fmul reassoc nsz arcp contract afn <4 x float> %16, %18
++  %20 = load <4 x float>, <4 x float>* %6, align 16
++  %21 = extractelement <4 x float> %19, i32 3
++  %22 = insertelement <4 x float> %20, float %21, i32 3
++  store <4 x float> %22, <4 x float>* %6, align 16
++  %23 = load <4 x float>, <4 x float>* %5, align 16
++  %24 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 1
++  %25 = load <4 x float>, <4 x float> addrspace(2)* %24, align 16
++  %26 = fsub reassoc nsz arcp contract afn <4 x float> %25, %0
++  %27 = fmul reassoc nsz arcp contract afn <4 x float> %23, %26
++  %28 = fadd reassoc nsz arcp contract afn <4 x float> %27, %0
++  %29 = load <4 x float>, <4 x float>* %6, align 16
++  %30 = extractelement <4 x float> %28, i32 0
++  %31 = insertelement <4 x float> %29, float %30, i32 0
++  %32 = extractelement <4 x float> %28, i32 1
++  %33 = insertelement <4 x float> %31, float %32, i32 1
++  %34 = extractelement <4 x float> %28, i32 2
++  %35 = insertelement <4 x float> %33, float %34, i32 2
++  store <4 x float> %35, <4 x float>* %6, align 16
++  %36 = load <4 x float>, <4 x float>* %6, align 16
++  %returnValue = insertvalue { <4 x float> } undef, <4 x float> %36, 0
++  ret { <4 x float> } %returnValue
++}
++
++; Function Attrs: nounwind readonly
++declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*, <2 x float>, i1, <2 x i32>, i1, float, float, i32) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.clamp.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readonly }
++
++!air.fragment = !{!0}
++!air.language_version = !{!9}
++!air.compile_options = !{!10, !11, !12}
++
++!0 = !{{ <4 x float> } (<4 x float>, <4 x float>, <4 x float> addrspace(2)*, %struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*)* @"#main", !1, !3}
++!1 = !{!2}
++!2 = !{!"air.render_target", i32 0, i32 0}
++!3 = !{!4, !5, !6, !7, !8}
++!4 = !{i32 0, !"air.fragment_input", !"user(front_color)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float4"}
++!5 = !{i32 1, !"air.fragment_input", !"user(tex_coord0)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float4"}
++!6 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 32, !"air.location_index", i32 12, i32 1, !"air.read"}
++!7 = !{i32 3, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>"}
++!8 = !{i32 4, !"air.sampler", !"air.location_index", i32 0, i32 1}
++!9 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
++!10 = !{!"air.compile.fast_math_enable"}
++!11 = !{!"air.compile.denorms_disable"}
++!12 = !{!"air.compile.native_double_disable"}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/tex-combine-fs.ll b/crates/metal2vulkan-air/tests/glir/es1/tex-combine-fs.ll
+new file mode 100644
+index 0000000..eb6b12d
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/tex-combine-fs.ll
+@@ -0,0 +1,121 @@
++; ModuleID = 'Fragment_State_Program'
++source_filename = "Fragment_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++%struct._texture_2d_t = type opaque
++%struct._sampler_t = type opaque
++
++; Function Attrs: nounwind
++define { <4 x float> } @"#main"(<4 x float> %0, <4 x float> %1, <4 x float> addrspace(2)* %2, %struct._texture_2d_t addrspace(1)* %3, %struct._sampler_t addrspace(2)* %4) #0 {
++allocaBlock:
++  %5 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %5, align 16
++  %6 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %6, align 16
++  %7 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %7, align 16
++  %8 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %8, align 16
++  %9 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %9, align 16
++  %10 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %10, align 16
++  %11 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %11, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  %12 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 0
++  %13 = load <4 x float>, <4 x float> addrspace(2)* %12, align 16
++  %14 = extractelement <4 x float> %1, i32 0
++  %15 = insertelement <2 x float> undef, float %14, i32 0
++  %16 = extractelement <4 x float> %1, i32 1
++  %17 = insertelement <2 x float> %15, float %16, i32 1
++  %18 = extractelement <4 x float> %13, i32 0
++  %19 = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)* %3, %struct._sampler_t addrspace(2)* %4, <2 x float> %17, i1 false, <2 x i32> zeroinitializer, i1 false, float %18, float 0.000000e+00, i32 0)
++  %texVal = extractvalue { <4 x float>, i8 } %19, 0
++  %20 = call reassoc nsz arcp contract afn <4 x float> @air.clamp.v4f32(<4 x float> %texVal, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  store <4 x float> %20, <4 x float>* %5, align 16
++  %21 = load <4 x float>, <4 x float>* %5, align 16
++  %22 = fsub reassoc nsz arcp contract afn <4 x float> %21, <float 5.000000e-01, float 5.000000e-01, float 5.000000e-01, float 5.000000e-01>
++  store <4 x float> %22, <4 x float>* %6, align 16
++  %23 = fsub reassoc nsz arcp contract afn <4 x float> %0, <float 5.000000e-01, float 5.000000e-01, float 5.000000e-01, float 5.000000e-01>
++  store <4 x float> %23, <4 x float>* %7, align 16
++  %24 = load <4 x float>, <4 x float>* %7, align 16
++  %25 = load <4 x float>, <4 x float>* %6, align 16
++  %26 = extractelement <4 x float> %24, i32 0
++  %27 = insertelement <3 x float> undef, float %26, i32 0
++  %28 = extractelement <4 x float> %24, i32 1
++  %29 = insertelement <3 x float> %27, float %28, i32 1
++  %30 = extractelement <4 x float> %24, i32 2
++  %31 = insertelement <3 x float> %29, float %30, i32 2
++  %32 = extractelement <4 x float> %25, i32 0
++  %33 = insertelement <3 x float> undef, float %32, i32 0
++  %34 = extractelement <4 x float> %25, i32 1
++  %35 = insertelement <3 x float> %33, float %34, i32 1
++  %36 = extractelement <4 x float> %25, i32 2
++  %37 = insertelement <3 x float> %35, float %36, i32 2
++  %38 = call reassoc nsz arcp contract afn float @air.dot.v3f32(<3 x float> %31, <3 x float> %37)
++  %39 = insertelement <4 x float> undef, float %38, i32 0
++  %40 = insertelement <4 x float> %39, float %38, i32 1
++  %41 = insertelement <4 x float> %40, float %38, i32 2
++  %42 = insertelement <4 x float> %41, float %38, i32 3
++  store <4 x float> %42, <4 x float>* %6, align 16
++  %43 = load <4 x float>, <4 x float>* %6, align 16
++  %44 = fmul reassoc nsz arcp contract afn <4 x float> %43, <float 4.000000e+00, float 4.000000e+00, float 4.000000e+00, float 4.000000e+00>
++  store <4 x float> %44, <4 x float>* %8, align 16
++  %45 = load <4 x float>, <4 x float>* %8, align 16
++  store <4 x float> %45, <4 x float>* %9, align 16
++  %46 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 1
++  %47 = load <4 x float>, <4 x float> addrspace(2)* %46, align 16
++  %48 = shufflevector <4 x float> %47, <4 x float> %47, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
++  %49 = load <4 x float>, <4 x float>* %5, align 16
++  %50 = shufflevector <4 x float> %49, <4 x float> %49, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
++  %51 = shufflevector <4 x float> %0, <4 x float> %0, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
++  %52 = fsub reassoc nsz arcp contract afn <4 x float> %50, %51
++  %53 = fmul reassoc nsz arcp contract afn <4 x float> %48, %52
++  %54 = fadd reassoc nsz arcp contract afn <4 x float> %53, %51
++  store <4 x float> %54, <4 x float>* %10, align 16
++  %55 = load <4 x float>, <4 x float>* %10, align 16
++  %56 = load <4 x float>, <4 x float>* %9, align 16
++  %57 = extractelement <4 x float> %55, i32 3
++  %58 = insertelement <4 x float> %56, float %57, i32 3
++  store <4 x float> %58, <4 x float>* %9, align 16
++  %59 = load <4 x float>, <4 x float>* %9, align 16
++  %60 = call reassoc nsz arcp contract afn <4 x float> @air.clamp.v4f32(<4 x float> %59, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  store <4 x float> %60, <4 x float>* %11, align 16
++  %61 = load <4 x float>, <4 x float>* %11, align 16
++  %returnValue = insertvalue { <4 x float> } undef, <4 x float> %61, 0
++  ret { <4 x float> } %returnValue
++}
++
++; Function Attrs: nounwind readonly
++declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*, <2 x float>, i1, <2 x i32>, i1, float, float, i32) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.clamp.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++; Function Attrs: nounwind readonly
++declare float @air.dot.v3f32(<3 x float>, <3 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readonly }
++
++!air.fragment = !{!0}
++!air.language_version = !{!9}
++!air.compile_options = !{!10, !11, !12}
++
++!0 = !{{ <4 x float> } (<4 x float>, <4 x float>, <4 x float> addrspace(2)*, %struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*)* @"#main", !1, !3}
++!1 = !{!2}
++!2 = !{!"air.render_target", i32 0, i32 0}
++!3 = !{!4, !5, !6, !7, !8}
++!4 = !{i32 0, !"air.fragment_input", !"user(front_color)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float4"}
++!5 = !{i32 1, !"air.fragment_input", !"user(tex_coord0)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float4"}
++!6 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 32, !"air.location_index", i32 12, i32 1, !"air.read"}
++!7 = !{i32 3, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>"}
++!8 = !{i32 4, !"air.sampler", !"air.location_index", i32 0, i32 1}
++!9 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
++!10 = !{!"air.compile.fast_math_enable"}
++!11 = !{!"air.compile.denorms_disable"}
++!12 = !{!"air.compile.native_double_disable"}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/tex-decal-fs.ll b/crates/metal2vulkan-air/tests/glir/es1/tex-decal-fs.ll
+new file mode 100644
+index 0000000..d9d813a
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/tex-decal-fs.ll
+@@ -0,0 +1,75 @@
++; ModuleID = 'Fragment_State_Program'
++source_filename = "Fragment_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++%struct._texture_2d_t = type opaque
++%struct._sampler_t = type opaque
++
++; Function Attrs: nounwind
++define { <4 x float> } @"#main"(<4 x float> %0, <4 x float> %1, <4 x float> addrspace(2)* %2, %struct._texture_2d_t addrspace(1)* %3, %struct._sampler_t addrspace(2)* %4) #0 {
++allocaBlock:
++  %5 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %5, align 16
++  %6 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %6, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  %7 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 0
++  %8 = load <4 x float>, <4 x float> addrspace(2)* %7, align 16
++  %9 = extractelement <4 x float> %1, i32 0
++  %10 = insertelement <2 x float> undef, float %9, i32 0
++  %11 = extractelement <4 x float> %1, i32 1
++  %12 = insertelement <2 x float> %10, float %11, i32 1
++  %13 = extractelement <4 x float> %8, i32 0
++  %14 = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)* %3, %struct._sampler_t addrspace(2)* %4, <2 x float> %12, i1 false, <2 x i32> zeroinitializer, i1 false, float %13, float 0.000000e+00, i32 0)
++  %texVal = extractvalue { <4 x float>, i8 } %14, 0
++  %15 = call reassoc nsz arcp contract afn <4 x float> @air.clamp.v4f32(<4 x float> %texVal, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  store <4 x float> %15, <4 x float>* %5, align 16
++  store <4 x float> %0, <4 x float>* %6, align 16
++  %16 = load <4 x float>, <4 x float>* %5, align 16
++  %17 = shufflevector <4 x float> %16, <4 x float> %16, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
++  %18 = load <4 x float>, <4 x float>* %5, align 16
++  %19 = fsub reassoc nsz arcp contract afn <4 x float> %18, %0
++  %20 = fmul reassoc nsz arcp contract afn <4 x float> %17, %19
++  %21 = fadd reassoc nsz arcp contract afn <4 x float> %20, %0
++  %22 = load <4 x float>, <4 x float>* %6, align 16
++  %23 = extractelement <4 x float> %21, i32 0
++  %24 = insertelement <4 x float> %22, float %23, i32 0
++  %25 = extractelement <4 x float> %21, i32 1
++  %26 = insertelement <4 x float> %24, float %25, i32 1
++  %27 = extractelement <4 x float> %21, i32 2
++  %28 = insertelement <4 x float> %26, float %27, i32 2
++  store <4 x float> %28, <4 x float>* %6, align 16
++  %29 = load <4 x float>, <4 x float>* %6, align 16
++  %returnValue = insertvalue { <4 x float> } undef, <4 x float> %29, 0
++  ret { <4 x float> } %returnValue
++}
++
++; Function Attrs: nounwind readonly
++declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*, <2 x float>, i1, <2 x i32>, i1, float, float, i32) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.clamp.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readonly }
++
++!air.fragment = !{!0}
++!air.language_version = !{!9}
++!air.compile_options = !{!10, !11, !12}
++
++!0 = !{{ <4 x float> } (<4 x float>, <4 x float>, <4 x float> addrspace(2)*, %struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*)* @"#main", !1, !3}
++!1 = !{!2}
++!2 = !{!"air.render_target", i32 0, i32 0}
++!3 = !{!4, !5, !6, !7, !8}
++!4 = !{i32 0, !"air.fragment_input", !"user(front_color)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float4"}
++!5 = !{i32 1, !"air.fragment_input", !"user(tex_coord0)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float4"}
++!6 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 12, i32 1, !"air.read"}
++!7 = !{i32 3, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>"}
++!8 = !{i32 4, !"air.sampler", !"air.location_index", i32 0, i32 1}
++!9 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
++!10 = !{!"air.compile.fast_math_enable"}
++!11 = !{!"air.compile.denorms_disable"}
++!12 = !{!"air.compile.native_double_disable"}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/tex-matrix-vs.ll b/crates/metal2vulkan-air/tests/glir/es1/tex-matrix-vs.ll
+new file mode 100644
+index 0000000..5e0406b
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/tex-matrix-vs.ll
+@@ -0,0 +1,94 @@
++; ModuleID = 'Vertex_State_Program'
++source_filename = "Vertex_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++; Function Attrs: nounwind
++define { <4 x float>, <4 x float>, <4 x float>, float } @"#main"(<4 x float> %0, <4 x float> %1, <4 x float> %2, <4 x float> addrspace(2)* %3) #0 {
++allocaBlock:
++  %4 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %4, align 16
++  %5 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %5, align 16
++  %6 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %6, align 16
++  %7 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %7, align 16
++  %8 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %8, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  store <4 x float> %0, <4 x float>* %4, align 16
++  store <4 x float> %1, <4 x float>* %5, align 16
++  %9 = getelementptr <4 x float>, <4 x float> addrspace(2)* %3, i32 0
++  %10 = load <4 x float>, <4 x float> addrspace(2)* %9, align 16
++  %11 = load <4 x float>, <4 x float>* %6, align 16
++  %12 = extractelement <4 x float> %10, i32 0
++  %13 = insertelement <4 x float> %11, float %12, i32 0
++  store <4 x float> %13, <4 x float>* %6, align 16
++  %14 = shufflevector <4 x float> %2, <4 x float> %2, <4 x i32> zeroinitializer
++  %15 = getelementptr <4 x float>, <4 x float> addrspace(2)* %3, i32 1
++  %16 = load <4 x float>, <4 x float> addrspace(2)* %15, align 16
++  %17 = fmul nsz arcp <4 x float> %14, %16
++  store <4 x float> %17, <4 x float>* %7, align 16
++  %18 = shufflevector <4 x float> %2, <4 x float> %2, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
++  %19 = getelementptr <4 x float>, <4 x float> addrspace(2)* %3, i32 2
++  %20 = load <4 x float>, <4 x float> addrspace(2)* %19, align 16
++  %21 = load <4 x float>, <4 x float>* %7, align 16
++  %22 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %18, <4 x float> %20, <4 x float> %21)
++  store <4 x float> %22, <4 x float>* %7, align 16
++  %23 = shufflevector <4 x float> %2, <4 x float> %2, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
++  %24 = getelementptr <4 x float>, <4 x float> addrspace(2)* %3, i32 3
++  %25 = load <4 x float>, <4 x float> addrspace(2)* %24, align 16
++  %26 = load <4 x float>, <4 x float>* %7, align 16
++  %27 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %23, <4 x float> %25, <4 x float> %26)
++  store <4 x float> %27, <4 x float>* %7, align 16
++  %28 = shufflevector <4 x float> %2, <4 x float> %2, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
++  %29 = getelementptr <4 x float>, <4 x float> addrspace(2)* %3, i32 4
++  %30 = load <4 x float>, <4 x float> addrspace(2)* %29, align 16
++  %31 = load <4 x float>, <4 x float>* %7, align 16
++  %32 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %28, <4 x float> %30, <4 x float> %31)
++  store <4 x float> %32, <4 x float>* %8, align 16
++  %33 = load <4 x float>, <4 x float>* %5, align 16
++  %34 = call nsz arcp <4 x float> @air.clamp.v4f32(<4 x float> %33, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  %returnValue = insertvalue { <4 x float>, <4 x float>, <4 x float>, float } undef, <4 x float> %34, 0
++  %35 = load <4 x float>, <4 x float>* %8, align 16
++  %returnValue1 = insertvalue { <4 x float>, <4 x float>, <4 x float>, float } %returnValue, <4 x float> %35, 1
++  %36 = load <4 x float>, <4 x float>* %4, align 16
++  %returnValue2 = insertvalue { <4 x float>, <4 x float>, <4 x float>, float } %returnValue1, <4 x float> %36, 2
++  %37 = load <4 x float>, <4 x float>* %6, align 16
++  %38 = extractelement <4 x float> %37, i32 0
++  %returnValue3 = insertvalue { <4 x float>, <4 x float>, <4 x float>, float } %returnValue2, float %38, 3
++  ret { <4 x float>, <4 x float>, <4 x float>, float } %returnValue3
++}
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.mad.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.clamp.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readonly }
++
++!air.compile_options = !{!0, !1, !2, !3}
++!air.vertex = !{!4}
++!air.language_version = !{!15}
++
++!0 = !{!"air.compile.fast_math_disable"}
++!1 = !{!"air.compile.fast_math_enable"}
++!2 = !{!"air.compile.denorms_disable"}
++!3 = !{!"air.compile.native_double_disable"}
++!4 = !{{ <4 x float>, <4 x float>, <4 x float>, float } (<4 x float>, <4 x float>, <4 x float>, <4 x float> addrspace(2)*)* @"#main", !5, !10}
++!5 = !{!6, !7, !8, !9}
++!6 = !{!"air.vertex_output", !"user(front_color)", !"air.perspective", !"air.center"}
++!7 = !{!"air.vertex_output", !"user(tex_coord0)", !"air.perspective", !"air.center"}
++!8 = !{!"air.position", !"air.perspective", !"air.center"}
++!9 = !{!"air.point_size", !"air.perspective", !"air.center"}
++!10 = !{!11, !12, !13, !14}
++!11 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib0"}
++!12 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib1"}
++!13 = !{i32 2, !"air.vertex_input", !"air.location_index", i32 2, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib2"}
++!14 = !{i32 3, !"air.buffer", !"air.buffer_size", i32 80, !"air.location_index", i32 12, i32 1, !"air.read"}
++!15 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/tex-modulate-fs.ll b/crates/metal2vulkan-air/tests/glir/es1/tex-modulate-fs.ll
+new file mode 100644
+index 0000000..ef52b4c
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/tex-modulate-fs.ll
+@@ -0,0 +1,63 @@
++; ModuleID = 'Fragment_State_Program'
++source_filename = "Fragment_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++%struct._texture_2d_t = type opaque
++%struct._sampler_t = type opaque
++
++; Function Attrs: nounwind
++define { <4 x float> } @"#main"(<4 x float> %0, <4 x float> %1, <4 x float> addrspace(2)* %2, %struct._texture_2d_t addrspace(1)* %3, %struct._sampler_t addrspace(2)* %4) #0 {
++allocaBlock:
++  %5 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %5, align 16
++  %6 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %6, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  %7 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 0
++  %8 = load <4 x float>, <4 x float> addrspace(2)* %7, align 16
++  %9 = extractelement <4 x float> %1, i32 0
++  %10 = insertelement <2 x float> undef, float %9, i32 0
++  %11 = extractelement <4 x float> %1, i32 1
++  %12 = insertelement <2 x float> %10, float %11, i32 1
++  %13 = extractelement <4 x float> %8, i32 0
++  %14 = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)* %3, %struct._sampler_t addrspace(2)* %4, <2 x float> %12, i1 false, <2 x i32> zeroinitializer, i1 false, float %13, float 0.000000e+00, i32 0)
++  %texVal = extractvalue { <4 x float>, i8 } %14, 0
++  %15 = call reassoc nsz arcp contract afn <4 x float> @air.clamp.v4f32(<4 x float> %texVal, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  store <4 x float> %15, <4 x float>* %5, align 16
++  %16 = load <4 x float>, <4 x float>* %5, align 16
++  %17 = fmul reassoc nsz arcp contract afn <4 x float> %0, %16
++  store <4 x float> %17, <4 x float>* %6, align 16
++  %18 = load <4 x float>, <4 x float>* %6, align 16
++  %returnValue = insertvalue { <4 x float> } undef, <4 x float> %18, 0
++  ret { <4 x float> } %returnValue
++}
++
++; Function Attrs: nounwind readonly
++declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*, <2 x float>, i1, <2 x i32>, i1, float, float, i32) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.clamp.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readonly }
++
++!air.fragment = !{!0}
++!air.language_version = !{!9}
++!air.compile_options = !{!10, !11, !12}
++
++!0 = !{{ <4 x float> } (<4 x float>, <4 x float>, <4 x float> addrspace(2)*, %struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*)* @"#main", !1, !3}
++!1 = !{!2}
++!2 = !{!"air.render_target", i32 0, i32 0}
++!3 = !{!4, !5, !6, !7, !8}
++!4 = !{i32 0, !"air.fragment_input", !"user(front_color)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float4"}
++!5 = !{i32 1, !"air.fragment_input", !"user(tex_coord0)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float4"}
++!6 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 12, i32 1, !"air.read"}
++!7 = !{i32 3, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>"}
++!8 = !{i32 4, !"air.sampler", !"air.location_index", i32 0, i32 1}
++!9 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
++!10 = !{!"air.compile.fast_math_enable"}
++!11 = !{!"air.compile.denorms_disable"}
++!12 = !{!"air.compile.native_double_disable"}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/tex-modulate-vs.ll b/crates/metal2vulkan-air/tests/glir/es1/tex-modulate-vs.ll
+new file mode 100644
+index 0000000..493974f
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/tex-modulate-vs.ll
+@@ -0,0 +1,67 @@
++; ModuleID = 'Vertex_State_Program'
++source_filename = "Vertex_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++; Function Attrs: nounwind
++define { <4 x float>, <4 x float>, <4 x float>, float } @"#main"(<4 x float> %0, <4 x float> %1, <4 x float> %2, <4 x float> addrspace(2)* %3) #0 {
++allocaBlock:
++  %4 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %4, align 16
++  %5 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %5, align 16
++  %6 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %6, align 16
++  %7 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %7, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  store <4 x float> %0, <4 x float>* %4, align 16
++  store <4 x float> %1, <4 x float>* %5, align 16
++  %8 = getelementptr <4 x float>, <4 x float> addrspace(2)* %3, i32 0
++  %9 = load <4 x float>, <4 x float> addrspace(2)* %8, align 16
++  %10 = load <4 x float>, <4 x float>* %6, align 16
++  %11 = extractelement <4 x float> %9, i32 0
++  %12 = insertelement <4 x float> %10, float %11, i32 0
++  store <4 x float> %12, <4 x float>* %6, align 16
++  store <4 x float> %2, <4 x float>* %7, align 16
++  %13 = load <4 x float>, <4 x float>* %5, align 16
++  %14 = call nsz arcp <4 x float> @air.clamp.v4f32(<4 x float> %13, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  %returnValue = insertvalue { <4 x float>, <4 x float>, <4 x float>, float } undef, <4 x float> %14, 0
++  %15 = load <4 x float>, <4 x float>* %7, align 16
++  %returnValue1 = insertvalue { <4 x float>, <4 x float>, <4 x float>, float } %returnValue, <4 x float> %15, 1
++  %16 = load <4 x float>, <4 x float>* %4, align 16
++  %returnValue2 = insertvalue { <4 x float>, <4 x float>, <4 x float>, float } %returnValue1, <4 x float> %16, 2
++  %17 = load <4 x float>, <4 x float>* %6, align 16
++  %18 = extractelement <4 x float> %17, i32 0
++  %returnValue3 = insertvalue { <4 x float>, <4 x float>, <4 x float>, float } %returnValue2, float %18, 3
++  ret { <4 x float>, <4 x float>, <4 x float>, float } %returnValue3
++}
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.clamp.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readonly }
++
++!air.compile_options = !{!0, !1, !2, !3}
++!air.vertex = !{!4}
++!air.language_version = !{!15}
++
++!0 = !{!"air.compile.fast_math_disable"}
++!1 = !{!"air.compile.fast_math_enable"}
++!2 = !{!"air.compile.denorms_disable"}
++!3 = !{!"air.compile.native_double_disable"}
++!4 = !{{ <4 x float>, <4 x float>, <4 x float>, float } (<4 x float>, <4 x float>, <4 x float>, <4 x float> addrspace(2)*)* @"#main", !5, !10}
++!5 = !{!6, !7, !8, !9}
++!6 = !{!"air.vertex_output", !"user(front_color)", !"air.perspective", !"air.center"}
++!7 = !{!"air.vertex_output", !"user(tex_coord0)", !"air.perspective", !"air.center"}
++!8 = !{!"air.position", !"air.perspective", !"air.center"}
++!9 = !{!"air.point_size", !"air.perspective", !"air.center"}
++!10 = !{!11, !12, !13, !14}
++!11 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib0"}
++!12 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib1"}
++!13 = !{i32 2, !"air.vertex_input", !"air.location_index", i32 2, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib2"}
++!14 = !{i32 3, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 12, i32 1, !"air.read"}
++!15 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/tex-replace-fs.ll b/crates/metal2vulkan-air/tests/glir/es1/tex-replace-fs.ll
+new file mode 100644
+index 0000000..064f377
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/tex-replace-fs.ll
+@@ -0,0 +1,58 @@
++; ModuleID = 'Fragment_State_Program'
++source_filename = "Fragment_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++%struct._texture_2d_t = type opaque
++%struct._sampler_t = type opaque
++
++; Function Attrs: nounwind
++define { <4 x float> } @"#main"(<4 x float> %0, <4 x float> %1, <4 x float> addrspace(2)* %2, %struct._texture_2d_t addrspace(1)* %3, %struct._sampler_t addrspace(2)* %4) #0 {
++allocaBlock:
++  %5 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %5, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  %6 = getelementptr <4 x float>, <4 x float> addrspace(2)* %2, i32 0
++  %7 = load <4 x float>, <4 x float> addrspace(2)* %6, align 16
++  %8 = extractelement <4 x float> %1, i32 0
++  %9 = insertelement <2 x float> undef, float %8, i32 0
++  %10 = extractelement <4 x float> %1, i32 1
++  %11 = insertelement <2 x float> %9, float %10, i32 1
++  %12 = extractelement <4 x float> %7, i32 0
++  %13 = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)* %3, %struct._sampler_t addrspace(2)* %4, <2 x float> %11, i1 false, <2 x i32> zeroinitializer, i1 false, float %12, float 0.000000e+00, i32 0)
++  %texVal = extractvalue { <4 x float>, i8 } %13, 0
++  %14 = call reassoc nsz arcp contract afn <4 x float> @air.clamp.v4f32(<4 x float> %texVal, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  store <4 x float> %14, <4 x float>* %5, align 16
++  %15 = load <4 x float>, <4 x float>* %5, align 16
++  %returnValue = insertvalue { <4 x float> } undef, <4 x float> %15, 0
++  ret { <4 x float> } %returnValue
++}
++
++; Function Attrs: nounwind readonly
++declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*, <2 x float>, i1, <2 x i32>, i1, float, float, i32) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.clamp.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readonly }
++
++!air.fragment = !{!0}
++!air.language_version = !{!9}
++!air.compile_options = !{!10, !11, !12}
++
++!0 = !{{ <4 x float> } (<4 x float>, <4 x float>, <4 x float> addrspace(2)*, %struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*)* @"#main", !1, !3}
++!1 = !{!2}
++!2 = !{!"air.render_target", i32 0, i32 0}
++!3 = !{!4, !5, !6, !7, !8}
++!4 = !{i32 0, !"air.fragment_input", !"user(front_color)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float4"}
++!5 = !{i32 1, !"air.fragment_input", !"user(tex_coord0)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float4"}
++!6 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 12, i32 1, !"air.read"}
++!7 = !{i32 3, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>"}
++!8 = !{i32 4, !"air.sampler", !"air.location_index", i32 0, i32 1}
++!9 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
++!10 = !{!"air.compile.fast_math_enable"}
++!11 = !{!"air.compile.denorms_disable"}
++!12 = !{!"air.compile.native_double_disable"}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/two-tex-fs.ll b/crates/metal2vulkan-air/tests/glir/es1/two-tex-fs.ll
+new file mode 100644
+index 0000000..aa86c5c
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/two-tex-fs.ll
+@@ -0,0 +1,98 @@
++; ModuleID = 'Fragment_State_Program'
++source_filename = "Fragment_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++%struct._texture_2d_t = type opaque
++%struct._sampler_t = type opaque
++
++; Function Attrs: nounwind
++define { <4 x float> } @"#main"(<4 x float> %0, <4 x float> %1, <4 x float> %2, <4 x float> addrspace(2)* %3, %struct._texture_2d_t addrspace(1)* %4, %struct._texture_2d_t addrspace(1)* %5, %struct._sampler_t addrspace(2)* %6, %struct._sampler_t addrspace(2)* %7) #0 {
++allocaBlock:
++  %8 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %8, align 16
++  %9 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %9, align 16
++  %10 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %10, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  %11 = getelementptr <4 x float>, <4 x float> addrspace(2)* %3, i32 0
++  %12 = load <4 x float>, <4 x float> addrspace(2)* %11, align 16
++  %13 = extractelement <4 x float> %1, i32 0
++  %14 = insertelement <2 x float> undef, float %13, i32 0
++  %15 = extractelement <4 x float> %1, i32 1
++  %16 = insertelement <2 x float> %14, float %15, i32 1
++  %17 = extractelement <4 x float> %12, i32 0
++  %18 = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)* %4, %struct._sampler_t addrspace(2)* %6, <2 x float> %16, i1 false, <2 x i32> zeroinitializer, i1 false, float %17, float 0.000000e+00, i32 0)
++  %texVal = extractvalue { <4 x float>, i8 } %18, 0
++  %19 = call reassoc nsz arcp contract afn <4 x float> @air.clamp.v4f32(<4 x float> %texVal, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  store <4 x float> %19, <4 x float>* %8, align 16
++  %20 = load <4 x float>, <4 x float>* %8, align 16
++  %21 = fmul reassoc nsz arcp contract afn <4 x float> %0, %20
++  store <4 x float> %21, <4 x float>* %9, align 16
++  %22 = getelementptr <4 x float>, <4 x float> addrspace(2)* %3, i32 1
++  %23 = load <4 x float>, <4 x float> addrspace(2)* %22, align 16
++  %24 = extractelement <4 x float> %2, i32 0
++  %25 = insertelement <2 x float> undef, float %24, i32 0
++  %26 = extractelement <4 x float> %2, i32 1
++  %27 = insertelement <2 x float> %25, float %26, i32 1
++  %28 = extractelement <4 x float> %23, i32 0
++  %29 = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)* %5, %struct._sampler_t addrspace(2)* %7, <2 x float> %27, i1 false, <2 x i32> zeroinitializer, i1 false, float %28, float 0.000000e+00, i32 0)
++  %texVal1 = extractvalue { <4 x float>, i8 } %29, 0
++  %30 = call reassoc nsz arcp contract afn <4 x float> @air.clamp.v4f32(<4 x float> %texVal1, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  store <4 x float> %30, <4 x float>* %8, align 16
++  %31 = load <4 x float>, <4 x float>* %8, align 16
++  %32 = load <4 x float>, <4 x float>* %9, align 16
++  %33 = fadd reassoc nsz arcp contract afn <4 x float> %31, %32
++  %34 = call reassoc nsz arcp contract afn <4 x float> @air.clamp.v4f32(<4 x float> %33, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  %35 = load <4 x float>, <4 x float>* %10, align 16
++  %36 = extractelement <4 x float> %34, i32 0
++  %37 = insertelement <4 x float> %35, float %36, i32 0
++  %38 = extractelement <4 x float> %34, i32 1
++  %39 = insertelement <4 x float> %37, float %38, i32 1
++  %40 = extractelement <4 x float> %34, i32 2
++  %41 = insertelement <4 x float> %39, float %40, i32 2
++  store <4 x float> %41, <4 x float>* %10, align 16
++  %42 = load <4 x float>, <4 x float>* %9, align 16
++  %43 = load <4 x float>, <4 x float>* %8, align 16
++  %44 = fmul reassoc nsz arcp contract afn <4 x float> %42, %43
++  %45 = load <4 x float>, <4 x float>* %10, align 16
++  %46 = extractelement <4 x float> %44, i32 3
++  %47 = insertelement <4 x float> %45, float %46, i32 3
++  store <4 x float> %47, <4 x float>* %10, align 16
++  %48 = load <4 x float>, <4 x float>* %10, align 16
++  %returnValue = insertvalue { <4 x float> } undef, <4 x float> %48, 0
++  ret { <4 x float> } %returnValue
++}
++
++; Function Attrs: nounwind readonly
++declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*, <2 x float>, i1, <2 x i32>, i1, float, float, i32) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.clamp.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readonly }
++
++!air.fragment = !{!0}
++!air.language_version = !{!12}
++!air.compile_options = !{!13, !14, !15}
++
++!0 = !{{ <4 x float> } (<4 x float>, <4 x float>, <4 x float>, <4 x float> addrspace(2)*, %struct._texture_2d_t addrspace(1)*, %struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*, %struct._sampler_t addrspace(2)*)* @"#main", !1, !3}
++!1 = !{!2}
++!2 = !{!"air.render_target", i32 0, i32 0}
++!3 = !{!4, !5, !6, !7, !8, !9, !10, !11}
++!4 = !{i32 0, !"air.fragment_input", !"user(front_color)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float4"}
++!5 = !{i32 1, !"air.fragment_input", !"user(tex_coord0)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float4"}
++!6 = !{i32 2, !"air.fragment_input", !"user(tex_coord1)", !"air.perspective", !"air.center", !"air.arg_type_name", !"float4"}
++!7 = !{i32 3, !"air.buffer", !"air.buffer_size", i32 32, !"air.location_index", i32 12, i32 1, !"air.read"}
++!8 = !{i32 4, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>"}
++!9 = !{i32 5, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>"}
++!10 = !{i32 6, !"air.sampler", !"air.location_index", i32 0, i32 1}
++!11 = !{i32 7, !"air.sampler", !"air.location_index", i32 1, i32 1}
++!12 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
++!13 = !{!"air.compile.fast_math_enable"}
++!14 = !{!"air.compile.denorms_disable"}
++!15 = !{!"air.compile.native_double_disable"}
+diff --git a/crates/metal2vulkan-air/tests/glir/es1/two-tex-vs.ll b/crates/metal2vulkan-air/tests/glir/es1/two-tex-vs.ll
+new file mode 100644
+index 0000000..9ee824f
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/es1/two-tex-vs.ll
+@@ -0,0 +1,101 @@
++; ModuleID = 'Vertex_State_Program'
++source_filename = "Vertex_State_Program"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64-apple-ios"
++
++; Function Attrs: nounwind
++define { <4 x float>, <4 x float>, <4 x float>, <4 x float>, float } @"#main"(<4 x float> %0, <4 x float> %1, <4 x float> %2, <4 x float> %3, <4 x float> addrspace(2)* %4) #0 {
++allocaBlock:
++  %5 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %5, align 16
++  %6 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %6, align 16
++  %7 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %7, align 16
++  %8 = alloca <4 x float>, align 16
++  store <4 x float> zeroinitializer, <4 x float>* %8, align 16
++  %9 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %9, align 16
++  %10 = alloca <4 x float>, align 16
++  store <4 x float> undef, <4 x float>* %10, align 16
++  br label %entry
++
++entry:                                            ; preds = %allocaBlock
++  store <4 x float> %0, <4 x float>* %5, align 16
++  store <4 x float> %1, <4 x float>* %6, align 16
++  %11 = getelementptr <4 x float>, <4 x float> addrspace(2)* %4, i32 0
++  %12 = load <4 x float>, <4 x float> addrspace(2)* %11, align 16
++  %13 = load <4 x float>, <4 x float>* %7, align 16
++  %14 = extractelement <4 x float> %12, i32 0
++  %15 = insertelement <4 x float> %13, float %14, i32 0
++  store <4 x float> %15, <4 x float>* %7, align 16
++  %16 = shufflevector <4 x float> %2, <4 x float> %2, <4 x i32> zeroinitializer
++  %17 = getelementptr <4 x float>, <4 x float> addrspace(2)* %4, i32 1
++  %18 = load <4 x float>, <4 x float> addrspace(2)* %17, align 16
++  %19 = fmul nsz arcp <4 x float> %16, %18
++  store <4 x float> %19, <4 x float>* %8, align 16
++  %20 = shufflevector <4 x float> %2, <4 x float> %2, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
++  %21 = getelementptr <4 x float>, <4 x float> addrspace(2)* %4, i32 2
++  %22 = load <4 x float>, <4 x float> addrspace(2)* %21, align 16
++  %23 = load <4 x float>, <4 x float>* %8, align 16
++  %24 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %20, <4 x float> %22, <4 x float> %23)
++  store <4 x float> %24, <4 x float>* %8, align 16
++  %25 = shufflevector <4 x float> %2, <4 x float> %2, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
++  %26 = getelementptr <4 x float>, <4 x float> addrspace(2)* %4, i32 3
++  %27 = load <4 x float>, <4 x float> addrspace(2)* %26, align 16
++  %28 = load <4 x float>, <4 x float>* %8, align 16
++  %29 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %25, <4 x float> %27, <4 x float> %28)
++  store <4 x float> %29, <4 x float>* %8, align 16
++  %30 = shufflevector <4 x float> %2, <4 x float> %2, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
++  %31 = getelementptr <4 x float>, <4 x float> addrspace(2)* %4, i32 4
++  %32 = load <4 x float>, <4 x float> addrspace(2)* %31, align 16
++  %33 = load <4 x float>, <4 x float>* %8, align 16
++  %34 = call nsz arcp <4 x float> @air.mad.v4f32(<4 x float> %30, <4 x float> %32, <4 x float> %33)
++  store <4 x float> %34, <4 x float>* %9, align 16
++  store <4 x float> %3, <4 x float>* %10, align 16
++  %35 = load <4 x float>, <4 x float>* %6, align 16
++  %36 = call nsz arcp <4 x float> @air.clamp.v4f32(<4 x float> %35, <4 x float> zeroinitializer, <4 x float> <float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00>)
++  %returnValue = insertvalue { <4 x float>, <4 x float>, <4 x float>, <4 x float>, float } undef, <4 x float> %36, 0
++  %37 = load <4 x float>, <4 x float>* %9, align 16
++  %returnValue1 = insertvalue { <4 x float>, <4 x float>, <4 x float>, <4 x float>, float } %returnValue, <4 x float> %37, 1
++  %38 = load <4 x float>, <4 x float>* %10, align 16
++  %returnValue2 = insertvalue { <4 x float>, <4 x float>, <4 x float>, <4 x float>, float } %returnValue1, <4 x float> %38, 2
++  %39 = load <4 x float>, <4 x float>* %5, align 16
++  %returnValue3 = insertvalue { <4 x float>, <4 x float>, <4 x float>, <4 x float>, float } %returnValue2, <4 x float> %39, 3
++  %40 = load <4 x float>, <4 x float>* %7, align 16
++  %41 = extractelement <4 x float> %40, i32 0
++  %returnValue4 = insertvalue { <4 x float>, <4 x float>, <4 x float>, <4 x float>, float } %returnValue3, float %41, 4
++  ret { <4 x float>, <4 x float>, <4 x float>, <4 x float>, float } %returnValue4
++}
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.mad.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++; Function Attrs: nounwind readonly
++declare <4 x float> @air.clamp.v4f32(<4 x float>, <4 x float>, <4 x float>) #1
++
++attributes #0 = { nounwind }
++attributes #1 = { nounwind readonly }
++
++!air.compile_options = !{!0, !1, !2, !3}
++!air.vertex = !{!4}
++!air.language_version = !{!17}
++
++!0 = !{!"air.compile.fast_math_disable"}
++!1 = !{!"air.compile.fast_math_enable"}
++!2 = !{!"air.compile.denorms_disable"}
++!3 = !{!"air.compile.native_double_disable"}
++!4 = !{{ <4 x float>, <4 x float>, <4 x float>, <4 x float>, float } (<4 x float>, <4 x float>, <4 x float>, <4 x float>, <4 x float> addrspace(2)*)* @"#main", !5, !11}
++!5 = !{!6, !7, !8, !9, !10}
++!6 = !{!"air.vertex_output", !"user(front_color)", !"air.perspective", !"air.center"}
++!7 = !{!"air.vertex_output", !"user(tex_coord0)", !"air.perspective", !"air.center"}
++!8 = !{!"air.vertex_output", !"user(tex_coord1)", !"air.perspective", !"air.center"}
++!9 = !{!"air.position", !"air.perspective", !"air.center"}
++!10 = !{!"air.point_size", !"air.perspective", !"air.center"}
++!11 = !{!12, !13, !14, !15, !16}
++!12 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib0"}
++!13 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib1"}
++!14 = !{i32 2, !"air.vertex_input", !"air.location_index", i32 2, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib2"}
++!15 = !{i32 3, !"air.vertex_input", !"air.location_index", i32 3, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib3"}
++!16 = !{i32 4, !"air.buffer", !"air.buffer_size", i32 80, !"air.location_index", i32 12, i32 1, !"air.read"}
++!17 = !{!"OpenGL ES Program", i32 1, i32 0, i32 0}
+diff --git a/crates/metal2vulkan/src/tests/glir_front_end.rs b/crates/metal2vulkan/src/tests/glir_front_end.rs
+index 65a97a9..78fb61d 100644
+--- a/crates/metal2vulkan/src/tests/glir_front_end.rs
++++ b/crates/metal2vulkan/src/tests/glir_front_end.rs
+@@ -147,3 +147,64 @@ fn the_point_coordinate_takes_the_renderer_s_y_flip() {
+         assert!(!subs.iter().any(|(_, b)| halves.contains(b)), "{stem}: a y - 1/2 is left: {subs:?}");
+     }
+ }
++
++/// OpenGL ES 1 draws with fixed-function state programs: `newFunctionWithGLESIR:` receives a
++/// tagged state blob (tag 1: a vertex state of 224 bytes, tag 2: a fragment state of 72), not GL
++/// IR, and Apple's GLVM plugin (`oglCodeGenServiceGenerateIR` in `libGLVMPlugin32023`) generates
++/// the module from it. `metal2vulkan-air/tests/glir/es1` holds such blobs (`.state`: the GPU
++/// suite's ES1 control on the tablet, `device-*`, and a host capture of ES1 states, textures,
++/// texture environments, lighting, fog, flat shading, point sprites and sizes, a clip plane) with
++/// the bitcode the plugin makes of each (`.bc`, printed as `.ll`). Each state program compiles to
++/// SPIR-V that passes the L3 validation on every committed profile, except the user clip plane's
++/// vertex program: its `air.clip_distance` output (a plane index, `air.location` and a `float4`)
++/// is not Metal's form and is refused. The point sprite's fragment program reads `air.point_coord`
++/// and so takes the window flip, as GLSL's do (`OpenGL ES Program` marks the module OpenGL's).
++#[test]
++fn es1_state_programs_compile_to_valid_spirv() {
++    use crate::pipeline::sym::PushField;
++    let es1 = dir().join("es1");
++    let profiles = committed_profiles().expect("profiles");
++    let mut paths: Vec<_> = std::fs::read_dir(&es1)
++        .expect("es1 corpus")
++        .flatten()
++        .map(|e| e.path())
++        .filter(|p| p.extension().is_some_and(|x| x == "bc"))
++        .collect();
++    paths.sort();
++    assert!(paths.len() >= 20, "{} ES1 state programs", paths.len());
++    let mut wrong = Vec::new();
++    for path in paths {
++        let bytes = std::fs::read(&path).expect("bitcode");
++        let name = path
++            .file_stem()
++            .expect("stem")
++            .to_string_lossy()
++            .into_owned();
++        for (stem, p) in &profiles {
++            match (compile(&bytes, "#main", p), name.as_str()) {
++                (Err(e), "clip-plane-vs") => {
++                    if !e.to_string().contains("BadValue") {
++                        wrong.push(format!("{name} on {stem}: refused otherwise: {e}"));
++                    }
++                }
++                (Ok(_), "clip-plane-vs") => wrong.push(format!("{name} on {stem}: compiled")),
++                (Err(e), _) => wrong.push(format!("{name} on {stem}: {e}")),
++                (Ok(a), _) => {
++                    if let Err(e) = link_and_validate(&a, p) {
++                        wrong.push(format!("{name} on {stem}: L3: {e}"));
++                    }
++                    let flips = a
++                        .interface
++                        .push
++                        .fields
++                        .iter()
++                        .any(|f| f.field == PushField::WindowFlip);
++                    if flips != (name == "point-sprite-fs") {
++                        wrong.push(format!("{name} on {stem}: window flip pushed {flips}"));
++                    }
++                }
++            }
++        }
++    }
++    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
++}

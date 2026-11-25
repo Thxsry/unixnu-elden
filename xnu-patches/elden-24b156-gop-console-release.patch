@@ -1,0 +1,75 @@
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -224,6 +224,9 @@
+ 	bzero((void *)gPanicBase, gPanicSize);
+ }
+ 
++/* elden-gop-text=0 (set in PE_create_console): the GOP never gets console text, see PE_elden_release_gop_console(). */
++static bool elden_gop_text_off;
++
+ int
+ PE_initialize_console(PE_Video * info, int op)
+ {
+@@ -272,6 +275,16 @@
+ 	default:
+ 		initialize_screen(info, op);
+ 		break;
++	}
++
++	/*
++	 * The video console is only acquired later (kPEAcquireScreen from PE_init_iokit), and an acquire or enable turns
++	 * drawing back on; with elden-gop-text=0 pause it again after every such call, keeping the console stream.
++	 */
++	if (elden_gop_text_off && op != kPEDisableScreen) {
++		extern int disableConsoleOutput;
++		initialize_screen(NULL, kPEDisableScreen);
++		disableConsoleOutput = FALSE;
+ 	}
+ 
+ 	return 0;
+@@ -576,6 +589,20 @@
+ 		PE_state.video.v_baseAddr |= 1;
+ 		PE_initialize_console(&PE_state.video, kPETextMode);
+ 		PE_elden_enable_gop_kprintf();
++		/*
++		 * elden-gop-text=0: keep the console stream (USB log) but never draw text into the GOP. Each new line
++		 * scrolls the whole uncached 1904x3040 framebuffer under vcputc_lock; with several CPUs printing, the
++		 * waiters time out (root-55 "Ticket spinlock ... vcputc_lock" panic).
++		 */
++		{
++			extern void PE_elden_release_gop_console(void);
++			unsigned int gop_text = 1;
++			(void)PE_parse_boot_argn("elden-gop-text", &gop_text, sizeof(gop_text));
++			if (!gop_text) {
++				elden_gop_text_off = true;
++				PE_elden_release_gop_console();
++			}
++		}
+ 		return;
+ 	}
+ 
+@@ -590,6 +617,24 @@
+ 	} else {
+ 		PE_initialize_console(&PE_state.video, kPETextMode);
+ 	}
++}
++
++/*
++ * Elden: a display driver that now owns the GOP panel stops the text console from
++ * drawing into it. kPEDisableScreen clears gc_enabled (no more glyphs) but also
++ * sets disableConsoleOutput, which would silence every console writer including
++ * the board USB log hook in _cnputc; the console stream itself must stay.
++ * switch_to_serial_console() is no help: it is a no-op without a serial UART and
++ * cons_ops_index is read-only late on arm.
++ */
++void PE_elden_release_gop_console(void);
++void
++PE_elden_release_gop_console(void)
++{
++	extern int disableConsoleOutput;
++	initialize_screen(NULL, kPEDisableScreen);
++	disableConsoleOutput = FALSE;
++	kprintf("elden: GOP text console released\n");
+ }
+ 
+ int

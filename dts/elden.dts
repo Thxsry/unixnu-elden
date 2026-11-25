@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// Lenovo Legion Y700 Gen 4 (TB322FC / elden) hardware description.
+
+/dts-v1/;
+/include/ "sm8750.dtsi"
+
+/ {
+	model = "Lenovo Legion Y700 Gen 4";
+	compatible = "lenovo,elden", "qcom,sm8750";
+
+	// The initial XNU handoff uses 256 MiB of the UEFI DXE heap. The live
+	// 12 GiB elden FDT places the Android initrd at B74AC000-B7FFEE30, so the
+	// former A8000000 "Kernel" carveout is not safe for a RAM-boot payload.
+	// C2400000 starts after the source-described ramoops region and remains
+	// below the hwfence reservation at D4E23000.
+	memory@c2400000 {
+		device_type = "memory";
+		reg = <0x0 0xc2400000 0x0 0x10000000>;
+	};
+};
+
+// UFS: the host controller and PHY are enabled here, but the supplies, reset
+// GPIO and clock resources stay in comments until their provider nodes (PMIC
+// regulators, TLMM, GCC, RPMh, TCSR, SMMU, ICE) exist in this source. The
+// Linux reference for this exact device is
+// arch/arm64/boot/dts/qcom/sm8750-lenovo-elden.dts (kernel repo pinned at
+// bf96c3d4048973298ede78487177c6f1b4f6bc0f, nodes at lines 2389-2404):
+//
+//   &ufs_mem_phy { vdda-phy-supply = <&vreg_l1j_0p91>;
+//                  vdda-pll-supply = <&vreg_l3g_1p2>; };
+//   &ufs_mem_hc  { reset-gpios = <&tlmm 215 GPIO_ACTIVE_LOW>;
+//                  vcc-supply = <&vreg_l17b_2p5>; vcc-max-microamp = <1300000>;
+//                  vccq-supply = <&vreg_l1d_1p2>; vccq-max-microamp = <1200000>; };
+//
+// The phase 3 read-only probe deliberately depends on none of that: it uses
+// the phase 2.5 RAM-boot path and assumes ABL already left the controller and
+// PHY running when it loaded this image.
+&ufs_mem_hc {
+	status = "okay";
+};
+
+&ufs_mem_phy {
+	status = "okay";
+};
+
+&spi4 {
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&touch_spi_data>;
+	pinctrl-1 = <&touch_spi_data_sleep>;
+
+	touchscreen@0 {
+		compatible = "novatek,nt36536-ts";
+		reg = <0>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <162 2>;
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&touch_irq_active &touch_spi_cs>;
+		pinctrl-1 = <&touch_irq_sleep &touch_spi_cs_sleep>;
+		spi-max-frequency = <10000000>;
+		firmware-name = "novatek_ts_csot_3k_fw.bin";
+		touchscreen-size-x = <19041>;
+		touchscreen-size-y = <30401>;
+		status = "disabled";
+	};
+};
+
+// The Bluetooth transport needs the WCN7861 PMU and a GENI DMA provider.
+&uart14 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&bt_uart_data &bt_uart_flow>;
+
+	bluetooth {
+		compatible = "qcom,wcn7861-bt";
+		firmware-name = "brhbtnv20.bin", "brhbtfw20.tlv";
+		max-speed = <8000000>;
+		status = "disabled";
+	};
+};
+
+&tlmm {
+	bt_uart_data: bt-uart-data-state {
+		pins = "gpio26", "gpio27";
+		function = "qup2_se6";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	bt_uart_flow: bt-uart-flow-state {
+		pins = "gpio24", "gpio25";
+		function = "qup2_se6";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	touch_spi_data: touch-spi-data-state {
+		pins = "gpio48", "gpio49", "gpio50";
+		function = "qup1_se4";
+		drive-strength = <6>;
+		bias-pull-down;
+	};
+
+	touch_spi_cs: touch-spi-cs-state {
+		pins = "gpio51";
+		function = "qup1_se4";
+		drive-strength = <6>;
+		bias-pull-up;
+	};
+
+	touch_irq_active: touch-irq-state {
+		pins = "gpio162";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-up;
+	};
+
+	touch_spi_data_sleep: touch-spi-data-sleep-state {
+		pins = "gpio48", "gpio49", "gpio50";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	touch_spi_cs_sleep: touch-spi-cs-sleep-state {
+		pins = "gpio51";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	touch_irq_sleep: touch-irq-sleep-state {
+		pins = "gpio162";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+};

@@ -1,0 +1,87 @@
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+--- a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+@@ -377,12 +377,19 @@
+     /// Whether a batch of it is held in the scheduler's group, and whether a thread waits for its
+     /// completion: a group kept past a pass goes at once once one does (`group.rs`).
+     group_hold: AtomicU8,
++    scanout_submission: OnceLock<Box<ScanoutSubmission>>,
+     /// Its commands' reads and writes of new textures' unwritten patterns, in encode order, which
+     /// its commit takes (`fresh_unwritten.rs`). Apart from the state: its encoders log into it.
+     fresh: FreshLog,
+     /// Its batches' footprints as the scheduler had them built, apart from the state: a kept one
+     /// is read without its lock ([`CommandBufferShared::footprint`]).
+     footprints: Footprints,
++}
++
++#[derive(Default)]
++struct ScanoutSubmission {
++    signal: Mutex<Option<(vk::Semaphore, u64)>>,
++    changed: Condvar,
+ }
+ 
+ /// The word [`CommandBufferShared::status`] holds for `status`: its raw value.
+@@ -3141,6 +3148,7 @@
+             status: AtomicU8::new(status_word(CommandBufferStatus::NotEnqueued)),
+             error: OnceLock::new(),
+             group_hold: AtomicU8::new(0),
++            scanout_submission: OnceLock::new(),
+             fresh: FreshLog::default(),
+             footprints: Footprints {
+                 revision,
+@@ -5409,6 +5417,38 @@
+             device.degrade(kind, || ("a command buffer's GPU times".to_owned(), reason));
+         }
+         Ok(times)
++    }
++
++    /// Track the private scanout command's last actual Vulkan submission.
++    #[doc(hidden)]
++    pub fn track_scanout_submission(&self) {
++        self.0.scanout_submission.get_or_init(Box::default);
++    }
++
++    /// Return the device and queue timeline signal after Vulkan has accepted its last GPU batch.
++    /// The caller still verifies that the driver installed the timeline point in the native FIFO.
++    #[doc(hidden)]
++    pub fn scanout_submission_signal(&self) -> Option<[u64; 3]> {
++        let tracked = self.0.scanout_submission.get()?;
++        if self.status() == CommandBufferStatus::Error {
++            return None;
++        }
++        // Where a batch remains grouped, use the same wake the imminent fence wait uses.
++        if lock(&tracked.signal).is_none() {
++            self.settle_commit();
++            self.0.waits_for_completion();
++        }
++        let signal = lock(&tracked.signal);
++        let (signal, _) = tracked
++            .changed
++            .wait_timeout_while(signal, Duration::from_millis(2), |signal| signal.is_none())
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        let (semaphore, value) = (*signal)?;
++        if self.status() == CommandBufferStatus::Error {
++            return None;
++        }
++        use ash::vk::Handle;
++        Some([self.0.generation.vk().handle().as_raw(), semaphore.as_raw(), value])
+     }
+ 
+     /// `waitUntilScheduled`: block until the command buffer's scheduled handlers ran, or it
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+--- a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+@@ -1905,6 +1905,13 @@
+             unsubmitted,
+             ..
+         } = submission;
++        if let Some(tracked) = self.scanout_submission.get().filter(|_| batch.last && !unsubmitted) {
++            // A grouped batch is published here only after the group's vkQueueSubmit succeeded.
++            // The last signal of a merged group can be greater than this member's queue value.
++            let timeline = self.generation.queues[queue].timeline;
++            *lock(&tracked.signal) = Some((timeline, batch.value));
++            tracked.changed.notify_all();
++        }
+         if schedules && !scheduled {
+             // Before a completion turn can see it finish, so the queue's context runs its
+             // transition to `Scheduled` first.

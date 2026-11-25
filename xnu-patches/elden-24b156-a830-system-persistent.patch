@@ -1,0 +1,275 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8301,22 +8301,38 @@
+ 	kfree_data(buffer, chunk);
+ 	return equal;
+ }
++#include "EldenSystemGpuStorage.inc"
++
+ static int
+-native_gpu_addon_write(const char *path, const uint8_t *data, uint64_t size, uint32_t mode, vfs_context_t ctx)
++native_gpu_addon_write_scoped(const char *path, const uint8_t *data, uint64_t size, uint32_t mode,
++    vfs_context_t ctx, mount_t data_mount)
+ {
+ 	vnode_t vp = NULLVP;
+-	int error = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
++	const int nofollow = data_mount ? O_NOFOLLOW_ANY : O_NOFOLLOW;
++	int error = vnode_open(path, FREAD | nofollow, 0, 0, &vp, ctx);
+ 	if (!error) {
++		if (data_mount && !elden_gpu_addon_node(vp, data_mount, false, ctx)) {
++			vnode_close(vp, FREAD, ctx);
++			return EAUTH;
++		}
+ 		int equal = native_gpu_addon_equal(vp, data, size, mode, ctx);
+ 		vnode_close(vp, FREAD, ctx);
+ 		vp = NULLVP;
+ 		if (equal) {
+ 			return -1;
+ 		}
+-	}
+-	error = vnode_open(path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, mode, 0, &vp, ctx);
++		if (data_mount) return EEXIST;
++	} else if (data_mount && error != ENOENT) {
++		return error;
++	}
++	const int create = data_mount ? O_EXCL : O_TRUNC;
++	error = vnode_open(path, O_CREAT | create | FWRITE | nofollow, mode, 0, &vp, ctx);
+ 	if (error) {
+ 		return error;
++	}
++	if (data_mount && !elden_gpu_addon_node(vp, data_mount, false, ctx)) {
++		vnode_close(vp, FWRITE, ctx);
++		return EAUTH;
+ 	}
+ 	int resid = 0;
+ 	error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, (int)size, 0, UIO_SYSSPACE, IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx),
+@@ -8338,10 +8354,15 @@
+ 	int close_error = vnode_close(vp, FWRITE, ctx);
+ 	return error ? error : close_error;
+ }
++static int
++native_gpu_addon_write(const char *path, const uint8_t *data, uint64_t size, uint32_t mode, vfs_context_t ctx)
++{
++	return native_gpu_addon_write_scoped(path, data, size, mode, ctx, NULL);
++}
+ /* Creates the missing parent directories of an addon path with the mkdir syscall, /private/var/ngpu itself included (a Data seed
+  * that never had add-gpu-plugin-data.py applied has none). The scratch is one 4 KiB page; the mount arguments end below 0xa00. */
+ static int
+-native_gpu_addon_parents(proc_t p, user_addr_t scratch, const char *path)
++native_gpu_addon_parents(proc_t p, user_addr_t scratch, const char *path, mount_t data_mount)
+ {
+ 	char parent[192];
+ 	strlcpy(parent, path, sizeof(parent));
+@@ -8356,15 +8377,22 @@
+ 		if (!error) {
+ 			error = mkdir(p, &request, &result);
+ 		}
++		if (error && error != EEXIST) return error;
++		if (data_mount) {
++			vnode_t directory = NULLVP;
++			vfs_context_t context = vfs_context_current();
++			error = vnode_lookup(parent, VNODE_LOOKUP_NOFOLLOW_ANY, &directory, context);
++			if (error) return error;
++			const bool valid = elden_gpu_addon_node(directory, data_mount, true, context);
++			vnode_put(directory);
++			if (!valid) return EAUTH;
++		}
+ 		parent[i] = '/';
+-		if (error && error != EEXIST) {
+-			return error;
+-		}
+ 	}
+ 	return 0;
+ }
+ static void
+-native_gpu_addon_install(proc_t p, user_addr_t scratch)
++native_gpu_addon_install(proc_t p, user_addr_t scratch, const char *install_root, mount_t data_mount)
+ {
+ 	const uint8_t *addon = NULL;
+ 	uint64_t bytes = 0;
+@@ -8430,12 +8458,13 @@
+ 		at += 24;
+ 		const char *name = (const char *)(addon + at);
+ 		at += (name_bytes + 7) & ~7ULL;
+-		snprintf(path, sizeof(path), "/private/var/ngpu/%s", name);
++		snprintf(path, sizeof(path), "%s/%s", install_root, name);
+ 		uint8_t *data = kalloc_data(size ? size : 1, Z_WAITOK);
+ 		int error = data ? native_gpu_addon_inflate(addon + at, packed, data, size) : ENOMEM;
++		if (!error && data_mount) error = native_gpu_addon_parents(p, scratch, path, data_mount);
+ 		if (!error) {
+-			error = native_gpu_addon_write(path, data, size, mode, ctx);
+-			if (error == ENOENT && !(error = native_gpu_addon_parents(p, scratch, path))) {
++			error = native_gpu_addon_write_scoped(path, data, size, mode, ctx, data_mount);
++			if (!data_mount && error == ENOENT && !(error = native_gpu_addon_parents(p, scratch, path, NULL))) {
+ 				error = native_gpu_addon_write(path, data, size, mode, ctx);
+ 			}
+ 		}
+@@ -8486,7 +8515,7 @@
+ 	vnode_t probe = NULLVP;
+ 	int error = 0;
+ 	for (size_t i = 0; i < sizeof(points) / sizeof(points[0]) && !error; ++i) {
+-		error = native_gpu_addon_parents(p, scratch, points[i]);
++		error = native_gpu_addon_parents(p, scratch, points[i], NULL);
+ 	}
+ 	if (error) {
+ 		native_cryptex_os_status = error;
+@@ -8615,7 +8644,7 @@
+ 	if (!PE_parse_boot_argn("gpu-addon", &enabled, sizeof(enabled)) || enabled != 1) {
+ 		return;
+ 	}
+-	native_gpu_addon_install(p, scratch);
++	native_gpu_addon_install(p, scratch, "/private/var/ngpu", NULL);
+ 	static const char extensions_source[] = "/private/var/ngpu/addons", extensions_point[] = "/System/Library/Extensions";
+ 	static const char daemons_source[] = "/private/var/ngpu/daemons", daemons_point[] = "/System/Library/LaunchDaemons";
+ 	native_gpu_addon_mount(p, scratch, 0x400, extensions_source, sizeof(extensions_source), extensions_point,
+@@ -9389,6 +9418,8 @@
+ 	    stage, error, rollback, device_path);
+ }
+ #endif
++
++#include "EldenSystemGpuStart.inc"
+ 
+ static int
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -9461,7 +9492,16 @@
+ 		elden_rtc_cal_prepare(p, scratch, data_root, data_mount);
+ 	}
+ #endif
+-	if (!error) native_gpu_addon_prepare(p, scratch);
++	if (!error) {
++#if DEVELOPMENT || DEBUG
++		if (elden_gpu_system_selected()) {
++			elden_gpu_system_prepare(p, scratch, data_mount);
++		} else
++#endif
++		{
++			native_gpu_addon_prepare(p, scratch);
++		}
++	}
+ #if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+ 	if (!error) elden_appos_prepare(p, scratch, data_mount);
+ #endif
+@@ -9691,6 +9731,11 @@
+ #endif
+ 
+ #if DEBUG || DEVELOPMENT
++	if (elden_gpu_system_ready) {
++		extern void elden_a830_metal_start(void);
++		printf("ELDEN-GPU-SYSTEM: starting A830 before stock launchd\n");
++		elden_a830_metal_start();
++	}
+ 	/* Check for boot-arg suffix first */
+ 	char launchd_suffix[64];
+ 	if (PE_parse_boot_argn("launchdsuffix", launchd_suffix, sizeof(launchd_suffix))) {
+diff --git a/bsd/kern/EldenSystemGpuStorage.inc b/bsd/kern/EldenSystemGpuStorage.inc
+new file mode 100644
+--- /dev/null
++++ b/bsd/kern/EldenSystemGpuStorage.inc
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++
++static bool
++elden_gpu_addon_node(vnode_t vnode, mount_t data_mount, bool directory, vfs_context_t context)
++{
++	struct vnode_attr attr;
++	VATTR_INIT(&attr);
++	VATTR_WANTED(&attr, va_uid);
++	VATTR_WANTED(&attr, va_mode);
++	if (!directory) {
++		VATTR_WANTED(&attr, va_nlink);
++	}
++	return (directory ? vnode_isdir(vnode) : vnode_isreg(vnode)) &&
++	       vnode_mount(vnode) == data_mount && !vnode_mountedhere(vnode) &&
++	       !vnode_getattr(vnode, &attr, context) &&
++	       VATTR_IS_SUPPORTED(&attr, va_uid) && VATTR_IS_SUPPORTED(&attr, va_mode) &&
++	       attr.va_uid == 0 && !(attr.va_mode & 0022) &&
++	       (directory || (VATTR_IS_SUPPORTED(&attr, va_nlink) && attr.va_nlink == 1));
++}
+diff --git a/bsd/kern/EldenSystemGpuStart.inc b/bsd/kern/EldenSystemGpuStart.inc
+new file mode 100644
+--- /dev/null
++++ b/bsd/kern/EldenSystemGpuStart.inc
+@@ -0,0 +1,82 @@
++#if DEVELOPMENT || DEBUG
++static const char elden_gpu_system_root[] = "/private/var/ngpu/elden24b156-5d924b8a50c3";
++static const uint8_t elden_gpu_system_sha256[] = { 0x5d, 0x92, 0x4b, 0x8a, 0x50, 0xc3, 0x81, 0xab, 0xbb, 0x3, 0xfc, 0xd, 0x18, 0x14, 0x33, 0x75, 0xef, 0xb4, 0x36, 0xcd, 0xcf, 0x87, 0xa5, 0x3d, 0x2c, 0x43, 0xf2, 0x31, 0x30, 0xca, 0x89, 0x38 };
++static bool elden_gpu_system_ready;
++
++static bool
++elden_gpu_system_selected(void)
++{
++	unsigned system = 0;
++	return PE_parse_boot_argn("elden-a830-system", &system, sizeof(system)) && system == 232;
++}
++
++static void
++elden_gpu_system_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
++{
++	extern bool elden_a830_metal_allowed(void);
++	unsigned persist = 0, reset = 0;
++	(void)PE_parse_boot_argn("data-persist", &persist, sizeof(persist));
++	(void)PE_parse_boot_argn("data-reset", &reset, sizeof(reset));
++	if (persist != 2 || reset || !elden_data_store_qualified() || !elden_a830_metal_allowed()) {
++		printf("ELDEN-GPU-SYSTEM: persistent Data qualification failed\n");
++		return;
++	}
++	const uint8_t *addon = NULL;
++	uint64_t size = 0;
++	if (!native_ram_block_gpu_addon || !native_ram_block_gpu_addon(&addon, &size) || size != 24598648) {
++		printf("ELDEN-GPU-SYSTEM: missing pinned addon\n");
++		return;
++	}
++	SHA256_CTX context;
++	uint8_t digest[32];
++	SHA256_Init(&context);
++	SHA256_Update(&context, addon, size);
++	SHA256_Final(digest, &context);
++	if (memcmp(digest, elden_gpu_system_sha256, sizeof(digest))) {
++		printf("ELDEN-GPU-SYSTEM: addon digest mismatch\n");
++		return;
++	}
++	native_gpu_addon_install(p, scratch, elden_gpu_system_root, data_mount);
++	printf("ELDEN-GPU-SYSTEM: addon files=%d new=%d same=%d failed=%d error=%d\n",
++	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same,
++	    native_gpu_addon_failed, native_gpu_addon_error);
++	if (native_gpu_addon_files != 27 || native_gpu_addon_failed || native_gpu_addon_error ||
++	    native_gpu_addon_written + native_gpu_addon_same != 27) {
++		return;
++	}
++	static const char extensions_source[] = "/private/var/ngpu/elden24b156-5d924b8a50c3/addons";
++	static const char extensions[] = "/System/Library/Extensions";
++	static const char own_plugin[] = "/System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist";
++	native_gpu_addon_mount(p, scratch, 0x400, extensions_source, sizeof(extensions_source), extensions,
++	    sizeof(extensions), "/System/Library/Extensions/AGXMetalA10.bundle",
++	    own_plugin, &native_gpu_addon_stage, &native_gpu_addon_status);
++	vnode_t plugin = NULLVP;
++	if (native_gpu_addon_stage >= 3 &&
++	    !vnode_lookup(own_plugin, VNODE_LOOKUP_NOFOLLOW_ANY, &plugin, vfs_context_current())) {
++		elden_gpu_system_ready = vnode_isreg(plugin);
++		vnode_put(plugin);
++	}
++	printf("ELDEN-GPU-SYSTEM: extensions stage=%d status=%d ready=%u\n", native_gpu_addon_stage,
++	    native_gpu_addon_status, elden_gpu_system_ready ? 1u : 0u);
++	if (!elden_gpu_system_ready) return;
++
++	static const char background_source[] = "/private/var/ngpu/elden24b156-5d924b8a50c3/wallpaper";
++	static const char floating_source[] = "/private/var/ngpu/elden24b156-5d924b8a50c3/wallpaper-floating";
++#define ELDEN_DEFAULT_POSTER "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/"
++#define ELDEN_POSTER_BACKGROUND ELDEN_DEFAULT_POSTER "7570.iPadOS_17_Background-1032w-1376h@2x~ipad.ca"
++#define ELDEN_POSTER_FLOATING ELDEN_DEFAULT_POSTER "7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca"
++	native_gpu_addon_mount(p, scratch, 0x400, background_source, sizeof(background_source), ELDEN_POSTER_BACKGROUND,
++	    sizeof(ELDEN_POSTER_BACKGROUND), ELDEN_POSTER_BACKGROUND "/assets/Background Light.HEIC",
++	    ELDEN_POSTER_BACKGROUND "/Background-Light.png", &native_gpu_addon2_stage, &native_gpu_addon2_status);
++	native_gpu_addon_mount(p, scratch, 0x400, floating_source, sizeof(floating_source), ELDEN_POSTER_FLOATING,
++	    sizeof(ELDEN_POSTER_FLOATING), ELDEN_POSTER_FLOATING "/assets/Aqua Light.HEIC",
++	    ELDEN_POSTER_FLOATING "/Aqua-Light.png", &native_gpu_addon3_stage, &native_gpu_addon3_status);
++	_Static_assert(sizeof(ELDEN_POSTER_BACKGROUND) <= 0xe0, "Background path must fit mount scratch");
++	_Static_assert(sizeof(ELDEN_POSTER_FLOATING) <= 0xe0, "Floating path must fit mount scratch");
++#undef ELDEN_POSTER_FLOATING
++#undef ELDEN_POSTER_BACKGROUND
++#undef ELDEN_DEFAULT_POSTER
++	printf("ELDEN-GPU-SYSTEM: wallpaper background=%d/%d floating=%d/%d\n",
++	    native_gpu_addon2_stage, native_gpu_addon2_status, native_gpu_addon3_stage, native_gpu_addon3_status);
++}
++#endif

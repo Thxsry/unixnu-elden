@@ -1,0 +1,81 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1351,6 +1351,42 @@
+ 	return false;
+ }
+ 
++/* Layouts from NativeAdrenoPublish.h and NativeAdrenoPublish.cpp. */
++extern struct {
++	char name[20];
++	uint32_t opens, refused, closes, slot, peak_mib, last_refusal, hangs;
++} native_adreno_client_log[64];
++extern struct { char name[20]; char text[64]; } native_adreno_client_text[32];
++extern volatile uint32_t native_adreno_mount_fail[4], native_adreno_slot_pressure[2];
++
++static void
++elden_gallery_gpu_sample(void)
++{
++	uint32_t enabled = 0;
++	if (!PE_parse_boot_argn("elden-wallpaper-gallery", &enabled, sizeof(enabled)) || enabled != 1) {
++		return;
++	}
++	printf("ELDEN-GALLERY: GPU peak=%u slotRefusals=%u mountRefusals=%u last=%u/%08x/%u\n",
++	    native_adreno_slot_pressure[0], native_adreno_slot_pressure[1], native_adreno_mount_fail[3],
++	    native_adreno_mount_fail[0], native_adreno_mount_fail[1], native_adreno_mount_fail[2]);
++	for (unsigned i = 0; i < 64; ++i) {
++		const typeof(native_adreno_client_log[0]) *row = &native_adreno_client_log[i];
++		if (!strnstr(row->name, "Poster", sizeof(row->name)) &&
++		    strncmp(row->name, "Preferences", sizeof(row->name))) {
++			continue;
++		}
++		printf("ELDEN-GALLERY: GPU %-20.20s opens=%u refusals=%u closes=%u slot=%u peakMiB=%u last=%08x hangs=%u\n",
++		    row->name, row->opens, row->refused, row->closes, row->slot, row->peak_mib, row->last_refusal, row->hangs);
++	}
++	for (unsigned i = 0; i < 32; ++i) {
++		const typeof(native_adreno_client_text[0]) *row = &native_adreno_client_text[i];
++		if (row->text[0] && (strnstr(row->name, "Poster", sizeof(row->name)) ||
++		    !strncmp(row->name, "Preferences", sizeof(row->name)))) {
++			printf("ELDEN-GALLERY: metal %-20.20s %.63s\n", row->name, row->text);
++		}
++	}
++}
++
+ static int
+ elden_ps_callout(proc_t p, __unused void *arg)
+ {
+@@ -1376,6 +1412,7 @@
+ 		assert_wait_timeout((event_t)&elden_ps_event, THREAD_UNINT, secs, NSEC_PER_SEC);
+ 		thread_block(THREAD_CONTINUE_NULL);
+ 		printf("ELDEN_PS begin round %d\n", round);
++		elden_gallery_gpu_sample();
+ 		if (iokit_busy == 1) {
+ 			elden_iokit_busy_report();
+ 		}
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -5390,6 +5390,23 @@
+ 	error = open1at(vfs_context_current(), &nd, flags, &va,
+ 	    NULL, NULL, retval, fd, authfd);
+ 
++#if DEVELOPMENT || DEBUG
++	if (error && (flags & O_CREAT)) {
++		proc_t caller = vfs_context_proc(ctx);
++		const char *name = proc_best_name(caller);
++		if ((strnstr(name, "Poster", strlen(name)) || !strcmp(name, "Preferences")) &&
++		    csproc_get_platform_binary(caller)) {
++			uint32_t enabled = 0;
++			static unsigned failed_opens;
++			if (PE_parse_boot_argn("elden-wallpaper-gallery", &enabled, sizeof(enabled)) && enabled == 1 &&
++			    __atomic_fetch_add(&failed_opens, 1, __ATOMIC_RELAXED) < 48) {
++				printf("ELDEN-GALLERY: dp-open %.32s class=%d flags=%x dp=%x error=%d\n",
++				    name, class, flags, dpflags, error);
++			}
++		}
++	}
++#endif
++
+ 	return error;
+ }
+ 

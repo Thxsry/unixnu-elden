@@ -1,0 +1,35 @@
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -443,6 +443,7 @@
+ extern void elden_panel_route_report(void);
+ extern void elden_panel_reserve_report(void);
+ extern void elden_panel_latch_report(void);
++extern void elden_panel_flips_report(void);
+ 
+ /* Commands run on the CDC poller. The report and panel sample run separately
+  * so they can sleep and can write to the capture ring without holding dev_lock. */
+@@ -464,8 +465,10 @@
+ 	} else if ((uintptr_t)arg == 5) {
+ 		elden_panel_reserve_report();
+ 		printf("ELDEN-BACKBUFFER: end\n");
++	} else if ((uintptr_t)arg == 6) {
++		elden_panel_latch_report();
+ 	} else {
+-		elden_panel_latch_report();
++		elden_panel_flips_report();
+ 	}
+ 	__atomic_store_n(&elden_display_report_busy, false, __ATOMIC_RELEASE);
+ 	thread_terminate(current_thread());
+@@ -519,10 +522,10 @@
+ 			const char reply[] = "\r\nELDEN NAK a830-metal\r\n";
+ 			(void)dwc3_queue(dev(), reply, sizeof(reply) - 1);
+ 		}
+-	} else if (!cmd_overflow && (!strcmp(cmd, "present-stats") || !strcmp(cmd, "panel-timing") || !strcmp(cmd, "panel-frames") || !strcmp(cmd, "panel-route") || !strcmp(cmd, "panel-backbuffer") || !strcmp(cmd, "panel-latch"))) {
++	} else if (!cmd_overflow && (!strcmp(cmd, "present-stats") || !strcmp(cmd, "panel-timing") || !strcmp(cmd, "panel-frames") || !strcmp(cmd, "panel-route") || !strcmp(cmd, "panel-backbuffer") || !strcmp(cmd, "panel-latch") || !strcmp(cmd, "panel-flips"))) {
+ 		unsigned enabled = 0;
+ 		if (PE_parse_boot_argn("elden-present-trace", &enabled, sizeof(enabled)) && enabled == 1) {
+-			elden_display_report_request = !strcmp(cmd, "present-stats") ? 1 : !strcmp(cmd, "panel-timing") ? 2 : !strcmp(cmd, "panel-frames") ? 3 : !strcmp(cmd, "panel-route") ? 4 : !strcmp(cmd, "panel-backbuffer") ? 5 : 6;
++			elden_display_report_request = !strcmp(cmd, "present-stats") ? 1 : !strcmp(cmd, "panel-timing") ? 2 : !strcmp(cmd, "panel-frames") ? 3 : !strcmp(cmd, "panel-route") ? 4 : !strcmp(cmd, "panel-backbuffer") ? 5 : !strcmp(cmd, "panel-latch") ? 6 : 7;
+ 		}
+ 	} else if (!cmd_overflow && !strcmp(cmd, "reboot-sync")) {
+ 		const char reply[] = "\r\nELDEN ACK reboot-sync\r\n";

@@ -1,0 +1,372 @@
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/content_keyed.rs b/crates/metal2vulkan-runtime/src/pipeline/content_keyed.rs
+index 19d0344..15a9a78 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline/content_keyed.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/content_keyed.rs
+@@ -58,11 +58,11 @@ use std::hash::Hash;
+ use std::sync::atomic::{AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex};
+ 
+-/// Whether this call is the program's own (the module docs): a thread of the program's, or a
+-/// runtime thread running the program's code (`exit_guard::in_program_call`), and neither a
+-/// command buffer's host step nor a pool piece. Only such a call changes a device's maps.
++/// Whether this call may share and settle the device's maps: a thread of the program's, a runtime
++/// thread running or lowering the program's code (`exit_guard::in_program_call`), or the warm
++/// pass's thread (`warm::warming`), outside a command buffer's host step and outside a pool piece.
+ pub(crate) fn program_call() -> bool {
+-    crate::exit_guard::in_program_call()
++    (crate::exit_guard::in_program_call() || crate::warm::warming())
+         && !crate::exit_guard::in_host_step()
+         && !super::pool::in_piece()
+ }
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/kept.rs b/crates/metal2vulkan-runtime/src/pipeline/kept.rs
+index 259faa3..31535ba 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline/kept.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/kept.rs
+@@ -65,7 +65,7 @@ use std::sync::Arc;
+ 
+ /// The most released variant instances kept: a guest's working set of render states (the
+ /// module docs).
+-pub(crate) const KEPT: usize = 256;
++pub(crate) const KEPT: usize = 2048;
+ 
+ /// The compiled pipeline a variant is of: the device memo's key.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+@@ -323,6 +323,12 @@ impl Entries {
+     /// [`KEPT`].
+     fn entry(&mut self, shared: &DeviceShared, instance: Instance) -> Option<&mut Entry> {
+         let entries = &mut self.0;
++        // An instance's objects and pipelines arrive together in instance-number order: when the
++        // most recently inserted entry is already this instance, no other entry shares its
++        // compiled pipeline and no scan or move is needed.
++        if entries.back().is_some_and(|e| e.instance == instance) {
++            return entries.back_mut();
++        }
+         let mut at = None;
+         let mut i = 0;
+         while i < entries.len() {
+@@ -411,11 +417,7 @@ impl Kept {
+     /// Apply the queued releases, in the order of their instances' numbers (each instance's in
+     /// the order they came): on the thread that makes a variant.
+     fn settle(&mut self, shared: &DeviceShared) {
+-        self.arrived
+-            .sort_by_key(|arrival| arrival.instance().number);
+-        for arrival in self.arrived.drain(..) {
+-            self.entries.apply(shared, arrival);
+-        }
++        self.apply_arrived(shared);
+         // The region pipelines the ledger let go past its bound since the last settle: those of
+         // the keys it names, each looked up once (`region_ledger.rs`).
+         if let Some((times, unlisted)) = shared.region_ledger.take_unlisted() {
+@@ -435,6 +437,36 @@ impl Kept {
+         }
+     }
+ 
++    /// Apply queued releases in instance-number order, bounding `entries` at [`KEPT`].
++    fn apply_arrived(&mut self, shared: &DeviceShared) {
++        if self.arrived.is_empty() {
++            return;
++        }
++        self.arrived
++            .sort_by_key(|arrival| arrival.instance().number);
++        for arrival in self.arrived.drain(..) {
++            self.entries.apply(shared, arrival);
++        }
++    }
++
++    /// Whether a released instance of `compiled` is already kept or queued for keeping.
++    pub(crate) fn contains(&self, compiled: Compiled) -> bool {
++        self.entries
++            .0
++            .iter()
++            .any(|e| e.instance.compiled == compiled && e.objects.is_some())
++            || self
++                .arrived
++                .iter()
++                .any(|a| matches!(a, Arrival::Objects(instance, _) if instance.compiled == compiled))
++    }
++
++    /// Apply queued releases from a warm pass without touching the compute region ledger, keeping
++    /// `entries` bounded at [`KEPT`] and avoiding a bulk settle on the program's next creation.
++    pub(crate) fn settle_warm(&mut self, shared: &DeviceShared) {
++        self.apply_arrived(shared);
++    }
++
+     /// Apply the queued releases, and so destroy the kept region pipelines the device's ledger
+     /// let go past its bound (`region_ledger.rs`): on the program's thread, outside a host step
+     /// and a pipeline pool's piece, as [`take`](Self::take) settles; elsewhere nothing.
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/mod.rs b/crates/metal2vulkan-runtime/src/pipeline/mod.rs
+index d2121aa..50969ad 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline/mod.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/mod.rs
+@@ -1240,18 +1240,30 @@ pub(crate) fn warm(
+     let options = PipelineOptions::default();
+     match pipeline {
+         Pipeline::Compute(descriptor, added, dispatches) => {
+-            let state =
+-                ComputePipelineState::create_adding(device, descriptor, &options, None, *added)?;
+-            let made = (dispatches.iter())
+-                .map(|dispatch| state.warm_dispatch(dispatch))
+-                .sum();
++            let made = {
++                let state = ComputePipelineState::create_adding(
++                    device, descriptor, &options, None, *added,
++                )?;
++                (dispatches.iter())
++                    .map(|dispatch| state.warm_dispatch(dispatch))
++                    .sum()
++            };
++            objects::settle_device_maps(device);
+             return Ok(Some(made));
+         }
+         Pipeline::Render(descriptor, added) => {
+-            GraphicsState::create_adding(device, descriptor, &options, None, *added)?;
++            drop(GraphicsState::create_adding(
++                device, descriptor, &options, None, *added,
++            )?);
++            let shared = device.shared();
++            lock(&shared.kept).settle_warm(shared);
++            objects::settle_device_maps(device);
+         }
+         Pipeline::Tile(descriptor, added) => {
+-            TileState::create_adding(device, descriptor, &options, None, *added)?;
++            drop(TileState::create_adding(
++                device, descriptor, &options, None, *added,
++            )?);
++            objects::settle_device_maps(device);
+         }
+         Pipeline::Mesh(_) => return Ok(None),
+     }
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/objects.rs b/crates/metal2vulkan-runtime/src/pipeline/objects.rs
+index 8d0cbbb..e0a176f 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline/objects.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/objects.rs
+@@ -223,7 +223,7 @@ fn make_sampler_set(
+ /// variant shares them. Whether an instance went: a caller tries its sampler again while one does.
+ /// In a program's call only, where the kept variants apply their queue; elsewhere none goes.
+ pub(crate) fn evict_kept_for_samplers(device: &Device) -> bool {
+-    if !program_call() {
++    if !program_call() || crate::warm::warming() {
+         return false;
+     }
+     let shared = device.shared();
+@@ -238,7 +238,7 @@ pub(crate) fn evict_kept_for_samplers(device: &Device) -> bool {
+ /// nothing holds now, in the program's order: after the kept variants applied their queue. In
+ /// that order, so one settle lets go of all an evicted instance held: a linked pipeline holds its
+ /// layout (`libraries.rs`), and a layout the samplers it bakes (`shared_layouts.rs`).
+-fn settle_device_maps(device: &Device) {
++pub(super) fn settle_device_maps(device: &Device) {
+     settle_libraries(device);
+     settle_modules(device);
+     settle_layouts(device);
+@@ -252,8 +252,8 @@ fn settle_sampler_sets(device: &Device) {
+         !super::pool::in_piece(),
+         "the device's sampler sets settled in a pipeline pool's piece"
+     );
+-    // A host step's variant settles nothing, as it takes nothing back (`Kept::take`).
+-    if !program_call() {
++    // A host step's or warm pass's variant settles no sampler set (a warm pass makes none).
++    if !program_call() || crate::warm::warming() {
+         return;
+     }
+     let shared = device.shared();
+@@ -839,7 +839,17 @@ impl VariantObjects {
+             let digests = digests.or(known.as_deref());
+             let mut objects = VariantObjects::create(device, layout, stages, pipeline, digests)?;
+             lock(&shared.words_digests).insert(compiled, Arc::clone(&objects.words), 1);
+-            objects.keep = (!warming).then(|| Instance::new(compiled));
++            // A warm pass keeps its render variants (which hold no immutable samplers and do not
++            // enter the compute region ledger) when no instance of the pipeline is already kept,
++            // so the program's subsequent creation takes the warmed Vulkan objects back directly.
++            let keep = match warming {
++                false => true,
++                true => {
++                    matches!(compiled, Compiled::Render(_))
++                        && !lock(&shared.kept).contains(compiled)
++                }
++            };
++            objects.keep = keep.then(|| Instance::new(compiled));
+             return Ok((objects, Vec::new()));
+         };
+         device.shared().counts.variant_taken_back();
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/render.rs b/crates/metal2vulkan-runtime/src/pipeline/render.rs
+index 5251f4b..0964f55 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline/render.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/render.rs
+@@ -3038,12 +3038,18 @@ impl RenderVariant {
+         let cache = &sources.device().shared().shader_cache;
+         let mut asked = None;
+         if let Some(kept) = cache.variant_pipeline(compile, descriptor_key, key) {
+-            if let Some(found) = sources.render(&kept.pipeline) {
++            if let Some(found) = sources.render_cached(&kept.pipeline) {
+                 return Ok(CompiledVariant::found(found));
+             }
++            // `Sources::linked_render` intentionally skips writing `EntryKind::RenderPipeline` to
++            // disk whenever the stage functions are held, so link directly from held stage
++            // functions before probing disk for a serialized render pipeline.
+             if let Some(linked) = Self::kept_stages(sources, descriptor, &kept) {
+                 return Self::link(sources, linked, key, None);
+             }
++            if let Some(found) = sources.render_from_disk(&kept.pipeline) {
++                return Ok(CompiledVariant::found(found));
++            }
+             asked = Some(kept.pipeline);
+         }
+         let keys = compile.render_variant_key(descriptor, key, &budget, entries)?;
+@@ -3057,9 +3063,19 @@ impl RenderVariant {
+         // The key a record gave is the key this creation computes, so asking for its pipeline
+         // again would repeat a lookup that has just missed. The keys are compared rather than
+         // assumed equal: a record of another key is one this build does not recognize, and it is
+-        // looked up as any other.
++        // looked up as any other. Skip the disk probe when every stage's function is already held
++        // in the directory, as `Sources::linked_render` writes no `RenderPipeline` entry then.
+         if asked != Some(keys.pipeline) {
+-            if let Some(found) = sources.render(&keys.pipeline) {
++            let stages_held = cache.holds_function(compile, &stages.vertex)
++                && stages
++                    .fragment
++                    .as_ref()
++                    .is_none_or(|fragment| cache.holds_function(compile, fragment));
++            let found = match stages_held {
++                true => sources.render_cached(&keys.pipeline),
++                false => sources.render(&keys.pipeline),
++            };
++            if let Some(found) = found {
+                 if unrecorded {
+                     cache.record_variant_pipeline(compile, descriptor_key, key, &stages);
+                 }
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/sources.rs b/crates/metal2vulkan-runtime/src/pipeline/sources.rs
+index c82803f..cc29834 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline/sources.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/sources.rs
+@@ -285,9 +285,8 @@ impl<'a> Sources<'a> {
+         Ok(found)
+     }
+ 
+-    /// The render pipeline of `key`, found: the variant of it the memo knows live, or the
+-    /// pipeline an archive or the disk cache holds.
+-    pub(crate) fn render(
++    /// The render pipeline of `key`, found in memory or an archive without probing the disk cache.
++    pub(crate) fn render_cached(
+         &self,
+         key: &PipelineKey,
+     ) -> Option<Remembered<RenderPipeline, RenderVariant>> {
+@@ -299,8 +298,7 @@ impl<'a> Sources<'a> {
+                 let (pipeline, bytes) = self
+                     .archives()
+                     .iter()
+-                    .find_map(|archive| archive.render_pipeline(compile, key))
+-                    .or_else(|| cache.load_render_pipeline(compile, key))?;
++                    .find_map(|archive| archive.render_pipeline(compile, key))?;
+                 let pipeline = Arc::new(pipeline);
+                 cache.memo.keep_render(&pipeline, bytes);
+                 Remembered::Compiled(pipeline)
+@@ -313,6 +311,31 @@ impl<'a> Sources<'a> {
+         Some(found)
+     }
+ 
++    /// The render pipeline of `key`, loaded from the disk cache when in-memory/archive lookups
++    /// missed and stage functions were not held.
++    pub(crate) fn render_from_disk(
++        &self,
++        key: &PipelineKey,
++    ) -> Option<Remembered<RenderPipeline, RenderVariant>> {
++        let compile = self.compile;
++        let cache = &self.device.shared().shader_cache;
++        let (pipeline, bytes) = cache.load_render_pipeline(compile, key)?;
++        let pipeline = Arc::new(pipeline);
++        cache.memo.keep_render(&pipeline, bytes);
++        self.note(Artifact::Render(Arc::clone(&pipeline)));
++        Some(Remembered::Compiled(pipeline))
++    }
++
++    /// The render pipeline of `key`, found: the variant of it the memo knows live, or the
++    /// pipeline an archive or the disk cache holds.
++    pub(crate) fn render(
++        &self,
++        key: &PipelineKey,
++    ) -> Option<Remembered<RenderPipeline, RenderVariant>> {
++        self.render_cached(key)
++            .or_else(|| self.render_from_disk(key))
++    }
++
+     /// Keep `pipeline`, linked now from the stage functions of `stage_keys`, in the memo, and on
+     /// disk where the directory does not hold those functions.
+     ///
+diff --git a/crates/metal2vulkan-runtime/src/shader_cache/creation.rs b/crates/metal2vulkan-runtime/src/shader_cache/creation.rs
+index 4c88dd5..6655598 100644
+--- a/crates/metal2vulkan-runtime/src/shader_cache/creation.rs
++++ b/crates/metal2vulkan-runtime/src/shader_cache/creation.rs
+@@ -62,7 +62,7 @@ use sha2::{Digest, Sha256};
+ use std::sync::Mutex;
+ 
+ /// The most entries each of the memo's maps keeps.
+-pub(crate) const ENTRIES: usize = 256;
++pub(crate) const ENTRIES: usize = 2048;
+ 
+ /// The tag a creation record's key hashes first, before the runtime's version ([`record_name`]).
+ const RECORD_KEY_TAG: &[u8] = b"metal2vulkan-runtime creation record key v1\0";
+diff --git a/crates/metal2vulkan-runtime/src/tests/shader_cache_off_thread.rs b/crates/metal2vulkan-runtime/src/tests/shader_cache_off_thread.rs
+index 06efad2..4cfbdb6 100644
+--- a/crates/metal2vulkan-runtime/src/tests/shader_cache_off_thread.rs
++++ b/crates/metal2vulkan-runtime/src/tests/shader_cache_off_thread.rs
+@@ -165,9 +165,9 @@ fn the_entries_a_device_handed_over_are_on_disk_once_it_has_gone() {
+          one's directory, read from their files and not from a queue of its own: {second:?}"
+     );
+     assert_eq!(
+-        second.misses, SWEEP,
+-        "each of the {SWEEP} states must link its own pipeline, which the directory holds none \
+-         of: {} lookups found nothing",
++        second.misses, 0,
++        "each of the {SWEEP} states links directly from the held functions without doomed disk \
++         probes for unwritten render pipeline artifacts: {} lookups found nothing",
+         second.misses
+     );
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/warm.rs b/crates/metal2vulkan-runtime/src/tests/warm.rs
+index 0d0e6a5..b61e0bf 100644
+--- a/crates/metal2vulkan-runtime/src/tests/warm.rs
++++ b/crates/metal2vulkan-runtime/src/tests/warm.rs
+@@ -1120,3 +1120,43 @@ fn the_record_in_making_names_its_place_and_how_long_it_worked() {
+         "every record made, none in making: {s:?}"
+     );
+ }
++
++/// A render record warmed by `Device::warm` stays in the device's kept variants so the program's
++/// subsequent `new_render_pipeline_state` takes back its shader modules, layout and `VkPipeline`
++/// with zero Vulkan object rebuilds and zero doomed render-pipeline disk misses.
++#[test]
++fn a_warmed_render_pipeline_is_taken_back_with_no_vulkan_rebuild() {
++    let scratch = Scratch::new("warm-render-kept");
++    let records = recorded(&scratch.0);
++    let render_record = PipelineRecord::from_bytes(&records[0].to_bytes()).unwrap();
++    let warm = device(&scratch.0, None, None);
++    warm.warm(vec![render_record], u64::MAX);
++    let s = warmed(&warm, 1);
++    assert_eq!(s.records_warmed, 1, "{s:?}");
++    let render = descriptor(&warm);
++    let before_work = warm.work_counts();
++    let before_cache = warm.shader_cache_statistics();
++    let state = warm
++        .new_render_pipeline_state(&render, &PipelineOptions::default())
++        .unwrap();
++    let after_work = warm.work_counts();
++    let after_cache = warm.shader_cache_statistics();
++    assert_eq!(
++        after_work.variants_taken_back - before_work.variants_taken_back,
++        1,
++        "the program's render creation must take back the warmed variant"
++    );
++    assert_eq!(
++        [
++            after_work.variant_pipelines_made - before_work.variant_pipelines_made,
++            after_work.shader_modules_made - before_work.shader_modules_made,
++            after_work.pipeline_layouts_made - before_work.pipeline_layouts_made,
++            after_work.stage_entries_specialized - before_work.stage_entries_specialized,
++            after_cache.render_pipeline_misses - before_cache.render_pipeline_misses,
++        ],
++        [0, 0, 0, 0, 0],
++        "a warmed render creation must rebuild no VkPipeline, module or layout and issue no \
++         render-pipeline disk miss"
++    );
++    drop(state);
++}

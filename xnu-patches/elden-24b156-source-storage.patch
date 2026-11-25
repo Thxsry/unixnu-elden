@@ -1,0 +1,23 @@
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -794,6 +794,20 @@
+ 	/* Initialize the file systems. */
+ 	bsd_init_kprintf("calling vfsinit\n");
+ 	vfsinit();
++
++	/*
++	 * elden: start the source-built UFS adapter (libShengSourceStorage.a) once IOKit is up.
++	 * Port of UniXNU-vermeer's vermeer-source-storage.patch. The adapter subclasses the
++	 * original IOBlockStorageDevice, so it registers only after SourceStorage has loaded the
++	 * prelinked IOStorageFamily and APFS. native_source_storage_start() returns at once
++	 * unless native-source-storage=1; native-ufs-probe=10/11 runs a class-free read-only
++	 * root check first, which also works on a native-only kernel. The weak import keeps
++	 * kernels without the archive linkable.
++	 */
++	extern void native_source_storage_start(void) __attribute__((weak_import));
++	if (&native_source_storage_start) {
++		native_source_storage_start();
++	}
+ #if DEVELOPMENT || DEBUG
+ 	native_apfs_load_probe();
+ 	native_mobile_graphics_load_probe();

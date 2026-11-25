@@ -1,0 +1,21 @@
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -489,8 +489,16 @@
+ 		(void)dwc3_queue(dev(), line, strlen(line));
+ 	} else if (!strncmp(cmd, "hid ", 4)) {
+ 		int (*submit)(const char *) = __atomic_load_n(&elden_usb_input_hook, __ATOMIC_ACQUIRE);
+-		const char *reply = !cmd_overflow && submit && submit(cmd + 4) ?
+-		    "\r\nELDEN INPUT queued\r\n" : "\r\nELDEN INPUT rejected\r\n";
++		const bool accepted = !cmd_overflow && submit && submit(cmd + 4);
++		const char *reply = accepted ? "\r\nELDEN INPUT queued\r\n" : "\r\nELDEN INPUT rejected\r\n";
++		unsigned enabled = 0;
++		if (accepted && !strncmp(cmd, "hid swipe ", 10) &&
++		    PE_parse_boot_argn("elden-present-trace", &enabled, sizeof(enabled)) && enabled == 1) {
++			uint64_t ns = 0;
++			absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++			snprintf(line, sizeof(line), "%sELDEN-PRESENT: hid-acceptedUs=%llu\r\n", reply, ns / 1000);
++			reply = line;
++		}
+ 		(void)dwc3_queue(dev(), reply, strlen(reply));
+ 	} else if (!cmd_overflow && !strcmp(cmd, "a830-metal")) {
+ 		if (!a830_metal_request()) {

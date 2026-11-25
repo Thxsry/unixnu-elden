@@ -1,0 +1,37 @@
+--- a/osfmk/kern/stack.c	2026-11-20 14:16:03
++++ b/osfmk/kern/stack.c	2026-11-20 14:16:03
+@@ -81,6 +81,16 @@
+ static SECURITY_READ_ONLY_LATE(vm_offset_t)  stack_addr_mask;
+ SECURITY_READ_ONLY_LATE(vm_offset_t)         kernel_stack_size;
+ SECURITY_READ_ONLY_LATE(vm_offset_t)         kernel_stack_mask;
++#if defined(__arm64__) && !defined(__ARM_16K_PG__)
++/*
++ * Elden/UniXNU: log2 of the kernel stack allocation alignment. Stock
++ * CoreEntitlements (AppleMobileFileIntegrity) bounds its DER recursion with
++ * (sp & ((1 << shift) - 1)) < 0x80, assuming the whole stack lies inside one
++ * 1 << shift aligned block, as with 16 KiB pages. The prelink binds only that
++ * AMFI GOT slot here; every other component keeps PAGE_SHIFT_CONST.
++ */
++uint32_t unixnu_kernel_stack_shift __attribute__((used));
++#endif
+ vm_offset_t                                  kernel_stack_depth_max;
+ 
+ struct stack_cache {
+@@ -173,7 +183,17 @@
+ 		    (void *) kernel_stack_size, PAGE_SIZE);
+ 	}
+ 
++#if defined(__arm64__) && !defined(__ARM_16K_PG__)
++	/*
++	 * Align the whole allocation (two lower guard pages, the stack, one upper
++	 * guard page) to one power-of-two block, so every sp in the stack has
++	 * (sp & stack_addr_mask) >= ptoa(2).
++	 */
++	stack_addr_mask = roundup_pow2(kernel_stack_size + ptoa(3)) - 1;
++	unixnu_kernel_stack_shift = (uint32_t)__builtin_ctzll(stack_addr_mask + 1);
++#else
+ 	stack_addr_mask = roundup_pow2(kernel_stack_size) - 1;
++#endif
+ 	kernel_stack_mask = ~stack_addr_mask;
+ }
+ STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, stack_init);

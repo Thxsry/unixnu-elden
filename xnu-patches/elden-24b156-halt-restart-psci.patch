@@ -1,0 +1,43 @@
+--- a/osfmk/arm64/elden/elden_usb_console.c	2026-11-20 16:10:31
++++ b/osfmk/arm64/elden/elden_usb_console.c	2026-11-20 16:10:31
+@@ -481,10 +481,40 @@
+ 	}
+ }
+ 
++/*
++ * The platform has no AppleARMPlatform/PMGR to install PE_halt_restart, so
++ * IOPlatformExpert::haltRestart() returned -1 and every launchd reboot ended
++ * in "Halt/Restart Timed Out". Restart and halt both go through the same PSCI
++ * reset as autoreset (to the bootloader, so RAM boots stay repeatable); the
++ * panic types keep their existing path.
++ */
++extern int (*PE_halt_restart)(unsigned int type);
++#define ELDEN_PE_HALT_CPU 0     /* kPEHaltCPU (IOKit/IOPlatformExpert.h) */
++#define ELDEN_PE_RESTART_CPU 1  /* kPERestartCPU */
++
++static int
++elden_halt_restart(unsigned int type)
++{
++	if (type != ELDEN_PE_HALT_CPU && type != ELDEN_PE_RESTART_CPU) {
++		return -1;
++	}
++	int owned = 0;
++	in_reset = 1;
++	if (capture) {
++		for (unsigned i = 0; i < 1000 && !(owned = trylock(&dev_lock)); i++) {
++			spin_us(100);
++		}
++	}
++	reset_to_fastboot(type == ELDEN_PE_HALT_CPU ? "halt" : "restart", owned);
++}
++
+ void
+ elden_usb_thread_start(void)
+ {
+ 	thread_t t = THREAD_NULL;
++	if (PE_halt_restart == NULL) {
++		PE_halt_restart = elden_halt_restart;
++	}
+ 	if (!capture) {
+ 		return;
+ 	}

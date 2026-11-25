@@ -1,0 +1,198 @@
+--- a/bsd/kern/elden_rtc_calibration.inc
++++ b/bsd/kern/elden_rtc_calibration.inc
+@@ -10,23 +10,42 @@
+ static const char elden_rtc_cal_name[] = ".elden-rtc-offset-v1";
+ 
+ static int
+-elden_rtc_cal_check_file(vnode_t file, mount_t data_mount, uint64_t size, vfs_context_t ctx)
++elden_rtc_cal_check_file(vnode_t file, mount_t data_mount, uint64_t size, vfs_context_t ctx,
++    const char *phase)
+ {
+-	if (vnode_mount(file) != data_mount || vnode_vtype(file) != VREG) {
++	bool same_mount = vnode_mount(file) == data_mount;
++	enum vtype type = vnode_vtype(file);
++	if (!same_mount || type != VREG) {
++		printf("ELDEN_RTC_CAL: attrs phase=%s same_mount=%d type=%d expected_type=%d status=%d\n",
++		    phase, same_mount, type, VREG, EPERM);
+ 		return EPERM;
+ 	}
+-	struct vnode_attr attr;
++	struct vnode_attr attr = {0};
+ 	VATTR_INIT(&attr);
+ 	VATTR_WANTED(&attr, va_uid);
+ 	VATTR_WANTED(&attr, va_mode);
+ 	VATTR_WANTED(&attr, va_nlink);
+ 	VATTR_WANTED(&attr, va_data_size);
++	uint64_t required = attr.va_active;
+ 	int error = vnode_getattr(file, &attr, ctx);
+ 	if (error) {
++		printf("ELDEN_RTC_CAL: attrs phase=%s getattr_status=%d\n", phase, error);
+ 		return error;
+ 	}
+-	return VATTR_IS(&attr, va_uid, 0) && VATTR_IS(&attr, va_mode, 0600) &&
+-	       VATTR_IS(&attr, va_nlink, 1) && VATTR_IS(&attr, va_data_size, size) ? 0 : EPERM;
++	/* The vnode type is checked above. Include all permission and special bits. */
++	unsigned permissions = attr.va_mode & ALLPERMS;
++	bool valid = VATTR_IS(&attr, va_uid, 0) &&
++	    VATTR_IS_SUPPORTED(&attr, va_mode) && permissions == 0600 &&
++	    VATTR_IS(&attr, va_nlink, 1) && VATTR_IS(&attr, va_data_size, size);
++	if (!valid || attr.va_mode != 0600) {
++		printf("ELDEN_RTC_CAL: attrs phase=%s status=%d missing=%#llx uid=%u "
++		    "mode=%#o perms=%#o nlink=%llu size=%llu expected_size=%llu\n",
++		    phase, valid ? 0 : EPERM, (unsigned long long)(required & ~attr.va_supported),
++		    (unsigned)attr.va_uid, (unsigned)attr.va_mode, permissions,
++		    (unsigned long long)attr.va_nlink, (unsigned long long)attr.va_data_size,
++		    (unsigned long long)size);
++	}
++	return valid ? 0 : EPERM;
+ }
+ 
+ static int
+@@ -40,7 +59,7 @@
+ 	if (error) {
+ 		return error;
+ 	}
+-	error = elden_rtc_cal_check_file(file, data_mount, sizeof(*record), ctx);
++	error = elden_rtc_cal_check_file(file, data_mount, sizeof(*record), ctx, "read-record");
+ 	if (!error) {
+ 		error = vnode_authorize(file, NULLVP, KAUTH_VNODE_READ_DATA, ctx);
+ 	}
+@@ -59,7 +78,7 @@
+ /* Both names are single components relative to the same verified Data root fd. */
+ static int
+ elden_rtc_cal_save(proc_t p, user_addr_t scratch, vnode_t data_root, mount_t data_mount,
+-    vfs_context_t ctx, struct elden_rtc_cal_record *record)
++    vfs_context_t ctx, struct elden_rtc_cal_record *record, const char **stage)
+ {
+ 	char temporary[48];
+ 	uint64_t nonce;
+@@ -70,6 +89,7 @@
+ 	user_addr_t root_path = scratch + 0x400;
+ 	user_addr_t temp_path = scratch + 0x500;
+ 	user_addr_t final_path = scratch + 0x600;
++	*stage = "copyout-paths";
+ 	int error = copyout(elden_rtc_cal_path, root_path, sizeof(elden_rtc_cal_path));
+ 	if (!error) {
+ 		error = copyout(temporary, temp_path, strlen(temporary) + 1);
+@@ -85,6 +105,7 @@
+ 	struct open_args dir = {
+ 		.path = root_path, .flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC,
+ 	};
++	*stage = "open-root";
+ 	error = open(p, &dir, &root_fd);
+ 	if (error) {
+ 		return error;
+@@ -92,10 +113,12 @@
+ 	struct fileproc *root_fp = NULL, *file_fp = NULL;
+ 	vnode_t directory = NULLVP, file = NULLVP, named = NULLVP;
+ 	bool published = false, file_iocount = false;
++	*stage = "get-root-vnode";
+ 	error = fp_getfvp(p, root_fd, &root_fp, &directory);
+ 	if (error) {
+ 		goto done;
+ 	}
++	*stage = "verify-root";
+ 	if (!elden_data_store_qualified() || directory != data_root ||
+ 	    vnode_mount(data_root) != data_mount ||
+ 	    (vfs_flags(data_mount) & (MNT_RDONLY | MNT_IGNORE_OWNERSHIP))) {
+@@ -107,19 +130,24 @@
+ 		.fd = root_fd, .path = temp_path, .mode = 0600,
+ 		.flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW_ANY | O_RESOLVE_BENEATH | O_CLOEXEC,
+ 	};
++	*stage = "create-temp";
+ 	error = openat(p, &create, &file_fd);
+ 	if (error) {
+ 		goto done;
+ 	}
++	*stage = "get-temp-vnode";
+ 	error = fp_getfvp(p, file_fd, &file_fp, &file);
+ 	if (!error) {
++		*stage = "pin-temp-vnode";
+ 		error = vnode_getwithref(file);
+ 		file_iocount = !error;
+ 	}
+ 	if (!error) {
+-		error = elden_rtc_cal_check_file(file, data_mount, 0, ctx);
+-	}
+-	if (!error) {
++		*stage = "check-temp-empty";
++		error = elden_rtc_cal_check_file(file, data_mount, 0, ctx, *stage);
++	}
++	if (!error) {
++		*stage = "write-record";
+ 		int residual = sizeof(*record);
+ 		error = vn_rdwr(UIO_WRITE, file, (caddr_t)record, sizeof(*record), 0,
+ 		    UIO_SYSSPACE, IO_NOCACHE | IO_SYNC | IO_UNIT, vfs_context_ucred(ctx), &residual, p);
+@@ -128,9 +156,11 @@
+ 		}
+ 	}
+ 	if (!error) {
+-		error = elden_rtc_cal_check_file(file, data_mount, sizeof(*record), ctx);
+-	}
+-	if (!error) {
++		*stage = "check-temp-record";
++		error = elden_rtc_cal_check_file(file, data_mount, sizeof(*record), ctx, *stage);
++	}
++	if (!error) {
++		*stage = "sync-temp";
+ 		error = VNOP_FSYNC(file, MNT_WAIT, ctx);
+ 	}
+ 	bool same_file = false;
+@@ -139,6 +169,9 @@
+ 		    VNODE_LOOKUP_NOFOLLOW | VNODE_LOOKUP_NOFOLLOW_ANY | VNODE_LOOKUP_NOCROSSMOUNT,
+ 		    &named, ctx, data_root);
+ 		same_file = !lookup_error && named == file;
++		if (!error && !same_file) {
++			printf("ELDEN_RTC_CAL: temp name verification lookup_status=%d\n", lookup_error);
++		}
+ 		if (named) {
+ 			vnode_put(named);
+ 		}
+@@ -150,6 +183,7 @@
+ 	struct close_args close_file = { .fd = file_fd };
+ 	int close_error = sys_close(p, &close_file, &result);
+ 	if (!error) {
++		*stage = same_file ? "close-temp" : "verify-temp-name";
+ 		error = same_file ? close_error : EXDEV;
+ 	}
+ 
+@@ -158,19 +192,25 @@
+ 			.fromfd = root_fd, .from = temp_path, .tofd = root_fd, .to = final_path,
+ 			.flags = RENAME_EXCL | RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH,
+ 		};
++		*stage = "publish-rename";
+ 		error = renameatx_np(p, &publish, &result);
+ 		published = !error;
+ 	}
+ 	if (published) {
++		*stage = "sync-root";
+ 		error = VNOP_FSYNC(data_root, MNT_WAIT, ctx);
+ 		if (!error && !elden_data_store_qualified()) {
++			*stage = "verify-store-after-sync";
+ 			error = EIO;
+ 		}
+ 	} else if (same_file) {
+ 		struct unlinkat_args remove = {
+ 			.fd = root_fd, .path = temp_path, .flag = AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH,
+ 		};
+-		(void)unlinkat(p, &remove, &result);
++		int cleanup_error = unlinkat(p, &remove, &result);
++		if (cleanup_error) {
++			printf("ELDEN_RTC_CAL: temp cleanup refused status=%d\n", cleanup_error);
++		}
+ 	}
+ done:
+ 	if (root_fp) {
+@@ -267,9 +307,10 @@
+ 		return;
+ 	}
+ 	if (create) {
+-		error = elden_rtc_cal_save(p, scratch, data_root, data_mount, ctx, &record);
++		const char *stage;
++		error = elden_rtc_cal_save(p, scratch, data_root, data_mount, ctx, &record, &stage);
+ 		if (error) {
+-			printf("ELDEN_RTC_CAL: record commit refused status=%d\n", error);
++			printf("ELDEN_RTC_CAL: record commit refused stage=%s status=%d\n", stage, error);
+ 			return;
+ 		}
+ 		/* Re-sample after synchronous filesystem I/O so commit latency does not become clock error. */

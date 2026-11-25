@@ -1,0 +1,400 @@
+diff -ruN a/EldenWifi24B156/EldenWifi24B156.cpp b/EldenWifi24B156/EldenWifi24B156.cpp
+--- a/EldenWifi24B156/EldenWifi24B156.cpp	2026-11-23 14:31:31
++++ b/EldenWifi24B156/EldenWifi24B156.cpp	2026-11-25 11:06:08
+@@ -49,6 +49,7 @@
+ #include "Sm8750AossQmp.h"
+ #include "hw/wcn/WcnPower.h"
+ #include "hw/wcn/WcnSharedPower.h"
++#include "hw/wcn/WcnSharedPowerApi.h"
+ #include "hw/wcn/WlanGpio.h"
+ #include "hw/wcn/WlanPower.h"
+ #include "hw/wcn/OlCprPlan.h"
+@@ -174,6 +175,12 @@
+     Sm8750AossQmp qmp = {};
+     EldenWlanGpio wlanGpio = {};
+     EldenWcnSharedPower wcnShared = {};
++    MmioWin btChanWin;
++    int btApid = -1;
++    volatile uint32_t sleepClkState = 0;
++    uint64_t btNextEpoch = 0;
++    volatile uint64_t btActiveEpoch = 0;
++    volatile uint64_t btStoppedEpoch = 0;
+     bool spmiUncertain = false, aossUncertain = false, rscUncertain = false;
+ 
+     /* PCIe0 root/endpoint/MSI mappings */
+@@ -230,7 +237,7 @@
+     char macText[40] = {};
+     size_t macTextLen = 0;
+ 
+-    bool mapBase() {
++    bool mapWcnBase() {
+         return gcc.map(ELDEN_BT_GCC_BASE, ELDEN_BT_GCC_BYTES) &&
+                spmiCore.map(ELDEN_ADC_SPMI_CORE, ELDEN_ADC_SPMI_CORE_BYTES) &&
+                spmiOwner.map(ELDEN_ADC_SPMI_OWNER, ELDEN_ADC_SPMI_OWNER_BYTES) &&
+@@ -241,10 +248,13 @@
+                wlanGpioWin.map(ELDEN_BT_TLMM_BASE + (uint64_t)ELDEN_BT_PIN_WLAN_EN * ELDEN_BT_GPIO_STRIDE, 0x1000u) &&
+                wcnSwPinsWin.map(0x0f112000ull, 0x2000u) &&
+                wlanHostSolWin.map(0x0f1ca000ull, 0x1000u) &&
+-               pciePinsWin.map(0x0f166000ull, 0x3000u) &&
+-               smmuWin.map(ELDEN_WIFI_SMMU_BASE, 0x100000u);
++               pciePinsWin.map(0x0f166000ull, 0x3000u);
+     }
+ 
++    bool mapWifiBase() {
++        return smmuWin.map(ELDEN_WIFI_SMMU_BASE, 0x100000u) && mapPcieWindows();
++    }
++
+     bool mapPcieWindows() {
+         for (unsigned i = 0; i < EldenPcieWindowCount; ++i) {
+             if (!pcieWin[i].map(elden_pcie_window_base(i), elden_pcie_window_bytes(i))) {
+@@ -257,6 +267,7 @@
+ };
+ 
+ WifiPlatform *gPlat = nullptr;
++volatile uint32_t gWcnInitState = 0;
+ 
+ /* ---------------- Observer-only SPMI helpers (serialized via EldenSpmi/TransactionGate) ---------------- */
+ 
+@@ -320,12 +331,8 @@
+     int rc = -110;
+     for (unsigned n = 0; n < 2000u; ++n) {
+         uint32_t st = chanWin->rd32(0x08u);
+-        if (st & 0xeu) {
+-            rc = -5;
+-            break;
+-        }
+         if (st & 1u) {
+-            rc = 0;
++            rc = (st & 0xeu) ? -5 : 0;
+             break;
+         }
+         IODelay(1);
+@@ -337,6 +344,17 @@
+ 
+ void prepareSleepClockAndWcnPins(WifiPlatform *p)
+ {
++    for (;;) {
++        uint32_t st = __atomic_load_n(&p->sleepClkState, __ATOMIC_ACQUIRE);
++        if (st == 2u) return;
++        if (st == 0u) {
++            uint32_t expected = 0u;
++            if (__atomic_compare_exchange_n(&p->sleepClkState, &expected, 1u,
++                                            false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++                break;
++        }
++        IOSleep(10);
++    }
+     /* 1. Enable PMK8550 GPIO3 (SID 0, PPID 0x0ba, 32.768 kHz alt_sleep_clk).
+      *    Peach hw_params sets internal_sleep_clock=false; UEFI leaves 0x0ba off,
+      *    causing WCN7861 AON to wedge permanently upon first idle sleep. */
+@@ -413,6 +431,7 @@
+            g19Old, p->wcnSwPinsWin.rd32(0x1000u),
+            g202Old, p->wlanHostSolWin.rd32(0x0u),
+            g104Old, p->pciePinsWin.rd32(0x2000u));
++    __atomic_store_n(&p->sleepClkState, 2u, __ATOMIC_RELEASE);
+ }
+ 
+ /* ---------------- WCN Shared Power Callbacks ---------------- */
+@@ -557,11 +576,29 @@
+     return 0;
+ }
+ 
++int spmiFindUniqueEe0(const WifiPlatform *p, unsigned ppid)
++{
++    uint32_t ver = p->spmiCore.rd32(0u);
++    uint32_t cnt = p->spmiCore.rd32(4u) & 0x7ffu;
++    if (ver != ELDEN_ADC_SPMI_VERSION || cnt != ELDEN_ADC_SPMI_APIDS) return -95;
++    int found = -19;
++    unsigned ee0Matches = 0;
++    for (unsigned i = 0; i < cnt; ++i) {
++        uint32_t row = p->spmiCore.rd32(0x2000u + 4u * i);
++        if (!row || ((row >> 8) & 0xfffu) != ppid) continue;
++        if ((p->spmiOwner.rd32(4u * i) & 7u) == 0u) {
++            found = (int)i;
++            ++ee0Matches;
++        }
++    }
++    return (found >= 0 && ee0Matches == 1u) ? found : -1;
++}
++
+ int wcnBtGet(void *ctx, bool *high)
+ {
+     auto *p = static_cast<WifiPlatform *>(ctx);
+     int owner = -1;
+-    int apid = spmiFindPpid(p, ELDEN_BT_ENABLE_PPID, &owner);
++    int apid = (p->btApid >= 0) ? p->btApid : spmiFindPpid(p, ELDEN_BT_ENABLE_PPID, &owner);
+     if (apid < 0) return apid;
+     static const uint8_t regs[8] = { 0x04u, 0x05u, 0x40u, 0x41u, 0x42u, 0x44u, 0x45u, 0x46u };
+     uint8_t r[8] = {};
+@@ -574,7 +611,51 @@
+     return 0;
+ }
+ 
+-int wcnBtSetRefused(void *, bool) { return -95; } /* Wi-Fi path never touches BT_EN */
++int wcnBtSet(void *ctx, bool high)
++{
++    auto *p = static_cast<WifiPlatform *>(ctx);
++    if (p->spmiUncertain) return -71;
++    if (p->btApid < 0) {
++        int apid = spmiFindUniqueEe0(p, ELDEN_BT_ENABLE_PPID);
++        if (apid < 0) return apid;
++        if (!p->btChanWin.map(0x0c500000ull + (uint64_t)(unsigned)apid * 0x1000ull, 0x1000u))
++            return -12;
++        p->btApid = apid;
++    }
++    if ((p->spmiOwner.rd32(4u * (unsigned)p->btApid) & 7u) != 0u) return -1;
++    static const uint8_t regs8[8] = { 0x04u, 0x05u, 0x40u, 0x41u, 0x42u, 0x44u, 0x45u, 0x46u };
++    uint8_t before[8] = {};
++    for (unsigned i = 0; i < 8u; ++i) {
++        int rc = spmiObsRead8(p, p->btApid, regs8[i], &before[i]);
++        if (rc) return rc;
++    }
++    if (before[0] != 0x10u || before[1] < 0x10u || before[1] > 0x13u) return -95;
++    const uint8_t wrRegs[6] = { 0x42u, 0x41u, 0x45u, 0x44u, 0x40u, 0x46u };
++    const uint8_t wrVals[6] = {
++        (uint8_t)((before[4] & ~7u) | 5u),
++        (uint8_t)((before[3] & ~7u) | 1u),
++        (uint8_t)(before[6] & ~0x30u),
++        (uint8_t)((before[5] & ~0x8fu) | (high ? 0x80u : 0u)),
++        (uint8_t)((before[2] & ~3u) | 1u),
++        (uint8_t)(before[7] | 0x80u),
++    };
++    for (unsigned i = 0; i < 6u; ++i) {
++        int rc = spmiChanWrite8(p, &p->btChanWin, p->btApid, wrRegs[i], wrVals[i]);
++        if (rc) return rc;
++    }
++    uint8_t after[8] = {};
++    for (unsigned i = 0; i < 8u; ++i) {
++        int rc = spmiObsRead8(p, p->btApid, regs8[i], &after[i]);
++        if (rc) return rc;
++    }
++    if ((after[2] & 3u) != 1u || (after[3] & 7u) != 1u || (after[4] & 7u) != 5u ||
++        (after[5] & 0x0fu) != 0u || (after[6] & 0x30u) != 0u || (after[7] & 0x80u) == 0u ||
++        ((after[5] & 0x80u) != 0u) != high) {
++        p->spmiUncertain = true;
++        return -71;
++    }
++    return 0;
++}
+ 
+ int wcnWlanGet(void *ctx, bool *high)
+ {
+@@ -623,6 +704,39 @@
+     return elden_wlan_gpio_set(&static_cast<WifiPlatform *>(ctx)->wlanGpio, high);
+ }
+ 
++WifiPlatform *ensureWcnPlatform(void)
++{
++    for (;;) {
++        uint32_t st = __atomic_load_n(&gWcnInitState, __ATOMIC_ACQUIRE);
++        if (st == 2u) return gPlat;
++        if (st == 3u) return nullptr;
++        if (st == 0u) {
++            uint32_t expected = 0u;
++            if (__atomic_compare_exchange_n(&gWcnInitState, &expected, 1u,
++                                            false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++                auto *p = new WifiPlatform;
++                if (!p || !p->mapWcnBase()) {
++                    if (p) delete p;
++                    __atomic_store_n(&gWcnInitState, 3u, __ATOMIC_RELEASE);
++                    return nullptr;
++                }
++                p->rpmhIo = { p, rscRd, rscWr, delayUs };
++                p->aossIo = { p, aossRd, aossWr, delayUs };
++                p->ipccIo = { p, ipccRd, ipccWr, delayUs };
++                Sm8750AossQmpInit(&p->qmp, &p->aossIo, 0x400u, &p->ipccIo);
++                p->wlanGpio = { p, wlanGpioRd, wlanGpioWr, delayUs, false, false };
++                p->wcnShared.supply.io = { p, wcnPreflight, wcnRailRead, wcnRailVote, wcnQmpSend,
++                                           wcnBtSet, wcnBtGet, wcnWlanGet, wcnParents, nowUs, delayUs };
++                p->wcnShared.wlan_set = wlanGpioSetCb;
++                gPlat = p;
++                __atomic_store_n(&gWcnInitState, 2u, __ATOMIC_RELEASE);
++                return p;
++            }
++        }
++        IOSleep(10);
++    }
++}
++
+ /* ---------------- PCIe0 Root Power + Root/Endpoint/Config/MSI Callbacks ---------------- */
+ 
+ int readRootRail(WifiPlatform *p, unsigned idx, EldenPcieRail *out)
+@@ -711,6 +825,11 @@
+             printf("ELDEN-WIFI-P1:   rail[%u] %s mv=%u(max=%u) st=%02x en=%02x mode=%02x\n",
+                    i, r.resource, s.mv, r.maximum, s.status, s.enable, s.mode);
+         }
++        if (rc == EldenWcnPowerAgain && !p->wcnShared.held && !p->wcnShared.supply.quarantined &&
++            p->wcnShared.state[EldenWcnWlan] == EldenWcnLeaseOff) {
++            IOSleep(50);
++            continue;
++        }
+         if (rc != EldenWcnPowerIdentity || p->wcnShared.prepared || p->wcnShared.held)
+             return rc;
+         IOSleep(200);
+@@ -1401,13 +1520,11 @@
+         IOSleep(250);
+     IOSleep(3000);
+ 
+-    auto *p = new WifiPlatform;
+-    if (!p || !p->mapBase() || !p->mapPcieWindows()) {
++    WifiPlatform *p = ensureWcnPlatform();
++    if (!p || !p->mapWifiBase()) {
+         printf("ELDEN-WIFI-P1: base/pcie map failed\n");
+-        if (p) delete p;
+         return;
+     }
+-    gPlat = p;
+ 
+     /* Step 1: Verify LUN 4 modem_a Peach HW2.0 firmware files (read-only). */
+     uint32_t mLun = 0;
+@@ -1495,15 +1612,7 @@
+         IOSleep(500);
+     }
+ 
+-    /* Wire WCN shared power + PCIe0 root power + 127-write TB322FC PHY + LTSSM L0. */
+-    p->rpmhIo = { p, rscRd, rscWr, delayUs };
+-    p->aossIo = { p, aossRd, aossWr, delayUs };
+-    p->ipccIo = { p, ipccRd, ipccWr, delayUs };
+-    Sm8750AossQmpInit(&p->qmp, &p->aossIo, 0x400u, &p->ipccIo);
+-    p->wlanGpio = { p, wlanGpioRd, wlanGpioWr, delayUs, false, false };
+-    p->wcnShared.supply.io = { p, wcnPreflight, wcnRailRead, wcnRailVote, wcnQmpSend,
+-                               wcnBtSetRefused, wcnBtGet, wcnWlanGet, wcnParents, nowUs, delayUs };
+-    p->wcnShared.wlan_set = wlanGpioSetCb;
++    /* Shared WCN power/QMP/RPMh/TLMM state is initialized once in ensureWcnPlatform(). */
+ 
+     p->pciePins = { p, pciePinRd, pciePinWr, delayUs, false, false };
+     p->pcieRoot.io = { p, pcieAdmit, pciePinsCb, pciePowerUpCb, pcieGccGateCb, pcieRdCb, pcieWrCb, nowUs, delayUs };
+@@ -1588,6 +1697,94 @@
+ }
+ 
+ } // namespace
++
++extern "C" int elden_wcn_bt_acquire(uint64_t *out_epoch)
++{
++    if (!out_epoch) return -22;
++    *out_epoch = 0;
++    WifiPlatform *p = ensureWcnPlatform();
++    if (!p) return -12;
++    prepareSleepClockAndWcnPins(p);
++    const uint64_t epoch = __atomic_add_fetch(&p->btNextEpoch, 1ull, __ATOMIC_ACQ_REL);
++    int rc = EldenWcnPowerAgain;
++    for (unsigned attempt = 0; attempt < 60u; ++attempt) {
++        rc = elden_wcn_shared_acquire(&p->wcnShared, EldenWcnBluetooth, epoch);
++        if (!rc) break;
++        if (rc == EldenWcnPowerAgain && !p->wcnShared.held && !p->wcnShared.supply.quarantined &&
++            p->wcnShared.state[EldenWcnBluetooth] == EldenWcnLeaseOff) {
++            IOSleep(50);
++            continue;
++        }
++        if (rc == EldenWcnPowerIdentity && !p->wcnShared.prepared && !p->wcnShared.held && attempt < 10u) {
++            IOSleep(200);
++            continue;
++        }
++        break;
++    }
++    if (rc) {
++        printf("ELDEN-BT-PWR: acquire epoch=%llu rc=%d qmp=%u votes=%u held=%u spmi=%u\n",
++               (unsigned long long)epoch, rc, p->wcnShared.supply.qmp_messages,
++               p->wcnShared.supply.rail_votes, p->wcnShared.held ? 1u : 0u,
++               elden_spmi_transaction_state());
++        return rc;
++    }
++    __atomic_store_n(&p->btStoppedEpoch, 0ull, __ATOMIC_RELEASE);
++    __atomic_store_n(&p->btActiveEpoch, epoch, __ATOMIC_RELEASE);
++    *out_epoch = epoch;
++    return 0;
++}
++
++extern "C" int elden_wcn_bt_stop(uint64_t epoch)
++{
++    WifiPlatform *p = gPlat;
++    if (!p || !epoch) return -11;
++    int rc = EldenWcnPowerAgain;
++    for (unsigned attempt = 0; attempt < 60u; ++attempt) {
++        rc = elden_wcn_shared_stop(&p->wcnShared, EldenWcnBluetooth, epoch);
++        if (!rc) break;
++        if (rc == EldenWcnPowerAgain && !p->wcnShared.held && !p->wcnShared.supply.quarantined &&
++            p->wcnShared.state[EldenWcnBluetooth] == EldenWcnLeaseOn &&
++            p->wcnShared.epoch[EldenWcnBluetooth] == epoch) {
++            IOSleep(50);
++            continue;
++        }
++        break;
++    }
++    if (!rc) {
++        __atomic_store_n(&p->btActiveEpoch, 0ull, __ATOMIC_RELEASE);
++        __atomic_store_n(&p->btStoppedEpoch, epoch, __ATOMIC_RELEASE);
++    }
++    return rc;
++}
++
++extern "C" int elden_wcn_power_lease_check(uint64_t epoch, unsigned operation)
++{
++    WifiPlatform *p = gPlat;
++    if (!p || !epoch) return -11;
++    if (operation == 1u || operation == 2u)
++        return elden_wcn_shared_check(&p->wcnShared, EldenWcnBluetooth, epoch);
++    if (operation == 3u) {
++        if (__atomic_load_n(&p->wcnShared.faulted, __ATOMIC_ACQUIRE))
++            return -11;
++        if (__atomic_load_n(&p->btStoppedEpoch, __ATOMIC_ACQUIRE) != epoch)
++            return -11;
++        return elden_wcn_shared_check(&p->wcnShared, EldenWcnBluetooth, epoch) != 0 ? 0 : -11;
++    }
++    return -22;
++}
++
++extern "C" uint32_t elden_wcn_power_parent_hz(uint64_t epoch, unsigned source)
++{
++    WifiPlatform *p = gPlat;
++    if (!p || !epoch) return 0u;
++    const bool live = elden_wcn_shared_check(&p->wcnShared, EldenWcnBluetooth, epoch) == 0;
++    const bool stopped = !__atomic_load_n(&p->wcnShared.faulted, __ATOMIC_ACQUIRE) &&
++                         __atomic_load_n(&p->btStoppedEpoch, __ATOMIC_ACQUIRE) == epoch;
++    if (!live && !stopped) return 0u;
++    uint32_t mainHz = 0, evenHz = 0;
++    if (wcnParents(p, &mainHz, &evenHz)) return 0u;
++    return source == 1u ? mainHz : (source == 6u ? evenHz : 0u);
++}
+ 
+ extern "C" int elden_wlan_power_ready(const void *provider, uint64_t epoch)
+ {
+diff -ruN a/EldenWifi24B156/hw/wcn/WcnSharedPowerApi.h b/EldenWifi24B156/hw/wcn/WcnSharedPowerApi.h
+--- a/EldenWifi24B156/hw/wcn/WcnSharedPowerApi.h	1970-01-01 08:00:00
++++ b/EldenWifi24B156/hw/wcn/WcnSharedPowerApi.h	2026-11-25 11:04:30
+@@ -0,0 +1,35 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Shared WCN7861 Bluetooth power lease API exported by EldenWifi24B156.cpp
++ * (backed by gPlat->wcnShared + prepareSleepClockAndWcnPins). */
++#ifndef ELDEN_WCN_SHARED_POWER_API_H
++#define ELDEN_WCN_SHARED_POWER_API_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Acquires the shared WCN7861 power rails + 32.768 kHz sleep clock + AOSS PDC
++ * + PMIC GPIO 0x58a BT_EN high for Bluetooth, safely coexisting with live Wi-Fi.
++ * Returns 0 and writes a strictly increasing epoch to *out_epoch on success. */
++int elden_wcn_bt_acquire(uint64_t *out_epoch);
++
++/* Drives PMIC GPIO 0x58a BT_EN low, waits 100 ms, verifies low readback, and
++ * releases the Bluetooth lease without disturbing live Wi-Fi or shared rails. */
++int elden_wcn_bt_stop(uint64_t epoch);
++
++/* Epoch-bound lease check consumed by UartBackend.cpp / UartPlatform.c:
++ *   operation == 1 (Acquire) / 2 (Live): 0 iff BT lease is live for epoch.
++ *   operation == 3 (RadioStopped):       0 iff BT epoch was cleanly stopped. */
++int elden_wcn_power_lease_check(uint64_t epoch, unsigned operation);
++
++/* Returns live verified GPLL0 parent rate (source 1 = main 600 MHz, source 6 =
++ * even 300 MHz) when BT epoch is live or cleanly stopped; 0 otherwise. */
++uint32_t elden_wcn_power_parent_hz(uint64_t epoch, unsigned source);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* ELDEN_WCN_SHARED_POWER_API_H */

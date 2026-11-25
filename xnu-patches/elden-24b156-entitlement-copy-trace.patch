@@ -1,0 +1,85 @@
+--- a/bsd/kern/kern_cs.c
++++ b/bsd/kern/kern_cs.c
+@@ -1835,6 +1835,9 @@
+  * Note: the entitlements may be NULL if there is nothing cached.
+  */
+ 
++/* Elden: lets libkern constructor traces panic with details during the copy. */
++int elden_ent_copy_active;
++
+ int
+ cs_entitlements_dictionary_copy_vnode(vnode_t vnode, off_t offset, void **entitlements)
+ {
+@@ -1850,7 +1853,72 @@
+ 		return 0;
+ 	}
+ 
++#if DEVELOPMENT || DEBUG
++	/* Elden: show the entitlements the kernel hands to AMFI's dictionary copy. */
++	unsigned int elden_trace = 0;
++	if (PE_parse_boot_argn("elden-ent-trace", &elden_trace, sizeof(elden_trace)) && elden_trace) {
++		const CS_GenericBlob *der = csblob->csb_der_entitlements_blob;
++		const CS_GenericBlob *xml = csblob->csb_entitlements_blob;
++		uint32_t der_len = der ? ntohl(der->length) : 0;
++		printf("ELDEN_ENT: copy %s pid=%d os=%p der=%u xml=%u\n",
++		    vnode->v_name ? vnode->v_name : "?", proc_selfpid(), csblob->csb_entitlements,
++		    der_len, xml ? ntohl(xml->length) : 0);
++		{
++			uint32_t h = 2166136261u;
++			const uint8_t *db = (const uint8_t *)der;
++			for (uint32_t i = 0; der && i < der_len; i++) {
++				h = (h ^ db[i]) * 16777619u;
++			}
++			const uint64_t *osw = (const uint64_t *)csblob->csb_entitlements;
++			const uint64_t *ro = osw ? (const uint64_t *)osw[2] : NULL;
++			const uint64_t *ctx = ro ? (const uint64_t *)ro[0xd0 / 8] : NULL;
++			printf("ELDEN_ENT: der@%p fnv=%08x mem=%p+%#lx ro=%p ctx=%p e0=%llx\n", der, h,
++			    (void *)csblob->csb_mem_kaddr, (unsigned long)csblob->csb_mem_size, ro, ctx,
++			    ro ? ro[0xe0 / 8] : 0);
++			if (ctx) {
++				printf("ELDEN_ENT: ctx %llx %llx %llx %llx %llx %llx %llx %llx\n",
++				    ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5], ctx[6], ctx[7]);
++				/* Root DER element walked by AMFI: ctx+8 {.., .., tag, ptr, len} */
++				const uint8_t *ep = (const uint8_t *)ctx[4];
++				uint64_t el = ctx[5];
++				if (ep && el) {
++					uint32_t eh = 2166136261u;
++					for (uint64_t i = 0; i < el && i < 4096; i++) {
++						eh = (eh ^ ep[i]) * 16777619u;
++					}
++					printf("ELDEN_ENT: elem ptr=%p len=%llu fnv=%08x head=%02x%02x%02x%02x%02x%02x%02x%02x\n",
++					    ep, el, eh, ep[0], ep[1], ep[2], ep[3], ep[4], ep[5], ep[6], ep[7]);
++				}
++			}
++		}
++		if (der && der_len <= 160) {
++			const uint8_t *b = (const uint8_t *)der;
++			char hex[2 * 160 + 1];
++			for (uint32_t i = 0; i < der_len; i++) {
++				snprintf(hex + 2 * i, 3, "%02x", b[i]);
++			}
++			hex[2 * der_len] = 0;
++			printf("ELDEN_ENT: der %s\n", hex);
++		}
++	}
++	elden_ent_copy_active = elden_trace ? 1 : 0;
++#endif
+ 	*entitlements = csblob_entitlements_dictionary_copy(csblob);
++#if DEVELOPMENT || DEBUG
++	elden_ent_copy_active = 0;
++#endif
++#if DEVELOPMENT || DEBUG
++	if (elden_trace) {
++		const uint64_t *osw = (const uint64_t *)csblob->csb_entitlements;
++		const uint64_t *ro = osw ? (const uint64_t *)osw[2] : NULL;
++		const uint64_t *ctx = ro ? (const uint64_t *)ro[0xd0 / 8] : NULL;
++		printf("ELDEN_ENT: dict %p\n", *entitlements);
++		if (ctx) {
++			printf("ELDEN_ENT: ctx-after %llx %llx %llx %llx %llx %llx %llx %llx\n",
++			    ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5], ctx[6], ctx[7]);
++		}
++	}
++#endif
+ 	return 0;
+ }
+ 

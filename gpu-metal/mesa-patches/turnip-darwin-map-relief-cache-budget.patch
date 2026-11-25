@@ -1,0 +1,66 @@
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 7593c46..d960c36 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -768,6 +768,19 @@ darwin_cache_put(struct tu_device *dev, struct darwin_retire_state *retire, cons
+    if (retire->cache_bytes > retire->cache_stats.bytes_peak)
+       retire->cache_stats.bytes_peak = retire->cache_bytes;
+    ++retire->cache_stats.inserts;
++   /* The cache keeps each BO's CPU view too, and a task's address space is bounded (about 7.4 GiB for an app without the extended
++    * virtual addressing entitlement): a program that freed several GiB left them all cached and mapped, and its next buffer of
++    * another size class could not be mapped (VK_ERROR_MEMORY_MAP_FAILED). The cache holds at most TU_DARWIN_BO_CACHE_MB (512 by
++    * default); the oldest go first. A BO the kernel still holds (VK_NOT_READY) stays. */
++   static const uint64_t budget = (uint64_t)debug_get_num_option("TU_DARWIN_BO_CACHE_MB", 512) << 20;
++   while (retire->cache_bytes > budget && retire->cache_count) {
++      unsigned oldest = 0;
++      for (unsigned i = 1; i < retire->cache_count; ++i)
++         if (retire->cache[i].stamp < retire->cache[oldest].stamp)
++            oldest = i;
++      if (darwin_cache_evict(dev, retire, oldest) != VK_SUCCESS)
++         break;
++   }
+    return true;
+ }
+ 
+@@ -1227,14 +1240,32 @@ darwin_bo_export_dmabuf(struct tu_device *dev, struct tu_bo *bo)
+    return -1;
+ }
+ 
++static VkResult darwin_bo_map_once(struct tu_device *dev, struct tu_bo *bo, void *placed_addr);
++
++/* A refused map first lets go of what cached and retired BOs hold of the task's address space and of the kernel's memory (their CPU
++ * views and the BOs), then asks once more. */
+ static VkResult
+ darwin_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
++{
++   VkResult result = darwin_bo_map_once(dev, bo, placed_addr);
++   if (result != VK_ERROR_MEMORY_MAP_FAILED)
++      return result;
++   struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
++   if (!retire || !darwin_relieve(dev, retire))
++      return result;
++   return darwin_bo_map_once(dev, bo, placed_addr);
++}
++
++static VkResult
++darwin_bo_map_once(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
+ {
+    NativeAdrenoAbiBoCpuMap req = {.handle = bo->darwin_handle};
+    NativeAdrenoAbiBoCpuMapReply reply = {};
+    kern_return_t kr = dw_call(NativeAdrenoMethodBoCpuMap, &req, sizeof(req), &reply, sizeof(reply));
+-   if (kr != KERN_SUCCESS)
++   if (kr != KERN_SUCCESS) {
++      darwin_note_refusal(dev, "BoCpuMap", bo->size, (uint64_t)kr);
+       return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED, "BoCpuMap failed: 0x%x", kr);
++   }
+ 
+    mach_vm_address_t address = (mach_vm_address_t)(uintptr_t)placed_addr;
+    mach_vm_size_t length = 0;
+@@ -1249,6 +1280,7 @@ darwin_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
+    if (kr != KERN_SUCCESS || !address || length < bo->size) {
+       NativeAdrenoAbiBoCpuUnmap undo = {.handle = bo->darwin_handle, .token = reply.token};
+       dw_call(NativeAdrenoMethodBoCpuUnmap, &undo, sizeof(undo), NULL, 0);
++      darwin_note_refusal(dev, "CpuMap (IOConnectMapMemory64)", bo->size, (uint64_t)kr);
+       return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED, "IOConnectMapMemory64 failed: 0x%x", kr);
+    }
+ 

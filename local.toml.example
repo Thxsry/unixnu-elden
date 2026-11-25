@@ -1,0 +1,21 @@
+# Copy to `local.toml` (git-ignored) and adjust paths for your build host.
+# Alternatively export the corresponding ELDEN_* environment variables.
+
+[paths]
+# Local checkout of UniXNU (arm64e iPadOS 27.x build harness)
+unixnu_dir = "../UniXNU"
+# Directory containing your official iPadOS 27.2.1 (24B156) IPSW and decompressed kernelcache
+ipsw_dir = "./local-inputs/ipados-27.2.1-24B156"
+# Directory containing vendor firmware extracted from your own Lenovo TB322FC device
+# (verified against manifests/firmware-hashes.json via tools/extract-vendor-fw.py)
+firmware_dir = "./local-inputs/firmware"
+# Output directory for compiled kernel, payload.img, and ram.img
+out_dir = "./out/24b156-release"
+# Optional LLVM 20 clang path for BootShim / UEFI builds
+llvm_clang = "/opt/homebrew/opt/llvm/bin/clang"
+
+[device]
+# APFS Data volume UUID on your own TB322FC UFS LUN 0 (never commit your real UUID!)
+data_volume_uuid = "00000000-0000-0000-0000-000000000000"
+# Optional LAN IP of your tablet when using tools/elden-apps.py or tools/elden-net-shot.py
+tablet_host = "192.0.2.10"

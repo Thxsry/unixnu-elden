@@ -1,0 +1,2624 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Elden TB322FC SM8750 Iris VPU v3.5 Phase 1 + Phase 2 Hardware Video Decode Driver (24B156).
+ * Boot-arg `iris=<mode>` (default 0 = completely inert):
+ *   iris=1: Phase 1 hardware bring-up (RPMh + SMMU CB8 + VIDEOCC + PAS(9) + Xtensa + HFI_CMD_INIT).
+ *   iris=2: Phase 1 + persistent HFI Gen2 MSGQ dispatcher + real hardware H.264 ('avc1') &
+ *           HEVC ('hvc1') decode engine backing AppleVideoToolboxParavirtualizationDriver!
+ *
+ * __DATA budget discipline: ONLY ONE 8-byte pointer in static __DATA (`gIrisCtx`); all runtime
+ * structs, SMMU dynamic page table pools, session state, and buffers are heap-allocated. */
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <kern/clock.h>
+#include <kern/debug.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
+#include <pexpert/pexpert.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "EldenIrisDecode.h"
+#include "EldenIrisHfi.h"
+#include "EldenIrisPower.h"
+#include "EldenIrisRegs.h"
+#include "EldenIrisVfs.h"
+
+extern "C" {
+#include "QcomMdt.h"
+#include "Sm8750Rpmh.h"
+#include "Sm8750Scm.h"
+#include "EldenWifiSmmu4K.h"
+#include "EldenWifiSmmu4KAudit.h"
+#include "EldenWifiSmmu4KContext.h"
+#include "EldenWifiSmmu4KProgram.h"
+#include "EldenWifiSmmu4KTableMemory.h"
+
+extern volatile int native_owner_data_status;
+extern const char *elden_gpu_system_root_get(void) __attribute__((weak_import));
+extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *),
+                                  void *ctx, uint32_t *flags, uint64_t *router) __attribute__((weak_import));
+extern void flush_dcache64(addr64_t addr, unsigned length, boolean_t phys);
+extern IOReturn native_legacy_surface_lock(OSObject *surf, uint32_t options);
+extern IOReturn native_legacy_surface_unlock(OSObject *surf, uint32_t options);
+void elden_iris_probe(void);
+}
+
+namespace {
+
+constexpr uint32_t kMaxSessions = 4u;
+constexpr uint32_t kNumInSlots  = 8u;
+constexpr uint32_t kMaxPendingBs = 64u;
+constexpr uint32_t kMaxOutSlots = 16u;
+constexpr uint32_t kMaxDpbSlots = 20u;
+constexpr uint32_t kVtpvAvcFourCC  = 0x61766331u; /* 'avc1' */
+constexpr uint32_t kVtpvHevcFourCC = 0x68766331u; /* 'hvc1' */
+
+/* Single 8-byte global in __DATA (sentinel (IrisCtx *)1 while booting). */
+static struct IrisCtx *gIrisCtx = nullptr;
+
+/* Stock TB322FC /vendor/firmware/vpu35_4v.mbn SHA-256 (2,392,776 bytes). */
+static const uint8_t kStockVpu35Sha256[32] = {
+    0x9c, 0xd5, 0xdb, 0xed, 0xa6, 0xd6, 0x4f, 0x1a,
+    0x81, 0x12, 0x8b, 0x1a, 0xb8, 0x59, 0x0b, 0xb2,
+    0x4d, 0x67, 0x00, 0xb8, 0xec, 0xd1, 0xd4, 0xa5,
+    0x2e, 0x39, 0x53, 0x96, 0x3d, 0x75, 0x1e, 0x1f,
+};
+
+struct MmioWin {
+    IOMemoryMap *keep = nullptr;
+    uintptr_t va = 0u;
+    uint32_t bytes = 0u;
+
+    void unmap() {
+        if (keep) { keep->release(); keep = nullptr; }
+        va = 0u;
+        bytes = 0u;
+    }
+
+    bool map(uint64_t pa, uint32_t len, IOOptionBits cache = kIOMapInhibitCache) {
+        if (keep) return false;
+        IODeviceMemory *m = IODeviceMemory::withRange(pa, len);
+        if (!m) return false;
+        keep = m->map(kIOMapAnywhere | cache);
+        m->release();
+        if (!keep) return false;
+        va = (uintptr_t)keep->getVirtualAddress();
+        bytes = len;
+        return va != 0u;
+    }
+
+    int rd32(uint32_t off, uint32_t *out) const {
+        if (!va || !out || (off & 3u) || bytes < 4u || off > bytes - 4u) return -14;
+        uint32_t v;
+        __asm__ volatile("ldr %w0,[%1]" : "=r"(v) : "r"(va + off) : "memory");
+        *out = v;
+        return 0;
+    }
+
+    int rd64(uint32_t off, uint64_t *out) const {
+        if (!va || !out || (off & 7u) || bytes < 8u || off > bytes - 8u) return -14;
+        uint64_t v;
+        __asm__ volatile("ldr %0,[%1]" : "=r"(v) : "r"(va + off) : "memory");
+        *out = v;
+        return 0;
+    }
+
+    int wr32(uint32_t off, uint32_t v) const {
+        if (!va || (off & 3u) || bytes < 4u || off > bytes - 4u) return -14;
+        __asm__ volatile("str %w0,[%1]\n\tdsb sy" :: "r"(v), "r"(va + off) : "memory");
+        return 0;
+    }
+
+    int wr64(uint32_t off, uint64_t v) const {
+        if (!va || (off & 7u) || bytes < 8u || off > bytes - 8u) return -14;
+        __asm__ volatile("str %0,[%1]\n\tdsb sy" :: "r"(v), "r"(va + off) : "memory");
+        return 0;
+    }
+};
+
+static uint64_t nowUs()
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000ULL;
+}
+
+static size_t dcacheLineSize()
+{
+    uint64_t ctr = 0;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    return (size_t)4u << ((ctr >> 16) & 0xfu);
+}
+
+static void dcacheCleanRange(const void *addr, size_t len)
+{
+    if (!addr || !len) return;
+    const size_t line = dcacheLineSize();
+    uintptr_t p = (uintptr_t)addr & ~(line - 1u);
+    const uintptr_t end = (uintptr_t)addr + len;
+    for (; p < end; p += line)
+        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void dcacheInvalRange(void *addr, size_t len)
+{
+    if (!addr || !len) return;
+    const size_t line = dcacheLineSize();
+    uintptr_t p = (uintptr_t)addr & ~(line - 1u);
+    const uintptr_t end = (uintptr_t)addr + len;
+    for (; p < end; p += line)
+        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void flushMemDescDcache(IOMemoryDescriptor *desc, uint64_t bytes)
+{
+    if (!desc || !bytes) return;
+    const uint64_t limit = desc->getLength();
+    if (bytes > limit) bytes = limit;
+    uint64_t off = 0u;
+    while (off < bytes) {
+        IOByteCount segLen = 0;
+        const addr64_t pa = desc->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
+        if (!pa || !segLen) break;
+        uint64_t take = (uint64_t)segLen;
+        if (take > bytes - off) take = bytes - off;
+        uint64_t done = 0u;
+        while (done < take) {
+            uint64_t chunk = take - done;
+            if (chunk > (1ULL << 20)) chunk = (1ULL << 20);
+            flush_dcache64(pa + done, static_cast<unsigned>(chunk), 1);
+            done += chunk;
+        }
+        off += take;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+struct IrisDmaBuf {
+    IOBufferMemoryDescriptor *desc = nullptr;
+    uint8_t *va = nullptr;
+    uint64_t iova = 0u;
+    uint32_t allocBytes = 0u;
+    uint32_t reqBytes = 0u;
+    uint32_t firstChunk = 0u;
+    uint32_t numChunks = 0u;
+    uint32_t numPages = 0u;
+    bool queued = false;
+    bool releaseDone = false;
+};
+
+struct IrisOutSlot {
+    bool active = false;
+    bool queued = false;
+    bool readyToEmit = false;
+    bool zeroCopy = false;
+    EldenIrisOutputSurface surf = {};
+    uint32_t cbSlot = 0u;
+    uint32_t cbPages = 0u;
+    uint64_t iova = 0u;
+    uint32_t bufSize = 0u;
+    IrisDmaBuf staging = {};
+    uint32_t doneDataSize = 0u;
+    uint64_t doneTimestamp = 0u;
+    uint32_t doneFlags = 0u;
+    uint64_t doneSeq = 0u;
+};
+
+struct IrisInSlot {
+    IrisDmaBuf dma = {};
+    bool inUse = false;
+};
+
+struct IrisCtx {
+    uint32_t mode = 0u;
+    volatile uint32_t ready = 0u;
+    MmioWin gcc, videocc, iris, smmu, rsc;
+    Sm8750CmdDb cmdDb;
+    Sm8750Scm scm;
+    Sm8750ScmOps scmOps;
+
+    IOBufferMemoryDescriptor *ucBuf = nullptr;
+    IOMemoryMap *ucMap = nullptr;
+    uint8_t *ucVa = nullptr;
+    uint64_t ucPa = 0u;
+
+    IOBufferMemoryDescriptor *ptBuf = nullptr;
+    uint64_t *ptVa = nullptr;
+    uint64_t ptPa = 0u;
+    uint32_t ptTotalPages = 0u;
+    uint32_t numOutSlots = 0u;
+
+    uint32_t smmuBank = 0u;
+    uint32_t smmuAsid = 0u;
+    uint32_t smmuSlot0 = 0u;
+    uint32_t smmuSlot1 = 0u;
+    uint64_t smmuCbOff = 0u;
+
+    IOLock *smmuLock = nullptr;
+    IOLock *cmdLock = nullptr;
+    IOLock *sessTblLock = nullptr;
+    uint8_t intBitmap[ELDEN_IRIS_INT_CHUNKS / 8u];
+    uint32_t outSlotMask = 0u;
+    uint32_t nextSessionId = 1u;
+    EldenIrisDecSession *sessions[kMaxSessions];
+
+    EldenIrisHfi hfi;
+    EldenIrisHfiOps hfiOps;
+
+    volatile uint32_t irqCount = 0u;
+    volatile uint32_t intrStatus = 0u;
+    volatile uint32_t wakeToken = 0u;
+    uint32_t dbgLogCount = 0u;
+    uint8_t cmdPktBuf[IRIS_HFI_CORE_PKT_MAX];
+    uint8_t msgPktBuf[IRIS_HFI_CORE_PKT_MAX];
+};
+
+/* ---------- RPMh callbacks ---------- */
+static uint32_t rpmhRd(void *ctx, uint32_t off)
+{
+    uint32_t v = UINT32_MAX;
+    static_cast<MmioWin *>(ctx)->rd32(off, &v);
+    return v;
+}
+static void rpmhWr(void *ctx, uint32_t off, uint32_t val)
+{
+    (void)static_cast<MmioWin *>(ctx)->wr32(off, val);
+}
+static void rpmhDelay(void *ctx, unsigned us)
+{
+    (void)ctx;
+    if (us >= 1000u) IOSleep(us / 1000u);
+    else IODelay(us);
+}
+
+/* ---------- Power sequencer MMIO callbacks ---------- */
+static int pwrRd(void *ctx, EldenIrisBlock blk, uint32_t off, uint32_t *val)
+{
+    auto *c = static_cast<IrisCtx *>(ctx);
+    const MmioWin &w = (blk == EldenIrisBlkGcc) ? c->gcc
+                     : (blk == EldenIrisBlkVideocc) ? c->videocc : c->iris;
+    return w.rd32(off, val);
+}
+static int pwrWr(void *ctx, EldenIrisBlock blk, uint32_t off, uint32_t val)
+{
+    auto *c = static_cast<IrisCtx *>(ctx);
+    const MmioWin &w = (blk == EldenIrisBlkGcc) ? c->gcc
+                     : (blk == EldenIrisBlkVideocc) ? c->videocc : c->iris;
+    return w.wr32(off, val);
+}
+static void pwrDelay(void *ctx, uint32_t us) { (void)ctx; IODelay(us); }
+
+/* ---------- SCM callbacks ---------- */
+static uint64_t scmNowUs(void *ctx) { (void)ctx; return nowUs(); }
+static void scmSleepUs(void *ctx, uint32_t us)
+{
+    (void)ctx;
+    if (us >= 1000u) IOSleep((us + 999u) / 1000u);
+    else IODelay(us);
+}
+
+/* ---------- HFI callbacks ---------- */
+static void hfiCleanCb(void *ctx, const void *addr, size_t len) { (void)ctx; dcacheCleanRange(addr, len); }
+static void hfiInvalCb(void *ctx, void *addr, size_t len) { (void)ctx; dcacheInvalRange(addr, len); }
+static void hfiMbCb(void *ctx) { (void)ctx; __asm__ volatile("dsb sy" ::: "memory"); }
+static void hfiDoorbellCb(void *ctx)
+{
+    auto *c = static_cast<IrisCtx *>(ctx);
+    (void)c->iris.wr32(IRIS_CPU_IC_SOFTINT, 1u);
+}
+
+/* ---------- SMMU MMIO callbacks ---------- */
+static int smmuRd32(void *cookie, size_t off, uint32_t *v) { return static_cast<MmioWin *>(cookie)->rd32((uint32_t)off, v); }
+static int smmuRd64(void *cookie, size_t off, uint64_t *v) { return static_cast<MmioWin *>(cookie)->rd64((uint32_t)off, v); }
+static int smmuWr32(void *cookie, size_t off, uint32_t v)  { return static_cast<MmioWin *>(cookie)->wr32((uint32_t)off, v); }
+static int smmuWr64(void *cookie, size_t off, uint64_t v)  { return static_cast<MmioWin *>(cookie)->wr64((uint32_t)off, v); }
+static int smmuBarrier(void *cookie) { (void)cookie; __asm__ volatile("dsb sy" ::: "memory"); return 0; }
+
+/* ---------- Primary GIC SPI 174 (INTID 206) level-high ISR ---------- */
+static void irisSpiIsr(void *arg)
+{
+    auto *c = static_cast<IrisCtx *>(arg);
+    if (!c || !c->iris.va) return;
+    uint32_t st = 0u;
+    (void)c->iris.rd32(IRIS_WRAPPER_INTR_STATUS, &st);
+    __atomic_fetch_or(&c->intrStatus, st, __ATOMIC_ACQ_REL);
+    __atomic_fetch_add(&c->irqCount, 1u, __ATOMIC_RELAXED);
+    (void)c->iris.wr32(IRIS_CPU_CS_A2HSOFTINTCLR, 1u);
+    if (st & IRIS_INTR_A2HWD) {
+        uint32_t mask = 0u;
+        if (c->iris.rd32(IRIS_WRAPPER_INTR_MASK, &mask) == 0)
+            (void)c->iris.wr32(IRIS_WRAPPER_INTR_MASK, mask | IRIS_INTR_A2HWD);
+    }
+    thread_wakeup((event_t)&c->wakeToken);
+}
+
+/* ---------- CB8 Dynamic SMMU Mapping Helpers ---------- */
+static void irisSyncTlbLocked(IrisCtx *c)
+{
+    EldenWifiSmmu4KIo rio = { &c->smmu, (size_t)ELDEN_IRIS_APPS_SMMU_SIZE,
+                              smmuRd32, smmuRd64, smmuWr32, smmuWr64, smmuBarrier };
+    EldenWifiSmmu4KProgramResult pres = {};
+    (void)EldenWifiSmmu4KSyncContextTlb(&rio, c->smmuCbOff, c->smmuAsid, 0u, 1000u, &pres);
+}
+
+static bool irisMapPagesLocked(IrisCtx *c, uint64_t iova, IOMemoryDescriptor *desc,
+                               uint32_t numPages)
+{
+    if (!c || !c->ptVa || !desc || !numPages) return false;
+    if (iova < ELDEN_IRIS_DYN_IOVA_BASE) return false;
+    const uint64_t relPage = (iova - ELDEN_IRIS_DYN_IOVA_BASE) >> 12;
+    const uint64_t maxRel = (uint64_t)(256u + c->numOutSlots * 8u) * 512u;
+    if (relPage + numPages > maxRel) return false;
+
+    uint64_t *pte = &c->ptVa[5u * 512u + relPage];
+    uint32_t mapped = 0u;
+    uint64_t off = 0u;
+    while (mapped < numPages) {
+        IOByteCount segLen = 0;
+        const addr64_t pa = desc->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
+        if (!pa || !segLen || (pa & 4095ULL)) {
+            memset(pte, 0, (size_t)mapped * sizeof(uint64_t));
+            dcacheCleanRange(pte, (size_t)mapped * sizeof(uint64_t));
+            return false;
+        }
+        uint64_t segPages = (uint64_t)segLen >> 12;
+        if (!segPages) {
+            memset(pte, 0, (size_t)mapped * sizeof(uint64_t));
+            dcacheCleanRange(pte, (size_t)mapped * sizeof(uint64_t));
+            return false;
+        }
+        for (uint64_t p = 0; p < segPages && mapped < numPages; ++p, ++mapped)
+            pte[mapped] = (pa + (p << 12)) | ELDEN_IRIS_LEAF_PTE_NC;
+        off += segPages << 12;
+    }
+    dcacheCleanRange(pte, (size_t)numPages * sizeof(uint64_t));
+    irisSyncTlbLocked(c);
+    return true;
+}
+
+static void irisUnmapPagesLocked(IrisCtx *c, uint64_t iova, uint32_t numPages)
+{
+    if (!c || !c->ptVa || !numPages || iova < ELDEN_IRIS_DYN_IOVA_BASE) return;
+    const uint64_t relPage = (iova - ELDEN_IRIS_DYN_IOVA_BASE) >> 12;
+    const uint64_t maxRel = (uint64_t)(256u + c->numOutSlots * 8u) * 512u;
+    if (relPage + numPages > maxRel) return;
+    uint64_t *pte = &c->ptVa[5u * 512u + relPage];
+    memset(pte, 0, (size_t)numPages * sizeof(uint64_t));
+    dcacheCleanRange(pte, (size_t)numPages * sizeof(uint64_t));
+    irisSyncTlbLocked(c);
+}
+
+static bool bitmapTest(const uint8_t *bm, uint32_t idx)
+{
+    return (bm[idx >> 3] & (1u << (idx & 7u))) != 0u;
+}
+static void bitmapSet(uint8_t *bm, uint32_t idx)
+{
+    bm[idx >> 3] |= (uint8_t)(1u << (idx & 7u));
+}
+static void bitmapClear(uint8_t *bm, uint32_t idx)
+{
+    bm[idx >> 3] &= (uint8_t)~(1u << (idx & 7u));
+}
+
+static int irisAllocIntBuf(IrisCtx *c, uint32_t bytes, IrisDmaBuf *out)
+{
+    if (!c || !out || !bytes) return -22;
+    memset(out, 0, sizeof(*out));
+    const uint32_t allocBytes = (bytes + 4095u) & ~4095u;
+    const uint32_t numPages = allocBytes >> 12;
+    const uint32_t numChunks = (allocBytes + (uint32_t)ELDEN_IRIS_INT_GRANULE - 1u) /
+                               (uint32_t)ELDEN_IRIS_INT_GRANULE;
+
+    IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task, static_cast<IOOptionBits>(kIODirectionInOut), allocBytes, 4096u);
+    if (!desc) return -12;
+    if (desc->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        desc->release();
+        return -12;
+    }
+    uint8_t *va = static_cast<uint8_t *>(desc->getBytesNoCopy());
+    if (va) {
+        memset(va, 0, allocBytes);
+        dcacheCleanRange(va, allocBytes);
+    } else {
+        flushMemDescDcache(desc, allocBytes);
+    }
+
+    IOLockLock(c->smmuLock);
+    uint32_t run = 0u, first = 0u;
+    bool found = false;
+    for (uint32_t i = 0; i < (uint32_t)ELDEN_IRIS_INT_CHUNKS; ++i) {
+        if (!bitmapTest(c->intBitmap, i)) {
+            if (run == 0u) first = i;
+            if (++run == numChunks) { found = true; break; }
+        } else {
+            run = 0u;
+        }
+    }
+    if (!found) {
+        IOLockUnlock(c->smmuLock);
+        desc->complete(kIODirectionInOut);
+        desc->release();
+        return -28;
+    }
+    const uint64_t iova = ELDEN_IRIS_INT_IOVA_BASE + (uint64_t)first * ELDEN_IRIS_INT_GRANULE;
+    if (!irisMapPagesLocked(c, iova, desc, numPages)) {
+        IOLockUnlock(c->smmuLock);
+        desc->complete(kIODirectionInOut);
+        desc->release();
+        return -5;
+    }
+    for (uint32_t i = 0; i < numChunks; ++i)
+        bitmapSet(c->intBitmap, first + i);
+    IOLockUnlock(c->smmuLock);
+
+    out->desc = desc;
+    out->va = va;
+    out->iova = iova;
+    out->allocBytes = allocBytes;
+    out->reqBytes = bytes;
+    out->firstChunk = first;
+    out->numChunks = numChunks;
+    out->numPages = numPages;
+    return 0;
+}
+
+static void irisFreeIntBuf(IrisCtx *c, IrisDmaBuf *b)
+{
+    if (!c || !b || !b->desc) return;
+    IOLockLock(c->smmuLock);
+    irisUnmapPagesLocked(c, b->iova, b->numPages);
+    for (uint32_t i = 0; i < b->numChunks; ++i)
+        bitmapClear(c->intBitmap, b->firstChunk + i);
+    IOLockUnlock(c->smmuLock);
+    b->desc->complete(kIODirectionInOut);
+    b->desc->release();
+    memset(b, 0, sizeof(*b));
+}
+
+static int irisMapOutSlot(IrisCtx *c, IOMemoryDescriptor *desc, uint64_t bytes,
+                          uint32_t *outSlot, uint64_t *outIova, uint32_t *outPages)
+{
+    if (!c || !desc || !bytes || bytes > ELDEN_IRIS_OUT_SLOT_SIZE) return -22;
+    const uint32_t numPages = (uint32_t)((bytes + 4095ULL) >> 12);
+    IOLockLock(c->smmuLock);
+    uint32_t slot = c->numOutSlots;
+    for (uint32_t i = 0; i < c->numOutSlots; ++i) {
+        if (!(c->outSlotMask & (1u << i))) { slot = i; break; }
+    }
+    if (slot >= c->numOutSlots) {
+        IOLockUnlock(c->smmuLock);
+        return -28;
+    }
+    const uint64_t iova = ELDEN_IRIS_OUT_IOVA_BASE + (uint64_t)slot * ELDEN_IRIS_OUT_SLOT_SIZE;
+    if (!irisMapPagesLocked(c, iova, desc, numPages)) {
+        IOLockUnlock(c->smmuLock);
+        return -5;
+    }
+    c->outSlotMask |= (1u << slot);
+    IOLockUnlock(c->smmuLock);
+    *outSlot = slot;
+    *outIova = iova;
+    *outPages = numPages;
+    return 0;
+}
+
+static void irisUnmapOutSlot(IrisCtx *c, uint32_t slot, uint32_t pages)
+{
+    if (!c || slot >= c->numOutSlots) return;
+    const uint64_t iova = ELDEN_IRIS_OUT_IOVA_BASE + (uint64_t)slot * ELDEN_IRIS_OUT_SLOT_SIZE;
+    IOLockLock(c->smmuLock);
+    irisUnmapPagesLocked(c, iova, pages);
+    c->outSlotMask &= ~(1u << slot);
+    IOLockUnlock(c->smmuLock);
+}
+
+/* ---------- HFI Send Helpers (serialized via c->cmdLock) ---------- */
+static int irisSendSessOpen(IrisCtx *c, uint32_t sid)
+{
+    IOLockLock(c->cmdLock);
+    uint32_t n = elden_iris_hfi_build_sess_open(&c->hfi, sid, c->cmdPktBuf, sizeof(c->cmdPktBuf));
+    int rc = n ? elden_iris_hfi_cmd_send(&c->hfi, c->cmdPktBuf, n) : -22;
+    IOLockUnlock(c->cmdLock);
+    return rc;
+}
+
+static int irisSendSessCmd(IrisCtx *c, uint32_t sid, uint32_t cmd, uint32_t flags,
+                           uint32_t port, uint32_t pinfo, const void *pay, uint32_t plen)
+{
+    IOLockLock(c->cmdLock);
+    uint32_t n = elden_iris_hfi_build_sess_cmd(&c->hfi, sid, cmd, flags, port, pinfo, pay, plen,
+                                               c->cmdPktBuf, sizeof(c->cmdPktBuf));
+    int rc = n ? elden_iris_hfi_cmd_send(&c->hfi, c->cmdPktBuf, n) : -22;
+    IOLockUnlock(c->cmdLock);
+    return rc;
+}
+
+static int irisSendPropU32(IrisCtx *c, uint32_t sid, uint32_t prop, uint32_t port,
+                           uint32_t pinfo, uint32_t val)
+{
+    return irisSendSessCmd(c, sid, prop, 0u, port, pinfo, &val, sizeof(val));
+}
+
+static int irisSendPropU64(IrisCtx *c, uint32_t sid, uint32_t prop, uint32_t port,
+                           uint32_t lo, uint32_t hi)
+{
+    uint32_t pay[2] = { lo, hi };
+    return irisSendSessCmd(c, sid, prop, 0u, port, IRIS_HFI_PAYLOAD_64_PACKED, pay, sizeof(pay));
+}
+
+static int irisSendSubscribePsc(IrisCtx *c, uint32_t sid, uint32_t hfiCodec, uint32_t port)
+{
+    IOLockLock(c->cmdLock);
+    uint32_t n = elden_iris_hfi_build_subscribe_psc(&c->hfi, sid, hfiCodec, port,
+                                                    c->cmdPktBuf, sizeof(c->cmdPktBuf));
+    int rc = n ? elden_iris_hfi_cmd_send(&c->hfi, c->cmdPktBuf, n) : -22;
+    IOLockUnlock(c->cmdLock);
+    return rc;
+}
+
+static int irisSendSubscribeProp(IrisCtx *c, uint32_t sid, uint32_t hfiCodec, uint32_t port)
+{
+    IOLockLock(c->cmdLock);
+    uint32_t n = elden_iris_hfi_build_subscribe_prop(&c->hfi, sid, hfiCodec, port,
+                                                     c->cmdPktBuf, sizeof(c->cmdPktBuf));
+    int rc = n ? elden_iris_hfi_cmd_send(&c->hfi, c->cmdPktBuf, n) : -22;
+    IOLockUnlock(c->cmdLock);
+    return rc;
+}
+
+static int irisSendBuffer(IrisCtx *c, uint32_t sid, uint32_t port, uint32_t pktFlags,
+                          const IrisHfiBuffer *hb)
+{
+    IOLockLock(c->cmdLock);
+    uint32_t n = elden_iris_hfi_build_buffer(&c->hfi, sid, port, pktFlags, hb,
+                                             c->cmdPktBuf, sizeof(c->cmdPktBuf));
+    int rc = n ? elden_iris_hfi_cmd_send(&c->hfi, c->cmdPktBuf, n) : -22;
+    IOLockUnlock(c->cmdLock);
+    return rc;
+}
+
+/* ---------- Hardware Bring-Up Steps (Phase 1 + Dynamic CB8 Extension) ---------- */
+static int irisVoteRpmh(IrisCtx *c)
+{
+    MmioWin dbWin;
+    if (!dbWin.map(ELDEN_IRIS_CMD_DB_BASE, (uint32_t)ELDEN_IRIS_CMD_DB_SIZE)) return -12;
+    Sm8750RpmhIo dbReader = { &dbWin, rpmhRd, nullptr, nullptr };
+    int rc = Sm8750CmdDbCopy(&dbReader, &c->cmdDb);
+    dbWin.unmap();
+    if (rc) {
+        printf("ELDEN-IRIS: cmd-db copy fail rc=%d\n", rc);
+        return rc;
+    }
+
+    Sm8750RpmhArc mxc = {}, mmcx = {};
+    unsigned mxcCnt = 0u, mmcxCnt = 0u;
+    rc = Sm8750CmdDbArc(&c->cmdDb, "mxc.lvl", &mxc.addr, mxc.vlvl, &mxcCnt);
+    if (rc) { printf("ELDEN-IRIS: cmd-db mxc.lvl fail rc=%d\n", rc); return rc; }
+    mxc.count = (uint8_t)mxcCnt; mxc.present = 1u;
+
+    rc = Sm8750CmdDbArc(&c->cmdDb, "mmcx.lvl", &mmcx.addr, mmcx.vlvl, &mmcxCnt);
+    if (rc) { printf("ELDEN-IRIS: cmd-db mmcx.lvl fail rc=%d\n", rc); return rc; }
+    mmcx.count = (uint8_t)mmcxCnt; mmcx.present = 1u;
+
+    uint32_t mm1Addr = 0u, mm1Unit = 0u;
+    uint16_t mm1Width = 0u;
+    uint8_t mm1Vcd = 0u;
+    rc = Sm8750CmdDbBcm(&c->cmdDb, "MM1", &mm1Addr, &mm1Unit, &mm1Width, &mm1Vcd);
+    if (rc || !mm1Unit || !mm1Width) {
+        printf("ELDEN-IRIS: cmd-db MM1 fail rc=%d unit=%u w=%u\n", rc, mm1Unit, mm1Width);
+        return rc ? rc : -71;
+    }
+
+    uint32_t mxcHlvl = 0u, mmcxHlvl = 0u;
+    if (Sm8750RpmhArcLevel(&mxc, 0x100u, &mxcHlvl) != 0)
+        Sm8750RpmhArcTop(&mxc, &mxcHlvl);
+    if (Sm8750RpmhArcLevel(&mmcx, 0x100u, &mmcxHlvl) != 0)
+        Sm8750RpmhArcTop(&mmcx, &mmcxHlvl);
+
+    uint64_t peak = (15000000ULL * mm1Width) / 32ULL;
+    uint64_t vote = (peak * 1000ULL) / mm1Unit;
+    if (vote < 1ULL) vote = 1ULL;
+    if (vote > 0x3fffULL) vote = 0x3fffULL;
+    const uint32_t mm1Cmd = Sm8750BcmCommand(1, 1, (uint32_t)vote, (uint32_t)vote);
+
+    Sm8750RpmhIo rscIo = { &c->rsc, rpmhRd, rpmhWr, rpmhDelay };
+    Sm8750RpmhResult res = {};
+    const Sm8750RpmhCmd railCmds[2] = {
+        { mxc.addr, mxcHlvl },
+        { mmcx.addr, mmcxHlvl },
+    };
+    rc = Sm8750RpmhWriteActive(&rscIo, railCmds, 2u, 0x3u, &res);
+    if (rc) {
+        printf("ELDEN-IRIS: RPMh rails fail rc=%d step=%u tcs=%u st=0x%x\n",
+               rc, res.step, res.tcs, res.status);
+        return rc;
+    }
+
+    const Sm8750RpmhCmd bcmCmds[1] = { { mm1Addr, mm1Cmd } };
+    rc = Sm8750RpmhWriteActive(&rscIo, bcmCmds, 1u, 0x1u, &res);
+    if (rc) {
+        printf("ELDEN-IRIS: RPMh MM1 fail rc=%d step=%u tcs=%u st=0x%x\n",
+               rc, res.step, res.tcs, res.status);
+        return rc;
+    }
+
+    printf("ELDEN-IRIS: RPMh OK mxc=0x%x(hlvl=%u) mmcx=0x%x(hlvl=%u) MM1=0x%x(cmd=0x%08x)\n",
+           mxc.addr, mxcHlvl, mmcx.addr, mmcxHlvl, mm1Addr, mm1Cmd);
+    return 0;
+}
+
+static int irisSetupSmmu(IrisCtx *c)
+{
+    uint32_t cr0 = 0, id0 = 0, id1 = 0, id2 = 0;
+    if (c->smmu.rd32(0x00u, &cr0) || c->smmu.rd32(0x20u, &id0) ||
+        c->smmu.rd32(0x24u, &id1) || c->smmu.rd32(0x28u, &id2))
+        return -5;
+    if ((cr0 & 1u) != 0u) {
+        printf("ELDEN-IRIS: SMMU CLIENTPD set cr0=0x%08x\n", cr0);
+        return -95;
+    }
+    const unsigned numSmr = id0 & 0xffu;
+    const unsigned numCb = id1 & 0xffu;
+    if (numSmr < 16u || numCb < 16u) return -95;
+
+    unsigned slot0 = numSmr, slot1 = numSmr;
+    for (unsigned i = 0; i < numSmr; ++i) {
+        uint32_t smr = 0, s2cr = 0;
+        if (c->smmu.rd32(0x800u + 4u * i, &smr) || c->smmu.rd32(0xc00u + 4u * i, &s2cr))
+            return -5;
+        if (smr & 0x80000000u) {
+            const uint32_t sid = smr & 0x7fffu;
+            if (sid == ELDEN_IRIS_SID_NON_PIXEL || sid == ELDEN_IRIS_SID_PIXEL) {
+                printf("ELDEN-IRIS: SID 0x%x already mapped in slot %u\n", sid, i);
+                return -16;
+            }
+        } else if (i >= 10u && smr == 0u && s2cr == 0x0300006eu) {
+            if (slot0 == numSmr) slot0 = i;
+            else if (slot1 == numSmr) slot1 = i;
+        }
+    }
+    if (slot0 == numSmr || slot1 == numSmr) return -28;
+
+    uint8_t usedAsid[256] = {};
+    usedAsid[0] = 1u;
+    usedAsid[1] = 1u;
+    unsigned bank = numCb;
+    const unsigned cbCeiling = (numCb > 12u) ? (numCb - 4u) : numCb;
+    for (unsigned i = 0; i < numCb; ++i) {
+        uint32_t cbar = 0, cba2r = 0, sctlr = 0, fsr = 0;
+        const uint32_t cb = 0x80000u + 0x1000u * i;
+        if (c->smmu.rd32(0x1000u + 4u * i, &cbar) || c->smmu.rd32(0x1800u + 4u * i, &cba2r) ||
+            c->smmu.rd32(cb, &sctlr) || c->smmu.rd32(cb + 0x58u, &fsr))
+            return -5;
+        if (sctlr & 1u) {
+            uint32_t h0 = 0, h1 = 0;
+            (void)c->smmu.rd32(cb + 0x24u, &h0);
+            (void)c->smmu.rd32(cb + 0x2cu, &h1);
+            if ((h0 >> 16) < 256u) usedAsid[h0 >> 16] = 1u;
+            if ((h1 >> 16) < 256u) usedAsid[h1 >> 16] = 1u;
+        } else if (i >= 8u && i < cbCeiling && bank == numCb &&
+                   cbar == 0u && cba2r == 0u && !(fsr & 0xc00001feu)) {
+            bank = i;
+        }
+    }
+    if (bank == numCb) return -28;
+
+    unsigned asid = 0u;
+    for (unsigned a = 2u; a < 256u; ++a) {
+        if (!usedAsid[a]) { asid = a; break; }
+    }
+    if (!asid) return -28;
+
+    const IOOptionBits contigOpts =
+        static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
+    c->ucBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, contigOpts, ELDEN_IRIS_UC_REGION_SIZE, 0x0000ffffffe00000ULL);
+    if (!c->ucBuf || c->ucBuf->prepare() != kIOReturnSuccess) {
+        printf("ELDEN-IRIS: UC_REGION 4MiB alloc fail\n");
+        return -12;
+    }
+    IOByteCount segLen = 0;
+    c->ucPa = c->ucBuf->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+    if (!c->ucPa || segLen < ELDEN_IRIS_UC_REGION_SIZE || (c->ucPa & 0x1fffffULL)) {
+        printf("ELDEN-IRIS: UC_REGION non-contiguous pa=0x%llx seg=0x%llx\n",
+               (unsigned long long)c->ucPa, (unsigned long long)segLen);
+        return -12;
+    }
+    void *wbVa = c->ucBuf->getBytesNoCopy();
+    if (wbVa) {
+        memset(wbVa, 0, ELDEN_IRIS_UC_REGION_SIZE);
+        dcacheCleanRange(wbVa, ELDEN_IRIS_UC_REGION_SIZE);
+    }
+    c->ucMap = c->ucBuf->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+    if (!c->ucMap) {
+        printf("ELDEN-IRIS: UC_REGION WC map fail\n");
+        return -12;
+    }
+    c->ucVa = reinterpret_cast<uint8_t *>(c->ucMap->getVirtualAddress());
+
+    /* Allocate contiguous 4K LPAE page-table pool:
+     * iris==1: 4 pages (16 KiB).
+     * iris>=2: 520 pages (2080 KiB -> 512 MiB internal + 32x16 MiB output slots), fallback 400 pages (16 slots). */
+    constexpr size_t kPhase1PtPages = 4u;
+    size_t wantPtPages = kPhase1PtPages;
+    uint32_t outSlots = 0u;
+    if (c->mode >= 2u) {
+        wantPtPages = 520u;
+        outSlots = ELDEN_IRIS_OUT_SLOTS_MAX;
+    }
+    c->ptBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, contigOpts, wantPtPages * 4096u, 0x0000fffffffff000ULL);
+    if ((!c->ptBuf || c->ptBuf->prepare() != kIOReturnSuccess) && c->mode >= 2u) {
+        if (c->ptBuf) { c->ptBuf->release(); c->ptBuf = nullptr; }
+        wantPtPages = 400u;
+        outSlots = ELDEN_IRIS_OUT_SLOTS_FALLBACK;
+        c->ptBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task, contigOpts, wantPtPages * 4096u, 0x0000fffffffff000ULL);
+        if (c->ptBuf && c->ptBuf->prepare() != kIOReturnSuccess) {
+            c->ptBuf->release();
+            c->ptBuf = nullptr;
+        }
+    }
+    if (!c->ptBuf) return -12;
+    segLen = 0;
+    c->ptPa = c->ptBuf->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+    c->ptVa = static_cast<uint64_t *>(c->ptBuf->getBytesNoCopy());
+    if (!c->ptPa || !c->ptVa || segLen < wantPtPages * 4096u || (c->ptPa & 4095ULL)) return -12;
+    memset(c->ptVa, 0, wantPtPages * 4096u);
+    c->ptTotalPages = (uint32_t)wantPtPages;
+    c->numOutSlots = outSlots;
+
+    static const unsigned kWidths[6] = { 32u, 36u, 40u, 42u, 44u, 48u };
+    const unsigned oas = ((id2 >> 4) & 0xfu) < 6u ? kWidths[(id2 >> 4) & 0xfu] : 48u;
+    const unsigned ias = (id2 & 0xfu) < 6u ? kWidths[id2 & 0xfu] : 48u;
+    const unsigned outBits = (ias < oas) ? ias : oas;
+
+    EldenWifiSmmu4KConfig ptCfg = { 32u, outBits, c->ptPa, ELDEN_IRIS_UC_REGION_SIZE / 4096u };
+    EldenWifiSmmu4KRange range = {
+        ELDEN_IRIS_UC_IOVA, c->ucPa, ELDEN_IRIS_UC_REGION_SIZE,
+        EldenWifiSmmu4KRead | EldenWifiSmmu4KWrite, 0u, 3u,
+    };
+    EldenWifiSmmu4KResult buildRes = {};
+    EldenWifiSmmu4KStatus st = EldenWifiSmmu4KBuild(&ptCfg, &range, 1u, c->ptVa, kPhase1PtPages, &buildRes);
+    if (st != 0) {
+        printf("ELDEN-IRIS: SMMU4K build fail st=%d\n", (int)st);
+        return -100 - (int)st;
+    }
+    dcacheCleanRange(c->ptVa, kPhase1PtPages * 4096u);
+
+    EldenWifiSmmu4KTableMemory tmem = {};
+    tmem.count = 1u;
+    tmem.pools[0] = (EldenWifiSmmu4KTableMapping){ c->ptVa, c->ptPa, kPhase1PtPages };
+    EldenWifiSmmu4KTableIo tio = {};
+    st = EldenWifiSmmu4KBindTableMemory(&tmem, &tio);
+    if (st != 0) return -100 - (int)st;
+
+    uint8_t visited[64] = {};
+    EldenWifiSmmu4KAuditRegion areg = { &range, 1u, kPhase1PtPages, kPhase1PtPages * 512u, visited, sizeof(visited) };
+    EldenWifiSmmu4KAuditConfig acfg = { tio, &areg, 0u };
+    EldenWifiSmmu4KContextConfig ccfg = { &ptCfg, 0u, &buildRes, 0u, id0, id2, asid, 0u, 0u, 0u, 0u };
+    EldenWifiSmmu4KAuditResult ares = {};
+    st = EldenWifiSmmu4KAuditDeclaredContext(&ccfg, &acfg, &ares);
+    if (st != 0) {
+        printf("ELDEN-IRIS: SMMU4K audit fail st=%d\n", (int)st);
+        return -100 - (int)st;
+    }
+
+    EldenWifiSmmu4KIo rio = { &c->smmu, (size_t)ELDEN_IRIS_APPS_SMMU_SIZE,
+                              smmuRd32, smmuRd64, smmuWr32, smmuWr64, smmuBarrier };
+    EldenWifiSmmu4KProgramResult pres = {};
+    st = EldenWifiSmmu4KProgramDisabledContext(&rio, bank, &ccfg, 1000u, &pres);
+    if (st != 0) {
+        printf("ELDEN-IRIS: SMMU4K program CB%u fail st=%d\n", bank, (int)st);
+        return -100 - (int)st;
+    }
+    c->smmuCbOff = pres.context_offset;
+
+    /* Pre-wire L1[1] -> L2_1 (page 4) -> L3 pages 5..(5 + 256 + outSlots*8 - 1) for dynamic IOVA. */
+    if (c->mode >= 2u && c->numOutSlots > 0u) {
+        const uint32_t l2Entries = 256u + c->numOutSlots * 8u; /* 512 MiB int + outSlots*16 MiB out */
+        c->ptVa[1] = (c->ptPa + 4u * 4096ULL) | 3ULL;
+        uint64_t *l2_1 = &c->ptVa[4u * 512u];
+        for (uint32_t i = 0; i < l2Entries; ++i)
+            l2_1[i] = (c->ptPa + (uint64_t)(5u + i) * 4096ULL) | 3ULL;
+        dcacheCleanRange(c->ptVa, 4096u);
+        dcacheCleanRange(&c->ptVa[4u * 512u], (size_t)(1u + l2Entries) * 4096u);
+        (void)EldenWifiSmmu4KSyncContextTlb(&rio, c->smmuCbOff, asid, 0u, 1000u, &pres);
+    }
+
+    if (c->smmu.wr32(0xc00u + 4u * slot0, bank) ||
+        c->smmu.wr32(0x800u + 4u * slot0, 0x80000000u | ELDEN_IRIS_SID_NON_PIXEL) ||
+        c->smmu.wr32(0xc00u + 4u * slot1, bank) ||
+        c->smmu.wr32(0x800u + 4u * slot1, 0x80000000u | ELDEN_IRIS_SID_PIXEL))
+        return -5;
+
+    c->smmuBank = bank;
+    c->smmuAsid = asid;
+    c->smmuSlot0 = slot0;
+    c->smmuSlot1 = slot1;
+    printf("ELDEN-IRIS: SMMU OK CB%u ASID=%u slots=(%u:0x1940,%u:0x1947) uc_pa=0x%llx pt_pages=%u out_slots=%u\n",
+           bank, asid, slot0, slot1, (unsigned long long)c->ucPa, c->ptTotalPages, c->numOutSlots);
+    return 0;
+}
+
+struct BufReadCtx { const uint8_t *buf; size_t len; };
+static int bufMdtRead(void *ctx, uint64_t off, void *to, size_t len)
+{
+    auto *r = static_cast<BufReadCtx *>(ctx);
+    if (!r || off > r->len || len > r->len - off) return -1;
+    memcpy(to, r->buf + off, len);
+    return 0;
+}
+
+static int irisLoadFirmware(IrisCtx *c)
+{
+    constexpr size_t kMaxFwBytes = 4u * 1024u * 1024u;
+    uint8_t *fwBuf = static_cast<uint8_t *>(IOMallocData(kMaxFwBytes));
+    if (!fwBuf) return -12;
+
+    char path[160] = {};
+    size_t fwLen = 0u;
+    int err = 2;
+    if (elden_gpu_system_root_get) {
+        const char *root = elden_gpu_system_root_get();
+        if (root && root[0]) {
+            snprintf(path, sizeof(path), "%s/vpu/vpu35_4v.mbn", root);
+            err = elden_iris_vfs_read_file(path, fwBuf, kMaxFwBytes, &fwLen);
+        }
+    }
+    if (err) {
+        strlcpy(path, "/private/var/elden/vpu/vpu35_4v.mbn", sizeof(path));
+        err = elden_iris_vfs_read_file(path, fwBuf, kMaxFwBytes, &fwLen);
+    }
+    if (err) {
+        printf("ELDEN-IRIS: firmware open/read fail path=%s err=%d\n", path, err);
+        IOFreeData(fwBuf, kMaxFwBytes);
+        return -err;
+    }
+
+    uint8_t digest[32] = {};
+    elden_iris_sha256(fwBuf, fwLen, digest);
+    if (memcmp(digest, kStockVpu35Sha256, 32u) != 0) {
+        printf("ELDEN-IRIS: firmware SHA-256 mismatch len=%zu got=%02x%02x%02x%02x\n",
+               fwLen, digest[0], digest[1], digest[2], digest[3]);
+        IOFreeData(fwBuf, kMaxFwBytes);
+        return -71;
+    }
+
+    QcomMdtImage *mdt = static_cast<QcomMdtImage *>(IOMallocData(sizeof(QcomMdtImage)));
+    if (!mdt) { IOFreeData(fwBuf, kMaxFwBytes); return -12; }
+    memset(mdt, 0, sizeof(*mdt));
+    BufReadCtx rctx = { fwBuf, fwLen };
+    int mrc = qcom_mdt_parse(mdt, fwLen, bufMdtRead, &rctx);
+    if (mrc != QcomMdtOk) {
+        printf("ELDEN-IRIS: qcom_mdt_parse fail rc=%d\n", mrc);
+        IOFreeData(mdt, sizeof(QcomMdtImage));
+        IOFreeData(fwBuf, kMaxFwBytes);
+        return -71;
+    }
+    const uint64_t span = qcom_mdt_span(mdt);
+    const uint64_t metaSz = qcom_mdt_metadata_size(mdt);
+    if (!span || span > ELDEN_IRIS_FW_SIZE || !metaSz || metaSz > 65536u) {
+        IOFreeData(mdt, sizeof(QcomMdtImage));
+        IOFreeData(fwBuf, kMaxFwBytes);
+        return -71;
+    }
+
+    int pasSup = 0;
+    Sm8750SmcResult sr = {};
+    Sm8750ScmStatus ss = Sm8750ScmPasIsSupported(&c->scm, ELDEN_IRIS_PAS_ID, &pasSup, &sr);
+    if (ss != Sm8750ScmOk || !pasSup) {
+        IOFreeData(mdt, sizeof(QcomMdtImage));
+        IOFreeData(fwBuf, kMaxFwBytes);
+        return -95;
+    }
+
+    const size_t metaAlloc = ((size_t)metaSz + 4095u) & ~4095u;
+    const IOOptionBits metaOpts =
+        static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
+    IOBufferMemoryDescriptor *metaBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, metaOpts, metaAlloc, 0x0000fffffffff000ULL);
+    if (!metaBuf || metaBuf->prepare() != kIOReturnSuccess) {
+        if (metaBuf) metaBuf->release();
+        IOFreeData(mdt, sizeof(QcomMdtImage));
+        IOFreeData(fwBuf, kMaxFwBytes);
+        return -12;
+    }
+    IOByteCount segLen = 0;
+    const uint64_t metaPa = metaBuf->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+    uint8_t *metaVa = static_cast<uint8_t *>(metaBuf->getBytesNoCopy());
+    memset(metaVa, 0, metaAlloc);
+    mrc = qcom_mdt_metadata(mdt, bufMdtRead, &rctx, metaVa, metaSz);
+    dcacheCleanRange(metaVa, metaAlloc);
+    if (mrc != QcomMdtOk || !metaPa || segLen < metaAlloc) {
+        metaBuf->complete();
+        metaBuf->release();
+        IOFreeData(mdt, sizeof(QcomMdtImage));
+        IOFreeData(fwBuf, kMaxFwBytes);
+        return -71;
+    }
+
+    ss = Sm8750ScmPasInitImage(&c->scm, ELDEN_IRIS_PAS_ID, metaPa, &sr);
+    metaBuf->complete();
+    metaBuf->release();
+    if (ss != Sm8750ScmOk) {
+        IOFreeData(mdt, sizeof(QcomMdtImage));
+        IOFreeData(fwBuf, kMaxFwBytes);
+        return -5;
+    }
+
+    if (mdt->relocatable) {
+        ss = Sm8750ScmPasMemSetup(&c->scm, ELDEN_IRIS_PAS_ID, ELDEN_IRIS_FW_PA, span, &sr);
+        if (ss != Sm8750ScmOk) {
+            IOFreeData(mdt, sizeof(QcomMdtImage));
+            IOFreeData(fwBuf, kMaxFwBytes);
+            return -5;
+        }
+    }
+
+    MmioWin fwWin;
+    if (!fwWin.map(ELDEN_IRIS_FW_PA, (uint32_t)ELDEN_IRIS_FW_SIZE, kIOMapWriteCombineCache)) {
+        IOFreeData(mdt, sizeof(QcomMdtImage));
+        IOFreeData(fwBuf, kMaxFwBytes);
+        return -12;
+    }
+    int copyErr = 0;
+    for (uint32_t i = 0; i < mdt->count; ++i) {
+        if (!mdt->segment[i].load) continue;
+        uint64_t off = 0u;
+        if (qcom_mdt_place(mdt, i, ELDEN_IRIS_FW_PA, ELDEN_IRIS_FW_SIZE, &off) != QcomMdtOk) {
+            copyErr = -71;
+            break;
+        }
+        uint8_t *dst = reinterpret_cast<uint8_t *>(fwWin.va + off);
+        if (mdt->segment[i].file_size)
+            memcpy(dst, fwBuf + mdt->segment[i].file_offset, (size_t)mdt->segment[i].file_size);
+        if (mdt->segment[i].memory_size > mdt->segment[i].file_size)
+            memset(dst + mdt->segment[i].file_size, 0,
+                   (size_t)(mdt->segment[i].memory_size - mdt->segment[i].file_size));
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    fwWin.unmap();
+    IOFreeData(mdt, sizeof(QcomMdtImage));
+    IOFreeData(fwBuf, kMaxFwBytes);
+    if (copyErr) return copyErr;
+
+    ss = Sm8750ScmPasAuthAndReset(&c->scm, ELDEN_IRIS_PAS_ID, &sr);
+    if (ss != Sm8750ScmOk) return -5;
+
+    const uint64_t mpArgs[4] = {
+        ELDEN_IRIS_CP_START, ELDEN_IRIS_CP_SIZE,
+        ELDEN_IRIS_CP_NONPIX_START, ELDEN_IRIS_CP_NONPIX_SIZE,
+    };
+    ss = Sm8750ScmCall(&c->scm, ELDEN_IRIS_SCM_MP_VIDEO_VAR,
+                       SM8750_SCM_ARGS(4, Sm8750ScmVal, Sm8750ScmVal, Sm8750ScmVal, Sm8750ScmVal),
+                       mpArgs, &sr);
+    if (ss != Sm8750ScmOk || (uint32_t)sr.x1 != 0u) {
+        const uint64_t sdArgs[4] = { ELDEN_IRIS_PAS_ID, 0, 0, 0 };
+        (void)Sm8750ScmCall(&c->scm, ELDEN_IRIS_SCM_PAS_SHUTDOWN,
+                            SM8750_SCM_ARGS(1, Sm8750ScmVal, 0, 0, 0), sdArgs, nullptr);
+        return -5;
+    }
+
+    printf("ELDEN-IRIS: FW+TZ OK path=%s span=0x%llx meta=0x%llx PAS(9)+MP_VIDEO_VAR=0\n",
+           path, (unsigned long long)span, (unsigned long long)metaSz);
+    return 0;
+}
+
+static void drainDebugQueue(IrisCtx *c, bool quiet)
+{
+    char line[256];
+    for (unsigned n = 0; n < 32u; ++n) {
+        int got = elden_iris_hfi_queue_pop(&c->hfi, IRIS_HFI_Q_DBG, c->msgPktBuf, sizeof(c->msgPktBuf));
+        if (got <= 0) break;
+        uint32_t lvl = 0u;
+        if (!quiet && elden_iris_hfi_format_dbg(c->msgPktBuf, (uint32_t)got, &lvl, line, sizeof(line)) > 0u) {
+            if (c->dbgLogCount < 48u || (lvl & 0x3u)) {
+                c->dbgLogCount++;
+                printf("ELDEN-IRIS-FW[0x%x]: %s\n", lvl, line);
+            }
+        }
+    }
+}
+
+/* ---------- Decode Session Struct & Worker ---------- */
+static void irisSessionWorker(void *param, wait_result_t);
+
+struct PendingBsNode {
+    PendingBsNode *next = nullptr;
+    uint64_t frameId = 0u;
+    uint32_t annexLen = 0u;
+    uint32_t allocBytes = 0u;
+    uint8_t  data[1];
+};
+
+} // namespace
+
+struct EldenIrisDecSession {
+    IrisCtx *ctx = nullptr;
+    uint32_t sessionId = 0u;
+    uint32_t hfiCodec = 0u;
+    uint32_t initW = 0u;
+    uint32_t initH = 0u;
+    uint32_t dispW = 0u;
+    uint32_t dispH = 0u;
+    uint32_t codedW = 0u;
+    uint32_t codedH = 0u;
+    uint32_t nv12Stride = 0u;
+    uint32_t nv12ScanY = 0u;
+    uint32_t nv12Size = 0u;
+    uint32_t fwMinCount = 4u;
+    bool zeroCopyMode = false;
+
+    uint8_t *extradata = nullptr;
+    uint32_t extradataLen = 0u;
+    uint32_t extradataCap = 0u;
+    uint8_t nalLenSize = 4u;
+    bool needExtradata = true;
+
+    EldenIrisDecodeCallbacks cbs = {};
+    void *cbCtx = nullptr;
+
+    IOLock *lock = nullptr;
+    volatile uint32_t waitEv = 0u;
+    volatile uint32_t workerEv = 0u;
+
+    EldenIrisSubcrParams subcr = {};
+
+    /* State flags mutated under `lock` */
+    bool openDone = false;
+    bool openOk = false;
+    bool startInDone = false;
+    bool startOutDone = false;
+    bool stopInDone = false;
+    bool stopOutDone = false;
+    bool closeDone = false;
+    bool drainAck = false;
+    bool drainLast = false;
+    bool drainReqPending = false;
+    uint64_t drainReplyId = 0u;
+    uint64_t drainDeadline = 0u;
+    bool pscPending = false;
+    bool pscLast = false;
+    bool inputStarted = false;
+    bool outputStarted = false;
+    bool draining = false;
+    bool closing = false;
+    bool failed = false;
+    bool workerExited = false;
+    uint32_t lastErr = 0u;
+
+    uint64_t framesSubmitted = 0u;
+    uint64_t framesEmitted = 0u;
+    uint64_t nextDoneSeq = 0u;
+    uint32_t msgLogCount = 0u;
+    uint64_t lastEmittedFrameId = 0u;
+    bool lastEmittedValid = false;
+    uint32_t lastDecodeFlags = 0u;
+
+    /* Buffers */
+    IrisInSlot inSlots[kNumInSlots];
+    PendingBsNode *pendingBsHead = nullptr;
+    PendingBsNode *pendingBsTail = nullptr;
+    uint32_t pendingBsCount = 0u;
+    IrisDmaBuf bufPersist;
+    IrisDmaBuf bufBin;
+    IrisDmaBuf bufComv;
+    IrisDmaBuf bufNonComv;
+    IrisDmaBuf bufLine;
+    IrisDmaBuf pendingFree[8];
+    IrisDmaBuf dpbBufs[kMaxDpbSlots];
+    uint32_t numDpbBufs = 0u;
+    IrisOutSlot outSlots[kMaxOutSlots];
+    uint32_t numOutSlots = 0u;
+};
+
+namespace {
+
+static void irisDumpHwState(IrisCtx *c, const char *tag)
+{
+    if (!c) return;
+    uint32_t gfsr = 0, gfsynr0 = 0, gfsynr1 = 0;
+    uint64_t gfar = 0;
+    uint32_t cbFsr = 0, cbFsynr0 = 0;
+    uint64_t cbFar = 0;
+    uint32_t ctrlSt = 0, pwrSt = 0, idle0 = 0, intrSt = 0, mvs0 = 0, mvs0Cfg = 0, mvs0Clk = 0, mvs0Free = 0;
+    (void)c->smmu.rd32(0x48u, &gfsr);
+    (void)c->smmu.rd64(0x40u, &gfar);
+    (void)c->smmu.rd32(0x50u, &gfsynr0);
+    (void)c->smmu.rd32(0x54u, &gfsynr1);
+    const uint32_t cb = (uint32_t)c->smmuCbOff;
+    (void)c->smmu.rd32(cb + 0x58u, &cbFsr);
+    (void)c->smmu.rd64(cb + 0x60u, &cbFar);
+    (void)c->smmu.rd32(cb + 0x68u, &cbFsynr0);
+    (void)c->iris.rd32(IRIS_CTRL_STATUS, &ctrlSt);
+    (void)c->iris.rd32(IRIS_WRAPPER_CORE_PWR_STAT, &pwrSt);
+    (void)c->iris.rd32(IRIS_VCODEC_SS_IDLE_0, &idle0);
+    (void)c->iris.rd32(IRIS_WRAPPER_INTR_STATUS, &intrSt);
+    (void)c->videocc.rd32(IRIS_VCC_MVS0_GDSCR, &mvs0);
+    (void)c->videocc.rd32(IRIS_VCC_MVS0_CFG_GDSCR, &mvs0Cfg);
+    (void)c->videocc.rd32(IRIS_VCC_MVS0_CLK, &mvs0Clk);
+    (void)c->videocc.rd32(IRIS_VCC_MVS0_FREERUN_CLK, &mvs0Free);
+    char sfr[128];
+    elden_iris_hfi_read_sfr(&c->hfi, sfr, sizeof(sfr));
+    printf("ELDEN-IRIS: HWSTATE[%s] gfsr=0x%x(s1=0x%x) cb_fsr=0x%x ctrl=0x%x pwr=0x%x idle0=0x%x intr=0x%x mvs0=0x%x/0x%x clk=0x%x/0x%x cmd=(%u/%u) msg=(%u/%u) dbg=(%u/%u) sfr='%s'\n",
+           tag, gfsr, gfsynr1, cbFsr,
+           ctrlSt, pwrSt, idle0, intrSt, mvs0, mvs0Cfg, mvs0Clk, mvs0Free,
+           c->hfi.q[0].qhdr->read_idx, c->hfi.q[0].qhdr->write_idx,
+           c->hfi.q[1].qhdr->read_idx, c->hfi.q[1].qhdr->write_idx,
+           c->hfi.q[2].qhdr->read_idx, c->hfi.q[2].qhdr->write_idx, sfr);
+}
+
+static bool waitFlag(EldenIrisDecSession *s, const bool *flag, uint32_t timeoutMs)
+{
+    const uint64_t deadline = nowUs() + (uint64_t)timeoutMs * 1000ULL;
+    IOLockLock(s->lock);
+    while (!*flag && !s->failed && !s->closing && nowUs() < deadline) {
+        assert_wait_timeout((event_t)&s->waitEv, THREAD_UNINT, 20u, 1000u * NSEC_PER_USEC);
+        IOLockUnlock(s->lock);
+        thread_block(THREAD_CONTINUE_NULL);
+        IOLockLock(s->lock);
+    }
+    const bool ok = *flag && !s->failed;
+    IOLockUnlock(s->lock);
+    return ok;
+}
+
+static void dispatchSessionMsg(IrisCtx *c, const void *msgBuf, uint32_t msgBytes)
+{
+    if (msgBytes < sizeof(IrisHfiHeader)) return;
+    IrisHfiHeader hdr;
+    memcpy(&hdr, msgBuf, sizeof(hdr));
+    if (hdr.session_id == 0u) {
+        EldenIrisInitResp sysResp = {};
+        elden_iris_hfi_parse_msg(msgBuf, msgBytes, &sysResp);
+        if (sysResp.sys_error) {
+            char sfr[160];
+            elden_iris_hfi_read_sfr(&c->hfi, sfr, sizeof(sfr));
+            printf("ELDEN-IRIS: runtime SYS_ERROR type=0x%08x flags=0x%x sfr='%s'\n",
+                   sysResp.err_type, sysResp.err_flags, sfr);
+        }
+        return;
+    }
+
+    IOLockLock(c->sessTblLock);
+    EldenIrisDecSession *s = nullptr;
+    for (uint32_t i = 0; i < kMaxSessions; ++i) {
+        if (c->sessions[i] && c->sessions[i]->sessionId == hdr.session_id) {
+            s = c->sessions[i];
+            break;
+        }
+    }
+    if (!s) {
+        IOLockUnlock(c->sessTblLock);
+        return;
+    }
+    IOLockLock(s->lock);
+    IOLockUnlock(c->sessTblLock);
+
+    EldenIrisSessEvents ev;
+    elden_iris_hfi_parse_sess_msg(msgBuf, msgBytes, &s->subcr, &ev);
+
+    if (ev.sess_error || ev.got_no_output || ev.got_data_corrupt) {
+        s->msgLogCount++;
+        if (s->msgLogCount <= 16u) {
+            printf("ELDEN-IRIS: MSGQ#%u sid=%u err=%u(0x%x) noout=%u corr=%u bufs=%u(t0=%u,sz0=%u,f0=0x%x)\n",
+                   s->msgLogCount, s->sessionId, ev.sess_error, ev.err_type,
+                   ev.got_no_output, ev.got_data_corrupt, ev.num_bufs,
+                   ev.num_bufs ? ev.bufs[0].type : 0u,
+                   ev.num_bufs ? ev.bufs[0].data_size : 0u,
+                   ev.num_bufs ? ev.bufs[0].flags : 0u);
+        }
+    }
+
+    if (ev.sess_error) {
+        s->failed = true;
+        s->lastErr = ev.err_type;
+        uint32_t cbFsr = 0u;
+        (void)c->smmu.rd32((uint32_t)c->smmuCbOff + 0x58u, &cbFsr);
+        char sfr[128];
+        elden_iris_hfi_read_sfr(&c->hfi, sfr, sizeof(sfr));
+        printf("ELDEN-IRIS: sid=%u SESS_ERROR type=0x%08x flags=0x%x cb_fsr=0x%08x sfr='%s'\n",
+               s->sessionId, ev.err_type, ev.err_flags, cbFsr, sfr);
+    }
+    if (ev.got_open) { s->openDone = true; s->openOk = ev.open_ok != 0u; }
+    if (ev.got_start_in) { s->startInDone = true; if (!ev.start_ok) s->failed = true; }
+    if (ev.got_start_out) { s->startOutDone = true; if (!ev.start_ok) s->failed = true; }
+    if (ev.got_stop_in) s->stopInDone = true;
+    if (ev.got_stop_out) s->stopOutDone = true;
+    if (ev.got_close) s->closeDone = true;
+    if (ev.got_drain) s->drainAck = true;
+    if (ev.got_drain_last) s->drainLast = true;
+    if (ev.got_psc_last) s->pscLast = true;
+    if (ev.got_psc) s->pscPending = true;
+
+    for (uint32_t i = 0; i < ev.num_bufs; ++i) {
+        const IrisHfiBuffer &b = ev.bufs[i];
+        if (b.type == IRIS_HFI_BUF_BITSTREAM) {
+            for (uint32_t k = 0; k < kNumInSlots; ++k) {
+                if (s->inSlots[k].dma.iova == b.base_address) {
+                    s->inSlots[k].inUse = false;
+                    break;
+                }
+            }
+        } else if (b.type == IRIS_HFI_BUF_RAW) {
+            if (b.flags & IRIS_HFI_BUF_FW_LAST) s->drainLast = true;
+            if (b.flags & IRIS_HFI_BUF_FW_PSC_LAST) s->pscLast = true;
+            for (uint32_t k = 0; k < s->numOutSlots; ++k) {
+                if (s->outSlots[k].active && s->outSlots[k].queued &&
+                    s->outSlots[k].iova == b.base_address) {
+                    s->outSlots[k].queued = false;
+                    s->outSlots[k].doneDataSize = b.data_size;
+                    s->outSlots[k].doneTimestamp = b.timestamp;
+                    s->outSlots[k].doneFlags = b.flags;
+                    s->outSlots[k].doneSeq = ++s->nextDoneSeq;
+                    s->outSlots[k].readyToEmit = true;
+                    break;
+                }
+            }
+        } else {
+            IrisDmaBuf *cand = nullptr;
+            if (b.type == IRIS_HFI_BUF_BIN && s->bufBin.iova == b.base_address) cand = &s->bufBin;
+            else if (b.type == IRIS_HFI_BUF_COMV && s->bufComv.iova == b.base_address) cand = &s->bufComv;
+            else if (b.type == IRIS_HFI_BUF_NON_COMV && s->bufNonComv.iova == b.base_address) cand = &s->bufNonComv;
+            else if (b.type == IRIS_HFI_BUF_LINE && s->bufLine.iova == b.base_address) cand = &s->bufLine;
+            else if (b.type == IRIS_HFI_BUF_PERSIST && s->bufPersist.iova == b.base_address) cand = &s->bufPersist;
+            else if (b.type == IRIS_HFI_BUF_DPB) {
+                for (uint32_t k = 0; k < s->numDpbBufs; ++k) {
+                    if (s->dpbBufs[k].iova == b.base_address) { cand = &s->dpbBufs[k]; break; }
+                }
+            }
+            if (!cand) {
+                for (uint32_t k = 0; k < 8u; ++k) {
+                    if (s->pendingFree[k].desc && s->pendingFree[k].iova == b.base_address) {
+                        cand = &s->pendingFree[k];
+                        break;
+                    }
+                }
+            }
+            if (cand) {
+                cand->queued = false;
+                cand->releaseDone = true;
+            }
+        }
+    }
+
+    thread_wakeup((event_t)&s->waitEv);
+    thread_wakeup((event_t)&s->workerEv);
+    IOLockUnlock(s->lock);
+}
+
+static int queueInternalBuf(EldenIrisDecSession *s, uint32_t hfiType, uint32_t port,
+                            uint32_t index, IrisDmaBuf *b)
+{
+    if (!b->desc || b->queued) return 0;
+    IrisHfiBuffer hb;
+    memset(&hb, 0, sizeof(hb));
+    hb.type = hfiType;
+    hb.index = index;
+    hb.base_address = b->iova;
+    hb.buffer_size = b->reqBytes;
+    hb.flags = IRIS_HFI_BUF_HOST_CB_NON_SECURE;
+    int rc = irisSendBuffer(s->ctx, s->sessionId, port, IRIS_HFI_HOST_INTR_REQ, &hb);
+    if (rc == 0) {
+        b->queued = true;
+        b->releaseDone = false;
+    }
+    return rc;
+}
+
+static void releaseInternalBufIfNeeded(EldenIrisDecSession *s, uint32_t hfiType, uint32_t port,
+                                       uint32_t index, IrisDmaBuf *b)
+{
+    if (!b->desc) return;
+    if (b->queued && !s->failed) {
+        IrisHfiBuffer hb;
+        memset(&hb, 0, sizeof(hb));
+        hb.type = hfiType;
+        hb.index = index;
+        hb.base_address = b->iova;
+        hb.buffer_size = b->reqBytes;
+        hb.flags = IRIS_HFI_BUF_HOST_CB_NON_SECURE | IRIS_HFI_BUF_HOST_RELEASE;
+        /* Match Linux iris_release_internal_buffers: send RELEASE non-blocking and defer DMA free
+         * until firmware returns RELEASE_DONE (after RESUME on PSC) or session teardown! */
+        (void)irisSendBuffer(s->ctx, s->sessionId, port,
+                             IRIS_HFI_HOST_INTR_REQ | IRIS_HFI_HOST_RESP_REQ, &hb);
+        IOLockLock(s->lock);
+        bool stashed = false;
+        for (uint32_t k = 0; k < 8u; ++k) {
+            if (!s->pendingFree[k].desc) {
+                s->pendingFree[k] = *b;
+                s->pendingFree[k].releaseDone = false;
+                stashed = true;
+                break;
+            }
+        }
+        IOLockUnlock(s->lock);
+        if (stashed) {
+            memset(b, 0, sizeof(*b));
+            return;
+        }
+    }
+    irisFreeIntBuf(s->ctx, b);
+}
+
+static int ensureInputInternalBufs(EldenIrisDecSession *s, uint32_t w, uint32_t h, uint32_t fwMin)
+{
+    EldenIrisVpuBufSizes sz;
+    elden_iris_vpu35_buf_sizes(s->hfiCodec, w, h, fwMin, &sz);
+
+    /* Send STAGE/PIPE before queuing PERSIST/internal buffers (matches Linux iris_vdec_streamon_input). */
+    const uint32_t mbCount = ((w + 15u) / 16u) * ((h + 15u) / 16u);
+    const uint32_t stage = (w < 1280u && h < 720u && mbCount < 3680u) ? 1u : 2u;
+    int rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_STAGE,
+                             IRIS_HFI_PORT_NONE, IRIS_HFI_PAYLOAD_U32, stage);
+    if (!rc)
+        rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_PIPE,
+                             IRIS_HFI_PORT_NONE, IRIS_HFI_PAYLOAD_U32, 4u);
+    if (rc) return rc;
+
+    if (!s->bufPersist.desc) {
+        rc = irisAllocIntBuf(s->ctx, sz.persist, &s->bufPersist);
+        if (rc) return rc;
+        rc = queueInternalBuf(s, IRIS_HFI_BUF_PERSIST, IRIS_HFI_PORT_NONE, 0u, &s->bufPersist);
+        if (rc) return rc;
+    }
+
+    auto updateOne = [&](IrisDmaBuf *b, uint32_t hfiType, uint32_t wantBytes, bool isComv) -> int {
+        if (b->desc && b->reqBytes == wantBytes && b->queued) return 0;
+        if (b->desc) releaseInternalBufIfNeeded(s, hfiType, IRIS_HFI_PORT_BITSTREAM, 0u, b);
+        int urc = irisAllocIntBuf(s->ctx, wantBytes, b);
+        if (urc) return urc;
+        if (isComv) {
+            urc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_COMV_BUFFER_COUNT,
+                                  IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, fwMin);
+            if (urc) return urc;
+        }
+        return queueInternalBuf(s, hfiType, IRIS_HFI_PORT_BITSTREAM, 0u, b);
+    };
+
+    rc = updateOne(&s->bufBin, IRIS_HFI_BUF_BIN, sz.bin, false);
+    if (!rc) rc = updateOne(&s->bufComv, IRIS_HFI_BUF_COMV, sz.comv, true);
+    if (!rc) rc = updateOne(&s->bufNonComv, IRIS_HFI_BUF_NON_COMV, sz.non_comv, false);
+    if (!rc) rc = updateOne(&s->bufLine, IRIS_HFI_BUF_LINE, sz.line, false);
+    return rc;
+}
+
+static bool surfaceMatchesZeroCopy(const EldenIrisOutputSurface &sf, uint32_t w, uint32_t h,
+                                   uint32_t *outStride, uint32_t *outScanY, uint32_t *outSize)
+{
+    if (!sf.surface || !sf.mem_desc || sf.planes != 2u || (sf.p0_offset & 4095u) != 0u) return false;
+    const uint32_t minStride = (w + 127u) & ~127u;
+    const uint32_t minScanY  = (h + 31u) & ~31u;
+    if (sf.p0_stride < minStride || (sf.p0_stride & 127u) != 0u) return false;
+    if (sf.p1_stride != sf.p0_stride) return false;
+    if (sf.p1_offset <= sf.p0_offset) return false;
+    const uint64_t uvRel = sf.p1_offset - sf.p0_offset;
+    if ((uvRel % sf.p0_stride) != 0u) return false;
+    const uint64_t scanY = uvRel / sf.p0_stride;
+    if (scanY < minScanY || (scanY & 31u) != 0u || scanY > 8192u) return false;
+    const uint64_t scanUV = scanY / 2u;
+    const uint64_t need = sf.p1_offset + sf.p1_stride * scanUV;
+    if (need > sf.total_bytes || sf.total_bytes > ELDEN_IRIS_OUT_SLOT_SIZE) return false;
+    *outStride = (uint32_t)sf.p0_stride;
+    *outScanY  = (uint32_t)scanY;
+    *outSize   = (uint32_t)((need - sf.p0_offset + 4095ULL) & ~4095ULL);
+    return true;
+}
+
+static int prepareAndQueueOutSlot(EldenIrisDecSession *s, uint32_t idx, const EldenIrisOutputSurface &sf)
+{
+    IrisOutSlot &os = s->outSlots[idx];
+    os.surf = sf;
+    os.active = true;
+    os.queued = false;
+    os.readyToEmit = false;
+    os.zeroCopy = s->zeroCopyMode;
+
+    if (os.zeroCopy) {
+        auto *mem = static_cast<IOMemoryDescriptor *>(sf.mem_desc);
+        (void)native_legacy_surface_lock(static_cast<OSObject *>(sf.surface), 0u);
+        if (mem->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+            (void)native_legacy_surface_unlock(static_cast<OSObject *>(sf.surface), 0u);
+            os.active = false;
+            return -12;
+        }
+        flushMemDescDcache(mem, sf.total_bytes);
+        int rc = irisMapOutSlot(s->ctx, mem, sf.total_bytes, &os.cbSlot, &os.iova, &os.cbPages);
+        if (rc) {
+            mem->complete(kIODirectionInOut);
+            (void)native_legacy_surface_unlock(static_cast<OSObject *>(sf.surface), 0u);
+            os.active = false;
+            return rc;
+        }
+        os.iova += sf.p0_offset;
+        os.bufSize = s->nv12Size;
+    } else {
+        if (!os.staging.desc) {
+            int rc = irisAllocIntBuf(s->ctx, s->nv12Size, &os.staging);
+            if (rc) { os.active = false; return rc; }
+        }
+        os.iova = os.staging.iova;
+        os.bufSize = s->nv12Size;
+    }
+
+    IrisHfiBuffer hb;
+    memset(&hb, 0, sizeof(hb));
+    hb.type = IRIS_HFI_BUF_RAW;
+    hb.index = idx;
+    hb.base_address = os.iova;
+    hb.buffer_size = os.bufSize;
+    hb.flags = IRIS_HFI_BUF_HOST_CB_NON_SECURE;
+    IOLockLock(s->lock);
+    os.queued = true;
+    IOLockUnlock(s->lock);
+    int rc = irisSendBuffer(s->ctx, s->sessionId, IRIS_HFI_PORT_RAW, IRIS_HFI_HOST_INTR_REQ, &hb);
+    if (rc) {
+        IOLockLock(s->lock);
+        os.queued = false;
+        IOLockUnlock(s->lock);
+        if (os.zeroCopy) {
+            irisUnmapOutSlot(s->ctx, os.cbSlot, os.cbPages);
+            static_cast<IOMemoryDescriptor *>(sf.mem_desc)->complete(kIODirectionInOut);
+            (void)native_legacy_surface_unlock(static_cast<OSObject *>(sf.surface), 0u);
+        }
+        os.active = false;
+    }
+    return rc;
+}
+
+static void copyNv12StagingToSurface(const IrisOutSlot &os, uint32_t dispW, uint32_t dispH,
+                                     uint32_t srcStride, uint32_t srcScanY)
+{
+    if (!os.staging.va || !os.surf.mem_desc || !os.surf.surface) return;
+    dcacheInvalRange(os.staging.va, os.staging.allocBytes);
+    auto *mem = static_cast<IOMemoryDescriptor *>(os.surf.mem_desc);
+    (void)native_legacy_surface_lock(static_cast<OSObject *>(os.surf.surface), 0u);
+    if (mem->prepare(kIODirectionInOut) == kIOReturnSuccess) {
+        IOMemoryMap *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+        if (map) {
+            auto *dst = reinterpret_cast<uint8_t *>(map->getVirtualAddress());
+            const uint32_t copyW = (dispW <= srcStride && dispW <= os.surf.p0_stride) ? dispW : (uint32_t)os.surf.p0_stride;
+            for (uint32_t y = 0; y < dispH; ++y) {
+                const uint64_t dOff = os.surf.p0_offset + (uint64_t)y * os.surf.p0_stride;
+                if (dOff + copyW <= os.surf.total_bytes)
+                    memcpy(dst + dOff, os.staging.va + (size_t)y * srcStride, copyW);
+            }
+            const uint32_t uvH = (dispH + 1u) >> 1;
+            const uint8_t *srcUv = os.staging.va + (size_t)srcStride * srcScanY;
+            for (uint32_t y = 0; y < uvH; ++y) {
+                const uint64_t dOff = os.surf.p1_offset + (uint64_t)y * os.surf.p1_stride;
+                if (dOff + copyW <= os.surf.total_bytes)
+                    memcpy(dst + dOff, srcUv + (size_t)y * srcStride, copyW);
+            }
+            map->release();
+        }
+        flushMemDescDcache(mem, os.surf.total_bytes);
+        mem->complete(kIODirectionInOut);
+    }
+    (void)native_legacy_surface_unlock(static_cast<OSObject *>(os.surf.surface), 0u);
+}
+
+static int handleFirstPsc(EldenIrisDecSession *s)
+{
+    IOLockLock(s->lock);
+    const EldenIrisSubcrParams sp = s->subcr;
+    s->pscPending = false;
+    IOLockUnlock(s->lock);
+
+    const uint32_t codedW = (sp.bitstream_resolution >> 16) & 0xffffu;
+    const uint32_t codedH = sp.bitstream_resolution & 0xffffu;
+    const uint32_t cropL  = (sp.crop_offsets[0] >> 16) & 0xffffu;
+    const uint32_t cropT  = sp.crop_offsets[0] & 0xffffu;
+    const uint32_t cropR  = (sp.crop_offsets[1] >> 16) & 0xffffu;
+    const uint32_t cropB  = sp.crop_offsets[1] & 0xffffu;
+    uint32_t dispW = (codedW > cropL + cropR) ? (codedW - cropL - cropR) : codedW;
+    uint32_t dispH = (codedH > cropT + cropB) ? (codedH - cropT - cropB) : codedH;
+    if (!dispW || !dispH) { dispW = s->initW; dispH = s->initH; }
+    uint32_t fwMin = sp.fw_min_count;
+    if (fwMin < 4u) fwMin = 4u;
+    if (fwMin > kMaxDpbSlots) fwMin = kMaxDpbSlots;
+
+    if (sp.bit_depth && sp.bit_depth != IRIS_HFI_BIT_DEPTH_8) {
+        printf("ELDEN-IRIS: sid=%u unsupported bit_depth=0x%08x (10-bit not yet wired)\n",
+               s->sessionId, sp.bit_depth);
+        return -95;
+    }
+
+    s->codedW = codedW ? codedW : s->initW;
+    s->codedH = codedH ? codedH : s->initH;
+    s->dispW  = dispW;
+    s->dispH  = dispH;
+    s->fwMinCount = fwMin;
+
+    EldenIrisVpuBufSizes sz;
+    elden_iris_vpu35_buf_sizes(s->hfiCodec, s->codedW, s->codedH, fwMin, &sz);
+
+    /* Acquire initial guest IOSurfaces via 'Dbuf' to inspect exact plane layout before PORT_RAW config. */
+    uint32_t wantOut = fwMin + 2u;
+    if (wantOut < 6u) wantOut = 6u;
+    if (wantOut > kMaxOutSlots) wantOut = kMaxOutSlots;
+    EldenIrisOutputSurface initialSurfs[kMaxOutSlots];
+    uint32_t gotOut = 0u;
+    for (uint32_t i = 0; i < wantOut; ++i) {
+        memset(&initialSurfs[i], 0, sizeof(initialSurfs[i]));
+        if (s->cbs.alloc_output(s->cbCtx, 0u, &initialSurfs[i]) != 0)
+            break;
+        gotOut++;
+    }
+    if (gotOut < 2u) {
+        printf("ELDEN-IRIS: sid=%u PSC alloc_output failed got=%u\n", s->sessionId, gotOut);
+        for (uint32_t i = 0; i < gotOut; ++i)
+            s->cbs.discard_outputs(s->cbCtx, initialSurfs[i].uuid, 1u, &initialSurfs[i].surface);
+        return -12;
+    }
+
+    uint32_t zStr = 0u, zScan = 0u, zSize = 0u;
+    if (surfaceMatchesZeroCopy(initialSurfs[0], s->codedW, s->codedH, &zStr, &zScan, &zSize)) {
+        s->zeroCopyMode = true;
+        s->nv12Stride = zStr;
+        s->nv12ScanY  = zScan;
+        s->nv12Size   = zSize;
+    } else {
+        s->zeroCopyMode = false;
+        s->nv12Stride = sz.nv12_stride;
+        s->nv12ScanY  = sz.nv12_scan_y;
+        s->nv12Size   = sz.nv12_size;
+    }
+
+    printf("ELDEN-IRIS: sid=%u PSC %ux%u (disp %ux%u) fwMin=%u out=%u zerocopy=%u stride=%u scanY=%u (surf0 p0Str=%llu p1Off=%llu len=%llu)\n",
+           s->sessionId, s->codedW, s->codedH, s->dispW, s->dispH, fwMin, gotOut,
+           s->zeroCopyMode ? 1u : 0u, s->nv12Stride, s->nv12ScanY,
+           (unsigned long long)initialSurfs[0].p0_stride,
+           (unsigned long long)initialSurfs[0].p1_offset,
+           (unsigned long long)initialSurfs[0].total_bytes);
+
+    /* 1. PORT_RAW config params: DECODE_ORDER_OUTPUT=1 (emit IDR frame #1 immediately so
+     * AVPlayer/WebKit/mediaplaybackd never deadlocks waiting for first frame; AVSampleBufferDisplayLayer
+     * presents by PTS), OPB_ENABLE=1, NV12, LINEAR_STRIDE_SCANLINE. */
+    int rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_DECODE_ORDER_OUTPUT,
+                             IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32, 1u);
+    if (!rc)
+        rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_OPB_ENABLE,
+                             IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32, 1u);
+    if (!rc)
+        rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_COLOR_FORMAT,
+                             IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32_ENUM, IRIS_HFI_COLOR_FMT_NV12);
+    if (!rc) {
+        const uint32_t yPacked  = (s->nv12Stride << 16) | s->nv12ScanY;
+        const uint32_t uvPacked = (s->nv12Stride << 16) | (s->nv12ScanY / 2u);
+        rc = irisSendPropU64(s->ctx, s->sessionId, IRIS_HFI_PROP_LINEAR_STRIDE_SCAN,
+                             IRIS_HFI_PORT_RAW, yPacked, uvPacked);
+    }
+
+    /* 2. Allocate QC08C UBWC DPB buffers (queued AFTER PORT_RAW START) */
+    s->numDpbBufs = 0u;
+    for (uint32_t i = 0; !rc && i < fwMin; ++i) {
+        rc = irisAllocIntBuf(s->ctx, sz.dpb, &s->dpbBufs[i]);
+        if (!rc) s->numDpbBufs++;
+    }
+
+    /* 3. Reconfigure input internal buffers if dimensions/fwMin grew + STAGE/PIPE */
+    if (!rc) rc = ensureInputInternalBufs(s, s->codedW, s->codedH, fwMin);
+
+    /* 4. Resume PORT_BITSTREAM from PSC BEFORE starting PORT_RAW (matches Linux vpu35_4v.mbn!) */
+    if (!rc) {
+        const uint32_t resumePay = IRIS_HFI_CMD_SETTINGS_CHANGE;
+        rc = irisSendSessCmd(s->ctx, s->sessionId, IRIS_HFI_CMD_RESUME,
+                             IRIS_HFI_HOST_INTR_REQ | IRIS_HFI_HOST_RESP_REQ,
+                             IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32,
+                             &resumePay, sizeof(resumePay));
+    }
+
+    /* 5. Subscribe PSC on PORT_RAW + echo all src_subcr_params onto PORT_RAW + subscribe PROP + START */
+    if (!rc) rc = irisSendSubscribePsc(s->ctx, s->sessionId, s->hfiCodec, IRIS_HFI_PORT_RAW);
+    if (!rc) rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_BITSTREAM_RES, IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32, sp.bitstream_resolution);
+    if (!rc) rc = irisSendPropU64(s->ctx, s->sessionId, IRIS_HFI_PROP_CROP_OFFSETS, IRIS_HFI_PORT_RAW, sp.crop_offsets[0], sp.crop_offsets[1]);
+    if (!rc && s->hfiCodec == IRIS_HFI_CODEC_DEC_AVC)
+        rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_CODED_FRAMES, IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32, sp.coded_frames);
+    if (!rc) rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_BIT_DEPTH, IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32, sp.bit_depth ? sp.bit_depth : IRIS_HFI_BIT_DEPTH_8);
+    if (!rc) rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_BUF_FW_MIN_OUT_CNT, IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32, fwMin);
+    if (!rc && s->hfiCodec == IRIS_HFI_CODEC_DEC_AVC)
+        rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_PIC_ORDER_CNT_TYPE, IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32, sp.pic_order_cnt);
+    if (!rc) rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_PROFILE, IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32, sp.profile);
+    if (!rc) rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_LEVEL, IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32, sp.level);
+    if (!rc && s->hfiCodec == IRIS_HFI_CODEC_DEC_HEVC)
+        rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_TIER, IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32, sp.tier);
+    if (!rc) rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_SIGNAL_COLOR_INFO, IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32, sp.color_info);
+    if (!rc) rc = irisSendSubscribeProp(s->ctx, s->sessionId, s->hfiCodec, IRIS_HFI_PORT_RAW);
+    if (!rc) {
+        rc = irisSendSessCmd(s->ctx, s->sessionId, IRIS_HFI_CMD_START,
+                             IRIS_HFI_HOST_INTR_REQ | IRIS_HFI_HOST_RESP_REQ,
+                             IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_NONE, nullptr, 0u);
+    }
+    if (!rc && !waitFlag(s, &s->startOutDone, 1000u)) {
+        printf("ELDEN-IRIS: sid=%u PORT_RAW START timeout/err\n", s->sessionId);
+        rc = -60;
+    }
+
+    /* 6. Queue DPB buffers + RAW output buffers on PORT_RAW */
+    for (uint32_t i = 0; !rc && i < s->numDpbBufs; ++i)
+        rc = queueInternalBuf(s, IRIS_HFI_BUF_DPB, IRIS_HFI_PORT_RAW, i, &s->dpbBufs[i]);
+
+    s->numOutSlots = gotOut;
+    for (uint32_t i = 0; i < gotOut; ++i) {
+        if (!rc) {
+            rc = prepareAndQueueOutSlot(s, i, initialSurfs[i]);
+        } else {
+            s->cbs.discard_outputs(s->cbCtx, initialSurfs[i].uuid, 1u, &initialSurfs[i].surface);
+        }
+    }
+
+    if (rc == 0) {
+        IOLockLock(s->lock);
+        s->outputStarted = true;
+        thread_wakeup((event_t)&s->waitEv);
+        IOLockUnlock(s->lock);
+    }
+    return rc;
+}
+
+static int submitAnnexToInSlot(EldenIrisDecSession *s, uint32_t slotIdx, uint64_t frameId,
+                               const uint8_t *annex, uint32_t annexLen)
+{
+    IrisInSlot &in = s->inSlots[slotIdx];
+    if (annexLen > in.dma.allocBytes) {
+        if (annexLen > (8u << 20)) return -27;
+        irisFreeIntBuf(s->ctx, &in.dma);
+        if (irisAllocIntBuf(s->ctx, (annexLen + 65535u) & ~65535u, &in.dma) != 0)
+            return -12;
+    }
+    memcpy(in.dma.va, annex, annexLen);
+    dcacheCleanRange(in.dma.va, annexLen);
+
+    IrisHfiBuffer hb;
+    memset(&hb, 0, sizeof(hb));
+    hb.type = IRIS_HFI_BUF_BITSTREAM;
+    hb.index = slotIdx;
+    hb.base_address = in.dma.iova;
+    hb.buffer_size = (in.dma.allocBytes + 255u) & ~255u;
+    hb.data_size = annexLen;
+    hb.timestamp = frameId;
+    hb.flags = IRIS_HFI_BUF_HOST_CB_NON_SECURE;
+    return irisSendBuffer(s->ctx, s->sessionId, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_HOST_INTR_REQ, &hb);
+}
+
+static void irisSessionWorker(void *param, wait_result_t)
+{
+    auto *s = static_cast<EldenIrisDecSession *>(param);
+    for (;;) {
+        IOLockLock(s->lock);
+        /* 1. Reap any deferred-release internal DMA buffers once firmware confirmed RELEASE_DONE. */
+        IrisDmaBuf toFree = {};
+        for (uint32_t k = 0; k < 8u; ++k) {
+            if (s->pendingFree[k].desc && s->pendingFree[k].releaseDone) {
+                toFree = s->pendingFree[k];
+                memset(&s->pendingFree[k], 0, sizeof(s->pendingFree[k]));
+                break;
+            }
+        }
+        bool closing = s->closing;
+        bool failed = s->failed;
+        bool doPsc = s->pscPending && !s->outputStarted && !closing && !failed;
+        int readyIdx = -1;
+        uint64_t bestSeq = UINT64_MAX;
+        for (uint32_t i = 0; i < s->numOutSlots; ++i) {
+            if (s->outSlots[i].active && s->outSlots[i].readyToEmit &&
+                s->outSlots[i].doneSeq < bestSeq) {
+                bestSeq = s->outSlots[i].doneSeq;
+                readyIdx = (int)i;
+            }
+        }
+        /* 2. Pop one pending overflow bitstream frame if an input DMA slot is free. */
+        PendingBsNode *popBs = nullptr;
+        int bsSlotIdx = -1;
+        if (!doPsc && !closing && !failed && !s->draining && s->pendingBsHead) {
+            for (uint32_t i = 0; i < kNumInSlots; ++i) {
+                if (!s->inSlots[i].inUse) {
+                    s->inSlots[i].inUse = true;
+                    bsSlotIdx = (int)i;
+                    popBs = s->pendingBsHead;
+                    s->pendingBsHead = popBs->next;
+                    if (!s->pendingBsHead) s->pendingBsTail = nullptr;
+                    if (s->pendingBsCount > 0u) s->pendingBsCount--;
+                    break;
+                }
+            }
+        }
+        const uint64_t now = nowUs();
+        bool startDrain = !doPsc && readyIdx < 0 && !popBs && !s->pendingBsHead &&
+                          s->drainReqPending && !s->draining &&
+                          !closing && !failed && (s->outputStarted || now >= s->drainDeadline);
+        bool finishDrain = readyIdx < 0 && s->drainReqPending &&
+                           (closing || failed ||
+                            (s->draining && (s->drainLast || now >= s->drainDeadline)));
+        uint64_t finishDrainReplyId = 0u;
+        bool finishDrainResume = false;
+        if (finishDrain) {
+            finishDrainReplyId = s->drainReplyId;
+            finishDrainResume = s->draining && s->drainAck && !failed && !closing;
+            s->draining = false;
+            s->drainReqPending = false;
+        }
+        if (startDrain) {
+            s->draining = true;
+            s->drainAck = false;
+            s->drainLast = false;
+        }
+        if (closing && readyIdx < 0 && !finishDrain && !toFree.desc) {
+            s->workerExited = true;
+            thread_wakeup((event_t)&s->waitEv);
+            IOLockUnlock(s->lock);
+            return;
+        }
+        if (!toFree.desc && !doPsc && readyIdx < 0 && !popBs && !startDrain && !finishDrain) {
+            assert_wait_timeout((event_t)&s->workerEv, THREAD_UNINT, 20u, 1000u * NSEC_PER_USEC);
+            IOLockUnlock(s->lock);
+            thread_block(THREAD_CONTINUE_NULL);
+            if (s->cbs.tick_timeouts) s->cbs.tick_timeouts(s->cbCtx);
+            continue;
+        }
+        IOLockUnlock(s->lock);
+
+        if (toFree.desc) {
+            irisFreeIntBuf(s->ctx, &toFree);
+            continue;
+        }
+
+        if (doPsc) {
+            if (handleFirstPsc(s) != 0) {
+                IOLockLock(s->lock);
+                s->failed = true;
+                thread_wakeup((event_t)&s->waitEv);
+                IOLockUnlock(s->lock);
+            }
+            continue;
+        }
+
+        if (popBs && bsSlotIdx >= 0) {
+            int qrc = submitAnnexToInSlot(s, (uint32_t)bsSlotIdx, popBs->frameId, popBs->data, popBs->annexLen);
+            IOFreeData(popBs, popBs->allocBytes);
+            if (qrc != 0) {
+                IOLockLock(s->lock);
+                s->inSlots[bsSlotIdx].inUse = false;
+                IOLockUnlock(s->lock);
+            }
+            continue;
+        }
+
+        if (readyIdx >= 0) {
+            const uint32_t idx = (uint32_t)readyIdx;
+            IOLockLock(s->lock);
+            IrisOutSlot &os = s->outSlots[idx];
+            const bool zc = os.zeroCopy;
+            const uint32_t cbSlot = os.cbSlot;
+            const uint32_t cbPages = os.cbPages;
+            const uint32_t dSize = os.doneDataSize;
+            const uint64_t frameId = os.doneTimestamp;
+            EldenIrisOutputSurface sf = os.surf;
+            os.readyToEmit = false;
+            os.active = false;
+            os.surf = {};
+            const bool isClosing = s->closing;
+            const bool isDraining = s->draining || s->drainReqPending;
+            const bool isFailed = s->failed;
+            const uint32_t dflags = s->lastDecodeFlags;
+            IOLockUnlock(s->lock);
+
+            if (zc) {
+                irisUnmapOutSlot(s->ctx, cbSlot, cbPages);
+                auto *mem = static_cast<IOMemoryDescriptor *>(sf.mem_desc);
+                flushMemDescDcache(mem, sf.total_bytes);
+                mem->complete(kIODirectionInOut);
+                (void)native_legacy_surface_unlock(static_cast<OSObject *>(sf.surface), 0u);
+            } else if (dSize > 0u && !isClosing) {
+                IrisOutSlot tmp;
+                tmp.staging = os.staging;
+                tmp.surf = sf;
+                copyNv12StagingToSurface(tmp, s->dispW, s->dispH, s->nv12Stride, s->nv12ScanY);
+            }
+
+            if (dSize > 0u && !isClosing) {
+                const uint32_t infoFlags = (dflags & 1u) ? 1u : 0u;
+                s->cbs.emit_frame(s->cbCtx, frameId, sf.uuid, 0, infoFlags, sf.surface);
+                IOLockLock(s->lock);
+                s->framesEmitted++;
+                s->lastEmittedFrameId = frameId;
+                s->lastEmittedValid = true;
+                const uint64_t em = s->framesEmitted;
+                thread_wakeup((event_t)&s->waitEv);
+                IOLockUnlock(s->lock);
+                if (em == 1u || em == 10u || em == 60u || (em % 120u) == 0u) {
+                    printf("ELDEN-IRIS: sid=%u emitted frame #%llu (frameId=%llu bytes=%u %ux%u zc=%u)\n",
+                           s->sessionId, (unsigned long long)em, (unsigned long long)frameId,
+                           dSize, s->dispW, s->dispH, zc ? 1u : 0u);
+                }
+            } else {
+                s->cbs.discard_outputs(s->cbCtx, sf.uuid, 1u, &sf.surface);
+                if (!isClosing && frameId != 0u && s->cbs.drop_frame)
+                    s->cbs.drop_frame(s->cbCtx, frameId);
+            }
+
+            /* Replenish slot with a fresh guest IOSurface while actively streaming. Re-read the state:
+             * a close may have begun while emit_frame waited on the guest. */
+            IOLockLock(s->lock);
+            const bool replenish = !s->closing && !s->failed && !s->draining && !s->drainReqPending &&
+                                   s->outputStarted;
+            IOLockUnlock(s->lock);
+            if (!isClosing && !isDraining && !isFailed && replenish) {
+                EldenIrisOutputSurface nextSf = {};
+                if (s->cbs.alloc_output(s->cbCtx, 0u, &nextSf) == 0) {
+                    if (s->zeroCopyMode) {
+                        uint32_t tStr = 0u, tScan = 0u, tSz = 0u;
+                        if (!surfaceMatchesZeroCopy(nextSf, s->codedW, s->codedH, &tStr, &tScan, &tSz) ||
+                            tStr != s->nv12Stride || tScan != s->nv12ScanY) {
+                            s->cbs.discard_outputs(s->cbCtx, nextSf.uuid, 1u, &nextSf.surface);
+                            continue;
+                        }
+                    }
+                    if (prepareAndQueueOutSlot(s, idx, nextSf) != 0)
+                        s->cbs.discard_outputs(s->cbCtx, nextSf.uuid, 1u, &nextSf.surface);
+                }
+            }
+            continue;
+        }
+
+        if (startDrain) {
+            int drc = irisSendSessCmd(s->ctx, s->sessionId, IRIS_HFI_CMD_DRAIN,
+                                      IRIS_HFI_HOST_INTR_REQ | IRIS_HFI_HOST_RESP_REQ | IRIS_HFI_HOST_NON_DISC,
+                                      IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_NONE, nullptr, 0u);
+            if (drc != 0) {
+                IOLockLock(s->lock);
+                s->drainLast = true;
+                IOLockUnlock(s->lock);
+            }
+            continue;
+        }
+
+        if (finishDrain) {
+            if (finishDrainResume) {
+                const uint32_t resumePay = IRIS_HFI_CMD_DRAIN;
+                (void)irisSendSessCmd(s->ctx, s->sessionId, IRIS_HFI_CMD_RESUME,
+                                      IRIS_HFI_HOST_INTR_REQ | IRIS_HFI_HOST_RESP_REQ,
+                                      IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32,
+                                      &resumePay, sizeof(resumePay));
+            }
+            /* Replenish any output slots that were left inactive during drain! */
+            if (!closing && !failed && s->outputStarted) {
+                for (uint32_t idx = 0; idx < s->numOutSlots; ++idx) {
+                    IOLockLock(s->lock);
+                    bool needFill = !s->outSlots[idx].active && !s->closing && !s->failed;
+                    IOLockUnlock(s->lock);
+                    if (!needFill) continue;
+                    EldenIrisOutputSurface nextSf = {};
+                    if (s->cbs.alloc_output(s->cbCtx, 0u, &nextSf) == 0) {
+                        if (prepareAndQueueOutSlot(s, idx, nextSf) != 0)
+                            s->cbs.discard_outputs(s->cbCtx, nextSf.uuid, 1u, &nextSf.surface);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if (s->cbs.drain_done)
+                s->cbs.drain_done(s->cbCtx, finishDrainReplyId, 0);
+        }
+    }
+}
+
+/* ---------- Main Bring-Up & Persistent MSGQ Dispatcher Thread ---------- */
+static void irisThreadEntry(void *param, wait_result_t)
+{
+    const uint32_t mode = (uint32_t)(uintptr_t)param;
+    for (unsigned w = 0; w < 600u && native_owner_data_status != 0; ++w)
+        IOSleep(50);
+    if (native_owner_data_status != 0) {
+        printf("ELDEN-IRIS: abort waiting for Data volume (status=%d)\n", native_owner_data_status);
+        return;
+    }
+    IOSleep(3000);
+
+    IrisCtx *c = static_cast<IrisCtx *>(IOMallocData(sizeof(IrisCtx)));
+    if (!c) {
+        printf("ELDEN-IRIS: OOM allocating IrisCtx (%zu B)\n", sizeof(IrisCtx));
+        return;
+    }
+    memset(c, 0, sizeof(*c));
+    c->mode = mode;
+    c->nextSessionId = 1u;
+    c->smmuLock = IOLockAlloc();
+    c->cmdLock = IOLockAlloc();
+    c->sessTblLock = IOLockAlloc();
+    if (!c->smmuLock || !c->cmdLock || !c->sessTblLock) {
+        printf("ELDEN-IRIS: IOLockAlloc fail\n");
+        return;
+    }
+
+    printf("ELDEN-IRIS: Phase %u bring-up starting (ctx=%zu B)\n", mode, sizeof(IrisCtx));
+
+    if (!c->gcc.map(ELDEN_IRIS_GCC_VIDEO_BASE, (uint32_t)ELDEN_IRIS_GCC_VIDEO_SIZE) ||
+        !c->videocc.map(ELDEN_IRIS_VIDEOCC_BASE, (uint32_t)ELDEN_IRIS_VIDEOCC_SIZE) ||
+        !c->iris.map(ELDEN_IRIS_MMIO_BASE, (uint32_t)ELDEN_IRIS_MMIO_SIZE) ||
+        !c->smmu.map(ELDEN_IRIS_APPS_SMMU_BASE, (uint32_t)ELDEN_IRIS_APPS_SMMU_SIZE) ||
+        !c->rsc.map(ELDEN_IRIS_RSC_DRV2_BASE, (uint32_t)ELDEN_IRIS_RSC_DRV2_SIZE)) {
+        printf("ELDEN-IRIS: MMIO map failed\n");
+        return;
+    }
+
+    c->scmOps = {};
+    c->scmOps.cookie = c;
+    c->scmOps.smc = Sm8750ScmSmcInstruction;
+    c->scmOps.now_us = scmNowUs;
+    c->scmOps.sleep_us = scmSleepUs;
+    Sm8750ScmInit(&c->scm, &c->scmOps);
+
+    if (irisVoteRpmh(c) != 0) return;
+    if (irisSetupSmmu(c) != 0) return;
+
+    c->hfiOps = { c, hfiCleanCb, hfiInvalCb, hfiMbCb, hfiDoorbellCb };
+    if (elden_iris_hfi_init(&c->hfi, c->ucVa, (uint32_t)ELDEN_IRIS_UC_IOVA,
+                            (uint64_t)(uintptr_t)c, &c->hfiOps) != 0) {
+        printf("ELDEN-IRIS: HFI table init failed\n");
+        return;
+    }
+
+    EldenIrisPwrIo pio = { c, pwrRd, pwrWr, pwrDelay };
+    EldenIrisPwrDiag pdiag = {};
+    EldenIrisPwrStatus ps = elden_iris_videocc_init(&pio, &pdiag);
+    if (ps != EldenIrisPwrOk) {
+        printf("ELDEN-IRIS: videocc_init fail rc=%d step=%u reg=0x%x val=0x%08x\n",
+               (int)ps, pdiag.step, pdiag.reg, pdiag.last_val);
+        return;
+    }
+    ps = elden_iris_vpu_power_on(&pio, &pdiag);
+    if (ps != EldenIrisPwrOk) {
+        printf("ELDEN-IRIS: vpu_power_on fail rc=%d step=%u reg=0x%x val=0x%08x\n",
+               (int)ps, pdiag.step, pdiag.reg, pdiag.last_val);
+        return;
+    }
+    printf("ELDEN-IRIS: VIDEOCC+GDSC OK (PLL0=720MHz MVS0C+MVS0 ON)\n");
+
+    if (armcpu_spi_attach) {
+        IOReturn ir = armcpu_spi_attach(ELDEN_IRIS_GIC_INTID, false, irisSpiIsr, c, nullptr, nullptr);
+        printf("ELDEN-IRIS: SPI %u attach rc=0x%x\n", ELDEN_IRIS_GIC_INTID, (unsigned)ir);
+        if (ir != kIOReturnSuccess) return;
+    } else {
+        printf("ELDEN-IRIS: armcpu_spi_attach missing\n");
+        return;
+    }
+
+    if (irisLoadFirmware(c) != 0) return;
+
+    ps = elden_iris_vpu_boot_regs(&pio,
+                                  (uint32_t)ELDEN_IRIS_UC_IOVA,
+                                  ELDEN_IRIS_UC_REGION_SIZE,
+                                  (uint32_t)ELDEN_IRIS_UC_IOVA,
+                                  (uint32_t)(ELDEN_IRIS_UC_IOVA + ELDEN_IRIS_SFR_OFFSET),
+                                  &pdiag);
+    if (ps != EldenIrisPwrOk) {
+        char sfr[128];
+        elden_iris_hfi_read_sfr(&c->hfi, sfr, sizeof(sfr));
+        printf("ELDEN-IRIS: vpu_boot_regs fail rc=%d step=%u ctrl_status=0x%08x sfr='%s'\n",
+               (int)ps, pdiag.step, pdiag.ctrl_status, sfr);
+        drainDebugQueue(c, false);
+        return;
+    }
+    printf("ELDEN-IRIS: Xtensa booted! CTRL_STATUS=0x%08x\n", pdiag.ctrl_status);
+
+    uint32_t len = elden_iris_hfi_build_sys_init(&c->hfi, c->cmdPktBuf, sizeof(c->cmdPktBuf));
+    int hrc = elden_iris_hfi_cmd_send(&c->hfi, c->cmdPktBuf, len);
+    if (hrc == 0) {
+        len = elden_iris_hfi_build_image_version(&c->hfi, c->cmdPktBuf, sizeof(c->cmdPktBuf));
+        hrc = elden_iris_hfi_cmd_send(&c->hfi, c->cmdPktBuf, len);
+    }
+    if (hrc == 0) {
+        /* CRITICAL: MVS0_GDSC is switched to HW_CONTROL in elden_iris_vpu_boot_regs(), so MVS0
+         * collapses when idle. HFI_PROP_INTRA_FRAME_POWER_COLLAPSE MUST be 1 (HFI_TRUE, matching
+         * Linux iris_hfi_gen2_packet_sys_interframe_powercollapse) so Xtensa wakes MVS0 via HW
+         * trigger before accessing VCodec registers! Sending 0 hangs Xtensa on powered-off MVS0! */
+        len = elden_iris_hfi_build_intra_pc(&c->hfi, 1u, c->cmdPktBuf, sizeof(c->cmdPktBuf));
+        hrc = elden_iris_hfi_cmd_send(&c->hfi, c->cmdPktBuf, len);
+    }
+    if (hrc != 0) {
+        printf("ELDEN-IRIS: HFI cmd send fail rc=%d\n", hrc);
+        return;
+    }
+
+    EldenIrisInitResp resp = {};
+    const uint64_t deadline = nowUs() + 3000000ULL;
+    while (nowUs() < deadline && !(resp.init_done && resp.has_version) && !resp.sys_error) {
+        uint32_t st = __atomic_exchange_n(&c->intrStatus, 0u, __ATOMIC_ACQ_REL);
+        if (st & IRIS_INTR_A2HWD) {
+            resp.sys_error = 1u;
+            resp.err_type = IRIS_HFI_SYS_ERROR_WD;
+            break;
+        }
+        bool gotAny = false;
+        for (unsigned n = 0; n < 16u; ++n) {
+            int got = elden_iris_hfi_queue_pop(&c->hfi, IRIS_HFI_Q_MSG, c->msgPktBuf, sizeof(c->msgPktBuf));
+            if (got <= 0) break;
+            gotAny = true;
+            elden_iris_hfi_parse_msg(c->msgPktBuf, (uint32_t)got, &resp);
+        }
+        drainDebugQueue(c, false);
+        if ((resp.init_done && resp.has_version) || resp.sys_error) break;
+        if (!gotAny) {
+            assert_wait_timeout((event_t)&c->wakeToken, THREAD_UNINT, 50u, 1000u * NSEC_PER_USEC);
+            thread_block(THREAD_CONTINUE_NULL);
+        }
+    }
+
+    if (resp.sys_error || !(resp.init_done && resp.init_ok)) {
+        char sfr[160];
+        elden_iris_hfi_read_sfr(&c->hfi, sfr, sizeof(sfr));
+        uint32_t cbFsr = 0u;
+        (void)c->smmu.rd32((uint32_t)c->smmuCbOff + 0x58u, &cbFsr);
+        printf("ELDEN-IRIS: PHASE1 FAIL err=%u type=0x%08x irqs=%u init=%u/%u cb_fsr=0x%08x sfr='%s'\n",
+               resp.sys_error, resp.err_type, c->irqCount, resp.init_done, resp.init_ok, cbFsr, sfr);
+        drainDebugQueue(c, false);
+        return;
+    }
+
+    printf("ELDEN-IRIS: PHASE1 PASS irqs=%u init_ok=1 has_ver=%u fw_version=\"%s\"\n",
+           c->irqCount, resp.has_version, resp.version);
+
+    if (c->mode < 2u)
+        return;
+
+    /* Publish live IrisCtx for Phase 2 VideoToolbox hardware decode! */
+    __atomic_store_n(&c->ready, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gIrisCtx, c, __ATOMIC_RELEASE);
+    printf("ELDEN-IRIS: PHASE2 DISPATCHER ACTIVE (avc1/hvc1 hw decode ready, out_slots=%u)\n",
+           c->numOutSlots);
+
+    /* Persistent MSGQ + SPI 206 event loop (never blocks on guest callbacks). */
+    for (;;) {
+        uint32_t st = __atomic_exchange_n(&c->intrStatus, 0u, __ATOMIC_ACQ_REL);
+        if (st & IRIS_INTR_A2HWD) {
+            char sfr[160];
+            elden_iris_hfi_read_sfr(&c->hfi, sfr, sizeof(sfr));
+            printf("ELDEN-IRIS: WATCHDOG IRQ! disabling Phase 2 decode sfr='%s'\n", sfr);
+            __atomic_store_n(&c->ready, 0u, __ATOMIC_RELEASE);
+            IOLockLock(c->sessTblLock);
+            for (uint32_t i = 0; i < kMaxSessions; ++i) {
+                if (c->sessions[i]) {
+                    IOLockLock(c->sessions[i]->lock);
+                    c->sessions[i]->failed = true;
+                    thread_wakeup((event_t)&c->sessions[i]->waitEv);
+                    thread_wakeup((event_t)&c->sessions[i]->workerEv);
+                    IOLockUnlock(c->sessions[i]->lock);
+                }
+            }
+            IOLockUnlock(c->sessTblLock);
+            return;
+        }
+
+        bool gotAny = false;
+        for (unsigned n = 0; n < 32u; ++n) {
+            int got = elden_iris_hfi_queue_pop(&c->hfi, IRIS_HFI_Q_MSG, c->msgPktBuf, sizeof(c->msgPktBuf));
+            if (got <= 0) break;
+            gotAny = true;
+            dispatchSessionMsg(c, c->msgPktBuf, (uint32_t)got);
+        }
+        drainDebugQueue(c, false);
+
+        if (!gotAny) {
+            bool anySess = false;
+            IOLockLock(c->sessTblLock);
+            for (uint32_t i = 0; i < kMaxSessions; ++i) {
+                if (c->sessions[i]) { anySess = true; break; }
+            }
+            IOLockUnlock(c->sessTblLock);
+            assert_wait_timeout((event_t)&c->wakeToken, THREAD_UNINT, anySess ? 50u : 1000u, 1000u * NSEC_PER_USEC);
+            thread_block(THREAD_CONTINUE_NULL);
+        }
+    }
+}
+
+} // namespace
+
+/* ---------- Public C Decode Bridge (EldenIrisDecode.h) ---------- */
+extern "C" void elden_iris_probe(void)
+{
+    uint32_t mode = 0u;
+    if (!PE_parse_boot_argn("iris", &mode, sizeof(mode)) || mode == 0u)
+        return;
+    IrisCtx *expected = nullptr;
+    IrisCtx *sentinel = reinterpret_cast<IrisCtx *>(static_cast<uintptr_t>(1u));
+    if (!__atomic_compare_exchange_n(&gIrisCtx, &expected, sentinel, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return;
+    thread_t thr = THREAD_NULL;
+    kern_return_t kr = kernel_thread_start(irisThreadEntry, (void *)(uintptr_t)mode, &thr);
+    if (kr == KERN_SUCCESS && thr != THREAD_NULL)
+        thread_deallocate(thr);
+}
+
+extern "C" bool elden_iris_decode_ready(void)
+{
+    IrisCtx *c = __atomic_load_n(&gIrisCtx, __ATOMIC_ACQUIRE);
+    if (!c || reinterpret_cast<uintptr_t>(c) <= 1u) return false;
+    return __atomic_load_n(&c->ready, __ATOMIC_ACQUIRE) != 0u;
+}
+
+extern "C" int elden_iris_dec_open(uint32_t codec_fourcc, uint32_t width, uint32_t height,
+                                   const uint8_t *extradata, uint32_t extradata_len, uint8_t nal_len_size,
+                                   const EldenIrisDecodeCallbacks *cbs, void *cb_ctx,
+                                   EldenIrisDecSession **out_sess)
+{
+    if (!out_sess || !cbs || !cbs->alloc_output || !cbs->emit_frame || !cbs->discard_outputs)
+        return -22;
+    *out_sess = nullptr;
+    if (!elden_iris_decode_ready()) return -19;
+    IrisCtx *c = __atomic_load_n(&gIrisCtx, __ATOMIC_ACQUIRE);
+
+    uint32_t hfiCodec = 0u;
+    if (codec_fourcc == kVtpvAvcFourCC) hfiCodec = IRIS_HFI_CODEC_DEC_AVC;
+    else if (codec_fourcc == kVtpvHevcFourCC) hfiCodec = IRIS_HFI_CODEC_DEC_HEVC;
+    else return -95;
+
+    if (width < 64u || height < 64u || width > 4096u || height > 2304u) return -22;
+    if (nal_len_size == 0u || nal_len_size > 4u) nal_len_size = 4u;
+
+    auto *s = static_cast<EldenIrisDecSession *>(IOMallocData(sizeof(EldenIrisDecSession)));
+    if (!s) return -12;
+    memset(s, 0, sizeof(*s));
+    s->ctx = c;
+    s->hfiCodec = hfiCodec;
+    s->initW = width;
+    s->initH = height;
+    s->dispW = width;
+    s->dispH = height;
+    s->fwMinCount = 4u;
+    s->nalLenSize = nal_len_size;
+    s->needExtradata = true;
+    s->cbs = *cbs;
+    s->cbCtx = cb_ctx;
+    s->lock = IOLockAlloc();
+    if (!s->lock) { IOFreeData(s, sizeof(*s)); return -12; }
+
+    if (extradata && extradata_len > 0u && extradata_len <= 65536u) {
+        s->extradata = static_cast<uint8_t *>(IOMallocData(extradata_len));
+        if (s->extradata) {
+            memcpy(s->extradata, extradata, extradata_len);
+            s->extradataLen = extradata_len;
+            s->extradataCap = extradata_len;
+        }
+    }
+
+    /* Register session in global table */
+    IOLockLock(c->sessTblLock);
+    int slot = -1;
+    for (uint32_t i = 0; i < kMaxSessions; ++i) {
+        if (!c->sessions[i]) { slot = (int)i; break; }
+    }
+    if (slot < 0) {
+        IOLockUnlock(c->sessTblLock);
+        if (s->extradata) IOFreeData(s->extradata, s->extradataCap);
+        IOLockFree(s->lock);
+        IOFreeData(s, sizeof(*s));
+        return -28;
+    }
+    s->sessionId = c->nextSessionId++;
+    if (!s->sessionId) s->sessionId = c->nextSessionId++;
+    c->sessions[slot] = s;
+    IOLockUnlock(c->sessTblLock);
+
+    /* Allocate 8 input bitstream DMA slots (512 KiB each for <=1080p = 4 MiB total, 1 MiB for >1080p;
+     * grows dynamically if an individual IDR exceeds slot size). */
+    const uint32_t inSlotBytes = (width > 1920u || height > 1088u) ? (1u << 20) : (512u << 10);
+    int rc = 0;
+    for (uint32_t i = 0; !rc && i < kNumInSlots; ++i)
+        rc = irisAllocIntBuf(c, inSlotBytes, &s->inSlots[i].dma);
+
+    /* Open HFI session */
+    if (!rc) rc = irisSendSessOpen(c, s->sessionId);
+    if (!rc && (!waitFlag(s, &s->openDone, 1000u) || !s->openOk)) rc = -5;
+    if (!rc) rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_CODEC, IRIS_HFI_PORT_NONE, IRIS_HFI_PAYLOAD_U32_ENUM, hfiCodec);
+    if (!rc) rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_DEC_DEFAULT_HEADER, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, 0u);
+
+    /* Set initial PORT_BITSTREAM input properties.
+     * Use Linux DEFAULT 320x240 (or 128x128 if stream is 320x240) so firmware ALWAYS sees
+     * a mismatch against real SPS/VPS dimensions and reliably fires HFI_CMD_SETTINGS_CHANGE (PSC)! */
+    const uint32_t align = (hfiCodec == IRIS_HFI_CODEC_DEC_HEVC) ? 32u : 16u;
+    const uint32_t aw = (width + align - 1u) & ~(align - 1u);
+    const uint32_t ah = (height + align - 1u) & ~(align - 1u);
+    const uint32_t probeW = (aw == 320u && ah == 256u) ? 128u : 320u;
+    const uint32_t probeH = (aw == 320u && ah == 256u) ? 128u : ((hfiCodec == IRIS_HFI_CODEC_DEC_HEVC) ? 256u : 240u);
+    const uint32_t resPacked = (probeW << 16) | probeH;
+    const uint32_t cropRB = 0u;
+    const uint32_t prof = (hfiCodec == IRIS_HFI_CODEC_DEC_HEVC) ? 0u : 4u;
+    const uint32_t lvl  = (hfiCodec == IRIS_HFI_CODEC_DEC_HEVC) ? 11u : 18u;
+    const uint32_t colorInfo = (5u << 26); /* unspecified */
+
+    s->subcr.bitstream_resolution = resPacked;
+    s->subcr.crop_offsets[0] = 0u;
+    s->subcr.crop_offsets[1] = cropRB;
+    s->subcr.bit_depth = IRIS_HFI_BIT_DEPTH_8;
+    s->subcr.coded_frames = IRIS_HFI_CODED_PROGRESSIVE;
+    s->subcr.fw_min_count = 4u;
+    s->subcr.pic_order_cnt = 0u;
+    s->subcr.profile = prof;
+    s->subcr.level = lvl;
+    s->subcr.tier = 1u;
+    s->subcr.color_info = colorInfo;
+
+    if (!rc) rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_BITSTREAM_RES, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, resPacked);
+    if (!rc) rc = irisSendPropU64(c, s->sessionId, IRIS_HFI_PROP_CROP_OFFSETS, IRIS_HFI_PORT_BITSTREAM, 0u, cropRB);
+    if (!rc) rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_BIT_DEPTH, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, IRIS_HFI_BIT_DEPTH_8);
+    if (!rc && hfiCodec == IRIS_HFI_CODEC_DEC_AVC)
+        rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_CODED_FRAMES, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, IRIS_HFI_CODED_PROGRESSIVE);
+    if (!rc) rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_BUF_FW_MIN_OUT_CNT, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, 4u);
+    if (!rc && hfiCodec == IRIS_HFI_CODEC_DEC_AVC)
+        rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_PIC_ORDER_CNT_TYPE, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, 0u);
+    if (!rc) rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_PROFILE, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32_ENUM, prof);
+    if (!rc) rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_LEVEL, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32_ENUM, lvl);
+    if (!rc && hfiCodec == IRIS_HFI_CODEC_DEC_HEVC)
+        rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_TIER, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32_ENUM, 1u);
+    if (!rc) rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_SIGNAL_COLOR_INFO, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_32_PACKED, colorInfo);
+    if (!rc) rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_BUF_HOST_MAX_COUNT, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, 64u);
+    if (!rc) rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_DEC_START_RAP, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, 1u);
+
+    /* Allocate & queue PERSIST + input internal buffers + STAGE/PIPE */
+    const uint32_t initBufW = (aw > probeW) ? aw : probeW;
+    const uint32_t initBufH = (ah > probeH) ? ah : probeH;
+    if (!rc) rc = ensureInputInternalBufs(s, initBufW, initBufH, 4u);
+
+    /* Subscribe PSC + NO_OUTPUT on PORT_BITSTREAM and START input port */
+    if (!rc) rc = irisSendSubscribePsc(c, s->sessionId, hfiCodec, IRIS_HFI_PORT_BITSTREAM);
+    if (!rc) rc = irisSendSubscribeProp(c, s->sessionId, hfiCodec, IRIS_HFI_PORT_BITSTREAM);
+    if (!rc) {
+        rc = irisSendSessCmd(c, s->sessionId, IRIS_HFI_CMD_START,
+                             IRIS_HFI_HOST_INTR_REQ | IRIS_HFI_HOST_RESP_REQ,
+                             IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_NONE, nullptr, 0u);
+    }
+    if (!rc && !waitFlag(s, &s->startInDone, 1000u)) rc = -60;
+    if (!rc) s->inputStarted = true;
+
+    /* Launch dedicated per-session worker thread for PSC & frame emission */
+    if (!rc) {
+        thread_t wthr = THREAD_NULL;
+        kern_return_t kr = kernel_thread_start(irisSessionWorker, s, &wthr);
+        if (kr == KERN_SUCCESS && wthr != THREAD_NULL) {
+            thread_deallocate(wthr);
+        } else {
+            s->workerExited = true;
+            rc = -12;
+        }
+    } else {
+        s->workerExited = true;
+    }
+
+    if (rc != 0) {
+        printf("ELDEN-IRIS: dec_open fail sid=%u codec=%u %ux%u rc=%d\n",
+               s->sessionId, hfiCodec, width, height, rc);
+        irisDumpHwState(c, "dec_open_fail");
+        elden_iris_dec_close(s);
+        return rc;
+    }
+
+    printf("ELDEN-IRIS: dec_open OK sid=%u codec=%s %ux%u extra=%uB nalSz=%u\n",
+           s->sessionId, (hfiCodec == IRIS_HFI_CODEC_DEC_HEVC) ? "HEVC" : "AVC",
+           width, height, s->extradataLen, s->nalLenSize);
+    *out_sess = s;
+    return 0;
+}
+
+extern "C" int elden_iris_dec_update_extradata(EldenIrisDecSession *s,
+                                               const uint8_t *extradata, uint32_t extradata_len,
+                                               uint8_t nal_len_size)
+{
+    if (!s || !extradata || !extradata_len || extradata_len > 65536u) return -22;
+    uint8_t *nb = static_cast<uint8_t *>(IOMallocData(extradata_len));
+    if (!nb) return -12;
+    memcpy(nb, extradata, extradata_len);
+    IOLockLock(s->lock);
+    uint8_t *old = s->extradata;
+    uint32_t oldCap = s->extradataCap;
+    s->extradata = nb;
+    s->extradataLen = extradata_len;
+    s->extradataCap = extradata_len;
+    if (nal_len_size >= 1u && nal_len_size <= 4u) s->nalLenSize = nal_len_size;
+    s->needExtradata = true;
+    IOLockUnlock(s->lock);
+    if (old) IOFreeData(old, oldCap);
+    return 0;
+}
+
+extern "C" int elden_iris_dec_decode(EldenIrisDecSession *s, uint64_t frame_id, uint32_t decode_flags,
+                                     const uint8_t *avcc_data, uint32_t avcc_len, uint32_t *out_info_flags)
+{
+    if (out_info_flags) *out_info_flags = 0u;
+    if (!s || !avcc_data || !avcc_len) return -22;
+    if (!elden_iris_decode_ready()) return -19;
+
+    /* NEVER block inside sel3! Try to grab a free DMA slot immediately (only if overflow FIFO
+     * is empty so strict decode order is preserved). Otherwise enqueue into pendingBs FIFO and
+     * let irisSessionWorker submit as slots free up! */
+    int slotIdx = -1;
+    IOLockLock(s->lock);
+    s->lastDecodeFlags = decode_flags;
+    const bool fail = s->failed || s->closing;
+    const bool forceExtra = s->needExtradata;
+    if (!fail && !s->pendingBsHead && !s->draining) {
+        for (uint32_t i = 0; i < kNumInSlots; ++i) {
+            if (!s->inSlots[i].inUse) {
+                s->inSlots[i].inUse = true;
+                slotIdx = (int)i;
+                break;
+            }
+        }
+    }
+    const uint32_t curPending = s->pendingBsCount;
+    const uint32_t extraLenSnap = s->extradataLen;
+    if (!fail && forceExtra) s->needExtradata = false;
+    IOLockUnlock(s->lock);
+    if (fail) return -5;
+
+    const uint32_t worstNeed = avcc_len + extraLenSnap + 4096u;
+    if (worstNeed > (8u << 20)) {
+        if (slotIdx >= 0) {
+            IOLockLock(s->lock); s->inSlots[slotIdx].inUse = false; IOLockUnlock(s->lock);
+        }
+        return -27;
+    }
+
+    int isIdr = 0;
+    uint32_t annexLen = 0u;
+    if (slotIdx >= 0) {
+        IrisInSlot &in = s->inSlots[slotIdx];
+        if (worstNeed > in.dma.allocBytes) {
+            irisFreeIntBuf(s->ctx, &in.dma);
+            if (irisAllocIntBuf(s->ctx, (worstNeed + 65535u) & ~65535u, &in.dma) != 0) {
+                IOLockLock(s->lock); in.inUse = false; IOLockUnlock(s->lock);
+                return -12;
+            }
+        }
+        annexLen = elden_iris_nalu_to_annexb(
+            s->hfiCodec, s->nalLenSize, avcc_data, avcc_len,
+            s->extradata, s->extradataLen, forceExtra ? 1 : 0, 1,
+            in.dma.va, in.dma.allocBytes, &isIdr);
+        if (!annexLen) {
+            IOLockLock(s->lock); in.inUse = false; IOLockUnlock(s->lock);
+            return -22;
+        }
+        dcacheCleanRange(in.dma.va, annexLen);
+
+        IrisHfiBuffer hb;
+        memset(&hb, 0, sizeof(hb));
+        hb.type = IRIS_HFI_BUF_BITSTREAM;
+        hb.index = (uint32_t)slotIdx;
+        hb.base_address = in.dma.iova;
+        hb.buffer_size = (in.dma.allocBytes + 255u) & ~255u;
+        hb.data_size = annexLen;
+        hb.timestamp = frame_id;
+        hb.flags = IRIS_HFI_BUF_HOST_CB_NON_SECURE;
+        int rc = irisSendBuffer(s->ctx, s->sessionId, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_HOST_INTR_REQ, &hb);
+        if (rc != 0) {
+            IOLockLock(s->lock); in.inUse = false; IOLockUnlock(s->lock);
+            return rc;
+        }
+    } else {
+        if (curPending >= kMaxPendingBs) return -28;
+        const uint32_t nodeBytes = (uint32_t)sizeof(PendingBsNode) + worstNeed;
+        auto *node = static_cast<PendingBsNode *>(IOMallocData(nodeBytes));
+        if (!node) return -12;
+        node->next = nullptr;
+        node->frameId = frame_id;
+        node->allocBytes = nodeBytes;
+        annexLen = elden_iris_nalu_to_annexb(
+            s->hfiCodec, s->nalLenSize, avcc_data, avcc_len,
+            s->extradata, s->extradataLen, forceExtra ? 1 : 0, 1,
+            node->data, worstNeed, &isIdr);
+        if (!annexLen) {
+            IOFreeData(node, nodeBytes);
+            return -22;
+        }
+        node->annexLen = annexLen;
+        IOLockLock(s->lock);
+        if (s->failed || s->closing) {
+            IOLockUnlock(s->lock);
+            IOFreeData(node, nodeBytes);
+            return -5;
+        }
+        if (s->pendingBsTail) s->pendingBsTail->next = node;
+        else s->pendingBsHead = node;
+        s->pendingBsTail = node;
+        s->pendingBsCount++;
+        thread_wakeup((event_t)&s->workerEv);
+        IOLockUnlock(s->lock);
+    }
+
+    IOLockLock(s->lock);
+    s->framesSubmitted++;
+    const uint64_t subCount = s->framesSubmitted;
+    const bool failedNow = s->failed;
+    IOLockUnlock(s->lock);
+
+    if (subCount <= 4u) {
+        printf("ELDEN-IRIS: sid=%u queued BITSTREAM #%llu frameId=%llu dflags=0x%x avcc=%u annex=%u idr=%d q=%u\n",
+               s->sessionId, (unsigned long long)subCount, (unsigned long long)frame_id,
+               decode_flags, avcc_len, annexLen, isIdr, (slotIdx < 0) ? 1u : 0u);
+    }
+
+    if (out_info_flags) *out_info_flags = (decode_flags & 1u) ? 1u : 0u;
+    return failedNow ? -5 : 0;
+}
+
+extern "C" int elden_iris_dec_drain(EldenIrisDecSession *s, uint64_t reply_id)
+{
+    if (!s || !elden_iris_decode_ready()) return 1;
+    IOLockLock(s->lock);
+    if (!s->inputStarted || s->failed || s->closing || s->framesSubmitted == 0u) {
+        IOLockUnlock(s->lock);
+        return 1; /* Nothing to drain: never send HFI_CMD_DRAIN to an empty session! */
+    }
+    s->drainReqPending = true;
+    s->drainReplyId = reply_id;
+    s->drainDeadline = nowUs() + 2000000ULL;
+    thread_wakeup((event_t)&s->workerEv);
+    IOLockUnlock(s->lock);
+    return 0; /* Deferred: irisSessionWorker will call cbs.drain_done() after drain + 'Demt'. */
+}
+
+extern "C" void elden_iris_dec_close(EldenIrisDecSession *s)
+{
+    if (!s) return;
+    IrisCtx *c = s->ctx;
+
+    IOLockLock(s->lock);
+    s->closing = true;
+    thread_wakeup((event_t)&s->workerEv);
+    thread_wakeup((event_t)&s->waitEv);
+    IOLockUnlock(s->lock);
+
+    /* The worker may sit in a guest round-trip ('Dbuf'/'Demt', 2 s deadline each) that the guest
+     * cannot answer while it is blocked in this very close ('dinv'/'Dsta'). Abort those waits, then
+     * wait for the worker to exit before touching any slot: tearing down beside a live worker let it
+     * flush a zero-copy surface whose wiring the teardown had already completed (root-362 panic
+     * "IOGMD: not wired for the IODMACommand" in irisSessionWorker -> flushMemDescDcache) and,
+     * after IOFreeData(s), run on freed session memory. */
+    if (s->cbs.abort_waits) s->cbs.abort_waits(s->cbCtx);
+
+    IOLockLock(s->lock);
+    const uint64_t wStart = nowUs();
+    uint64_t wNextLog = wStart + 2000000ULL;
+    while (!s->workerExited) {
+        const uint64_t wNow = nowUs();
+        if (wNow >= wStart + 30000000ULL) break;
+        if (wNow >= wNextLog) {
+            printf("ELDEN-IRIS: dec_close sid=%u waiting for worker %llu ms\n",
+                   s->sessionId, (unsigned long long)((wNow - wStart) / 1000ULL));
+            wNextLog = wNow + 2000000ULL;
+        }
+        assert_wait_timeout((event_t)&s->waitEv, THREAD_UNINT, 20u, 1000u * NSEC_PER_USEC);
+        IOLockUnlock(s->lock);
+        thread_block(THREAD_CONTINUE_NULL);
+        IOLockLock(s->lock);
+    }
+    if (!s->workerExited) {
+        /* Never race a live worker: leak the session (its slots stay wired and mapped) instead. */
+        IOLockUnlock(s->lock);
+        printf("ELDEN-IRIS: dec_close sid=%u worker did not exit in 30 s; session leaked\n", s->sessionId);
+        return;
+    }
+    const uint64_t wMs = (nowUs() - wStart) / 1000ULL;
+    if (wMs >= 100u)
+        printf("ELDEN-IRIS: dec_close sid=%u worker exit took %llu ms\n", s->sessionId, (unsigned long long)wMs);
+    const bool hadOut = s->outputStarted;
+    const bool hadIn  = s->inputStarted;
+    IOLockUnlock(s->lock);
+
+    if (c && elden_iris_decode_ready() && !s->failed) {
+        if (hadOut) {
+            (void)irisSendSessCmd(c, s->sessionId, IRIS_HFI_CMD_STOP,
+                                  IRIS_HFI_HOST_INTR_REQ | IRIS_HFI_HOST_RESP_REQ | IRIS_HFI_HOST_NON_DISC,
+                                  IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_NONE, nullptr, 0u);
+            const uint64_t dl = nowUs() + 1000000ULL;
+            IOLockLock(s->lock);
+            while (!s->stopOutDone && !s->failed && nowUs() < dl) {
+                assert_wait_timeout((event_t)&s->waitEv, THREAD_UNINT, 20u, 1000u * NSEC_PER_USEC);
+                IOLockUnlock(s->lock); thread_block(THREAD_CONTINUE_NULL); IOLockLock(s->lock);
+            }
+            IOLockUnlock(s->lock);
+        }
+        if (hadIn) {
+            (void)irisSendSessCmd(c, s->sessionId, IRIS_HFI_CMD_STOP,
+                                  IRIS_HFI_HOST_INTR_REQ | IRIS_HFI_HOST_RESP_REQ | IRIS_HFI_HOST_NON_DISC,
+                                  IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_NONE, nullptr, 0u);
+            const uint64_t dl = nowUs() + 1000000ULL;
+            IOLockLock(s->lock);
+            while (!s->stopInDone && !s->failed && nowUs() < dl) {
+                assert_wait_timeout((event_t)&s->waitEv, THREAD_UNINT, 20u, 1000u * NSEC_PER_USEC);
+                IOLockUnlock(s->lock); thread_block(THREAD_CONTINUE_NULL); IOLockLock(s->lock);
+            }
+            IOLockUnlock(s->lock);
+        }
+        (void)irisSendSessCmd(c, s->sessionId, IRIS_HFI_CMD_CLOSE,
+                              IRIS_HFI_HOST_INTR_REQ | IRIS_HFI_HOST_RESP_REQ | IRIS_HFI_HOST_NON_DISC,
+                              IRIS_HFI_PORT_NONE, IRIS_HFI_PAYLOAD_NONE, nullptr, 0u);
+        const uint64_t dl = nowUs() + 1000000ULL;
+        IOLockLock(s->lock);
+        while (!s->closeDone && !s->failed && nowUs() < dl) {
+            assert_wait_timeout((event_t)&s->waitEv, THREAD_UNINT, 20u, 1000u * NSEC_PER_USEC);
+            IOLockUnlock(s->lock); thread_block(THREAD_CONTINUE_NULL); IOLockLock(s->lock);
+        }
+        IOLockUnlock(s->lock);
+    }
+
+    if (c) {
+        IOLockLock(c->sessTblLock);
+        for (uint32_t i = 0; i < kMaxSessions; ++i) {
+            if (c->sessions[i] == s) c->sessions[i] = nullptr;
+        }
+        IOLockUnlock(c->sessTblLock);
+    }
+
+    /* Discard any still-held guest output IOSurfaces & unmap CB8 slots. The worker has exited and the
+     * session is out of the dispatch table; taking the lock waits out a dispatch already inside it. */
+    uint8_t uuids[kMaxOutSlots * 16u];
+    void *surfs[kMaxOutSlots];
+    uint32_t dcnt = 0u;
+    for (uint32_t i = 0; i < kMaxOutSlots; ++i) {
+        IOLockLock(s->lock);
+        IrisOutSlot &os = s->outSlots[i];
+        const bool wasActive = os.active;
+        const bool zc = os.zeroCopy;
+        const uint32_t cbSlot = os.cbSlot;
+        const uint32_t cbPages = os.cbPages;
+        const EldenIrisOutputSurface sf = os.surf;
+        os.active = false;
+        os.queued = false;
+        os.readyToEmit = false;
+        os.surf = {};
+        IOLockUnlock(s->lock);
+        if (wasActive) {
+            if (zc && c) {
+                irisUnmapOutSlot(c, cbSlot, cbPages);
+                if (sf.mem_desc)
+                    static_cast<IOMemoryDescriptor *>(sf.mem_desc)->complete(kIODirectionInOut);
+                if (sf.surface)
+                    (void)native_legacy_surface_unlock(static_cast<OSObject *>(sf.surface), 0u);
+            }
+            if (sf.surface && dcnt < kMaxOutSlots) {
+                memcpy(uuids + dcnt * 16u, sf.uuid, 16u);
+                surfs[dcnt++] = sf.surface;
+            }
+        }
+        if (os.staging.desc && c) irisFreeIntBuf(c, &os.staging);
+    }
+    if (dcnt > 0u && s->cbs.discard_outputs)
+        s->cbs.discard_outputs(s->cbCtx, uuids, dcnt, surfs);
+
+    while (s->pendingBsHead) {
+        PendingBsNode *n = s->pendingBsHead;
+        s->pendingBsHead = n->next;
+        IOFreeData(n, n->allocBytes);
+    }
+    s->pendingBsTail = nullptr;
+    s->pendingBsCount = 0u;
+
+    if (c) {
+        for (uint32_t i = 0; i < 8u; ++i) irisFreeIntBuf(c, &s->pendingFree[i]);
+        for (uint32_t i = 0; i < s->numDpbBufs; ++i) irisFreeIntBuf(c, &s->dpbBufs[i]);
+        irisFreeIntBuf(c, &s->bufLine);
+        irisFreeIntBuf(c, &s->bufNonComv);
+        irisFreeIntBuf(c, &s->bufComv);
+        irisFreeIntBuf(c, &s->bufBin);
+        irisFreeIntBuf(c, &s->bufPersist);
+        for (uint32_t i = 0; i < kNumInSlots; ++i) irisFreeIntBuf(c, &s->inSlots[i].dma);
+    }
+
+    printf("ELDEN-IRIS: dec_close sid=%u submitted=%llu emitted=%llu\n",
+           s->sessionId, (unsigned long long)s->framesSubmitted, (unsigned long long)s->framesEmitted);
+
+    if (s->extradata) IOFreeData(s->extradata, s->extradataCap);
+    if (s->lock) IOLockFree(s->lock);
+    IOFreeData(s, sizeof(*s));
+}

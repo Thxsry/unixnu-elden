@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+/include/ "elden.dts"
+
+&{/} {
+	apps_smmu: iommu@15000000 {
+		compatible = "qcom,qsmmu-v500";
+		reg = <0x0 0x15000000 0x0 0x00100000>;
+		#iommu-cells = <2>;
+		unixnu,adt-name = "usb-smmu";
+	};
+
+	usb-device@a600000 {
+		compatible = "lenovo,elden-dwc3";
+		reg = <0x0 0x0a600000 0x0 0x0000d93c>,
+		      <0x0 0x0a6f8800 0x0 0x00000100>;
+		reg-names = "dwc3", "qscratch";
+		interrupt-parent = <&intc>;
+		interrupts = <0 0x85 4>;
+		iommus = <&apps_smmu 0x40 0>;
+		unixnu,adt-name = "usb-device";
+	};
+};

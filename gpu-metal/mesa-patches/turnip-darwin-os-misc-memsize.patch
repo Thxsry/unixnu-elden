@@ -1,0 +1,52 @@
+diff --git a/src/util/os_misc.c b/src/util/os_misc.c
+--- a/src/util/os_misc.c
++++ b/src/util/os_misc.c
+@@ -360,11 +360,31 @@ os_get_total_physical_memory(uint64_t *size)
+    const long phys_pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGESIZE);
+ 
+-   if (phys_pages <= 0 || page_size <= 0)
+-      return false;
+-
+-   *size = (uint64_t)phys_pages * (uint64_t)page_size;
+-   return true;
++   if (phys_pages > 0 && page_size > 0) {
++      *size = (uint64_t)phys_pages * (uint64_t)page_size;
++      return true;
++   }
++#if DETECT_OS_APPLE
++   /* Hardened iOS/iPadOS sandboxes (e.g. com.apple.WebKit.GPU) deny sysctl
++    * hw.memsize/hw.pagesize used by sysconf(_SC_PHYS_PAGES), while allowing
++    * hw.memsize_physical and/or Mach host_info(HOST_BASIC_INFO). */
++   {
++      uint64_t memsize = 0;
++      size_t len = sizeof(memsize);
++      if (sysctlbyname("hw.memsize_physical", &memsize, &len, NULL, 0) == 0 && memsize > 0) {
++         *size = memsize;
++         return true;
++      }
++      mach_msg_type_number_t count = HOST_BASIC_INFO_COUNT;
++      host_basic_info_data_t info;
++      if (host_info(mach_host_self(), HOST_BASIC_INFO, (host_info_t)&info, &count) == KERN_SUCCESS &&
++          info.max_mem > 0) {
++         *size = (uint64_t)info.max_mem;
++         return true;
++      }
++   }
++#endif
++   return false;
+ #elif DETECT_OS_APPLE || DETECT_OS_BSD
+    size_t len = sizeof(*size);
+    int mib[2];
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -2103,6 +2103,8 @@ tu_get_system_heap_size(struct tu_physical_device *physical_device)
+    float *percent = &physical_device->instance->drirc.misc.heap_memory_percent;
+ 
+    uint64_t available_ram = os_get_gpu_heap_size(*percent, percent);
++   if (!available_ram && physical_device->va_size)
++      return physical_device->va_size;
+    assert(available_ram);
+ 
+    if (physical_device->va_size)

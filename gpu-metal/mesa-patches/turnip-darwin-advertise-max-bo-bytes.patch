@@ -1,0 +1,51 @@
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 974c2d7..3560e2d 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -961,6 +961,10 @@ tu_get_physical_device_properties_1_1(struct tu_physical_device *pdevice,
+    p->maxPerSetDescriptors = MAX_SET_SIZE / (2 * FDL6_TEX_CONST_DWORDS * 4);
+    /* Our buffer size fields allow only this much */
+    p->maxMemoryAllocationSize = 0xFFFFFFFFull;
++   /* A BO over the Darwin kernel's per-object limit is refused after the allocation was asked, as out of device memory: advertise the
++    * limit, so a program that sizes by it (Metal's maxBufferLength) never asks for more. */
++   if (pdevice->max_bo_bytes)
++      p->maxMemoryAllocationSize = MIN2(p->maxMemoryAllocationSize, pdevice->max_bo_bytes);
+ 
+ }
+ 
+@@ -1140,6 +1144,9 @@ tu_get_physical_device_properties_1_3(struct tu_physical_device *pdevice,
+     * a 4GB buffer.
+     */
+    p->maxBufferSize = 1ull << 32;
++   /* As maxMemoryAllocationSize: a buffer is one BO. */
++   if (pdevice->max_bo_bytes)
++      p->maxBufferSize = MIN2(p->maxBufferSize, pdevice->max_bo_bytes);
+ }
+ 
+ /* CP_ALWAYS_ON_COUNTER is fixed 19.2 MHz */
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+index 356ab86..f91467a 100644
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -138,6 +138,9 @@ struct tu_physical_device
+    bool has_cached_coherent_memory;
+    /* The kernel pins host pages as BOs (VK_EXT_external_memory_host). */
+    bool has_host_import;
++   /* The most bytes the Darwin kernel backend lets one BO have (its Query reply's max_bo_bytes), 0 where unknown or on another backend:
++    * the bound maxMemoryAllocationSize and maxBufferSize are advertised under. */
++   uint64_t max_bo_bytes;
+    bool has_cached_non_coherent_memory;
+    /* Index for device local, host-coherent, host-cached memory.
+     * Only set to positive index when overwriting device-local, uncached memory
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index f4ed75e..374f12e 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -2244,6 +2244,7 @@ tu_knl_darwin_load(struct tu_instance *instance)
+    device->is_perf_cntr_selectable = false;
+    device->has_cached_coherent_memory = !!(info->flags & NativeAdrenoDeviceCachedCoherent);
+    device->has_host_import = !!(dw.params.flags & NativeAdrenoParamsHostImport);
++   device->max_bo_bytes = dw.params.max_bo_bytes;
+    device->submitqueue_priority_count = 1;
+ 
+    device->ubwc_config.highest_bank_bit = info->highest_bank_bit;

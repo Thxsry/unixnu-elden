@@ -1,0 +1,664 @@
+diff --git a/crates/metal2vulkan-air/src/abi/mod.rs b/crates/metal2vulkan-air/src/abi/mod.rs
+index 39a6d46..c64c57b 100644
+--- a/crates/metal2vulkan-air/src/abi/mod.rs
++++ b/crates/metal2vulkan-air/src/abi/mod.rs
+@@ -106,6 +106,10 @@ pub struct AirAbi {
+     pub air_version: Option<Version>,
+     /// `!air.language_version` (`None`: the module does not state it).
+     pub language: Option<LanguageVersion>,
++    /// `!air.language_version` names Apple's OpenGL ES front end (`OpenGL ES GLSL`, the `glir`
++    /// replay) rather than Metal: a fragment function's window position, point coordinate and
++    /// `dfdy` follow the render encoder's window flip (`metal2vulkan`'s `PushField::WindowFlip`).
++    pub opengl: bool,
+     /// `!air.compile_options`.
+     pub compile: CompileOptions,
+     /// The `air.max_*` entries of `!llvm.module.flags`.
+diff --git a/crates/metal2vulkan-air/src/abi/module.rs b/crates/metal2vulkan-air/src/abi/module.rs
+index 8f9dd19..ad34ead 100644
+--- a/crates/metal2vulkan-air/src/abi/module.rs
++++ b/crates/metal2vulkan-air/src/abi/module.rs
+@@ -110,6 +110,7 @@ pub(super) fn decode(
+     let mut abi = AirAbi {
+         air_version: None,
+         language: None,
++        opengl: false,
+         compile: CompileOptions::default(),
+         limits: ModuleLimits::default(),
+         entries: Vec::new(),
+@@ -137,11 +138,10 @@ pub(super) fn decode(
+                 let mut n = Ops::node(m, single(ops, &site)?, site.clone())?;
+                 // Apple's OpenGL ES front end (`glir`) names its language `OpenGL ES GLSL`, with
+                 // version 1.0.0: before MSL 2.3, so its discards end the invocation, as GL's do.
+-                if !matches!(
+-                    n.string(Some("air.language_version"))?,
+-                    b"Metal" | b"OpenGL ES GLSL"
+-                ) {
+-                    return Err(site.err(AbiError::BadValue, Some("air.language_version")));
++                match n.string(Some("air.language_version"))? {
++                    b"Metal" => {}
++                    b"OpenGL ES GLSL" => abi.opengl = true,
++                    _ => return Err(site.err(AbiError::BadValue, Some("air.language_version"))),
+                 }
+                 abi.language = Some(LanguageVersion(Version {
+                     major: n.u32(None)?,
+diff --git a/crates/metal2vulkan-air/src/abi/tests.rs b/crates/metal2vulkan-air/src/abi/tests.rs
+index e946018..97ef18b 100644
+--- a/crates/metal2vulkan-air/src/abi/tests.rs
++++ b/crates/metal2vulkan-air/src/abi/tests.rs
+@@ -2735,6 +2735,7 @@ fn pointee_size_and_layout_checks() {
+     let abi = |members: Vec<Member>| AirAbi {
+         air_version: None,
+         language: None,
++        opengl: false,
+         compile: CompileOptions::default(),
+         limits: ModuleLimits::default(),
+         entries: vec![],
+diff --git a/crates/metal2vulkan-air/src/canon/devirt_tests.rs b/crates/metal2vulkan-air/src/canon/devirt_tests.rs
+index b899543..b4f01aa 100644
+--- a/crates/metal2vulkan-air/src/canon/devirt_tests.rs
++++ b/crates/metal2vulkan-air/src/canon/devirt_tests.rs
+@@ -24,6 +24,7 @@ fn abi() -> AirAbi {
+     AirAbi {
+         air_version: None,
+         language: None,
++        opengl: false,
+         compile: CompileOptions::default(),
+         limits: ModuleLimits::default(),
+         entries: Vec::new(),
+diff --git a/crates/metal2vulkan-air/src/canon/dynamic_tests.rs b/crates/metal2vulkan-air/src/canon/dynamic_tests.rs
+index d79d130..28cdddb 100644
+--- a/crates/metal2vulkan-air/src/canon/dynamic_tests.rs
++++ b/crates/metal2vulkan-air/src/canon/dynamic_tests.rs
+@@ -26,6 +26,7 @@ fn abi() -> AirAbi {
+     AirAbi {
+         air_version: None,
+         language: None,
++        opengl: false,
+         compile: CompileOptions::default(),
+         limits: ModuleLimits::default(),
+         entries: Vec::new(),
+diff --git a/crates/metal2vulkan-air/src/canon/link_tests.rs b/crates/metal2vulkan-air/src/canon/link_tests.rs
+index 70b9c63..3536eae 100644
+--- a/crates/metal2vulkan-air/src/canon/link_tests.rs
++++ b/crates/metal2vulkan-air/src/canon/link_tests.rs
+@@ -27,6 +27,7 @@ fn abi() -> AirAbi {
+     AirAbi {
+         air_version: None,
+         language: None,
++        opengl: false,
+         compile: CompileOptions::default(),
+         limits: ModuleLimits::default(),
+         entries: Vec::new(),
+diff --git a/crates/metal2vulkan-air/src/canon/mod.rs b/crates/metal2vulkan-air/src/canon/mod.rs
+index e26fbca..7f6db75 100644
+--- a/crates/metal2vulkan-air/src/canon/mod.rs
++++ b/crates/metal2vulkan-air/src/canon/mod.rs
+@@ -243,6 +243,8 @@ pub struct Entry {
+     pub structs: Vec<StructInfo>,
+     /// `None` when the module does not state it.
+     pub language: Option<LanguageVersion>,
++    /// The module is Apple's OpenGL ES front end's (`AirAbi::opengl`).
++    pub opengl: bool,
+     /// The module's `!air.compile_options`: whether it was compiled with fast math, which decides
+     /// how Metal rounds an extended-range blend.
+     pub compile: CompileOptions,
+@@ -920,6 +922,7 @@ pub fn specialize_dynamic(
+         absent_handles,
+         structs,
+         language: abi.language,
++        opengl: abi.opengl,
+         compile: abi.compile,
+         layout: module.data_layout().clone(),
+         cfg,
+diff --git a/crates/metal2vulkan-air/src/canon/tests.rs b/crates/metal2vulkan-air/src/canon/tests.rs
+index daf818d..89eb5c4 100644
+--- a/crates/metal2vulkan-air/src/canon/tests.rs
++++ b/crates/metal2vulkan-air/src/canon/tests.rs
+@@ -49,6 +49,7 @@ fn abi(entries: Vec<EntryPoint>, fcs: Vec<FunctionConstantDecl>) -> AirAbi {
+     AirAbi {
+         air_version: None,
+         language: None,
++        opengl: false,
+         compile: CompileOptions::default(),
+         limits: ModuleLimits::default(),
+         entries,
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index a7eb52d..151a2bd 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -447,6 +447,7 @@ mod tile_store;
+ mod untouched;
+ mod vertex_reach;
+ mod vertex_strides;
++mod window_flip;
+ 
+ #[cfg(all(test, debug_assertions, any(m2v_gpu, m2v_cpu_icd)))]
+ pub(crate) use bound::dynamic_compares;
+@@ -7105,6 +7106,9 @@ impl RenderLowering {
+         // A fragment function that runs the pipeline's private alpha test reads the reference as
+         // push data.
+         state.alpha_test_reference = self.state.alpha_test_reference();
++        // A fragment function of Apple's OpenGL ES front end reads its window position through the
++        // window flip as push data.
++        state.window_flip = self.state.window_flip();
+         // A fragment function that runs the draw's depth test itself clamps its depth as the
+         // encoder's depth clip mode says, read as push data (its range: `draw_resident`).
+         state.depth_clip_mode_clamp = self.state.depth_clip_mode_clamp();
+diff --git a/crates/metal2vulkan-runtime/src/render/call_checks.rs b/crates/metal2vulkan-runtime/src/render/call_checks.rs
+index 5016db5..bdcf5e8 100644
+--- a/crates/metal2vulkan-runtime/src/render/call_checks.rs
++++ b/crates/metal2vulkan-runtime/src/render/call_checks.rs
+@@ -409,6 +409,7 @@ impl CallChecks {
+             | C::BarrierWithResources(..)
+             | C::PrimitiveRestartEnabled(..)
+             | C::AlphaTestReferenceValue(_)
++            | C::WindowFlip(_)
+             | C::LineWidth(_)
+             | C::PointSize(_)
+             | C::ProvokingVertexMode(_)
+diff --git a/crates/metal2vulkan-runtime/src/render/draw_again/restated.rs b/crates/metal2vulkan-runtime/src/render/draw_again/restated.rs
+index 96d97a5..bc5f2ab 100644
+--- a/crates/metal2vulkan-runtime/src/render/draw_again/restated.rs
++++ b/crates/metal2vulkan-runtime/src/render/draw_again/restated.rs
+@@ -107,6 +107,7 @@ impl RenderLowering {
+         let viewport_count = self.state.viewport_count(true);
+         let blend_color = self.state.blend_color();
+         let alpha_test_reference = self.state.alpha_test_reference();
++        let window_flip = self.state.window_flip();
+         let depth_clip_mode_clamp = self.state.depth_clip_mode_clamp();
+         let stencil_references = self.state.stencil_reference();
+         let depth_stencil = self.state.depth_stencil_descriptor();
+@@ -118,6 +119,7 @@ impl RenderLowering {
+         let changed = state.viewport_count != viewport_count
+             || state.blend_color != blend_color
+             || state.alpha_test_reference != alpha_test_reference
++            || state.window_flip != window_flip
+             || state.depth_clip_mode_clamp != depth_clip_mode_clamp
+             || state.stencil_references != stencil_references
+             || state.depth_stencil != depth_stencil;
+@@ -130,6 +132,7 @@ impl RenderLowering {
+                     PushField::ViewportCount
+                         | PushField::HalfBlendColor
+                         | PushField::AlphaTestReference
++                        | PushField::WindowFlip
+                         | PushField::ShadowStencilState
+                         | PushField::ShaderTestsState
+                         | PushField::ShaderStencilState
+@@ -141,6 +144,7 @@ impl RenderLowering {
+         state.viewport_count = viewport_count;
+         state.blend_color = blend_color;
+         state.alpha_test_reference = alpha_test_reference;
++        state.window_flip = window_flip;
+         state.depth_clip_mode_clamp = depth_clip_mode_clamp;
+         state.stencil_references = stencil_references;
+         state.depth_stencil = depth_stencil;
+diff --git a/crates/metal2vulkan-runtime/src/render/replay.rs b/crates/metal2vulkan-runtime/src/render/replay.rs
+index 37a4e24..4edadb9 100644
+--- a/crates/metal2vulkan-runtime/src/render/replay.rs
++++ b/crates/metal2vulkan-runtime/src/render/replay.rs
+@@ -250,6 +250,7 @@ pub(crate) enum RenderCall {
+     BarrierWithScope(BarrierScope, RenderStages, RenderStages),
+     BarrierWithResources(Box<[Resource]>, RenderStages, RenderStages),
+     AlphaTestReferenceValue(f32),
++    WindowFlip(Option<f32>),
+     LineWidth(f32),
+     PointSize(f32),
+     ProvokingVertexMode(u64),
+@@ -547,6 +548,7 @@ impl RenderCall {
+                 "memoryBarrierWithResources:count:afterStages:beforeStages:"
+             }
+             C::AlphaTestReferenceValue(_) => "setAlphaTestReferenceValue:",
++            C::WindowFlip(_) => "set_window_flip",
+             C::LineWidth(_) => "setLineWidth:",
+             C::PointSize(_) => "setPointSize:",
+             C::ProvokingVertexMode(_) => "setProvokingVertexMode:",
+@@ -1124,6 +1126,7 @@ pub(super) fn render(
+             encoder.memory_barrier_with_resources(&resources, *after, *before)
+         }
+         C::AlphaTestReferenceValue(value) => encoder.set_alpha_test_reference_value(*value),
++        C::WindowFlip(height) => encoder.set_window_flip(*height),
+         C::LineWidth(width) => encoder.set_line_width(*width),
+         C::PointSize(size) => encoder.set_point_size(*size),
+         C::ProvokingVertexMode(mode) => encoder.set_provoking_vertex_mode(*mode),
+diff --git a/crates/metal2vulkan-runtime/src/render/window_flip.rs b/crates/metal2vulkan-runtime/src/render/window_flip.rs
+new file mode 100644
+index 0000000..2419091
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/render/window_flip.rs
+@@ -0,0 +1,44 @@
++//! The window flip: a generic extension, not one of Apple's calls, for a consumer that emulates
++//! Apple's private attachment `yInvert` (the OpenGL ES renderer sets it on a drawable's color
++//! attachment, and Apple's store writes the pass's rows flipped) by rendering the pass mirrored:
++//! its viewports and scissor rectangles mirrored about the pass's height `H`, its winding swapped.
++//! What the pass stores is then what Apple's flipped store leaves, but a fragment function reads
++//! the window position it is rasterized at, the mirrored one, where Apple's reads the unmirrored.
++//!
++//! [`RenderCommandEncoder::set_window_flip`] states the mirror: `Some(H)` for each draw after the
++//! call, `None` (every new encoder's) for none. A fragment function of Apple's OpenGL ES front end
++//! (`metal2vulkan`'s `Entry::opengl`, the `glir` replay) that reads `[[position]]`,
++//! `[[point_coord]]` or `dfdy` takes it as push data (`PushField::WindowFlip`, `[-1, H]`, else
++//! `[1, 0]`), and reads `y` as `H - y`, the point coordinate's `y` as `1 - y`, and `dfdy` negated:
++//! what Apple's reads. Only those functions read it, so a Metal function draws as before, and the
++//! state changes no draw's shape (`BindState::window_flip`).
++
++use super::RenderCall;
++use super::RenderCommandEncoder;
++use super::RenderLowering;
++use crate::error::Error;
++
++impl RenderLowering {
++    /// The lowering of [`RenderCommandEncoder::set_window_flip`].
++    pub(crate) fn set_window_flip(&mut self, height: Option<f32>) -> Result<(), Error> {
++        self.log(|_| RenderCall::WindowFlip(height));
++        // Only a change takes the state to a new version (`versioned.rs`).
++        if self.state.window_flip().map(f32::to_bits) != height.map(f32::to_bits) {
++            self.state.set_window_flip(height);
++        }
++        Ok(())
++    }
++}
++
++impl RenderCommandEncoder {
++    /// The window flip of the draws after the call (the module docs): `Some(H)` where the consumer
++    /// renders the pass mirrored about height `H`, `None` where it does not. Every value is
++    /// accepted; a height that is not finite and above 0 is taken as `None`.
++    pub fn set_window_flip(&mut self, height: Option<f32>) -> Result<(), Error> {
++        let height = height.filter(|h| h.is_finite() && *h > 0.0);
++        match self.lowers_at_call() {
++            true => self.at_call(|lowering| lowering.set_window_flip(height)),
++            false => self.defer(|_| RenderCall::WindowFlip(height)),
++        }
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/render_state.rs b/crates/metal2vulkan-runtime/src/render_state.rs
+index 0ee7c60..affefd2 100644
+--- a/crates/metal2vulkan-runtime/src/render_state.rs
++++ b/crates/metal2vulkan-runtime/src/render_state.rs
+@@ -225,6 +225,9 @@ pub(super) struct EncoderState {
+     blend_color: [f32; 4],
+     /// `setAlphaTestReferenceValue:` (SPI); `None` until set, which Metal's test compares as 1.
+     alpha_test_reference: Option<f32>,
++    /// The window flip (`render/window_flip.rs`): `Some(H)` where the consumer renders the pass
++    /// mirrored about its height `H`; `None`, every new encoder's, where it does not.
++    window_flip: Option<f32>,
+     fill_mode: TriangleFillMode,
+     clip_mode: DepthClipMode,
+     /// Apple's `setProvokingVertexMode:` at 1: a primitive's flat inputs read its last vertex
+@@ -263,6 +266,7 @@ impl EncoderState {
+             },
+             blend_color: [0.0; 4],
+             alpha_test_reference: None,
++            window_flip: None,
+             fill_mode: TriangleFillMode::Fill,
+             clip_mode: DepthClipMode::Clip,
+             provoking_last: false,
+@@ -286,6 +290,7 @@ impl EncoderState {
+             depth_bias,
+             blend_color,
+             alpha_test_reference,
++            window_flip,
+             fill_mode,
+             clip_mode,
+             provoking_last,
+@@ -307,6 +312,7 @@ impl EncoderState {
+             && blend_color.map(f32::to_bits) == other.blend_color.map(f32::to_bits)
+             && alpha_test_reference.map(f32::to_bits)
+                 == other.alpha_test_reference.map(f32::to_bits)
++            && window_flip.map(f32::to_bits) == other.window_flip.map(f32::to_bits)
+             && *fill_mode == other.fill_mode
+             && *clip_mode == other.clip_mode
+             && *provoking_last == other.provoking_last
+@@ -476,6 +482,12 @@ impl EncoderState {
+         self.alpha_test_reference = Some(value);
+     }
+ 
++    /// The window flip (`render/window_flip.rs`), which a fragment function of Apple's OpenGL ES
++    /// front end reads its window position through (`BindState::window_flip`).
++    pub(super) fn set_window_flip(&mut self, height: Option<f32>) {
++        self.window_flip = height;
++    }
++
+     /// `setTriangleFillMode:`: `Lines` needs `fillModeNonSolid`, `Points` that and, on a
+     /// portability-subset device, `pointPolygons` (`metal::state::polygon_mode`).
+     pub(super) fn set_fill_mode(
+@@ -1087,6 +1099,11 @@ impl EncoderState {
+         self.alpha_test_reference
+     }
+ 
++    /// The window flip's height; `None` where the encoder flips nothing.
++    pub(super) fn window_flip(&self) -> Option<f32> {
++        self.window_flip
++    }
++
+     /// Whether the depth clip mode is `Clamp`: whether a fragment function that runs the draw's
+     /// depth test itself clamps its depth to the range (`BindState::depth_clip_mode_clamp`;
+     /// otherwise to `[0, 1]`).
+diff --git a/crates/metal2vulkan/src/bind/graphics.rs b/crates/metal2vulkan/src/bind/graphics.rs
+index 97c655f..3c0f3a5 100644
+--- a/crates/metal2vulkan/src/bind/graphics.rs
++++ b/crates/metal2vulkan/src/bind/graphics.rs
+@@ -1828,6 +1828,8 @@ fn plan(p: &RenderPipeline, device: &Device, shape: &BindShape) -> Result<Bindin
+                 PushField::DepthClampRange if stage == Stage::Fragment => {}
+                 // The encoder's alpha test reference, which instantiation reads from the state.
+                 PushField::AlphaTestReference if stage == Stage::Fragment => {}
++                // The encoder's window flip, which instantiation reads from the state.
++                PushField::WindowFlip if stage == Stage::Fragment => {}
+                 // The encoder's blend color, which instantiation reads from the state.
+                 PushField::HalfBlendColor if stage == Stage::Fragment => {}
+                 // The storage form's kept channels, which instantiation reads from the template.
+@@ -4715,6 +4717,13 @@ fn instantiate(
+                 PushField::AlphaTestReference => FieldBytes::of(
+                     &alpha_test_code(state.alpha_test_reference.unwrap_or(1.0)).to_le_bytes(),
+                 ),
++                // `[s, t]`: the identity where the encoder flips nothing.
++                PushField::WindowFlip => state
++                    .window_flip
++                    .map_or([1.0f32, 0.0], |height| [-1.0, height])
++                    .iter()
++                    .flat_map(|v| v.to_le_bytes())
++                    .collect(),
+                 // The blend color as the encoder set it, which a blend the shader computes reads.
+                 PushField::HalfBlendColor => state
+                     .blend_color
+diff --git a/crates/metal2vulkan/src/bind/state.rs b/crates/metal2vulkan/src/bind/state.rs
+index ee41e93..1aea63e 100644
+--- a/crates/metal2vulkan/src/bind/state.rs
++++ b/crates/metal2vulkan/src/bind/state.rs
+@@ -355,6 +355,13 @@ pub struct BindState {
+     /// the shape.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub alpha_test_reference: Option<f32>,
++    /// The render encoder's window flip (the consumer's `set_window_flip`): `Some(H)` where the
++    /// pass renders mirrored about its height `H` (the consumer's emulation of Apple's attachment
++    /// `yInvert`), which a fragment function of Apple's OpenGL ES front end takes as push data
++    /// (`PushField::WindowFlip`, `[-1, H]`), to read the window position it would read unmirrored;
++    /// `None` reads `[1, 0]`. Only a draw's bytes depend on it, so it is not part of the shape.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub window_flip: Option<f32>,
+     /// Viewport 0's depth range `[near, far]` as the encoder set it (`setViewport:`; Metal's
+     /// default viewport has `[0, 1]`), which a fragment function that runs the draw's depth test
+     /// itself clamps its depth to in depth clamp mode (`PushField::ShaderTestsState`). Read only
+diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
+index 157b81b..9e19570 100644
+--- a/crates/metal2vulkan/src/cache/codec.rs
++++ b/crates/metal2vulkan/src/cache/codec.rs
+@@ -920,6 +920,7 @@ codec_enum! {
+         RegionProbe,
+         RegionBox,
+         TexelRows(f0),
++        WindowFlip,
+     }
+     Symbol { Binding(f0), DescriptorSet(f0), Location(f0), Component(f0), SpecId(f0) }
+ }
+diff --git a/crates/metal2vulkan/src/lower/push.rs b/crates/metal2vulkan/src/lower/push.rs
+index 7f8cca9..2c50209 100644
+--- a/crates/metal2vulkan/src/lower/push.rs
++++ b/crates/metal2vulkan/src/lower/push.rs
+@@ -91,6 +91,8 @@ pub const fn shape(f: PushField) -> FieldShape {
+         PushField::SnapshotPhase => FieldShape::U32,
+         // The alpha test reference's code.
+         PushField::AlphaTestReference => FieldShape::U32,
++        // The window flip's scale and offset, two `f32`s' bits.
++        PushField::WindowFlip => FieldShape::UVec2,
+         // A draw's clamp of each vertex's depth, two `f32`s' bits.
+         PushField::VertexDepthClamp => FieldShape::UVec2,
+         // The blend color and one minus it, four `f32`s' bits each.
+diff --git a/crates/metal2vulkan/src/lower/simd/uniform/tests.rs b/crates/metal2vulkan/src/lower/simd/uniform/tests.rs
+index b7d9cc8..0308fe8 100644
+--- a/crates/metal2vulkan/src/lower/simd/uniform/tests.rs
++++ b/crates/metal2vulkan/src/lower/simd/uniform/tests.rs
+@@ -156,6 +156,7 @@ fn entry(module: Module, func: FuncId, roles: Vec<ParamRole>) -> Entry {
+         absent_handles: Vec::new(),
+         structs: Vec::new(),
+         language: None,
++        opengl: false,
+         compile: Default::default(),
+         layout: module.data_layout().clone(),
+         cfg,
+diff --git a/crates/metal2vulkan/src/lower/stage_io/mod.rs b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+index 945d71e..95144d7 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/mod.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+@@ -1454,9 +1454,60 @@ pub fn param_value(
+             fb.load(p, MemAccess::default())?
+         }
+     };
++    let x = window_flipped(cx, fb, &link, x)?;
+     to_lowered(cx, fb, &link, x)
+ }
+ 
++/// `x`, the variable of fragment input `link` as loaded, as a function of Apple's OpenGL ES front
++/// end (`Entry::opengl`) reads it under the render encoder's window flip (`PushField::WindowFlip`,
++/// `[s, t]`): `FragCoord`'s `y` as `s y + t`, `PointCoord`'s as `s (y - 1/2) + 1/2`. A pass the
++/// consumer renders mirrored about its height `H` (`[-1, H]`, its emulation of Apple's attachment
++/// `yInvert`, which flips the rows only as they are stored) so reads the window position Metal
++/// rasterized at. Every other input, and every input of a Metal function, as it is.
++fn window_flipped(
++    cx: &mut EmitCx<'_>,
++    fb: &mut FunctionBuilder<'_>,
++    link: &Link,
++    x: SValue,
++) -> BResult<SValue> {
++    if !cx.entry.opengl || cx.plan.stage != Stage::Fragment || !matches!(link.place, Place::Whole) {
++        return Ok(x);
++    }
++    let point = match cx.plan.families.stage_io.objects.get(link.object) {
++        Some(IoObject::Builtin {
++            builtin: crate::spv::BuiltIn::FragCoord,
++            ..
++        }) => false,
++        Some(IoObject::Builtin {
++            builtin: crate::spv::BuiltIn::PointCoord,
++            ..
++        }) => true,
++        _ => return Ok(x),
++    };
++    let field = cx.push_field(fb, PushField::WindowFlip)?;
++    let f32_ = fb.module().ty(SType::Float { width: 32 })?;
++    let lane = |fb: &mut FunctionBuilder<'_>, i: u32| -> BResult<SValue> {
++        let bits = fb.composite_extract(field, &[i])?;
++        fb.convert(ConvOp::Bitcast, bits, f32_)
++    };
++    let (scale, offset) = (lane(fb, 0)?, lane(fb, 1)?);
++    let y = fb.composite_extract(x, &[1])?;
++    let y = if point {
++        let half = fb.module().constant(Constant::Scalar {
++            ty: f32_,
++            bits: ConstBits(u64::from(0.5f32.to_bits())),
++        })?;
++        let half = fb.module().const_value(half)?;
++        let centered = fb.binary(BinOp::FSub, y, half)?;
++        let scaled = fb.binary(BinOp::FMul, scale, centered)?;
++        fb.binary(BinOp::FAdd, scaled, half)?
++    } else {
++        let scaled = fb.binary(BinOp::FMul, scale, y)?;
++        fb.binary(BinOp::FAdd, scaled, offset)?
++    };
++    fb.composite_insert(y, x, &[1])
++}
++
+ /// Whether planned object `i` is the `SampleMask` input.
+ fn is_coverage_input(cx: &EmitCx<'_>, i: usize) -> bool {
+     matches!(
+@@ -1509,7 +1560,8 @@ fn pixel_center(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, link: &Link)
+             let half = ops::splat(fb, f32_lanes(4), u64::from(0.5f32.to_bits()))?;
+             let center = fb.binary(BinOp::FAdd, floor, half)?;
+             // The center's x and y, the shaded location's z and w.
+-            fb.vector_shuffle(center, v, &[0, 1, 6, 7])?
++            let x = fb.vector_shuffle(center, v, &[0, 1, 6, 7])?;
++            window_flipped(cx, fb, link, x)?
+         }
+         Some(IoObject::User {
+             numeric: IoNumeric::Float,
+diff --git a/crates/metal2vulkan/src/lower/stage_io/plan.rs b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+index b9494f7..301f2ef 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/plan.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+@@ -1028,6 +1028,14 @@ pub fn param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error> {
+                 cx.facts.insert(RuntimeFact::QuadPrimitiveIds);
+             }
+             note_rotated_weights(cx, place);
++            // An OpenGL ES function's window position and point coordinate read as the pass
++            // would give them unmirrored: the render encoder's window flip (`window_flip`).
++            if cx.entry.opengl
++                && cx.stage == Stage::Fragment
++                && matches!(contract, StageBuiltin::FragCoord | StageBuiltin::PointCoord)
++            {
++                cx.push.insert(PushField::WindowFlip);
++            }
+             if contract == StageBuiltin::FragCoord {
+                 at_pixel = cx.inputs.multisampled;
+                 let depth = reads_depth_lanes(cx, b.param);
+diff --git a/crates/metal2vulkan/src/lower/sync/barrier.rs b/crates/metal2vulkan/src/lower/sync/barrier.rs
+index efbe51b..8a47f7a 100644
+--- a/crates/metal2vulkan/src/lower/sync/barrier.rs
++++ b/crates/metal2vulkan/src/lower/sync/barrier.rs
+@@ -62,10 +62,11 @@ use crate::lower::emit::EmitCx;
+ use crate::lower::select::{FamilyPlans, Plan, SelectCx};
+ use crate::lower::strategy::{FamilyStrategy, Strategy};
+ use crate::pipeline::facts::RuntimeFact;
+-use crate::pipeline::sym::Stage;
++use crate::pipeline::sym::{PushField, Stage};
+ use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
+ use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
+ use crate::spirv::error::BResult;
++use crate::spirv::ids::Value as SValue;
+ use crate::spirv::ir::{DerivOp, ExecMode, MemoryOrder, Scope, Semantics};
+ use std::borrow::Cow;
+ 
+@@ -163,6 +164,10 @@ pub struct Fence {
+ pub struct Deriv {
+     pub op: DerivOp,
+     pub value: ValueId,
++    /// A `dfdy` of a fragment function of Apple's OpenGL ES front end (`Entry::opengl`): negated
++    /// where the render encoder's window flip mirrors the pass (`PushField::WindowFlip`'s scale
++    /// below 0), whose rows run the other way from those Metal rasterizes.
++    pub flipped: bool,
+ }
+ 
+ /// The sync::barrier strategies.
+@@ -570,8 +575,31 @@ fn select_derivative(
+         (DerivativeOp::Dfdy, false) => DerivOp::DPdy,
+         (DerivativeOp::Fwidth, false) => DerivOp::Fwidth,
+     };
++    let flipped = fine && cx.entry.opengl && d.op == DerivativeOp::Dfdy;
++    if flipped {
++        cx.push.insert(PushField::WindowFlip);
++    }
+     cx.tangled.insert(id);
+-    Ok(BarrierStrategy::Derivative(Deriv { op, value }))
++    Ok(BarrierStrategy::Derivative(Deriv { op, value, flipped }))
++}
++
++/// `dy`, a `dfdy` of a fragment function of Apple's OpenGL ES front end, negated where the render
++/// encoder's window flip mirrors the pass (`PushField::WindowFlip`'s scale `s` below 0): the
++/// derivative along the rows Metal rasterizes, which run against the mirrored pass's.
++fn flipped_dfdy(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, dy: SValue) -> BResult<SValue> {
++    use crate::spirv::ir::{BinOp, ConstBits, Constant, ConvOp, Type, UnOp};
++    let field = cx.push_field(fb, PushField::WindowFlip)?;
++    let f32_ = fb.module().ty(Type::Float { width: 32 })?;
++    let bits = fb.composite_extract(field, &[0])?;
++    let scale = fb.convert(ConvOp::Bitcast, bits, f32_)?;
++    let zero = fb.module().constant(Constant::Scalar {
++        ty: f32_,
++        bits: ConstBits(0),
++    })?;
++    let zero = fb.module().const_value(zero)?;
++    let mirrored = fb.binary(BinOp::FOrdLessThan, scale, zero)?;
++    let negated = fb.unary(UnOp::FNegate, dy)?;
++    fb.select(mirrored, negated, dy)
+ }
+ 
+ /// The scope a barrier or fence of Metal scope `scope` is emitted at: a simdgroup scope is
+@@ -650,6 +678,10 @@ pub fn emit(
+         BarrierStrategy::Derivative(d) => {
+             let a = cx.operand(fb, d.value)?;
+             let x = fb.derivative(d.op, a)?;
++            let x = match d.flipped {
++                true => flipped_dfdy(cx, fb, x)?,
++                false => x,
++            };
+             match cx.plan.values.inst(at) {
+                 Some(v) => {
+                     cx.define(v, x);
+diff --git a/crates/metal2vulkan/src/memory/plan/tests.rs b/crates/metal2vulkan/src/memory/plan/tests.rs
+index 245a5d0..e23464f 100644
+--- a/crates/metal2vulkan/src/memory/plan/tests.rs
++++ b/crates/metal2vulkan/src/memory/plan/tests.rs
+@@ -146,6 +146,7 @@ fn entry(
+         absent_handles: Vec::new(),
+         structs,
+         language: None,
++        opengl: false,
+         compile: Default::default(),
+         layout: module.data_layout().clone(),
+         cfg,
+diff --git a/crates/metal2vulkan/src/pipeline/api_tests.rs b/crates/metal2vulkan/src/pipeline/api_tests.rs
+index 93b31ff..9053423 100644
+--- a/crates/metal2vulkan/src/pipeline/api_tests.rs
++++ b/crates/metal2vulkan/src/pipeline/api_tests.rs
+@@ -1079,6 +1079,7 @@ mod bind_serde_round_trips {
+             stencil_references: [0x5A, 0xC3],
+             blend_color: [0.25, -0.5, 1.5, 0.75],
+             alpha_test_reference: Some(0.375),
++            window_flip: Some(480.0),
+             primitive_type: Some(metal::PrimitiveType::TriangleStrip),
+             primitive_id_indices: Some(metal::IndexType::UInt16),
+             quad_primitive_ids: true,
+diff --git a/crates/metal2vulkan/src/pipeline/sym.rs b/crates/metal2vulkan/src/pipeline/sym.rs
+index 6ee9e8b..73e6ca7 100644
+--- a/crates/metal2vulkan/src/pipeline/sym.rs
++++ b/crates/metal2vulkan/src/pipeline/sym.rs
+@@ -1202,6 +1202,14 @@ pub enum PushField {
+     /// `BindState::alpha_test_reference`), which the function compares its color 0's alpha's code
+     /// with.
+     AlphaTestReference,
++    /// The render encoder's window flip (`BindState::window_flip`) for a fragment function of
++    /// Apple's OpenGL ES front end (`Entry::opengl`) that reads `[[position]]`, `[[point_coord]]`
++    /// or `dfdy`: two `f32`s' bits, `[s, t]`, the window `y` the function reads being `s y + t`
++    /// of the one it is rasterized at. `[1, 0]` where the encoder flips nothing; `[-1, H]` where
++    /// it renders a pass of height `H` mirrored (the consumer's emulation of Apple's attachment
++    /// `yInvert`, a store that flips the rows): the point coordinate's `y` is then `1 - y` and
++    /// `dfdy` is negated.
++    WindowFlip,
+     /// The planes of the two-plane YCbCr texture bound to the slot, read in place
+     /// (`RuntimeFact::YCbCrInPlace`, `LoweringInputs::ycbcr_in_place`): two `uvec4`s, the
+     /// texture's size, its planes' first elements and rows in the slot's texel buffer, and its
+diff --git a/crates/metal2vulkan/src/tests/glir_front_end.rs b/crates/metal2vulkan/src/tests/glir_front_end.rs
+index 6b41e1a..51b0936 100644
+--- a/crates/metal2vulkan/src/tests/glir_front_end.rs
++++ b/crates/metal2vulkan/src/tests/glir_front_end.rs
+@@ -84,3 +84,33 @@ fn a_library_of_a_gl_ir_blob_lists_its_entry() {
+         }
+     }
+ }
++
++/// A fragment function of the OpenGL ES front end that reads `gl_FragCoord`, `gl_PointCoord` or
++/// `dFdy` takes the render encoder's window flip (`PushField::WindowFlip`) and still validates on
++/// every committed profile; one that reads none of them, and every vertex function, does not.
++#[test]
++fn window_position_reads_take_the_window_flip() {
++    use crate::pipeline::sym::PushField;
++    let profiles = committed_profiles().expect("profiles");
++    let mut wrong = Vec::new();
++    for (name, bytes) in blobs(Some(&["01-", "44-", "46-", "65-"])) {
++        let wanted = name.ends_with("-fs") && !name.starts_with("01-");
++        for (stem, p) in &profiles {
++            let a = match compile(&bytes, "#main", p) {
++                Ok(a) => a,
++                Err(e) => {
++                    wrong.push(format!("{name} on {stem}: {e}"));
++                    continue;
++                }
++            };
++            if let Err(e) = link_and_validate(&a, p) {
++                wrong.push(format!("{name} on {stem}: L3: {e}"));
++            }
++            let pushes = a.interface.push.fields.iter().any(|f| f.field == PushField::WindowFlip);
++            if pushes != wanted {
++                wrong.push(format!("{name} on {stem}: window flip pushed {pushes}, wanted {wanted}"));
++            }
++        }
++    }
++    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
++}

@@ -1,0 +1,166 @@
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -6006,6 +6006,9 @@
+             Err(error) => return Err(error),
+         }
+     }
++    crate::creation::refused(format!(
++        "no memory type took {size} bytes dedicated to an exportable buffer"
++    ));
+     Err(failure)
+ }
+ 
+@@ -6144,6 +6147,9 @@
+             }
+         }
+     }
++    crate::creation::refused(format!(
++        "no memory type took {size} bytes (alignment {align}, {holds:?}, {fit:?}), the last after the device's idle memory was let go"
++    ));
+     Err(failure)
+ }
+ 
+--- a/crates/metal2vulkan-runtime/src/creation.rs
++++ b/crates/metal2vulkan-runtime/src/creation.rs
+@@ -122,10 +122,64 @@
+     // SAFETY: the caller's.
+     let memory = unsafe { device.allocate_memory(info, None) };
+     drop(busy);
++    if let Err(result) = &memory {
++        refused(format!(
++            "vkAllocateMemory {result:?}: {} bytes of type {} (asked at {})",
++            info.allocation_size,
++            info.memory_type_index,
++            Location::caller()
++        ));
++    }
+     allocations::allocated(admitted, memory.is_ok());
+     memory
++}
++
++thread_local! {
++    /// The last refusals for memory this thread met, newest last ([`refused`]).
++    static REFUSALS: std::cell::RefCell<Vec<(std::time::Instant, String)>> = const { std::cell::RefCell::new(Vec::new()) };
++}
++
++/// The most refusals [`last_out_of_memory`] keeps a thread.
++const REFUSALS_KEPT: usize = 4;
++
++/// Note that this thread was refused memory (`what`: which allocation, its size and type, and
++/// where), with the first return addresses of its stack on Apple targets, for
++/// [`last_out_of_memory`]: an `OutOfMemory(Device)` carries no more than its kind, and the
++/// device's frontend has no other word of which allocation it was. Cold: only a refusal pays it.
++#[cold]
++pub(crate) fn refused(what: String) {
++    let mut raw = [std::ptr::null_mut::<libc::c_void>(); 14];
++    // SAFETY: `raw` holds the count passed.
++    #[cfg(target_vendor = "apple")]
++    let depth = unsafe { libc::backtrace(raw.as_mut_ptr(), raw.len() as libc::c_int) }.max(0) as usize;
++    #[cfg(not(target_vendor = "apple"))]
++    let depth = 0usize;
++    let frames: Vec<String> = (raw.iter().take(depth).skip(2))
++        // The pointer authentication bits of a return address (arm64e) are not part of it.
++        .map(|address| format!("{:x}", (*address as usize) & ((1usize << 47) - 1)))
++        .collect();
++    let line = format!("{what} [stack {}]", frames.join(" "));
++    REFUSALS.with(|kept| {
++        let mut kept = kept.borrow_mut();
++        if kept.len() == REFUSALS_KEPT {
++            kept.remove(0);
++        }
++        kept.push((std::time::Instant::now(), line));
++    });
+ }
+ 
++/// The refusals for memory the calling thread met last, newest last, one per line, as
++/// [`refused`] noted them: the allocation that failed behind an `OutOfMemory`. Empty where none.
++pub fn last_out_of_memory() -> String {
++    let now = std::time::Instant::now();
++    REFUSALS.with(|kept| {
++        let lines: Vec<String> = (kept.borrow().iter())
++            .map(|(at, line)| format!("{}ms ago: {line}", now.duration_since(*at).as_millis()))
++            .collect();
++        lines.join("; ")
++    })
++}
++
+ /// The call stacks that allocated device memory of at least [`SITE_BYTES`], by the bytes they
+ /// allocated: what a process's GPU memory went to, without a debugger on the device. A stack is
+ /// its first [`SITE_FRAMES`] return addresses past this function's; at most [`SITE_COUNT`]
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -2832,6 +2832,13 @@
+ #[cold]
+ pub(super) fn vulkan(result: ash::vk::Result) -> Error {
+     use ash::vk::Result as R;
++    if matches!(
++        result,
++        R::ERROR_OUT_OF_HOST_MEMORY | R::ERROR_OUT_OF_DEVICE_MEMORY
++    ) {
++        // Which call it was, for the program's diagnostics (`creation::last_out_of_memory`).
++        crate::creation::refused(format!("vulkan call answered {result:?}"));
++    }
+     match result {
+         R::ERROR_OUT_OF_HOST_MEMORY => Error::OutOfMemory(MemoryKind::Host),
+         R::ERROR_OUT_OF_DEVICE_MEMORY => Error::OutOfMemory(MemoryKind::Device),
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -404,7 +404,7 @@
+ pub use resource::{ObjectId, ResourceRef};
+ pub use resource_ids::{IdPlacement, ResourceId, ResourceIdKind};
+ pub use sampler::{sampler_border_color, SamplerState, SamplerStateOptions};
+-pub use creation::{allocation_sites, AllocationSite};
++pub use creation::{allocation_sites, last_out_of_memory, AllocationSite};
+ pub use memory::{MemoryKinds, MEMORY_KIND_CLASSES};
+ pub use shader_cache::system::{
+     set_cache_readable_by_all, set_system_layer, system_layer, SystemLayer, SystemLayerCounts,
+--- a/crates/metal2vulkan-runtime/src/address.rs
++++ b/crates/metal2vulkan-runtime/src/address.rs
+@@ -610,16 +610,14 @@
+             } => return self.slot(pool, offset, placement, length),
+         };
+         match placement {
+-            AddressPlacement::Any => self
+-                .allocate(length)
+-                .ok_or(Error::OutOfMemory(MemoryKind::Device)),
++            AddressPlacement::Any => self.allocate(length).ok_or_else(|| address_full(length)),
+             AddressPlacement::At(address) => self
+                 .pin(address, length)
+                 .map(|held| (address, held))
+                 .map_err(Error::PlacementConflict),
+             AddressPlacement::Outside => self
+                 .allocate_outside(length)
+-                .ok_or(Error::OutOfMemory(MemoryKind::Device)),
++                .ok_or_else(|| address_full(length)),
+         }
+     }
+ 
+@@ -792,4 +790,14 @@
+ fn span_end(start: u64, end: u64) -> Option<u64> {
+     let pages = end.checked_add(PAGE)? - start;
+     start.checked_add(pages.checked_next_multiple_of(GRANULE)?)
++}
++
++/// The refusal of a range of `length` bytes the Metal address space has no room for, noted for
++/// the program's diagnostics (`creation::last_out_of_memory`).
++#[cold]
++fn address_full(length: u64) -> Error {
++    crate::creation::refused(format!(
++        "the Metal address space has no free range of {length} bytes"
++    ));
++    Error::OutOfMemory(MemoryKind::Device)
+ }
+--- a/crates/metal2vulkan-runtime/src/upload.rs
++++ b/crates/metal2vulkan-runtime/src/upload.rs
+@@ -250,7 +250,10 @@
+                     used: 0,
+                     zero_unwritten: new_bytes == NewBytes::Zero,
+                 };
+-                let offset = aligned(&chunk, 0).ok_or(Error::OutOfMemory(MemoryKind::Device))?;
++                let offset = aligned(&chunk, 0).ok_or_else(|| {
++                    crate::creation::refused(format!("an upload chunk of {size} bytes cannot align {len}"));
++                    Error::OutOfMemory(MemoryKind::Device)
++                })?;
+                 self.chunks.insert(at, chunk);
+                 (at, offset, offset + len)
+             }

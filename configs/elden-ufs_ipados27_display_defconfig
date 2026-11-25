@@ -1,0 +1,55 @@
+# Elden iPadOS 27.2.1 (24B156) native arm64e kernel with the read-only UFS root.
+# Base: elden_defconfig (the configuration that reaches the root-device wait).
+# Storage: the arm64e source-storage design of UniXNU-vermeer/UniXNU-sheng for 27.x.
+# build-arm-driver.py routes component:ShengUfs to build-sheng-source-storage.py, which builds
+# libShengSourceStorage.a = source IOBlockStorageDevice adapter + NativeUfs (local module with the
+# elden SM8750 port, read-only, LUN 0, partition "userdata") + RamBlock + SourceStorage runtime +
+# owner policy authentication (scripts/policies/ipados-27.2.1-24B156, header-only).
+
+CONFIG_XNU_SOURCE_CORECRYPTO14=y
+CONFIG_XNU_ARM_DT_PLATFORM=y
+CONFIG_XNU_ARMCPU=y
+CONFIG_XNU_NATIVE_ARCH_TIMER=y
+CONFIG_XNU_NATIVE_PAN=y
+CONFIG_XNU_NATIVE_CS_HASH_CACHE=y
+CONFIG_XNU_TRUST_CACHE_RUNTIME=y
+CONFIG_XNU_BOOT_PROGRESS=n
+
+# Must stay off on arm64e: it would force-load build/sheng-ufs/libShengUfs.a a second time and
+# publish NativeUfs personalities that IOKit matches before SourceStorage registers the class
+# (vermeer: 36x 'Couldn't alloc class "NativeUfs"').
+CONFIG_XNU_NATIVE_UFS=n
+CONFIG_XNU_NATIVE_MOBILE_DISPLAY=n
+# Display variant of elden-ufs_ipados27_defconfig: the only difference is the next line (and this block).
+# Links build/native-legacy-display/libNativeLegacyDisplay.late.a (built by scripts/build-legacy-display-24b156.py from the
+# reviewed legacy-display-24B156.json fixture) and enables the xnu hooks of offline-legacy-start.patch /
+# offline-component-load-probes.patch. Needs the offline-legacy-* boot-args of docs/DISPLAY-24B156-PLAN.md.
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
+CONFIG_XNU_NATIVE_ADRENO=n
+CONFIG_XNU_ARMVIRT_PLATFORM=n
+
+CONFIG_XNU_SOURCE_STORAGE=y
+# Only the two 544-byte signed headers go into the boot image (bundle 1152 bytes); the 77 MiB and
+# 49 MiB block tables are the OS.vroot / SystemOS.vroot objects of the userdata root image.
+CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/sheng-source-storage/libShengSourceStorage.a -Wl,-force_load,{tree}/build/native-aes/libNativeAES.late.a -Wl,-force_load,{tree}/build/adreno830/libEldenAdreno830Metal.a {tree}/build/wifi/libEldenAth12kPeach-24b156.a"
+CONFIG_XNU_EXTRA_LD_ARCHIVE_DEPS="{tree}/build/native-aes/libNativeAES.late.a {tree}/build/adreno830/libEldenAdreno830Metal.a {tree}/build/wifi/libEldenAth12kPeach-24b156.a"
+# bsd_init's FSIOC_KERNEL_ROOTAUTH seal check fails on an owner-verified root; these accept it only
+# when the root is mounted read-only from the verified UFS window (SourceRootBinding.cpp).
+CONFIG_XNU_OWNER_ROOT_AUDIT=y
+CONFIG_XNU_OWNER_ROOT_TRUST=y
+# Enables the existing digest publisher for the verified root/cache pair.
+CONFIG_XNU_OWNER_BOOT_MANIFEST=y
+CONFIG_XNU_OWNER_CACHE_MOUNT=y
+# Use the same verified owner-root startup mode as sheng's 24A446 profile.
+CONFIG_XNU_OWNER_CACHE_STARTUP=y
+CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+CONFIG_XNU_NATIVE_RAM_BLOCK=y
+CONFIG_XNU_OWNER_DATA_MOUNT=y
+# Set this to your own APFS Data volume UUID (from `diskutil apfs list` or local.toml).
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="00000000-0000-0000-0000-000000000000"
+
+# Prelinked MH_FILESET variant (artifacts/24b156/prelink-ufs): the fileset emitter needs the
+# default-ld chained-fixup link with split-segment info (ld-prime -kernel); ld-classic's
+# __thread_starts output is only right for native-only MH_EXECUTE boots.
+CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y

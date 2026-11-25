@@ -1,0 +1,554 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Awinic AW86937 Dual X-Axis Haptics core driver implementation (pure integer C11). */
+#include "EldenAw86937.h"
+#include <string.h>
+
+/* Inline 107-byte SRAM waveform image (base 0x0800):
+ *   - 5-byte header: version=0x01, start=0x0805 (BE16), end=0x086A (BE16)
+ *   - 102 signed 8-bit 24 kHz samples (round(84 * sin(x / 16.25)), exact mainline aw86927_waveform).
+ * Kept const so it resides in __TEXT,__const (zero __DATA footprint). */
+static const uint8_t kInlineRamImage[AW86937_INLINE_IMAGE_BYTES] = {
+    /* 5-byte SRAM waveform header */
+    0x01u, 0x08u, 0x05u, 0x08u, 0x6au,
+    /* 102 signed 8-bit 24 kHz sine cycle samples */
+    0x00u, 0x05u, 0x0au, 0x0fu, 0x14u, 0x1au, 0x1fu, 0x23u, 0x28u, 0x2du, 0x31u, 0x35u,
+    0x39u, 0x3du, 0x41u, 0x44u, 0x47u, 0x4au, 0x4cu, 0x4fu, 0x51u, 0x52u, 0x53u, 0x54u,
+    0x55u, 0x55u, 0x55u, 0x55u, 0x55u, 0x54u, 0x52u, 0x51u, 0x4fu, 0x4du, 0x4au, 0x47u,
+    0x44u, 0x41u, 0x3du, 0x3au, 0x36u, 0x31u, 0x2du, 0x28u, 0x24u, 0x1fu, 0x1au, 0x15u,
+    0x10u, 0x0au, 0x05u, 0x00u, 0xfcu, 0xf6u, 0xf1u, 0xecu, 0xe7u, 0xe2u, 0xddu, 0xd8u,
+    0xd4u, 0xcfu, 0xcbu, 0xc7u, 0xc3u, 0xbfu, 0xbcu, 0xb9u, 0xb6u, 0xb4u, 0xb1u, 0xb0u,
+    0xaeu, 0xadu, 0xacu, 0xabu, 0xabu, 0xabu, 0xabu, 0xabu, 0xacu, 0xaeu, 0xafu, 0xb1u,
+    0xb3u, 0xb6u, 0xb8u, 0xbcu, 0xbfu, 0xc2u, 0xc6u, 0xcau, 0xceu, 0xd3u, 0xd7u, 0xdcu,
+    0xe1u, 0xe6u, 0xebu, 0xf0u, 0xf5u, 0xfbu
+};
+
+/* AW8693X vendor analog trim registers (applied while TMCFG 0x5e = 0x7d). */
+static const struct {
+    uint8_t reg;
+    uint8_t val;
+} kAw8693xAnalogInit[5] = {
+    { AW86937_REG_ANACFG10, 0x1cu },
+    { AW86937_REG_ANACFG11, 0x0eu },
+    { AW86937_REG_ANACFG13, 0x03u },
+    { AW86937_REG_ANACFG18, 0x80u },
+    { AW86937_REG_ANACFG24, 0x41u },
+};
+
+static int rd8(const EldenAw86937 *dev, uint8_t reg, uint8_t *val)
+{
+    return dev->io.read8(dev->io.ctx, dev->addr, reg, val);
+}
+
+static int wr8(const EldenAw86937 *dev, uint8_t reg, uint8_t val)
+{
+    return dev->io.write8(dev->io.ctx, dev->addr, reg, val);
+}
+
+static int rmw8(const EldenAw86937 *dev, uint8_t reg, uint8_t mask, uint8_t val)
+{
+    uint8_t cur = 0;
+    int rc = rd8(dev, reg, &cur);
+    if (rc != 0) return rc;
+    uint8_t next = (uint8_t)((cur & (uint8_t)~mask) | (val & mask));
+    return wr8(dev, reg, next);
+}
+
+static int read_fifo(const EldenAw86937 *dev, uint8_t reg, uint8_t *buf, size_t len)
+{
+    if (dev->io.read_burst) {
+        return dev->io.read_burst(dev->io.ctx, dev->addr, reg, buf, len);
+    }
+    for (size_t i = 0; i < len; ++i) {
+        int rc = rd8(dev, reg, &buf[i]);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+static int write_fifo(const EldenAw86937 *dev, uint8_t reg, const uint8_t *buf, size_t len)
+{
+    if (dev->io.write_burst) {
+        return dev->io.write_burst(dev->io.ctx, dev->addr, reg, buf, len);
+    }
+    for (size_t i = 0; i < len; ++i) {
+        int rc = wr8(dev, reg, buf[i]);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+static void udelay(const EldenAw86937 *dev, unsigned us)
+{
+    dev->io.delay_us(dev->io.ctx, us);
+}
+
+static int wait_standby(EldenAw86937 *dev, unsigned max_polls)
+{
+    for (unsigned i = 0; i < max_polls; ++i) {
+        uint8_t glb = 0xffu;
+        int rc = rd8(dev, AW86937_REG_GLBRD5, &glb);
+        if (rc != 0) {
+            dev->last_error = rc;
+            return rc;
+        }
+        dev->last_glbrd5 = glb;
+        if ((glb & AW86937_GLBRD5_STATE_MASK) == AW86937_GLBRD5_STANDBY) {
+            return 0;
+        }
+        udelay(dev, 2500u);
+    }
+    dev->last_error = -110;
+    return -110;
+}
+
+static int enforce_7v_boost_cap(EldenAw86937 *dev)
+{
+    /* Hard safety cap: BST_MODE[6:5] = 0 (bypass), BST_VOUT_VREFSET[4:0] = 0x09 (7.0 V). */
+    const uint8_t mask = AW86937_PLAYCFG1_BST_MODE_MASK | AW86937_PLAYCFG1_BST_VOUT_MASK;
+    const uint8_t want = AW86937_PLAYCFG1_BST_MODE_BYPASS | AW86937_PLAYCFG1_BST_7000MV;
+    int rc = rmw8(dev, AW86937_REG_PLAYCFG1, mask, want);
+    if (rc != 0) return rc;
+    uint8_t verify = 0xffu;
+    rc = rd8(dev, AW86937_REG_PLAYCFG1, &verify);
+    if (rc != 0) return rc;
+    dev->last_playcfg1 = verify;
+    if ((verify & AW86937_PLAYCFG1_BST_VOUT_MASK) > AW86937_PLAYCFG1_BST_7000MV ||
+        (verify & AW86937_PLAYCFG1_BST_MODE_MASK) != AW86937_PLAYCFG1_BST_MODE_BYPASS) {
+        return -5;
+    }
+    return 0;
+}
+
+static int raw_stop_and_verify(EldenAw86937 *dev)
+{
+    /* Mandatory AW86937 2-step STOP handshake:
+     *   Step 1: PLAYCFG3(0x08)[1:0] = 3 (PLAY_MODE_STOP)
+     *   Step 2: PLAYCFG4(0x09)      = 1 (GO)
+     *   Step 3: Poll GLBRD5(0x3f)[3:0] == 0 (STANDBY) */
+    int rc = rmw8(dev, AW86937_REG_PLAYCFG3,
+                  AW86937_PLAYCFG3_PLAY_MODE_MASK,
+                  AW86937_PLAYCFG3_MODE_STOP);
+    if (rc != 0) {
+        dev->last_error = rc;
+        return rc;
+    }
+    rc = wr8(dev, AW86937_REG_PLAYCFG4, AW86937_PLAYCFG4_GO);
+    if (rc != 0) {
+        dev->last_error = rc;
+        return rc;
+    }
+    return wait_standby(dev, 40u);
+}
+
+int elden_aw86937_stop(EldenAw86937 *dev)
+{
+    if (!dev || !dev->io.read8 || !dev->io.write8 || !dev->io.delay_us) return -22;
+    int rc = raw_stop_and_verify(dev);
+    /* Disable AUTO_BST when parked in standby. */
+    int bst_rc = rmw8(dev, AW86937_REG_PLAYCFG3, AW86937_PLAYCFG3_AUTO_BST_MASK, 0u);
+    if (rc == 0 && bst_rc != 0) rc = bst_rc;
+    if (rc != 0) dev->last_error = rc;
+    return rc;
+}
+
+int elden_aw86937_check_status(EldenAw86937 *dev, uint8_t *glbrd5_out, uint8_t *sysint_out)
+{
+    if (!dev || !dev->io.read8) return -22;
+    uint8_t glb = 0xffu, sint = 0xffu;
+    int rc = rd8(dev, AW86937_REG_GLBRD5, &glb);
+    if (rc != 0) {
+        dev->last_error = rc;
+        return rc;
+    }
+    rc = rd8(dev, AW86937_REG_SYSINT, &sint);
+    if (rc != 0) {
+        dev->last_error = rc;
+        return rc;
+    }
+    dev->last_glbrd5 = glb;
+    dev->last_sysint = sint;
+    if (glbrd5_out) *glbrd5_out = glb;
+    if (sysint_out) *sysint_out = sint;
+
+    if (sint & AW86937_SYSINT_FAULTS) {
+        dev->fault_flags |= (uint8_t)(sint & AW86937_SYSINT_FAULTS);
+        dev->faulted = true;
+        dev->last_error = -5;
+        /* Immediately stop the actuator on any fault condition. */
+        (void)elden_aw86937_stop(dev);
+        return -5;
+    }
+    return 0;
+}
+
+static int aw86937_configure_defaults(EldenAw86937 *dev)
+{
+    int rc;
+
+    /* 24 kHz RAM playback rate + direct gain bypass. */
+    rc = rmw8(dev, AW86937_REG_SYSCTRL4,
+              AW86937_SYSCTRL4_WAVDAT_MODE_MASK | AW86937_SYSCTRL4_GAIN_BYPASS_MASK,
+              AW86937_SYSCTRL4_GAIN_BYPASS_MASK);
+    if (rc != 0) return rc;
+
+    /* Auto-brake defaults (verified from TB322FC stock DTS & kernel-h0cheung). */
+    rc = rmw8(dev, AW86937_REG_CONTCFG1,
+              AW86937_CONTCFG1_SIN_DCD_MASK | AW86937_CONTCFG1_BRK_BST_MD_MASK, 0u);
+    if (rc != 0) return rc;
+    rc = rmw8(dev, AW86937_REG_CONTCFG5,
+              AW86937_CONTCFG5_BRK_GAIN_MASK, AW86937_CONTCFG5_BRK_GAIN_DEFAULT);
+    if (rc != 0) return rc;
+    rc = wr8(dev, AW86937_REG_CONTCFG10, AW86937_CONTCFG10_BRK_TIME_DEFAULT);
+    if (rc != 0) return rc;
+
+    /* PWM & protect timers + 4.2 V hardware battery compensation reference. */
+    rc = rmw8(dev, AW86937_REG_PWMCFG1, AW86937_PWMCFG1_PRC_EN_MASK, 0u);
+    if (rc != 0) return rc;
+    rc = wr8(dev, AW86937_REG_PWMCFG3, AW86937_PWMCFG3_DEFAULT);
+    if (rc != 0) return rc;
+    rc = wr8(dev, AW86937_REG_PWMCFG4, AW86937_PWMCFG4_DEFAULT);
+    if (rc != 0) return rc;
+    rc = rmw8(dev, AW86937_REG_DETCFG1,
+              AW86937_DETCFG1_VBAT_REF_MASK, AW86937_DETCFG1_VBAT_REF_4V2);
+    if (rc != 0) return rc;
+    rc = rmw8(dev, AW86937_REG_VBATCTRL,
+              AW86937_VBATCTRL_VBAT_MODE_MASK, AW86937_VBATCTRL_VBAT_MODE_HW);
+    if (rc != 0) return rc;
+
+    /* Unlock AW8693X test/analog registers (0x5e = 0x7d), apply vendor trims, always re-lock. */
+    rc = wr8(dev, AW86937_REG_TMCFG, AW86937_TMCFG_UNLOCK);
+    if (rc != 0) return rc;
+    rc = rmw8(dev, AW86937_REG_UVLOCFG, AW86937_UVLOCFG_MASK, 0u);
+    for (unsigned i = 0; rc == 0 && i < 5u; ++i) {
+        rc = wr8(dev, kAw8693xAnalogInit[i].reg, kAw8693xAnalogInit[i].val);
+    }
+    int lock_rc = wr8(dev, AW86937_REG_TMCFG, AW86937_TMCFG_LOCK);
+    if (rc != 0) return rc;
+    if (lock_rc != 0) return lock_rc;
+
+    /* Enforce 7.0 V boost cap and leave AUTO_BST disabled until playback. */
+    rc = enforce_7v_boost_cap(dev);
+    if (rc != 0) return rc;
+    rc = rmw8(dev, AW86937_REG_PLAYCFG3, AW86937_PLAYCFG3_AUTO_BST_MASK, 0u);
+    if (rc != 0) return rc;
+
+    return 0;
+}
+
+int elden_aw86937_probe(EldenAw86937 *dev, const EldenAw86937Io *io, uint8_t addr, uint8_t channel)
+{
+    if (!dev || !io || !io->read8 || !io->write8 || !io->set_reset || !io->delay_us) return -22;
+    memset(dev, 0, sizeof(*dev));
+    dev->io = *io;
+    dev->addr = addr;
+    dev->channel = channel;
+
+    /* 1. Hardware reset pulse (ACTIVE_LOW): assert >= 1 ms, release, wait >= 8 ms for I2C ready. */
+    int rc = io->set_reset(io->ctx, channel, true);
+    if (rc != 0) {
+        dev->last_error = rc;
+        return rc;
+    }
+    udelay(dev, 2000u);
+    rc = io->set_reset(io->ctx, channel, false);
+    if (rc != 0) {
+        dev->last_error = rc;
+        return rc;
+    }
+    udelay(dev, 10000u);
+
+    /* 2. Bounded CHIPID probe (up to 3 attempts in case wake settles slowly). */
+    uint16_t id = 0;
+    rc = -19;
+    for (unsigned attempt = 0; attempt < 3u; ++attempt) {
+        uint8_t idh = 0, idl = 0;
+        int r1 = rd8(dev, AW86937_REG_CHIPIDH, &idh);
+        int r2 = (r1 == 0) ? rd8(dev, AW86937_REG_CHIPIDL, &idl) : r1;
+        if (r2 == 0) {
+            id = (uint16_t)(((uint16_t)idh << 8) | (uint16_t)idl);
+            if (id == AW86937_CHIP_ID) {
+                rc = 0;
+                break;
+            }
+            rc = -19;
+        } else {
+            rc = r2;
+        }
+        udelay(dev, 2000u);
+    }
+    dev->chip_id = id;
+    if (rc != 0) {
+        dev->last_error = rc;
+        return rc;
+    }
+
+    /* 3. Software reset + 3.5 ms settle, then re-verify CHIPID and read REVID. */
+    rc = wr8(dev, AW86937_REG_RSTCFG, AW86937_RSTCFG_SOFTRST);
+    if (rc != 0) {
+        dev->last_error = rc;
+        return rc;
+    }
+    udelay(dev, 3500u);
+
+    uint8_t idh = 0, idl = 0, rev = 0;
+    rc = rd8(dev, AW86937_REG_CHIPIDH, &idh);
+    if (rc == 0) rc = rd8(dev, AW86937_REG_CHIPIDL, &idl);
+    if (rc != 0) {
+        dev->last_error = rc;
+        return rc;
+    }
+    id = (uint16_t)(((uint16_t)idh << 8) | (uint16_t)idl);
+    dev->chip_id = id;
+    if (id != AW86937_CHIP_ID) {
+        dev->last_error = -19;
+        return -19;
+    }
+    if (rd8(dev, AW86937_REG_REVID, &rev) == 0) {
+        dev->rev_id = rev;
+    }
+
+    /* 4. Apply safe AW86937 LRA configuration (7.0 V boost cap, auto-brake, VBAT HW mode). */
+    rc = aw86937_configure_defaults(dev);
+    if (rc != 0) {
+        dev->last_error = rc;
+        return rc;
+    }
+
+    /* 5. Ensure parked in safe standby and inspect initial GLBRD5/SYSINT. */
+    rc = elden_aw86937_stop(dev);
+    if (rc != 0) {
+        dev->last_error = rc;
+        return rc;
+    }
+    rc = elden_aw86937_check_status(dev, NULL, NULL);
+    if (rc != 0) {
+        return rc;
+    }
+
+    dev->probed = true;
+    dev->last_error = 0;
+    return 0;
+}
+
+int elden_aw86937_cont_start(EldenAw86937 *dev, uint8_t drv_lvl)
+{
+    if (!dev || !dev->probed) return -19;
+    if (dev->faulted) return -5;
+    if (drv_lvl == 0u) return -22;
+    if (drv_lvl > AW86937_CONT_DRV1_LVL_MAX) drv_lvl = AW86937_CONT_DRV1_LVL_MAX;
+
+    /* Ensure clean standby and clear stale SYSINT before starting. */
+    int rc = elden_aw86937_stop(dev);
+    if (rc != 0) return rc;
+    rc = elden_aw86937_check_status(dev, NULL, NULL);
+    if (rc != 0) return rc;
+
+    /* Re-assert 7.0 V boost cap + bypass mode before arming CONT. */
+    rc = enforce_7v_boost_cap(dev);
+    if (rc != 0) {
+        dev->last_error = rc;
+        return rc;
+    }
+
+    /* Verified TB322FC AW8693X CONT playback sequence (haptic.ko aw8693x_cont_config):
+     *   PLAYCFG3[1:0]=2 (CONT), BIT(2)=1 (AUTO_BST)
+     *   VBATCTRL BIT(6)=1
+     *   CONTCFG6 = drv1_lvl (bit 7 = 0)
+     *   CONTCFG7 = 0x04 (drv1_time), CONTCFG9 = 0xff
+     *   PLAYCFG4 = 0x01 (GO) */
+    rc = rmw8(dev, AW86937_REG_PLAYCFG3,
+              AW86937_PLAYCFG3_PLAY_MODE_MASK | AW86937_PLAYCFG3_AUTO_BST_MASK,
+              AW86937_PLAYCFG3_MODE_CONT | AW86937_PLAYCFG3_AUTO_BST_MASK);
+    if (rc == 0) {
+        rc = rmw8(dev, AW86937_REG_VBATCTRL,
+                  AW86937_VBATCTRL_VBAT_MODE_MASK, AW86937_VBATCTRL_VBAT_MODE_HW);
+    }
+    if (rc == 0) {
+        rc = wr8(dev, AW86937_REG_CONTCFG6, (uint8_t)(drv_lvl & AW86937_CONTCFG6_DRV1_LVL_MASK));
+    }
+    if (rc == 0) {
+        rc = wr8(dev, AW86937_REG_CONTCFG7, AW86937_CONT_DRV1_TIME_DEFAULT);
+    }
+    if (rc == 0) {
+        rc = wr8(dev, AW86937_REG_CONTCFG9, AW86937_CONT_CFG9_DEFAULT);
+    }
+    if (rc == 0) {
+        rc = wr8(dev, AW86937_REG_PLAYCFG4, AW86937_PLAYCFG4_GO);
+    }
+    if (rc != 0) {
+        dev->last_error = rc;
+        (void)elden_aw86937_stop(dev);
+        return rc;
+    }
+    return 0;
+}
+
+int elden_aw86937_play_cont_pulse(EldenAw86937 *dev, uint8_t drv_lvl, unsigned duration_ms)
+{
+    if (!dev || !dev->probed) return -19;
+    if (duration_ms < AW86937_CONT_MIN_MS) duration_ms = AW86937_CONT_MIN_MS;
+    if (duration_ms > AW86937_CONT_MAX_MS) duration_ms = AW86937_CONT_MAX_MS;
+
+    int rc = elden_aw86937_cont_start(dev, drv_lvl);
+    if (rc != 0) return rc;
+
+    /* Poll faults in 5 ms slices across the pulse window; abort immediately on any fault. */
+    unsigned remaining = duration_ms;
+    while (remaining > 0u) {
+        unsigned slice = (remaining > 5u) ? 5u : remaining;
+        udelay(dev, slice * 1000u);
+        remaining -= slice;
+        rc = elden_aw86937_check_status(dev, NULL, NULL);
+        if (rc != 0) {
+            return rc; /* check_status already issued 2-step STOP on fault */
+        }
+    }
+
+    rc = elden_aw86937_stop(dev);
+    if (rc != 0) return rc;
+    return elden_aw86937_check_status(dev, NULL, NULL);
+}
+
+int elden_aw86937_load_ram_waveform(EldenAw86937 *dev)
+{
+    if (!dev || !dev->probed) return -19;
+    if (dev->faulted) return -5;
+
+    int rc = elden_aw86937_stop(dev);
+    if (rc != 0) return rc;
+
+    /* Enable SRAM access (EN_RAMINIT = 1) and wait >= 1 ms per AW8693X requirement. */
+    rc = rmw8(dev, AW86937_REG_SYSCTRL3,
+              AW86937_SYSCTRL3_EN_RAMINIT_MASK, AW86937_SYSCTRL3_EN_RAMINIT_MASK);
+    if (rc != 0) {
+        dev->last_error = rc;
+        return rc;
+    }
+    udelay(dev, 1500u);
+
+    const uint8_t base_h = (uint8_t)(AW86937_RAM_BASE_ADDR >> 8);
+    const uint8_t base_l = (uint8_t)(AW86937_RAM_BASE_ADDR & 0xffu);
+
+    rc = wr8(dev, AW86937_REG_BASEADDRH, base_h);
+    if (rc == 0) rc = wr8(dev, AW86937_REG_BASEADDRL, base_l);
+    if (rc == 0) rc = wr8(dev, AW86937_REG_RAMADDRH, base_h);
+    if (rc == 0) rc = wr8(dev, AW86937_REG_RAMADDRL, base_l);
+
+    /* Write 107-byte inline header + waveform into SRAM via RAMDATA (0x42). */
+    if (rc == 0) {
+        rc = write_fifo(dev, AW86937_REG_RAMDATA, kInlineRamImage, sizeof(kInlineRamImage));
+    }
+
+    /* Full 107-byte readback verification from SRAM base 0x0800. */
+    if (rc == 0) rc = wr8(dev, AW86937_REG_RAMADDRH, base_h);
+    if (rc == 0) rc = wr8(dev, AW86937_REG_RAMADDRL, base_l);
+    if (rc == 0) {
+        uint8_t readback[16];
+        size_t off = 0;
+        while (off < sizeof(kInlineRamImage)) {
+            size_t chunk = sizeof(kInlineRamImage) - off;
+            if (chunk > sizeof(readback)) chunk = sizeof(readback);
+            rc = read_fifo(dev, AW86937_REG_RAMDATA, readback, chunk);
+            if (rc != 0) break;
+            if (memcmp(readback, kInlineRamImage + off, chunk) != 0) {
+                rc = -84; /* -EILSEQ: SRAM readback mismatch */
+                break;
+            }
+            off += chunk;
+        }
+    }
+
+    /* Always disable EN_RAMINIT regardless of write/verify outcome. */
+    int dis_rc = rmw8(dev, AW86937_REG_SYSCTRL3, AW86937_SYSCTRL3_EN_RAMINIT_MASK, 0u);
+    if (rc == 0 && dis_rc != 0) rc = dis_rc;
+    if (rc != 0) {
+        dev->ram_loaded = false;
+        dev->last_error = rc;
+        return rc;
+    }
+
+    dev->ram_loaded = true;
+    dev->last_error = 0;
+    return 0;
+}
+
+int elden_aw86937_ram_start(EldenAw86937 *dev, uint8_t gain, uint8_t loops)
+{
+    if (!dev || !dev->probed || !dev->ram_loaded) return -19;
+    if (dev->faulted) return -5;
+    if (gain == 0u) return -22;
+    if (gain > AW86937_RAM_GAIN_MAX) gain = AW86937_RAM_GAIN_MAX;
+    if (loops > AW86937_RAM_LOOPS_MAX) loops = AW86937_RAM_LOOPS_MAX;
+
+    int rc = elden_aw86937_stop(dev);
+    if (rc != 0) return rc;
+    rc = elden_aw86937_check_status(dev, NULL, NULL);
+    if (rc != 0) return rc;
+
+    /* Enforce 7.0 V boost cap + bypass mode. */
+    rc = enforce_7v_boost_cap(dev);
+    if (rc != 0) {
+        dev->last_error = rc;
+        return rc;
+    }
+
+    /* Select RAM mode + AUTO_BST (BIT 2 on AW8693X) + HW VBAT mode (BIT 6). */
+    rc = rmw8(dev, AW86937_REG_PLAYCFG3,
+              AW86937_PLAYCFG3_PLAY_MODE_MASK | AW86937_PLAYCFG3_AUTO_BST_MASK,
+              AW86937_PLAYCFG3_MODE_RAM | AW86937_PLAYCFG3_AUTO_BST_MASK);
+    if (rc == 0) {
+        rc = rmw8(dev, AW86937_REG_VBATCTRL,
+                  AW86937_VBATCTRL_VBAT_MODE_MASK, AW86937_VBATCTRL_VBAT_MODE_HW);
+    }
+    /* WAVSEQ1 = waveform #1, WAVSEQ2 = 0 (end), SEQ1LOOP = loops (bounded 0..7). */
+    if (rc == 0) rc = rmw8(dev, AW86937_REG_WAVCFG1, AW86937_WAVCFG_SEQ_MASK, 1u);
+    if (rc == 0) rc = rmw8(dev, AW86937_REG_WAVCFG2, AW86937_WAVCFG_SEQ_MASK, 0u);
+    if (rc == 0) {
+        rc = rmw8(dev, AW86937_REG_WAVCFG9, AW86937_WAVCFG9_SEQ1LOOP_MASK,
+                  (uint8_t)(loops << AW86937_WAVCFG9_SEQ1LOOP_SHIFT));
+    }
+    if (rc == 0) rc = wr8(dev, AW86937_REG_PLAYCFG2, gain);
+    if (rc == 0) rc = wr8(dev, AW86937_REG_PLAYCFG4, AW86937_PLAYCFG4_GO);
+
+    if (rc != 0) {
+        dev->last_error = rc;
+        (void)elden_aw86937_stop(dev);
+        return rc;
+    }
+    return 0;
+}
+
+int elden_aw86937_play_ram_click(EldenAw86937 *dev, uint8_t gain, uint8_t loops)
+{
+    if (!dev || !dev->probed || !dev->ram_loaded) return -19;
+    if (loops > AW86937_RAM_LOOPS_MAX) loops = AW86937_RAM_LOOPS_MAX;
+
+    int rc = elden_aw86937_ram_start(dev, gain, loops);
+    if (rc != 0) return rc;
+
+    /* 102 samples @ 24 kHz = 4.25 ms/cycle; allow up to (loops + 1) * 5 ms + 20 ms margin. */
+    const unsigned max_polls = ((unsigned)(loops + 1u) * 5u + 20u) / 2u;
+    for (unsigned i = 0; i < max_polls; ++i) {
+        udelay(dev, 2000u);
+        uint8_t glb = 0xffu, sint = 0u;
+        rc = elden_aw86937_check_status(dev, &glb, &sint);
+        if (rc != 0) return rc; /* Fault already triggered 2-step STOP */
+        if ((sint & AW86937_SYSINT_DONEI) ||
+            (glb & AW86937_GLBRD5_STATE_MASK) == AW86937_GLBRD5_STANDBY) {
+            break;
+        }
+    }
+
+    /* Always conclude with mandatory AW86937 2-step STOP + standby verify. */
+    rc = elden_aw86937_stop(dev);
+    if (rc != 0) return rc;
+    return elden_aw86937_check_status(dev, NULL, NULL);
+}
+
+void elden_aw86937_hard_reset(EldenAw86937 *dev)
+{
+    if (!dev || !dev->io.set_reset) return;
+    (void)dev->io.set_reset(dev->io.ctx, dev->channel, true);
+    dev->probed = false;
+    dev->ram_loaded = false;
+}

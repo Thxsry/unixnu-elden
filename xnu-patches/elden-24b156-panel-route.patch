@@ -1,0 +1,36 @@
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -440,6 +440,7 @@
+ extern void elden_native_present_report(void);
+ extern void elden_panel_timing_report(void);
+ extern void elden_panel_frame_report(void);
++extern void elden_panel_route_report(void);
+ 
+ /* Commands run on the CDC poller. The report and panel sample run separately
+  * so they can sleep and can write to the capture ring without holding dev_lock. */
+@@ -453,8 +454,11 @@
+ 		elden_native_present_report();
+ 	} else if ((uintptr_t)arg == 2) {
+ 		elden_panel_timing_report();
++	} else if ((uintptr_t)arg == 3) {
++		elden_panel_frame_report();
+ 	} else {
+-		elden_panel_frame_report();
++		elden_panel_route_report();
++		printf("ELDEN-ROUTE: end\n");
+ 	}
+ 	__atomic_store_n(&elden_display_report_busy, false, __ATOMIC_RELEASE);
+ 	thread_terminate(current_thread());
+@@ -508,10 +512,10 @@
+ 			const char reply[] = "\r\nELDEN NAK a830-metal\r\n";
+ 			(void)dwc3_queue(dev(), reply, sizeof(reply) - 1);
+ 		}
+-	} else if (!cmd_overflow && (!strcmp(cmd, "present-stats") || !strcmp(cmd, "panel-timing") || !strcmp(cmd, "panel-frames"))) {
++	} else if (!cmd_overflow && (!strcmp(cmd, "present-stats") || !strcmp(cmd, "panel-timing") || !strcmp(cmd, "panel-frames") || !strcmp(cmd, "panel-route"))) {
+ 		unsigned enabled = 0;
+ 		if (PE_parse_boot_argn("elden-present-trace", &enabled, sizeof(enabled)) && enabled == 1) {
+-			elden_display_report_request = !strcmp(cmd, "present-stats") ? 1 : !strcmp(cmd, "panel-timing") ? 2 : 3;
++			elden_display_report_request = !strcmp(cmd, "present-stats") ? 1 : !strcmp(cmd, "panel-timing") ? 2 : !strcmp(cmd, "panel-frames") ? 3 : 4;
+ 		}
+ 	} else if (!cmd_overflow && !strcmp(cmd, "reboot-sync")) {
+ 		const char reply[] = "\r\nELDEN ACK reboot-sync\r\n";

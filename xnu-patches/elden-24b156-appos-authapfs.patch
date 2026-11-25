@@ -1,0 +1,40 @@
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -4179,6 +4179,9 @@
+ 	vfs_context_t a_context;
+ };
+ #endif /* 0*/
++extern int elden_appos_volume_authorized(dev_t);
++extern int native_verified_block_root_authorized(dev_t);
++
+ errno_t
+ VNOP_IOCTL(vnode_t vp, u_long command, caddr_t data, int fflag, vfs_context_t ctx)
+ {
+@@ -4222,6 +4225,27 @@
+ 	a.a_context = ctx;
+ 
+ 	_err = (*vp->v_op[vnop_ioctl_desc.vdesc_offset])(&a);
++	if (_err != 0 && command == 0x80104118UL && vp != NULLVP) {
++		mount_t mp = vnode_mount(vp);
++		if (mp != NULL && (vfs_flags(mp) & MNT_RDONLY) != 0 &&
++		    strcmp(vfs_statfs(mp)->f_fstypename, "apfs") == 0) {
++			vnode_t devvp = vfs_devvp(mp);
++			dev_t dev = devvp != NULLVP ? vnode_specrdev(devvp) : NODEV;
++			if (devvp != NULLVP) {
++				vnode_put(devvp);
++			}
++			if (dev != NODEV &&
++			    (elden_appos_volume_authorized(dev) ||
++			     native_verified_block_root_authorized(dev))) {
++				static int elden_authapfs_logged = 0;
++				if (!elden_authapfs_logged) {
++					elden_authapfs_logged = 1;
++					printf("ELDEN-AUTHAPFS: authorized SHA-384 verified ro apfs dev=0x%x\n", dev);
++				}
++				_err = 0;
++			}
++		}
++	}
+ 	DTRACE_FSINFO(ioctl, vnode_t, vp);
+ 
+ 	return _err;

@@ -1,0 +1,148 @@
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -33,6 +33,7 @@
+ #include <IOKit/IOMapper.h>
+ #include <IOKit/IOMessage.h>
+ #include <IOKit/IONVRAM.h>
++#include <IOKit/nvram/IONVRAMController.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IORangeAllocator.h>
+ #include <IOKit/IOWorkLoop.h>
+@@ -1728,6 +1729,123 @@
+ 	return ok;
+ }
+ 
++class EldenNVRAMController : public IONVRAMController
++{
++	OSDeclareDefaultStructors(EldenNVRAMController);
++
++private:
++	IOLock   *_lock;
++	uint8_t  *_store;
++	uint32_t  _bankSize;
++	uint32_t  _bankCount;
++	uint32_t  _selectedBank;
++
++public:
++	bool initFromChosen(IORegistryEntry *rootEntry)
++	{
++		if (!IONVRAMController::init()) {
++			return false;
++		}
++		_lock = IOLockAlloc();
++		if (!_lock) {
++			return false;
++		}
++		_bankSize = 0x2000;
++		_bankCount = 1;
++		_selectedBank = 0;
++		OSData *proxyData = nullptr;
++		IORegistryEntry *chosen = rootEntry ? rootEntry->childFromPath("chosen", gIODTPlane) : nullptr;
++		if (chosen) {
++			if (OSData *d = OSDynamicCast(OSData, chosen->getProperty("nvram-bank-size"))) {
++				if (d->getLength() == sizeof(uint32_t)) {
++					uint32_t v = *(const uint32_t *)d->getBytesNoCopy();
++					if (v >= 0x800 && v <= 0x10000) {
++						_bankSize = v;
++					}
++				}
++			}
++			if (OSData *d = OSDynamicCast(OSData, chosen->getProperty("nvram-bank-count"))) {
++				if (d->getLength() == sizeof(uint32_t)) {
++					uint32_t v = *(const uint32_t *)d->getBytesNoCopy();
++					if (v >= 1 && v <= 16) {
++						_bankCount = v;
++					}
++				}
++			}
++			proxyData = OSDynamicCast(OSData, chosen->getProperty("nvram-proxy-data"));
++		}
++		const size_t total = (size_t)_bankSize * (size_t)_bankCount;
++		_store = IONewData(uint8_t, total);
++		if (!_store) {
++			if (chosen) chosen->release();
++			return false;
++		}
++		bzero(_store, total);
++		uint32_t seeded = 0;
++		if (proxyData && proxyData->getLength() > 0) {
++			seeded = proxyData->getLength() < _bankSize ? proxyData->getLength() : _bankSize;
++			memcpy(_store, proxyData->getBytesNoCopy(), seeded);
++		}
++		if (chosen) {
++			chosen->release();
++		}
++		kprintf("ELDEN_NVRAM: controller ready banks=%u bank_size=0x%x seeded=%u\n",
++		    _bankCount, _bankSize, seeded);
++		return true;
++	}
++
++	void free(void) APPLE_KEXT_OVERRIDE
++	{
++		if (_store) {
++			IODeleteData(_store, uint8_t, (size_t)_bankSize * (size_t)_bankCount);
++			_store = nullptr;
++		}
++		if (_lock) {
++			IOLockFree(_lock);
++			_lock = nullptr;
++		}
++		IONVRAMController::free();
++	}
++
++	void sync(void) APPLE_KEXT_OVERRIDE {}
++
++	IOReturn select(uint32_t bank) APPLE_KEXT_OVERRIDE
++	{
++		if (bank >= _bankCount) return kIOReturnBadArgument;
++		IOLockLock(_lock);
++		_selectedBank = bank;
++		IOLockUnlock(_lock);
++		return kIOReturnSuccess;
++	}
++
++	IOReturn eraseBank(void) APPLE_KEXT_OVERRIDE
++	{
++		IOLockLock(_lock);
++		bzero(_store + (size_t)_selectedBank * _bankSize, _bankSize);
++		IOLockUnlock(_lock);
++		return kIOReturnSuccess;
++	}
++
++	IOReturn read(IOByteCount offset, UInt8 *buffer, IOByteCount length) APPLE_KEXT_OVERRIDE
++	{
++		if (!buffer || offset > _bankSize || length > _bankSize - offset) return kIOReturnBadArgument;
++		IOLockLock(_lock);
++		memcpy(buffer, _store + (size_t)_selectedBank * _bankSize + offset, length);
++		IOLockUnlock(_lock);
++		return kIOReturnSuccess;
++	}
++
++	IOReturn write(IOByteCount offset, UInt8 *buffer, IOByteCount length) APPLE_KEXT_OVERRIDE
++	{
++		if (!buffer || offset > _bankSize || length > _bankSize - offset) return kIOReturnBadArgument;
++		IOLockLock(_lock);
++		memcpy(_store + (size_t)_selectedBank * _bankSize + offset, buffer, length);
++		IOLockUnlock(_lock);
++		return kIOReturnSuccess;
++	}
++};
++OSDefineMetaClassAndStructors(EldenNVRAMController, IONVRAMController);
++
+ void
+ IODTPlatformExpert::processTopLevel( IORegistryEntry * rootEntry )
+ {
+@@ -1747,6 +1859,13 @@
+ 	publishNVRAM();
+ 	assert(gIOOptionsEntry != NULL); // subclasses that do their own NVRAM initialization shouldn't be calling this
+ 	dtNVRAM = gIOOptionsEntry;
++	{
++		EldenNVRAMController *nvramCtrl = OSTypeAlloc(EldenNVRAMController);
++		if (nvramCtrl && nvramCtrl->initFromChosen(rootEntry) && nvramCtrl->attach(this)) {
++			nvramCtrl->registerService();
++		}
++		OSSafeReleaseNULL(nvramCtrl);
++	}
+ 
+ 	// Publish the cpus.
+ 	cpus = rootEntry->childFromPath( "cpus", gIODTPlane);

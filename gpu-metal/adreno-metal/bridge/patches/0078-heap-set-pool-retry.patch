@@ -1,0 +1,63 @@
+--- a/crates/metal2vulkan-runtime/src/heap_sets.rs
++++ b/crates/metal2vulkan-runtime/src/heap_sets.rs
+@@ -2010,14 +2010,21 @@
+             .flags(needs.flags)
+             .max_sets(1)
+             .pool_sizes(&sizes);
++        // The pool is one large buffer object of the driver's (the arrays' up to 65536 elements
++        // each): where the kernel has no address range for it, as after a burst of frees, the
++        // device lets go of what it keeps idle and asks again (`DeviceShared::relieved`).
+         // SAFETY: `info` is live for the call.
+-        let pool = unsafe { raw.create_descriptor_pool(&info, None) }.map_err(vulkan)?;
++        let pool = (device.shared())
++            .relieved(|| unsafe { raw.create_descriptor_pool(&info, None) })
++            .map_err(vulkan)?;
+         let layouts = [layout.raw];
+         let allocate = vk::DescriptorSetAllocateInfo::default()
+             .descriptor_pool(pool)
+             .set_layouts(&layouts);
+         // SAFETY: the pool holds one set of the layout.
+-        let allocated = unsafe { raw.allocate_descriptor_sets(&allocate) }.map_err(vulkan);
++        let allocated = (device.shared())
++            .relieved(|| unsafe { raw.allocate_descriptor_sets(&allocate) })
++            .map_err(vulkan);
+         let set = match allocated.and_then(|sets| {
+             sets.first()
+                 .copied()
+--- a/crates/metal2vulkan-runtime/src/device/mod.rs
++++ b/crates/metal2vulkan-runtime/src/device/mod.rs
+@@ -1181,6 +1181,8 @@
+             return answer;
+         }
+         let first = crate::memory::relieve(&self.memory, self.vk());
++        // The spare descriptor pools hold buffer objects of the driver's too.
++        let first = first | (self.spares.release_idle_descriptor_pools(self) > 0);
+         for wait in [0u64, 25, 50, 100, 200] {
+             if wait > 0 {
+                 std::thread::sleep(Duration::from_millis(wait));
+--- a/crates/metal2vulkan-runtime/src/spares.rs
++++ b/crates/metal2vulkan-runtime/src/spares.rs
+@@ -1315,6 +1315,23 @@
+         }
+     }
+ 
++    /// Release every spare descriptor pool of `device`, the command buffers' arenas' and the
++    /// fitted arenas', as a call of the device's was refused for device memory
++    /// (`DeviceShared::relieved`): a spare is out of its list while a taker has it, so none
++    /// here has a set in use. How many went.
++    pub(super) fn release_idle_descriptor_pools(&self, device: &DeviceShared) -> usize {
++        let mut released = 0;
++        for pools in [&self.descriptor_pools, &self.fitted_pools] {
++            let idle: Vec<DescriptorPool> = lock(pools).drain(..).collect();
++            released += idle.len();
++            for pool in idle {
++                // SAFETY: as in `release`: nothing uses a spare's sets.
++                unsafe { release_in_section(device, pool.raw) };
++            }
++        }
++        released
++    }
++
+     /// Release every spare of `device`: its teardown, when no command buffer is left.
+     pub(super) fn release(&self, device: &DeviceShared) {
+         for pool in lock(&self.command_pools).spares.drain(..) {

@@ -1,0 +1,18 @@
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/group.rs b/crates/metal2vulkan-runtime/src/command_buffer/group.rs
+--- a/crates/metal2vulkan-runtime/src/command_buffer/group.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/group.rs
+@@ -243,6 +243,14 @@
+     /// the next where they merge ([`merges`], [`CommandBuffer::set_completion_joins_next`]); never
+     /// an unshared queue's on a `VkQueue` other queues' work is held back from (the module docs).
+     pub(crate) fn groups(&self) -> bool {
++        // A command buffer that tracks a scanout submission (`track_scanout_submission`) is
++        // scanned out as soon as its submission reaches the kernel, so none of its batches waits
++        // in a group for a later trigger: the scheduler (or the committing thread) sends any group
++        // held before it first (`Submitting::AfterGroup`) and then submits it, so Vulkan order
++        // holds, and its signal is published as it is submitted.
++        if self.scanout_submission.get().is_some() {
++            return false;
++        }
+         let queue = self.queue.vk_queue();
+         let may = match self.joins_next() {
+             true => merges(&self.device, queue),

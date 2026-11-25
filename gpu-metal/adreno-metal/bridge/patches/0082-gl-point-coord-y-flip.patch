@@ -1,0 +1,106 @@
+diff --git a/crates/metal2vulkan-runtime/src/render/window_flip.rs b/crates/metal2vulkan-runtime/src/render/window_flip.rs
+index 2419091..17a4fa5 100644
+--- a/crates/metal2vulkan-runtime/src/render/window_flip.rs
++++ b/crates/metal2vulkan-runtime/src/render/window_flip.rs
+@@ -11,7 +11,9 @@
+ //! `[[point_coord]]` or `dfdy` takes it as push data (`PushField::WindowFlip`, `[-1, H]`, else
+ //! `[1, 0]`), and reads `y` as `H - y`, the point coordinate's `y` as `1 - y`, and `dfdy` negated:
+ //! what Apple's reads. Only those functions read it, so a Metal function draws as before, and the
+-//! state changes no draw's shape (`BindState::window_flip`).
++//! state changes no draw's shape (`BindState::window_flip`). Such a function's point coordinate
++//! also takes the flip of the renderer's `pointCoordYFlipEnabled`, which it sets on every pass
++//! (`metal2vulkan`'s `lower::stage_io` `window_flipped`): `1 - y` without the mirror, `y` with it.
+ 
+ use super::RenderCall;
+ use super::RenderCommandEncoder;
+diff --git a/crates/metal2vulkan/src/lower/stage_io/mod.rs b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+index 95144d7..f3cd0d0 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/mod.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+@@ -1460,10 +1460,20 @@ pub fn param_value(
+ 
+ /// `x`, the variable of fragment input `link` as loaded, as a function of Apple's OpenGL ES front
+ /// end (`Entry::opengl`) reads it under the render encoder's window flip (`PushField::WindowFlip`,
+-/// `[s, t]`): `FragCoord`'s `y` as `s y + t`, `PointCoord`'s as `s (y - 1/2) + 1/2`. A pass the
++/// `[s, t]`): `FragCoord`'s `y` as `s y + t`, `PointCoord`'s as `s (1/2 - y) + 1/2`. A pass the
+ /// consumer renders mirrored about its height `H` (`[-1, H]`, its emulation of Apple's attachment
+ /// `yInvert`, which flips the rows only as they are stored) so reads the window position Metal
+ /// rasterized at. Every other input, and every input of a Metal function, as it is.
++///
++/// The point coordinate's `y` is flipped once more, in every pass: Apple's OpenGL ES renderer sets
++/// the private render pass property `pointCoordYFlipEnabled` on every pass it opens
++/// (AppleMetalGLRenderer `GLDContextRec::buildRenderPassDescriptor`, iOS 27.2 24B156: the constant
++/// `YES` beside `openGLModeEnabled`), and it draws GL's window upside down in Metal's (a viewport of
++/// negative height), so Metal's `[[point_coord]]` `y`, which grows down Metal's framebuffer, grows
++/// up GL's window there; the flip gives GL's `gl_PointCoord`, whose `t` grows down the window. Only
++/// that renderer's passes run these functions, so the flip is built into them rather than read from
++/// the pass: unmirrored (`[1, 0]`) `1 - y`, mirrored (`[-1, H]`, where `y` already grows down GL's
++/// window) `y`.
+ fn window_flipped(
+     cx: &mut EmitCx<'_>,
+     fb: &mut FunctionBuilder<'_>,
+@@ -1498,7 +1508,8 @@ fn window_flipped(
+             bits: ConstBits(u64::from(0.5f32.to_bits())),
+         })?;
+         let half = fb.module().const_value(half)?;
+-        let centered = fb.binary(BinOp::FSub, y, half)?;
++        // `pointCoordYFlipEnabled`: `1/2 - y`, not `y - 1/2` (the docs above).
++        let centered = fb.binary(BinOp::FSub, half, y)?;
+         let scaled = fb.binary(BinOp::FMul, scale, centered)?;
+         fb.binary(BinOp::FAdd, scaled, half)?
+     } else {
+diff --git a/crates/metal2vulkan/src/pipeline/sym.rs b/crates/metal2vulkan/src/pipeline/sym.rs
+index 73e6ca7..5d17e5e 100644
+--- a/crates/metal2vulkan/src/pipeline/sym.rs
++++ b/crates/metal2vulkan/src/pipeline/sym.rs
+@@ -1208,7 +1208,8 @@ pub enum PushField {
+     /// of the one it is rasterized at. `[1, 0]` where the encoder flips nothing; `[-1, H]` where
+     /// it renders a pass of height `H` mirrored (the consumer's emulation of Apple's attachment
+     /// `yInvert`, a store that flips the rows): the point coordinate's `y` is then `1 - y` and
+-    /// `dfdy` is negated.
++    /// `dfdy` is negated. The point coordinate also takes the renderer's `pointCoordYFlipEnabled`,
++    /// set on every pass it opens: `s (1/2 - y) + 1/2` (`lower::stage_io`'s `window_flipped`).
+     WindowFlip,
+     /// The planes of the two-plane YCbCr texture bound to the slot, read in place
+     /// (`RuntimeFact::YCbCrInPlace`, `LoweringInputs::ycbcr_in_place`): two `uvec4`s, the
+diff --git a/crates/metal2vulkan/src/tests/glir_front_end.rs b/crates/metal2vulkan/src/tests/glir_front_end.rs
+index 51b0936..65a97a9 100644
+--- a/crates/metal2vulkan/src/tests/glir_front_end.rs
++++ b/crates/metal2vulkan/src/tests/glir_front_end.rs
+@@ -114,3 +114,36 @@ fn window_position_reads_take_the_window_flip() {
+     }
+     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+ }
++
++/// Apple's OpenGL ES renderer sets `pointCoordYFlipEnabled` on every pass it opens, so a fragment
++/// function of its front end reads `gl_PointCoord`'s `y` as `s (1/2 - y) + 1/2` under the window
++/// flip `[s, t]`: the words subtract the point coordinate's `y` from the constant 1/2, and never
++/// 1/2 from it.
++#[test]
++fn the_point_coordinate_takes_the_renderer_s_y_flip() {
++    const OP_TYPE_FLOAT: u32 = 22;
++    const OP_CONSTANT: u32 = 43;
++    const OP_FSUB: u32 = 131;
++    let profiles = committed_profiles().expect("profiles");
++    let (_, bytes) = blobs(Some(&["46-pointcoord-fs"])).into_iter().next().expect("blob");
++    for (stem, p) in profiles.iter().take(3) {
++        let a = compile(&bytes, "#main", p).expect("compile");
++        let (_, words) = link_and_validate(&a, p).expect("valid");
++        let mut at = 5;
++        let (mut f32s, mut halves, mut subs) = (Vec::new(), Vec::new(), Vec::new());
++        while at < words.len() {
++            let (count, op) = ((words[at] >> 16) as usize, words[at] & 0xffff);
++            let w = &words[at..at + count];
++            match op {
++                OP_TYPE_FLOAT if w[2] == 32 => f32s.push(w[1]),
++                OP_CONSTANT if f32s.contains(&w[1]) && w[3] == 0.5f32.to_bits() => halves.push(w[2]),
++                OP_FSUB => subs.push((w[3], w[4])),
++                _ => {}
++            }
++            at += count.max(1);
++        }
++        assert!(!halves.is_empty(), "{stem}: no constant 1/2");
++        assert!(subs.iter().any(|(a, _)| halves.contains(a)), "{stem}: no 1/2 - y: {subs:?}");
++        assert!(!subs.iter().any(|(_, b)| halves.contains(b)), "{stem}: a y - 1/2 is left: {subs:?}");
++    }
++}

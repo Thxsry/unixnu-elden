@@ -1,0 +1,73 @@
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1636,6 +1636,59 @@
+ 
+ #else
+ 
++/*
++ * DarwinBoot reserves the fixed 24B156 policy bundle at the aligned end of
++ * the boot-data head. Validate its descriptor before choosing permissions.
++ */
++static vm_offset_t
++arm_vm_elden_root_policies_start(const boot_args *args, vm_offset_t boot_data_end)
++{
++	const uint64_t policy_bytes = 125994112;
++	const uint64_t loader_page = 0x4000;
++	const uint64_t span = (policy_bytes + loader_page - 1) & ~(loader_page - 1);
++	const uint64_t top = args->topOfKernelData;
++	if (args->Revision != 2 || args->Version != 2 || !PE_state.initialized ||
++	    args->virtBase != gVirtBase || args->physBase != gPhysBase ||
++	    top < gPhysBase || top > real_avail_end || top - gPhysBase > args->memSize ||
++	    top - gPhysBase < span || gVirtBase > UINT64_MAX - (top - gPhysBase) ||
++	    boot_data_end != gVirtBase + (top - gPhysBase)) {
++		return 0;
++	}
++
++	DTEntry memory_map;
++	const void *property = NULL;
++	unsigned int size = 0;
++	if (SecureDTLookupEntry(NULL, "/chosen/memory-map", &memory_map) != kSuccess ||
++	    SecureDTGetProperty(memory_map, "RootPolicies", &property, &size) != kSuccess ||
++	    !property || size != 2 * sizeof(uint64_t)) {
++		return 0;
++	}
++	uint64_t area[2];
++	memcpy(area, property, sizeof(area));
++	const uint64_t physical = area[0];
++	if (area[1] != policy_bytes || !physical || (physical & (loader_page - 1)) ||
++	    physical != top - span) {
++		return 0;
++	}
++	const vm_offset_t start = boot_data_end - span;
++	return start >= end_kern ? start : 0;
++}
++
++static void
++arm_vm_map_elden_boot_data(boot_args *args)
++{
++	const vm_offset_t boot_data_end = phystokv(args->topOfKernelData);
++	const vm_offset_t policy_start = arm_vm_elden_root_policies_start(args, boot_data_end);
++	const unsigned granule = ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT;
++	const vm_offset_t writable_end = policy_start ? policy_start : boot_data_end;
++
++	/* The firmware policy tail stays reserved and needs no second copy. */
++	arm_vm_page_granular_RWNX(end_kern, writable_end - end_kern, granule);
++	if (policy_start) {
++		arm_vm_page_granular_RNX(policy_start, boot_data_end - policy_start, ARM64_GRANULE_ALLOW_BLOCK);
++	}
++}
++
+ static void
+ arm_vm_physmap_init(boot_args *args)
+ {
+@@ -1646,8 +1699,7 @@
+ 	arm_vm_physmap_slide(temp_ptov_table, gVirtBase, segLOWEST - gVirtBase, AP_RWNA,
+ 	    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
+ 
+-	arm_vm_page_granular_RWNX(end_kern, phystokv(args->topOfKernelData) - end_kern,
+-	    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); /* Device Tree (if not locked down), RAM Disk (if present), bootArgs */
++	arm_vm_map_elden_boot_data(args);
+ 
+ 	arm_vm_physmap_slide(temp_ptov_table, (args->topOfKernelData - gPhysBase + gVirtBase),
+ 	    real_avail_end - args->topOfKernelData, AP_RWNA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); // rest of physmem

@@ -1,0 +1,176 @@
+# Shared by the arm64e native bootstrap; the older diagnostic series is arm64-only.
+elden-gop-console.patch
+elden-24b156-root-policies-readonly.patch
+elden-24b156-trustcache-bypass.patch
+elden-24b156-cpu-affinity.patch
+# Polled USB CDC console + return to fastboot (all boot-arg gated, default off).
+elden-24b156-usb-console.patch
+# Read-only USB/SMMU/GPIO state probe, inert without elden-usb-probe=<mask> (docs/USB-24B156-RESEARCH.md 10.5).
+elden-24b156-source-storage.patch
+# NULL guard for an early jetsam wake inside memorystatus_init (vermeer 12377, after root mount).
+elden-24b156-jetsam-wake-guard.patch
+# Local diagnostic for PID 1 and AES service matching.
+elden-24b156-pid1-sysctl-trace.patch
+# Verified SystemOS union and late AES before launchd.
+elden-24b156-systemos-cache-check.patch
+# Opt-in trace of the Image4 boot property readers.
+elden-24b156-image4-dt-trace.patch
+# Optional volatile buffer for the native panic logger.
+elden-24b156-volatile-paniclog.patch
+# Observe the genuine volatile Data mount before launchd.
+elden-24b156-data-mount-log.patch
+# Optional file I/O checkpoint on temporary Data.
+elden-24b156-data-rw-probe.patch
+# Allow the measured 24B156 arm64e cache span and slide.
+elden-24b156-shared-region.patch
+# Report fatal PID 1 exceptions on the existing USB console.
+elden-24b156-pid1-exception.patch
+# 47-bit TTBR0 on 4 KiB arm64e so PAC bits stay above iOS 27 objc ISA_MASK.
+elden-24b156-47bit-user-va.patch
+# Opt-in user backtrace when PID 1 takes a fatal default-action signal.
+elden-24b156-pid1-signal-trace.patch
+# iOS 27 libsystem reads security.mac.lockdown_mode_state_public.
+elden-24b156-lockdown-public-sysctl.patch
+# Opt-in trace of the entitlements passed to AMFI dictionary copies.
+elden-24b156-entitlement-copy-trace.patch
+# 32 KiB-aligned kernel stacks + unixnu_kernel_stack_shift for the stock AMFI DER stack check.
+elden-24b156-kernel-stack-shift.patch
+# Opt-in process table snapshots after launchd starts (elden-ps=N seconds).
+elden-24b156-proc-snapshot.patch
+# Opt-in exit/kill traces (elden-exit-trace=1); elden-pid1-fault=2 traces faults of every process.
+elden-24b156-exit-kill-trace.patch
+# Opt-in trace of failed AMFI process-constraint (LWCR) queries (elden-amfi-lwcr-trace=1).
+elden-24b156-amfi-lwcr-trace.patch
+# Opt-in fatal-signal sender trace with kernel backtrace (elden-exit-trace=1).
+elden-24b156-psignal-trace.patch
+# iOS 27 posix_spawnattr layout (task_security_policy/use_sanitizers at 0xac/0xb0): fixes kqworkloop-limit SIGKILLs.
+elden-24b156-spawnattr-ios27-layout.patch
+# checkdirs: do not drop the shared root usecount twice for kernproc when covering "/" (reboot vnode_rele panic).
+elden-24b156-checkdirs-kernproc-ref.patch
+# Install PE_halt_restart: launchd halt/restart -> PSCI reset to bootloader (fixes Halt/Restart Timed Out).
+elden-24b156-halt-restart-psci.patch
+# elden-memmap=1: print the DarwinBoot window and the loader-listed free DRAM runs outside it.
+elden-24b156-memmap-report.patch
+# Native 4K bootstrap tables: 48 pages so the DarwinBoot window can reach the 16 GiB DRAM.
+elden-24b156-bootstrap-tables-16g.patch
+# UniXNU xnu-12377 window-memory-excluded-ranges (macOS profile): window may span firmware holes (/chosen/darwinboot-memory-excluded).
+elden-24b156-window-memory-excluded-ranges.patch
+# Native 4K: zone map VA 16 GiB (fits 13+ GiB DRAM in the 112 GiB layout) + elden-memmap kmem claim report.
+elden-24b156-kernel-va-budget.patch
+# Union SystemOS mount on "/" is a system mount (skip it in the non-system reboot unmount pass).
+elden-24b156-systemos-system-mount.patch
+# UniXNU xnu-12377 window-outside-memory-adoption: adopt free DRAM outside the window (/chosen/darwinboot-memory-outside; memory-outside=0 disables).
+elden-24b156-window-outside-memory-adoption.patch
+# PE_current_console(): return the GOP base without elden-gop-console bit-0 marker (display drivers compare physical bases).
+elden-24b156-current-console-base.patch
+# PE_elden_release_gop_console(): the display driver stops the GOP text console (gc_enabled=0) and keeps the console stream for the USB log.
+elden-24b156-gop-console-release.patch
+# SMP panic attribution: per-CPU panic notes, loser CPU waits for the debugger owner before the USB dump/reset.
+elden-24b156-smp-panic-diagnostics.patch
+# elden-ps-rounds=N, elden-ps-threads=a,b: per-thread state/wait/user backtrace for named processes (userland stall triage).
+elden-24b156-thread-dump.patch
+# Host-controlled HID test commands, enabled only by the input test driver.
+elden-24b156-usb-input-test.patch
+# elden-iokit-busy=1 with elden-ps: sample the IOKit matching busy tree.
+elden-24b156-iokit-busy-trace.patch
+# Opt-in persistent Data marker/readback and an orderly USB reboot command.
+elden-24b156-persistent-data-trial.patch
+# Stage stock apps once on verified persistent Data and request stock datamigrator.
+elden-24b156-staged-apps-migration.patch
+# Keep the chosen GOP text suppression at startup screen acquire.
+elden-24b156-startup-console-acquire.patch
+# Install the Shanghai timezone on the verified persistent Data volume.
+elden-24b156-timezone-shanghai.patch
+# Resume a read-only PMK8550 counter with the UTC offset on qualified persistent Data.
+elden-24b156-rtc-calibration.patch
+# Mount the authenticated stock AppOS image on its native Preboot path.
+elden-24b156-appos-mount.patch
+# Check permission bits separately from vnode type and report RTC commit stages.
+elden-24b156-rtc-record-mode.patch
+
+# Opt-in measurement of PID 1 shared-cache preparation.
+elden-24b156-pid1-cache-latency.patch
+
+# Opt-in board-gated GPU survey.
+elden-24b156-a830-metal-prelaunch-thread.patch
+elden-24b156-a830-system-persistent.patch
+elden-24b156-a830-system-wallpaper-classd.patch
+elden-24b156-a830-wallpaper-gallery-observe.patch
+elden-24b156-a830-wallpaper-gallery-local.patch
+elden-24b156-home-present-trace.patch
+elden-24b156-home-hid-time.patch
+elden-24b156-panel-frames.patch
+elden-24b156-about-settings-en.patch
+elden-24b156-panel-route.patch
+elden-24b156-panel-reserve.patch
+elden-24b156-panel-latch.patch
+elden-24b156-panel-flips.patch
+elden-24b156-bonded-addon.patch
+elden-24b156-bonded-timing-addon.patch
+elden-24b156-bonded-gpu-timing-addon.patch
+elden-24b156-bonded-ordered-addon.patch
+elden-24b156-bonded-kernelgate-addon.patch
+elden-24b156-vmm-user-sysctl.patch
+elden-24b156-display-color-cmd.patch
+elden-24b156-cpuperf-cmd.patch
+elden-24b156-scmi-perf-cmd.patch
+zzwc-native-adreno-sandbox-grant-all.patch
+phone-gpu-client-memlimits.patch
+
+elden-24b156-cpugov.patch
+# Fix 19.2 MHz integer truncation in absolutetime_to_microtime (fixes APFS negative tx_flush & getattrlistbulk aborts).
+elden-24b156-rtclock-microtime.patch
+# Skip unnecessary full-L1D FlushPoU_Dcache() before WFI on coherent SM8750 Oryon cores (fixes cold-cache thermal storm).
+elden-24b156-idle-flush.patch
+
+# Pin 34-file system-wifi3.gpuaddon and mount wifi-xpc/wifi-bin when wifi>=3.
+elden-24b156-wifi3-addon.patch
+# Authorize SHA-384 verified read-only AppOS/SystemOS APFS volumes for AMFI AuthAPFS ioctl 0x80104118.
+elden-24b156-appos-authapfs.patch
+# P0: Expand struct vm_statistics64 to Darwin 27 / 24B156 REV6 (104 ints / 416 B).
+elden-24b156-vm-statistics64-rev6.patch
+# P0: Clarify persist_probe=2 sync=skip and run live write+fsync+readback+unlink check.
+elden-24b156-data-rw-verify.patch
+# P1: Register EldenNVRAMController so IODTNVRAM sync() succeeds and IONVRAM resource is published.
+elden-24b156-nvram-controller.patch
+# P1: General xattr-backed data-protection class emulation on unencrypted Data (fixes 80x apfs_is_valid_class ENOTSUP).
+elden-24b156-owner-dataprotect.patch
+# P2: Defer VM swapfile creation until writable /private/var Data is mounted and /private/var/vm exists.
+elden-24b156-swapfile-defer-data.patch
+# Allow 540-byte iPadOS 27 IEEE 802.11 association KEV events via cluster mbuf (fixes EMSGSIZE=40).
+elden-24b156-wifi-assoc-event.patch
+# Darwin 27 (24B156) EVFILT_WORKLOOP bit 0x200 (ephemeral owner discovery, never attach/wake; fixes locationd crashes).
+elden-24b156-workloop-discover-only.patch
+# Principled writable-Data launchd disabled.plist policy for hardware-absent storm daemons (lskdd/fairplayd.A2/aonsensed).
+elden-24b156-launchd-hw-policy.patch
+# Progressive per-cluster cpugov + 20ms TSENS + NCC0 thread binding + adaptive USB poll (stops 99C spikes & idle thrashing).
+elden-24b156-cpugov-cool.patch
+# On-demand USB serial `top [ms]`, `bt <substr>`, and `exittrace <0|1>` live diagnostics (zero boot-args).
+elden-24b156-top-bt-cmd.patch
+# Mount /System/Cryptexes/OS for Safari WebKit extensions + one-shot UUID-agnostic lsd rebuild + in-app bottom swipe-up FeatureFlag.
+elden-24b156-cryptex-safari-home-gesture.patch
+# On-demand USB CDC screenshot command `shot [div]` (RGB565 RLE + Base64 + CRC32, zero static BSS, 2KiB USB TX burst).
+elden-24b156-usb-shot-cmd.patch
+# Cap userland_sysctl() EAGAIN retries at 8 to stop AppleImage4 slot[d1ma] infinite kernel livelock / 355 MiB log storm.
+elden-24b156-sysctl-eagain-cap.patch
+# Allow sustained single-core NCC0 workloads (b0 >= 1, excluding cpugov/usb on cpu0) to boost out of 384 MHz (fixes 60s launchd DSC verify stall).
+elden-24b156-cpugov-singlecore.patch
+# Return deterministic RFC 4122 v5 ATTR_VOL_UUID (f_uuid) for bindfs mounts so lsd/BookmarkData matches /private/preboot/Cryptexes/OS/System across reboots.
+elden-24b156-bindfs-voluuid.patch
+# Graft /System and /usr inside the single /private/preboot bindfs mount (matches APFS graftdmg topology so lsd first-boot cleanup never removes WebKit extensions).
+elden-24b156-bindfs-graft.patch
+# Dynamic per-CDHash engineering trust-cache registration for user .app binaries + non-platform exec clearing (appsync=0 disables).
+elden-24b156-appsync-user-trust.patch
+# Pin 88-file v20 AppSync+WiFi+GPU addon and mount /usr/lib, /usr/libexec, Helper.xpc, /System/Library/CoreServices.
+elden-24b156-appsync-runtime.patch
+# Allow IOConnectMapMemory64/UnmapMemory64 (MIG 2863/2864/2819/2853) on NativeSandboxGrantAll GPU connections for all sandboxed apps/daemons.
+zzwd-native-adreno-kobj-map-memory.patch
+# Real recount_processor_usage per-CPU utilization + slew-rate cap + instant >=15% NCC0 mid-OPP (fixes 384MHz iconservicesagent crawl & 95C overshoots).
+elden-24b156-cpugov-util.patch
+elden-24b156-usb-smmu-probe.patch
+# Read-only USB/SMMU/GPIO state probe (elden-24b156-usb-smmu-probe-groups.patch), docs/USB-24B156-RESEARCH.md 10.5/12.
+elden-24b156-usb-smmu-probe-groups.patch
+# USB console handoff for the EldenUsb24B156 stack (inert unless elden-usb is set), docs/USB-24B156-RESEARCH.md 13/15.
+elden-24b156-usb-handoff.patch
+# Display report commands + flip/timing rings default on (elden-present-trace=0 disables, NAKs); boot args are full. display/proposed, Root-393.
+elden-24b156-present-trace-default-on.patch

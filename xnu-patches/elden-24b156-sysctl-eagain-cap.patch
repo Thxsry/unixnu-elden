@@ -1,0 +1,25 @@
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -2218,6 +2218,7 @@
+ {
+ 	int error = 0;
+ 	struct sysctl_req req2;
++	unsigned int eagain_retries = 0;
+ 
+ 	do {
+ 		/* if EAGAIN, reset output cursor */
+@@ -2227,6 +2228,14 @@
+ 		}
+ 
+ 		error = sysctl_root(FALSE, string_is_canonical, namestring, namestringlen, name, namelen, &req2);
++		if (error == EAGAIN && ++eagain_retries >= 8u) {
++			static uint32_t elden_eagain_breaks = 0;
++			if (__atomic_fetch_add(&elden_eagain_breaks, 1u, __ATOMIC_RELAXED) < 16u) {
++				printf("ELDEN_SYSCTL: breaking EAGAIN loop on '%s' after %u retries\n",
++				    (namestring && namestring[0]) ? namestring : "<unnamed>", eagain_retries);
++			}
++			break;
++		}
+ 	} while (error == EAGAIN);
+ 
+ 	if (error && error != ENOMEM) {

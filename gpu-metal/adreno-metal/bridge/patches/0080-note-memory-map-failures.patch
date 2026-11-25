@@ -1,0 +1,11 @@
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -2834,7 +2834,7 @@
+     use ash::vk::Result as R;
+     if matches!(
+         result,
+-        R::ERROR_OUT_OF_HOST_MEMORY | R::ERROR_OUT_OF_DEVICE_MEMORY
++        R::ERROR_OUT_OF_HOST_MEMORY | R::ERROR_OUT_OF_DEVICE_MEMORY | R::ERROR_MEMORY_MAP_FAILED
+     ) {
+         // Which call it was, for the program's diagnostics (`creation::last_out_of_memory`).
+         crate::creation::refused(format!("vulkan call answered {result:?}"));

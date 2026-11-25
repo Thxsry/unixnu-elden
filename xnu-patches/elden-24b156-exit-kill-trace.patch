@@ -1,0 +1,108 @@
+--- a/bsd/kern/kern_exit.c	2026-11-20 15:12:21
++++ b/bsd/kern/kern_exit.c	2026-11-20 15:13:55
+@@ -2027,6 +2027,26 @@
+ 	}
+ }
+ 
++/* elden-exit-trace=1: log every process exit with its wait status and reason. */
++static void
++elden_exit_trace(proc_t p, int rv)
++{
++	static int elden_exit_trace_on = -1;
++	if (elden_exit_trace_on < 0) {
++		unsigned v = 0;
++		elden_exit_trace_on = (PE_parse_boot_argn("elden-exit-trace", &v, sizeof(v)) && v) ? 1 : 0;
++	}
++	if (!elden_exit_trace_on) {
++		return;
++	}
++	os_reason_t r = p->p_exit_reason;
++	char *desc = (r != OS_REASON_NULL) ? exit_reason_get_string_desc(r) : NULL;
++	printf("ELDEN_EXIT %d %d %s rv=0x%x sig=%d status=%d ns=%u code=0x%llx flags=0x%llx cs=0x%llx desc=%s\n",
++	    proc_getpid(p), proc_ppid(p), proc_best_name(p), rv, WTERMSIG(rv), WEXITSTATUS(rv),
++	    r ? r->osr_namespace : 0, r ? r->osr_code : 0ULL, r ? r->osr_flags : 0ULL,
++	    proc_getcsflags(p), desc ? desc : "-");
++}
++
+ void
+ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ {
+@@ -2046,6 +2066,7 @@
+ 	boot_progress_exit(proc_getpid(p),p->p_name,rv,
+ 	    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
+ 	    p->p_exit_reason ? p->p_exit_reason->osr_code : 0);
++	elden_exit_trace(p, rv);
+ 
+ 	if (p->p_crash_behavior != 0 || p == initproc) {
+ 		proc_handle_critical_exit(p, rv);
+--- a/bsd/kern/kern_sig.c	2026-11-20 15:12:21
++++ b/bsd/kern/kern_sig.c	2026-11-20 15:12:28
+@@ -89,6 +89,7 @@
+ #include <sys/lock.h>
+ #include <sys/kdebug.h>
+ #include <sys/reason.h>
++#include <pexpert/pexpert.h>
+ 
+ #include <sys/mount.h>
+ #include <sys/sysproto.h>
+@@ -1408,6 +1409,15 @@
+ 			return EPERM;
+ 		}
+ 		if (uap->signum) {
++			static int elden_kill_trace_on = -1;
++			if (elden_kill_trace_on < 0) {
++				unsigned v = 0;
++				elden_kill_trace_on = (PE_parse_boot_argn("elden-exit-trace", &v, sizeof(v)) && v) ? 1 : 0;
++			}
++			if (elden_kill_trace_on) {
++				printf("ELDEN_KILL %d %s -> %d %s sig=%d\n", proc_getpid(cp), proc_best_name(cp),
++				    proc_getpid(p), proc_best_name(p), uap->signum);
++			}
+ 			psignal(p, uap->signum);
+ 		}
+ 		proc_rele(p);
+--- a/osfmk/arm64/sleh.c	2026-11-20 15:12:21
++++ b/osfmk/arm64/sleh.c	2026-11-20 15:13:55
+@@ -159,15 +159,26 @@
+ /* Report a fatal PID 1 exception before the usual signal path. */
+ extern int proc_selfpid(void);
+ 
++/* elden-pid1-fault=2 extends the PID 1 fault traces to every process. */
+ static void
++elden_fault_proc(void)
++{
++	if (proc_selfpid() != 1) {
++		printf("ELDEN_PID1_PROC: pid=%d name=%s\n", proc_selfpid(),
++			proc_best_name(current_proc()));
++	}
++}
++
++static void
+ elden_pid1_fault(const char *kind, arm_saved_state_t *state, uint64_t esr,
+ 	uint64_t far, uint64_t detail)
+ {
+ 	unsigned enabled = 0;
+-	if (proc_selfpid() != 1 ||
+-		!PE_parse_boot_argn("elden-pid1-fault", &enabled, sizeof(enabled)) || !enabled) {
++	if (!PE_parse_boot_argn("elden-pid1-fault", &enabled, sizeof(enabled)) || !enabled ||
++		(proc_selfpid() != 1 && enabled < 2)) {
+ 		return;
+ 	}
++	elden_fault_proc();
+ 	printf("ELDEN_PID1_FAULT: %s esr=%llx far=%llx pc=%llx lr=%llx sp=%llx detail=%llx\n",
+ 		kind, esr, far, (uint64_t)get_saved_state_pc(state),
+ 		(uint64_t)get_saved_state_lr(state), (uint64_t)get_saved_state_sp(state), detail);
+@@ -187,10 +198,11 @@
+ elden_pid1_signal_trace(int signum)
+ {
+ 	unsigned enabled = 0;
+-	if (proc_selfpid() != 1 ||
+-		!PE_parse_boot_argn("elden-pid1-fault", &enabled, sizeof(enabled)) || !enabled) {
++	if (!PE_parse_boot_argn("elden-pid1-fault", &enabled, sizeof(enabled)) || !enabled ||
++		(proc_selfpid() != 1 && enabled < 2)) {
+ 		return;
+ 	}
++	elden_fault_proc();
+ 	thread_t thread = current_thread();
+ 	arm_saved_state_t *state = get_user_regs(thread);
+ 	if (state == NULL || !is_saved_state64(state)) {

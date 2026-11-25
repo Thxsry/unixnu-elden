@@ -1,0 +1,37 @@
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -447,6 +447,8 @@
+ 
+ /* Commands run on the CDC poller. The report and panel sample run separately
+  * so they can sleep and can write to the capture ring without holding dev_lock. */
++extern int elden_display_color_command(const char *args, char *reply, size_t size) __attribute__((weak_import));
++static char elden_color_args[96];
+ static unsigned elden_display_report_request;
+ static bool elden_display_report_busy;
+ 
+@@ -467,6 +469,14 @@
+ 		printf("ELDEN-BACKBUFFER: end\n");
+ 	} else if ((uintptr_t)arg == 6) {
+ 		elden_panel_latch_report();
++	} else if ((uintptr_t)arg == 8) {
++		char out[320];
++		if (elden_display_color_command) {
++			(void)elden_display_color_command(elden_color_args, out, sizeof(out));
++		} else {
++			strlcpy(out, "unavailable", sizeof(out));
++		}
++		printf("ELDEN-COLOR-CMD: %s\n", out);
+ 	} else {
+ 		elden_panel_flips_report();
+ 	}
+@@ -527,6 +537,10 @@
+ 		if (PE_parse_boot_argn("elden-present-trace", &enabled, sizeof(enabled)) && enabled == 1) {
+ 			elden_display_report_request = !strcmp(cmd, "present-stats") ? 1 : !strcmp(cmd, "panel-timing") ? 2 : !strcmp(cmd, "panel-frames") ? 3 : !strcmp(cmd, "panel-route") ? 4 : !strcmp(cmd, "panel-backbuffer") ? 5 : !strcmp(cmd, "panel-latch") ? 6 : 7;
+ 		}
++	} else if (!cmd_overflow && !strncmp(cmd, "color", 5) && (cmd[5] == 0 || cmd[5] == ' ')) {
++		strlcpy(elden_color_args, cmd[5] ? cmd + 6 : "", sizeof(elden_color_args));
++		elden_display_report_request = 8;
++		(void)dwc3_queue(dev(), "\r\nELDEN COLOR queued\r\n", 22);
+ 	} else if (!cmd_overflow && !strcmp(cmd, "reboot-sync")) {
+ 		const char reply[] = "\r\nELDEN ACK reboot-sync\r\n";
+ 		(void)dwc3_queue(dev(), reply, sizeof(reply) - 1);

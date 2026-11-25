@@ -1,0 +1,69 @@
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -3111,6 +3111,12 @@
+ 			p->p_sigacts.ps_sig = signum;
+ 			proc_signalend(p, 1);
+ 			proc_unlock(p);
++#if DEVELOPMENT || DEBUG
++			{
++				extern void elden_pid1_signal_trace(int);
++				elden_pid1_signal_trace(signum);
++			}
++#endif
+ #if CONFIG_COREDUMP || CONFIG_UCOREDUMP
+ 			/*
+ 			 * For now, driver dumps are only performed by xnu.
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -177,6 +177,51 @@
+ 		(uint64_t)get_saved_state_reg(state, 19), (uint64_t)get_saved_state_reg(state, 20));
+ }
+ 
++/*
++ * Report the user context of a PID 1 thread taking a fatal default-action
++ * signal (abort() and friends): registers, frame-pointer chain and the
++ * shared-cache slide, so the caller can be symbolicated offline.
++ */
++void elden_pid1_signal_trace(int signum);
++void
++elden_pid1_signal_trace(int signum)
++{
++	unsigned enabled = 0;
++	if (proc_selfpid() != 1 ||
++		!PE_parse_boot_argn("elden-pid1-fault", &enabled, sizeof(enabled)) || !enabled) {
++		return;
++	}
++	thread_t thread = current_thread();
++	arm_saved_state_t *state = get_user_regs(thread);
++	if (state == NULL || !is_saved_state64(state)) {
++		printf("ELDEN_PID1_SIGNAL: sig=%d no 64-bit user state\n", signum);
++		return;
++	}
++	const uint64_t strip = (1ULL << 47) - 1;
++	printf("ELDEN_PID1_SIGNAL: sig=%d tid=%llu slide=%#x pc=%llx lr=%llx sp=%llx fp=%llx\n",
++		signum, thread_tid(thread), current_task()->task_shared_region_slide,
++		(uint64_t)get_saved_state_pc(state) & strip, (uint64_t)get_saved_state_lr(state) & strip,
++		(uint64_t)get_saved_state_sp(state), (uint64_t)get_saved_state_fp(state));
++	printf("ELDEN_PID1_SIGNAL: x0=%llx x1=%llx x2=%llx x3=%llx x19=%llx x20=%llx x21=%llx x22=%llx\n",
++		(uint64_t)get_saved_state_reg(state, 0), (uint64_t)get_saved_state_reg(state, 1),
++		(uint64_t)get_saved_state_reg(state, 2), (uint64_t)get_saved_state_reg(state, 3),
++		(uint64_t)get_saved_state_reg(state, 19), (uint64_t)get_saved_state_reg(state, 20),
++		(uint64_t)get_saved_state_reg(state, 21), (uint64_t)get_saved_state_reg(state, 22));
++	uint64_t fp = get_saved_state_fp(state);
++	for (int i = 0; i < 32 && fp != 0 && (fp & 7) == 0; i++) {
++		uint64_t frame[2];
++		if (copyin((user_addr_t)fp, (char *)frame, sizeof(frame)) != 0) {
++			printf("ELDEN_PID1_SIGNAL: frame %d fp=%llx unreadable\n", i, fp);
++			break;
++		}
++		printf("ELDEN_PID1_SIGNAL: frame %d lr=%llx fp=%llx\n", i, frame[1] & strip, fp);
++		if (frame[0] <= fp) {
++			break;
++		}
++		fp = frame[0];
++	}
++}
++
+ static void handle_svc(arm_saved_state_t *);
+ static void handle_mach_absolute_time_trap(arm_saved_state_t *);
+ static void handle_mach_continuous_time_trap(arm_saved_state_t *);

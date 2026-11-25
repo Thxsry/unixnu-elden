@@ -1,0 +1,31 @@
+version = 1
+[boot]
+timeout = 5
+default = "xnu"
+auto_confirm_selection = true
+[ui]
+scale = 4
+[kits]
+autoload = false
+[[entry]]
+id = "xnu"
+title = "iPadOS 27.2.1 (24B156)"
+type = "xnu"
+path = "Payloads/kernel.macho"
+initrd = "Payloads/scratch-data.img"
+args = "offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-phase=4 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 offline-mobile-graphics-load=1 vm_compression_limit=1572864 smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 elden-gop-console=1 elden-gop-text=0 vsync=120 vsync-fixed=1 offline-key-events=1 aks=1 elden-touch=11 elden-touch-dma=0xd1000000 elden-touch-sedma=1 data-persist=2 data-fua=1 log-reserve=0 elden-pmic-rtc=1 elden-rtc-sdam=1 use_contiguous_hint=0 native-source-storage=1 native-ufs-root=1 elden-usb-early=1 elden-wdog-keepalive=1 elden-panic-fastboot=1 elden-usb-panic-wait=2 elden-a830-metal=232 elden-a830-system=232 elden-wallpaper-class-d=1 fb-gpu=1 elden-a830-va=16 elden-about=1 elden-flip=1 offline-legacy-unit-scale=2 elden-a830-opp=13 elden-vmm-user=1 cpugov=3 vsync-fi=1 a830x=959 batt=3 wifi=3 sns=1 iris=2 elden-canvas=1 elden-scanout-10bit=2 fb-half=2"
+[[entry]]
+id = "fastboot"
+title = "Reboot to Fastboot"
+type = "action"
+action = "fastboot"
+[[entry]]
+id = "reset"
+title = "Restart"
+type = "action"
+action = "reset"
+[[entry]]
+id = "shutdown"
+title = "Power off"
+type = "action"
+action = "shutdown"

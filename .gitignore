@@ -1,0 +1,79 @@
+# ==============================================================================
+# Hardened .gitignore — ZERO proprietary binaries, firmware blobs, or secrets
+# ==============================================================================
+
+# Apple IPSW, OS images, kernelcaches, trustcaches, Mach-O binaries
+*.ipsw
+*.dmg
+*.raw
+*.im4p
+*.im4m
+*.decompressed
+*.macho
+*.macho.sym
+*.trustcache
+*.gpuaddon
+*.ipa
+*.app/
+*.metallib
+
+# Qualcomm / OEM / UEFI firmware binaries and boot images
+*.img
+*.fd
+*.efi
+*.mbn
+*.bin
+*.fw
+*.tlv
+*.elf
+*.mdt
+*.b00
+*.b01
+*.b02
+*.msc
+PatchedBinaries/
+
+# Build-time generated firmware headers (must NEVER be committed)
+EldenAdreno830MetalFirmware.h
+ScanoutScaleMetallib.h
+
+# Compiled object files, static archives, dynamic libraries, packages
+*.o
+*.d
+*.a
+*.dylib
+*.so
+*.tar
+*.tar.gz
+*.tgz
+*.tar.bz2
+*.zip
+*.7z
+
+# Local machine configs, private inputs, secrets, dumps, logs
+local.toml
+local-inputs/
+local-secrets/
+private/
+secrets/
+*.pem
+*.key
+*.p12
+*.mobileprovision
+*.log
+*.pre-*
+*.bak
+*.bak*
+*.orig
+*.swp
+*~
+.DS_Store
+__pycache__/
+*.pyc
+build/
+build-test/
+out/
+obj/
+objects/
+.venv/
+.cache/

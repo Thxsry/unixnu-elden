@@ -1,0 +1,30 @@
+diff --git a/crates/metal2vulkan-runtime/src/event.rs b/crates/metal2vulkan-runtime/src/event.rs
+--- a/crates/metal2vulkan-runtime/src/event.rs
++++ b/crates/metal2vulkan-runtime/src/event.rs
+@@ -1003,7 +1003,25 @@ fn watch(signals: &CallerSignals) {
+             Some(true) => {
+                 lock(&signals.state).pending.pop_front();
+             }
+-            Some(false) => {}
++            Some(false) => {
++                // A direct (cross-process) event's value may be set by another process at any time
++                // and in any order, so one far-off value must not hold back every other listener:
++                // move it behind the rest. Indexed events keep reservation order (their signals land
++                // in that order).
++                if event.direct {
++                    let mut watched = lock(&signals.state);
++                    if watched.pending.len() > 1
++                        && watched
++                            .pending
++                            .front()
++                            .is_some_and(|(front, at)| Arc::ptr_eq(front, &event) && *at == index)
++                    {
++                        if let Some(entry) = watched.pending.pop_front() {
++                            watched.pending.push_back(entry);
++                        }
++                    }
++                }
++            }
+             None => {
+                 let mut watched = lock(&signals.state);
+                 watched.pending.clear();

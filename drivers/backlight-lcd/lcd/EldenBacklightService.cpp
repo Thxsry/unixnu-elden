@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Native AppleARMBacklight-conforming brightness service for Elden TB322FC (AW99706 via EldenLcd24B156).
+// Uses arm64e PAC-safe getMetaClass() impersonation of AppleARMPlatform's AppleARMBacklight class
+// (never copies a signed vtable) and backboardd's NativeSandboxGrantProcess property grant.
+#include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOService.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSSymbol.h>
+#include <stdint.h>
+
+extern "C" void elden_lcd_24b156_request_level(uint32_t level);
+
+namespace {
+constexpr uint32_t kMinNits = 2u;
+constexpr uint32_t kMidNits = 140u;
+constexpr uint32_t kMaxNits = 600u;
+constexpr uint32_t kMaxLevel = 4095u;
+constexpr uint32_t kMinLitLevel = 16u;
+
+static const OSMetaClass *gAppleClass = nullptr;
+static volatile uint32_t gImpersonating = 0;
+static volatile uint32_t gSetCalls = 0;
+static volatile uint32_t gLastGoal = 0;
+
+static uint32_t levelForNits(int32_t fixed)
+{
+    if (fixed <= 0)
+        return 0u;
+    const uint64_t scale = static_cast<uint64_t>(kMaxNits) << 16;
+    const uint64_t scaled = (static_cast<uint64_t>(static_cast<uint32_t>(fixed)) * kMaxLevel + scale / 2u) / scale;
+    if (scaled < kMinLitLevel)
+        return kMinLitLevel;
+    if (scaled > kMaxLevel)
+        return kMaxLevel;
+    return static_cast<uint32_t>(scaled);
+}
+} // namespace
+
+class EldenBacklightService : public IOService {
+    OSDeclareDefaultStructors(EldenBacklightService)
+
+    void publishLevel(uint32_t value)
+    {
+        if (value > kMaxLevel)
+            value = kMaxLevel;
+        OSDictionary *brightness = OSDictionary::withCapacity(3);
+        OSDictionary *milliNits = OSDictionary::withCapacity(3);
+        OSDictionary *parameters = OSDictionary::withCapacity(2);
+        OSNumber *min = OSNumber::withNumber(0ULL, 32);
+        OSNumber *max = OSNumber::withNumber(static_cast<uint64_t>(kMaxLevel), 32);
+        OSNumber *current = OSNumber::withNumber(static_cast<uint64_t>(value), 32);
+        OSNumber *minMilli = OSNumber::withNumber(static_cast<uint64_t>(kMinNits) * 1000ULL, 32);
+        OSNumber *maxMilli = OSNumber::withNumber(static_cast<uint64_t>(kMaxNits) * 1000ULL, 32);
+        OSNumber *currentMilli = OSNumber::withNumber(static_cast<uint64_t>(value) * kMaxNits * 1000ULL / kMaxLevel, 32);
+        if (brightness && milliNits && parameters && min && max && current && minMilli && maxMilli && currentMilli) {
+            brightness->setObject("min", min);
+            brightness->setObject("max", max);
+            brightness->setObject("value", current);
+            milliNits->setObject("min", minMilli);
+            milliNits->setObject("max", maxMilli);
+            milliNits->setObject("value", currentMilli);
+            parameters->setObject("brightness", brightness);
+            parameters->setObject("BrightnessMilliNits", milliNits);
+            setProperty("IODisplayParameters", parameters);
+        }
+        OSSafeReleaseNULL(min);
+        OSSafeReleaseNULL(max);
+        OSSafeReleaseNULL(current);
+        OSSafeReleaseNULL(minMilli);
+        OSSafeReleaseNULL(maxMilli);
+        OSSafeReleaseNULL(currentMilli);
+        OSSafeReleaseNULL(brightness);
+        OSSafeReleaseNULL(milliNits);
+        OSSafeReleaseNULL(parameters);
+    }
+
+    void publishCalibration()
+    {
+        const int32_t table[5] = {
+            static_cast<int32_t>(kMinNits << 16),
+            static_cast<int32_t>(35u << 16),
+            static_cast<int32_t>(kMidNits << 16),
+            static_cast<int32_t>(320u << 16),
+            static_cast<int32_t>(kMaxNits << 16),
+        };
+        if (OSData *marketing = OSData::withBytes(table, sizeof(table))) {
+            setProperty("backlight-marketing-table", marketing);
+            marketing->release();
+        }
+        // BrightnessControl reads LmaxProduct as 4 bytes of 16.16 nits (OSData),
+        // and LmidProduct / LminProduct as numeric nits (OSNumber).
+        const int32_t lmaxFixed = static_cast<int32_t>(kMaxNits << 16);
+        if (OSData *lmax = OSData::withBytes(&lmaxFixed, sizeof(lmaxFixed))) {
+            setProperty("LmaxProduct", lmax);
+            lmax->release();
+        }
+        setProperty("LmidProduct", static_cast<uint64_t>(kMidNits), 32);
+        setProperty("LminProduct", static_cast<uint64_t>(kMinNits), 32);
+        const uint8_t forceBrt = 1u;
+        if (OSData *force = OSData::withBytes(&forceBrt, sizeof(forceBrt))) {
+            setProperty("force-brightness-control", force);
+            force->release();
+        }
+        OSDictionary *cal = OSDictionary::withCapacity(6);
+        if (!cal)
+            return;
+        const struct {
+            const char *key;
+            uint32_t nits;
+        } fields[] = {
+            {"lMinProduct", kMinNits},
+            {"lMidProduct", kMidNits},
+            {"lMaxProduct", kMaxNits},
+            {"lMinPanel", kMinNits},
+            {"lMidPanel", kMidNits},
+            {"lMaxPanel", kMaxNits},
+        };
+        for (const auto &f : fields) {
+            if (OSNumber *num = OSNumber::withNumber(static_cast<uint64_t>(f.nits) << 16, 32)) {
+                cal->setObject(f.key, num);
+                num->release();
+            }
+        }
+        setProperty("backlight-calibration-parameters", cal);
+        cal->release();
+    }
+
+public:
+    bool publishInitial(uint16_t initialLevel)
+    {
+        const OSSymbol *name = OSSymbol::withCString("AppleARMBacklight");
+        gAppleClass = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
+        OSSafeReleaseNULL(name);
+        if (!gAppleClass) {
+            IOLog("ELDEN_LCD backlight: AppleARMBacklight metaclass missing; skipping publish\n");
+            return false;
+        }
+        // Only publish backlight-control=true once IOObjectConformsTo("AppleARMBacklight") holds
+        // so CoreBrightness starts com.apple.libEDR.Notification before IOMFBServer queries it.
+        __atomic_store_n(&gImpersonating, 1u, __ATOMIC_RELEASE);
+        setName("backlight");
+        setProperty("NativeSandboxGrantProcess", "backboardd");
+        setProperty("backlight-control", true);
+        publishCalibration();
+        publishLevel(initialLevel);
+        registerService(kIOServiceSynchronous);
+        const bool conforms = metaCast("AppleARMBacklight") != nullptr;
+        const bool isSvc = OSDynamicCast(IOService, this) != nullptr;
+        uint32_t propMatches = 0, selfFound = 0, clsMatches = 0;
+        if (const OSSymbol *k = OSSymbol::withCString("backlight-control")) {
+            if (OSDictionary *pm = IOService::propertyMatching(k, kOSBooleanTrue)) {
+                if (OSIterator *it = IOService::getMatchingServices(pm)) {
+                    while (OSObject *o = it->getNextObject()) {
+                        ++propMatches;
+                        if (o == this)
+                            selfFound = 1;
+                    }
+                    it->release();
+                }
+                pm->release();
+            }
+            k->release();
+        }
+        if (OSDictionary *cm = IOService::serviceMatching("AppleARMBacklight")) {
+            if (OSIterator *it = IOService::getMatchingServices(cm)) {
+                while (it->getNextObject())
+                    ++clsMatches;
+                it->release();
+            }
+            cm->release();
+        }
+        IOLog("ELDEN_LCD backlight: published as AppleARMBacklight conforms=%u isSvc=%u force=1 propMatch=%u(self=%u) clsMatch=%u level=%u/%u nits=%u..%u\n",
+              unsigned(conforms), unsigned(isSvc), propMatches, selfFound, clsMatches,
+              unsigned(initialLevel), unsigned(kMaxLevel), unsigned(kMinNits), unsigned(kMaxNits));
+        return true;
+    }
+
+    IOReturn setProperties(OSObject *properties) override
+    {
+        OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+        if (!dict)
+            return kIOReturnBadArgument;
+
+        uint32_t goal = 0;
+        const char *kind = nullptr;
+        int32_t raw = 0;
+        if (OSNumber *nits = OSDynamicCast(OSNumber, dict->getObject("brightness-nits"))) {
+            raw = static_cast<int32_t>(nits->unsigned32BitValue());
+            goal = levelForNits(raw);
+            kind = "nits";
+        } else if (OSNumber *brt = OSDynamicCast(OSNumber, dict->getObject("brightness"))) {
+            raw = static_cast<int32_t>(brt->unsigned32BitValue());
+            goal = raw < 0 ? 0u : (static_cast<uint32_t>(raw) > kMaxLevel ? kMaxLevel : static_cast<uint32_t>(raw));
+            kind = "raw";
+        } else {
+            return kIOReturnSuccess;
+        }
+
+        const uint32_t n = __atomic_fetch_add(&gSetCalls, 1u, __ATOMIC_RELAXED) + 1u;
+        __atomic_store_n(&gLastGoal, goal, __ATOMIC_RELEASE);
+        if (n <= 4u || (n % 60u) == 0u) {
+            IOLog("ELDEN_LCD setProperties #%u kind=%s raw=%d -> level=%u\n", n, kind, raw, goal);
+        }
+        // Never block backboardd's brightness thread on I2C: hand off to EldenLcd24B156's worker.
+        elden_lcd_24b156_request_level(goal);
+        publishLevel(goal);
+        return kIOReturnSuccess;
+    }
+};
+
+// Manual metaclass wiring so getMetaClass() answers AppleARMBacklight on arm64e PAC without vtable copying.
+EldenBacklightService::MetaClass EldenBacklightService::gMetaClass;
+const OSMetaClass *const EldenBacklightService::metaClass = &EldenBacklightService::gMetaClass;
+const OSMetaClass *const EldenBacklightService::superClass = &IOService::gMetaClass;
+EldenBacklightService::EldenBacklightService(const OSMetaClass *meta) : IOService(meta) {}
+EldenBacklightService::~EldenBacklightService() {}
+const OSMetaClass *EldenBacklightService::getMetaClass() const
+{
+    return __atomic_load_n(&gImpersonating, __ATOMIC_ACQUIRE) && gAppleClass ? gAppleClass : &gMetaClass;
+}
+OSMetaClassConstructorInit(EldenBacklightService, IOService, )
+OSDefineDefaultStructors(EldenBacklightService, IOService)
+
+static EldenBacklightService *gPublishedService = nullptr;
+
+extern "C" bool elden_backlight_service_publish(uint16_t initialLevel)
+{
+    if (__atomic_load_n(&gPublishedService, __ATOMIC_ACQUIRE))
+        return true;
+    IOPlatformExpert *platform = IOService::getPlatform();
+    if (!platform)
+        return false;
+    EldenBacklightService *svc = OSTypeAlloc(EldenBacklightService);
+    if (!svc)
+        return false;
+    if (!svc->init() || !svc->attach(platform) || !svc->start(platform)) {
+        svc->detach(platform);
+        svc->release();
+        return false;
+    }
+    if (!svc->publishInitial(initialLevel)) {
+        svc->detach(platform);
+        svc->release();
+        return false;
+    }
+    __atomic_store_n(&gPublishedService, svc, __ATOMIC_RELEASE);
+    svc->release();
+    return true;
+}

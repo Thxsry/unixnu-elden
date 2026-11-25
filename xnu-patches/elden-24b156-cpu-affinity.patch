@@ -1,0 +1,28 @@
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1414,7 +1414,11 @@
+ int
+ ml_get_cpu_number(uint32_t phys_id)
+ {
+-	phys_id &= MPIDR_AFF1_MASK | MPIDR_AFF0_MASK;
++	/*
++	 * Elden (SM8750): the topology keeps the full "reg" value and two cores
++	 * share Aff0/Aff1 with others in Aff2 group 1 (0x10000, 0x10100).
++	 */
++	phys_id &= MPIDR_AFF2_MASK | MPIDR_AFF1_MASK | MPIDR_AFF0_MASK;
+ 
+ 	for (unsigned i = 0; i < topology_info.num_cpus; i++) {
+ 		if (topology_info.cpus[i].phys_id == phys_id) {
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -145,7 +145,9 @@
+ 	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
+ 	add		x19, x19, EXT(ResetHandlerData)@pageoff
+ 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
+-#if HAS_CLUSTER
++#if 1 /* Elden: cores are distinguished up to Affinity2, as in ml_get_cpu_number */
++	and		x0, x15, #0xFFFFFF
++#elif HAS_CLUSTER
+ 	and		x0, x15, #0xFFFF					// CPU number in Affinity0, cluster ID in Affinity1
+ #else
+ 	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0

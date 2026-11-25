@@ -1,0 +1,51 @@
+--- a/osfmk/kern/zalloc.c	2026-11-20 16:43:53
++++ b/osfmk/kern/zalloc.c	2026-11-20 16:43:53
+@@ -172,7 +172,14 @@
+ #define ZONE_MAP_VA_SIZE        (128ULL << 30)
+ #else
+ #define ZONE_MAP_MAX            (8ULL << 30)
++#if defined(__arm64__) && !defined(ARM_LARGE_MEMORY) && !defined(__ARM_16K_PG__)
++/* Native 4 KiB (elden): the 112 GiB kernel layout also holds a compressor pool
++ * as large as DRAM; with 13+ GiB DRAM 24 GiB of zone VA left kmem a negative
++ * budget. Same budget as UniXNU's macos-4k-zone-va-budget; ZONE_MAP_MAX unchanged. */
++#define ZONE_MAP_VA_SIZE        (16ULL << 30)
++#else
+ #define ZONE_MAP_VA_SIZE        (24ULL << 30)
++#endif
+ #endif
+ 
+ __enum_closed_decl(zm_len_t, uint16_t, {
+--- a/osfmk/vm/vm_kern.c	2026-11-20 16:43:53
++++ b/osfmk/vm/vm_kern.c	2026-11-20 16:44:03
+@@ -64,6 +64,7 @@
+  */
+ 
+ #include <mach/kern_return.h>
++#include <pexpert/pexpert.h>
+ #include <mach/vm_param.h>
+ #include <kern/assert.h>
+ #include <kern/thread.h>
+@@ -3045,6 +3046,23 @@
+ 	assert((total_claims & PAGE_MASK) == 0);
+ 
+ 
++	{
++		unsigned elden_memmap = 0;
++		if (PE_parse_boot_argn("elden-memmap", &elden_memmap, sizeof(elden_memmap)) && elden_memmap) {
++			printf("ELDEN_KMEM km_range 0x%llx-0x%llx free=0x%llx claims=0x%llx count=%u\n",
++			    (uint64_t)km_range.min_address, (uint64_t)km_range.max_address,
++			    (uint64_t)free_size, (uint64_t)total_claims, kmem_claim_count);
++			for (uint32_t i = 0; i < kmem_claim_count; i++) {
++				printf("ELDEN_KMEM claim %s 0x%llx\n", kmem_claims[i].kc_name,
++				    (uint64_t)kmem_claims[i].kc_size);
++			}
++		}
++		if (total_claims >= free_size) {
++			panic("kmem_add_extra_claims: claims 0x%llx exceed kmem range 0x%llx (0x%llx-0x%llx)",
++			    (uint64_t)total_claims, (uint64_t)free_size,
++			    (uint64_t)km_range.min_address, (uint64_t)km_range.max_address);
++		}
++	}
+ 	free_size -= total_claims;
+ 
+ 	/*

@@ -1,0 +1,439 @@
+diff --git a/crates/metal2vulkan-runtime/src/degradation.rs b/crates/metal2vulkan-runtime/src/degradation.rs
+--- a/crates/metal2vulkan-runtime/src/degradation.rs
++++ b/crates/metal2vulkan-runtime/src/degradation.rs
+@@ -1712,6 +1712,11 @@
+         YCbCrSrgbTwinLinear = "ycbcr-srgb-twin-linear", Precision,
+             "Metal's tile for a 4:4:4 _sRGB twin is not measured; the device loads, blends and \
+              stores its linear values";
++        /// A host set or GPU signal on a direct kernel-backed shared event carried a value not
++        /// strictly greater than the timeline's current or promised value; dropped to uphold
++        /// Vulkan's monotonic timeline semaphore invariant (VUID-VkSemaphoreSignalInfo-value-03258).
++        SharedEventNotIncreasing = "shared-event-not-increasing", Precision,
++            "a direct cross-process shared event ignores non-increasing signal values";
+         /// A command buffer's command named a buffer over the caller's host pages (a binding, a
+         /// blit's operand, an attachment, a texture over the pages, an indirect command's
+         /// resolved buffer) that was rebound (`rebind_bytes_no_copy`) after the command was
+diff --git a/crates/metal2vulkan-runtime/src/event.rs b/crates/metal2vulkan-runtime/src/event.rs
+--- a/crates/metal2vulkan-runtime/src/event.rs
++++ b/crates/metal2vulkan-runtime/src/event.rs
+@@ -52,13 +52,14 @@
+ //!   (measured on Metal).
+ 
+ use super::command_buffer::follow::Follow;
++use super::degradation::Degradation;
+ use super::device::carry::{LostParts, MadeOn};
+ use super::device::{lock, Device};
+ use super::error::{vulkan, Error, RuntimeGap};
+ use super::event_timeline::{EventTimeline, Signal, WaitFor};
+ use super::exit_guard::{self, Call};
+ use crate::release;
+-use ash::vk;
++use ash::vk::{self, Handle};
+ use std::collections::VecDeque;
+ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+ use std::time::{Duration, Instant};
+@@ -128,8 +129,12 @@
+     /// Its generation of the device: let go of once the event was carried to the next one and
+     /// its semaphore there went (`EventShared::release_lost`).
+     device: MadeOn,
+-    /// The timeline semaphore; its counter is the signal index.
++    /// The timeline semaphore; its counter is the signal index, or the Metal value directly when
++    /// `direct` is true (cross-process kernel timeline).
+     semaphore: vk::Semaphore,
++    /// When true, `semaphore`'s counter IS the Metal signaled value directly (no `EventTimeline`
++    /// index indirection), so cross-process host/GPU signals and waits share one monotonic timeline.
++    direct: bool,
+     /// The semaphore was made exportable as an opaque file descriptor
+     /// (`exported_semaphore.rs`).
+     #[cfg(unix)]
+@@ -202,6 +207,8 @@
+     /// The signal indices' Metal values, by `VkQueue` index.
+     /// Its kept signals' command buffers are named by their follows (`command_buffer/follow.rs`).
+     timeline: EventTimeline<usize, Arc<Follow>>,
++    /// Highest value signaled or promised by this process when `direct` is true.
++    direct_promised: u64,
+     /// The listeners' notifications not yet due, in the order they were asked for.
+     notifications: Vec<Notification>,
+     /// The host waits asleep on `changed`: a rise notifies it only where one is.
+@@ -248,6 +255,19 @@
+         settable: bool,
+         export: Option<vk::ExternalSemaphoreHandleTypeFlags>,
+     ) -> Result<Arc<EventShared>, Error> {
++        Self::new_inner(device, settable, export, false)
++    }
++
++    fn new_direct(device: &Device) -> Result<Arc<EventShared>, Error> {
++        Self::new_inner(device, true, None, true)
++    }
++
++    fn new_inner(
++        device: &Device,
++        settable: bool,
++        export: Option<vk::ExternalSemaphoreHandleTypeFlags>,
++        direct: bool,
++    ) -> Result<Arc<EventShared>, Error> {
+         if device.is_lost() {
+             return Err(device.lost_refusal());
+         }
+@@ -269,10 +289,12 @@
+         let event = Arc::new(EventShared {
+             device: MadeOn::new(device.clone()),
+             semaphore,
++            direct,
+             #[cfg(unix)]
+             exportable: export.is_some(),
+             state: Mutex::new(EventState {
+                 timeline: EventTimeline::new(settable),
++                direct_promised: 0,
+                 notifications: Vec::new(),
+                 parked: 0,
+             }),
+@@ -283,7 +305,7 @@
+         });
+         // Kept for the device's recovery; one made after its recovery took this generation's
+         // events is carried here, by its maker (`device/carry.rs`).
+-        if device.shared().carry.event(&event) {
++        if !direct && device.shared().carry.event(&event) {
+             device.carry_late(|serving| event.carry(serving));
+         }
+         Ok(event)
+@@ -421,8 +443,16 @@
+     }
+ 
+     /// How a batch submitted now waits for `value`; `None` while nothing submitted or set reaches
+-    /// it.
++    /// it. For a direct kernel-backed timeline, waits are always handed directly to Vulkan so
++    /// cross-process GPU and host signals wake them via kernel `SyncWait(AVAILABLE)`.
+     pub(super) fn wait(&self, value: u64) -> Option<WaitFor> {
++        if self.direct {
++            return Some(if value == 0 {
++                WaitFor::Reached
++            } else {
++                WaitFor::Index(value)
++            });
++        }
+         lock(&self.state).timeline.wait(value)
+     }
+ 
+@@ -430,23 +460,62 @@
+     /// that reaches it, a wait held on the host included (`EventTimeline::landing`); `None` while
+     /// nothing submitted or set reaches it.
+     pub(super) fn landing(&self, value: u64) -> Option<WaitFor> {
++        if self.direct {
++            return Some(if value == 0 {
++                WaitFor::Reached
++            } else {
++                WaitFor::Index(value)
++            });
++        }
+         lock(&self.state).timeline.landing(value)
+     }
+ 
+     /// Whether a batch submitted now on `VkQueue` `queue` that waits for `value` waits on the GPU
+     /// for another `VkQueue`'s signal (`EventTimeline::waits_across`).
+     pub(super) fn waits_across(&self, value: u64, queue: usize) -> bool {
++        if self.direct {
++            return false;
++        }
+         lock(&self.state).timeline.waits_across(value, queue)
+     }
+ 
+     /// Whether a wait for `value` is held on the host where a Vulkan wait for a submitted GPU
+     /// signal's index would have served (`event_timeline.rs`).
+     pub(super) fn held_for_the_host(&self, value: u64) -> bool {
++        if self.direct {
++            return false;
++        }
+         lock(&self.state).timeline.held_for_the_host(value)
+     }
+ 
+     /// What a signal of `value` by a batch submitted now on `VkQueue` `queue` becomes.
+     pub(super) fn signal(&self, value: u64, queue: usize) -> Signal {
++        if self.direct {
++            let mut state = lock(&self.state);
++            let mut floor = state.direct_promised;
++            if let Some(_busy) = exit_guard::enter() {
++                if let Ok(read) = unsafe { self.device.shared().vk().get_semaphore_counter_value(self.semaphore) } {
++                    floor = floor.max(read);
++                    state.direct_promised = floor;
++                }
++            }
++            if value == 0 || value <= floor {
++                drop(state);
++                self.device.degrade(Degradation::SharedEventNotIncreasing, || {
++                    (
++                        format!("shared event GPU signal {value} <= {floor}"),
++                        "a direct cross-process shared event ignores non-increasing signal values"
++                            .to_owned(),
++                    )
++                });
++                return Signal::Dropped;
++            }
++            state.direct_promised = value;
++            return Signal::Kept {
++                index: value,
++                after: None,
++            };
++        }
+         lock(&self.state).timeline.signal(value, queue)
+     }
+ 
+@@ -460,6 +529,9 @@
+         signaller: Option<Arc<Follow>>,
+         behind_merge: bool,
+     ) {
++        if self.direct {
++            return;
++        }
+         (lock(&self.state).timeline).keep(index, value, batch, signaller, behind_merge);
+     }
+ 
+@@ -468,24 +540,44 @@
+     /// while its transition to `Completed` has not run up to its completed handlers
+     /// (`EventTimeline::signallers`).
+     pub(super) fn signallers(&self, value: u64) -> (Option<(usize, u64)>, Option<Arc<Follow>>) {
++        if self.direct {
++            return (None, None);
++        }
+         lock(&self.state).timeline.signallers(value)
+     }
+ 
+     /// The batch whose kept signal is `index` finished with a failed wait's drain, its signal not
+     /// seen (`command_buffer/completion.rs`): no batch finishes after it.
+     pub(super) fn drained(&self, index: u64) {
++        if self.direct {
++            return;
++        }
+         lock(&self.state).timeline.finished(index);
+     }
+ 
+     /// The transition to `Completed` of the command buffer whose last batch's kept signal is
+     /// `index` ran up to its completed handlers: no command buffer completes after it any more.
+     pub(super) fn released(&self, index: u64) {
++        if self.direct {
++            return;
++        }
+         lock(&self.state).timeline.released(index);
+     }
+ 
+     /// The semaphore reached `index`: wake the host's waits and post the notifications that came
+     /// due.
+     pub(super) fn reached(self: &Arc<Self>, index: u64) {
++        if self.direct {
++            let due = {
++                let mut state = lock(&self.state);
++                state.direct_promised = state.direct_promised.max(index);
++                self.rose(&state);
++                due_at(&mut state, index)
++            };
++            self.post(due);
++            self.woke();
++            return;
++        }
+         let due = {
+             let mut state = lock(&self.state);
+             // Called by the completion turn of the batch that signals it alone.
+@@ -575,6 +667,11 @@
+     /// (`EventTimeline::landed`): wake the host's waits and post the notifications that came due,
+     /// as [`reached`](Self::reached) does.
+     fn landed(self: &Arc<Self>, index: u64) {
++        if self.direct {
++            let _ = self.value();
++            self.woke();
++            return;
++        }
+         let due = {
+             let mut state = lock(&self.state);
+             if !state.timeline.landed(index) {
+@@ -592,6 +689,36 @@
+     /// observed (the module docs). Once the process is exiting, the counter is not read
+     /// (`exit_guard`): the value is the one last seen.
+     pub(super) fn value(self: &Arc<Self>) -> u64 {
++        if self.direct {
++            let host_use = self.host_use();
++            let mut cur = 0u64;
++            if let Some(busy) = host_use.as_ref().and_then(|_| exit_guard::enter()) {
++                let raw = self.device.shared().vk();
++                let counter = unsafe { raw.get_semaphore_counter_value(self.semaphore) };
++                exit_guard::called(Call::GetSemaphoreCounterValue);
++                if let Ok(read) = counter {
++                    if read > 0 {
++                        let semaphores = [self.semaphore];
++                        let values = [read];
++                        let info = vk::SemaphoreWaitInfo::default()
++                            .semaphores(&semaphores)
++                            .values(&values);
++                        let _ = unsafe { raw.wait_semaphores(&info, 0) };
++                        exit_guard::called(Call::WaitSemaphores);
++                    }
++                    let due = {
++                        let mut state = lock(&self.state);
++                        state.direct_promised = state.direct_promised.max(read);
++                        self.rose(&state);
++                        due_at(&mut state, read)
++                    };
++                    drop(busy);
++                    self.post(due);
++                    cur = read;
++                }
++            }
++            return cur;
++        }
+         // Carried, its semaphore here gone: the value it was carried at.
+         let host_use = self.host_use();
+         if let Some(busy) = host_use.as_ref().and_then(|_| exit_guard::enter()) {
+@@ -639,6 +766,43 @@
+     /// The host set `value`: [`SharedEvent::set_signaled_value`]'s, and a command buffer's
+     /// scheduled signal's (`CommandBuffer::encode_signal_event_scheduled`).
+     pub(super) fn set(self: &Arc<Self>, value: u64) {
++        if self.direct {
++            let Some(_use) = self.host_use() else {
++                return;
++            };
++            let Some(_busy) = exit_guard::enter() else {
++                return;
++            };
++            let raw = self.device.shared().vk();
++            let cur = unsafe { raw.get_semaphore_counter_value(self.semaphore) }.unwrap_or(0);
++            let due = {
++                let mut state = lock(&self.state);
++                let floor = state.direct_promised.max(cur);
++                if value <= floor {
++                    drop(state);
++                    self.device.degrade(Degradation::SharedEventNotIncreasing, || {
++                        (
++                            format!("shared event host set {value} <= {floor}"),
++                            "a direct cross-process shared event ignores non-increasing signal values"
++                                .to_owned(),
++                        )
++                    });
++                    return;
++                }
++                let info = vk::SemaphoreSignalInfo::default()
++                    .semaphore(self.semaphore)
++                    .value(value);
++                if unsafe { raw.signal_semaphore(&info) }.is_err() {
++                    return;
++                }
++                state.direct_promised = value;
++                self.rose(&state);
++                due_at(&mut state, value)
++            };
++            self.post(due);
++            self.woke();
++            return;
++        }
+         let (event, due) = {
+             let (event, mut state) = self.serving_locked();
+             if !state.timeline.set(value) {
+@@ -657,6 +821,27 @@
+     /// counter raises it any more (`exit_guard`).
+     pub(super) fn wait_until(self: &Arc<Self>, value: u64, timeout: Duration) -> bool {
+         let deadline = Instant::now().checked_add(timeout);
++        if self.direct {
++            loop {
++                if self.value() >= value {
++                    return true;
++                }
++                let left = deadline.map_or(WATCH_SLICE, |d| {
++                    d.saturating_duration_since(Instant::now())
++                });
++                if left.is_zero() || exit_guard::closed() {
++                    return false;
++                }
++                match self.wait_landed(value, left.min(WATCH_SLICE)) {
++                    Some(true) => {
++                        let _ = self.value();
++                        return true;
++                    }
++                    Some(false) => {}
++                    None => return false,
++                }
++            }
++        }
+         loop {
+             // The event as the device's serving generation holds it, at each turn: a recovery
+             // that carries it wakes the wait, which goes on with the event carried.
+@@ -697,6 +882,38 @@
+             listener: listener.clone(),
+             block,
+         };
++        if self.direct {
++            let cur = self.value();
++            if cur >= value {
++                self.post(vec![notification]);
++                return;
++            }
++            let due = {
++                let mut state = lock(&self.state);
++                state.notifications.push(notification);
++                due_at(&mut state, cur)
++            };
++            if !due.is_empty() {
++                self.post(due);
++                return;
++            }
++            let watcher = &self.device.shared().interop.caller_signals;
++            let mut watched = lock(&watcher.state);
++            if !watched.running {
++                let thread = Arc::clone(watcher);
++                if exit_guard::spawn_user_interactive(
++                    std::thread::Builder::new().name("metal2vulkan-caller-signals".into()),
++                    move || watch(&thread),
++                )
++                .is_ok()
++                {
++                    watched.running = true;
++                }
++            }
++            watched.pending.push_back((Arc::clone(self), value));
++            watcher.wake.notify_all();
++            return;
++        }
+         let (event, due) = {
+             let (event, mut state) = self.serving_locked();
+             state.notifications.push(notification);
+@@ -801,6 +1018,10 @@
+ /// for.
+ fn due(state: &mut EventState) -> Vec<Notification> {
+     let value = state.timeline.value();
++    due_at(state, value)
++}
++
++fn due_at(state: &mut EventState, value: u64) -> Vec<Notification> {
+     let mut due = Vec::new();
+     let mut at = 0;
+     while at < state.notifications.len() {
+@@ -827,6 +1048,12 @@
+     /// `newSharedEvent`.
+     pub fn new_shared_event(&self) -> Result<SharedEvent, Error> {
+         self.at_serving(|device| device.new_shared_event_now())
++    }
++
++    /// Direct kernel-backed `MTLSharedEvent`: the timeline semaphore's counter IS the Metal
++    /// signaled value so it can cross processes through a kernel sync handle.
++    pub fn new_direct_shared_event(&self) -> Result<SharedEvent, Error> {
++        self.at_serving(|device| Ok(SharedEvent(EventShared::new_direct(device)?)))
+     }
+ 
+     /// [`Device::new_shared_event`] on the generation that serves (`device/line.rs`).
+@@ -967,6 +1194,19 @@
+     /// `newSharedEventHandle`: an in-process handle of this event.
+     pub fn new_shared_event_handle(&self) -> SharedEventHandle {
+         SharedEventHandle(Arc::clone(&self.0))
++    }
++
++    /// Raw `(VkDevice, VkSemaphore)` handles of this shared event for kernel-timeline port
++    /// export/import (`tu_darwin_sync_{export,import}_port`).
++    pub fn raw_vk_handles(&self) -> Option<(u64, u64)> {
++        let serving = self.0.serving();
++        if serving.device.gone() {
++            return None;
++        }
++        Some((
++            serving.device.shared().vk().handle().as_raw(),
++            serving.semaphore.as_raw(),
++        ))
+     }
+ }
+ 

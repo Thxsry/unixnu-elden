@@ -1,0 +1,46 @@
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+index e6289d6..4c2ee5c 100644
+--- a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+@@ -5296,6 +5296,41 @@ impl CommandBuffer {
+         gpu_time::seconds(self.0.kernel.returned())
+     }
+ 
++    /// Diagnostic Metal scanout timing in the runtime's host-clock nanoseconds.
++    ///
++    /// The last element is the completion turn's existing observation. The GPU
++    /// pair is present only when actual device queries were placed by settled
++    /// calibration. Reading the sample issues no queries or waits for work.
++    #[doc(hidden)]
++    pub fn scanout_timing_nanos(&self) -> [u64; 5] {
++        let state = self.state();
++        if state.status != CommandBufferStatus::Completed {
++            return [0; 5];
++        }
++        let mut times = [
++            self.0.kernel.shown_start(),
++            self.0.kernel.end(),
++            0,
++            0,
++            state.times.completed,
++        ];
++        if let (Some(clock), Stamped::Read(Some((start, end)))) =
++            (self.0.device.shared().timing.clock(), state.times.stamped)
++        {
++            let ((begin, end), placement) = clock.span(
++                state.times.pair,
++                start,
++                end,
++                life(&self.0.kernel, &state.times),
++            );
++            if matches!(placement, gpu_time::Placement::Calibrated) && begin > 0 && end >= begin {
++                times[2] = begin;
++                times[3] = end;
++            }
++        }
++        times
++    }
++
+     /// The GPU start and end, in nanoseconds of the host's clock: placed from the command
+     /// buffer's timestamps once it completed, then kept; 0 and 0 before, when it failed, or when
+     /// the GPU wrote none. One that wrote no timestamps answers the times placed as it completed

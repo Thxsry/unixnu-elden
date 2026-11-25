@@ -1,0 +1,12 @@
+diff --git a/crates/metal2vulkan-runtime/src/shader_cache/driver.rs b/crates/metal2vulkan-runtime/src/shader_cache/driver.rs
+--- a/crates/metal2vulkan-runtime/src/shader_cache/driver.rs
++++ b/crates/metal2vulkan-runtime/src/shader_cache/driver.rs
+@@ -131,7 +131,7 @@
+ /// further name is handed a cache of its own, destroyed once the making returned, so a program
+ /// that makes pipelines of unboundedly many families keeps a bounded number of the driver's
+ /// caches.
+-pub(crate) const LIVE: usize = 256;
++pub(crate) const LIVE: usize = 2048;
+ /// The identity's bytes.
+ const IDENTITY: usize = 4 + 4 + 4 + 16;
+ /// Bytes before the data.

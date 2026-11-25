@@ -1,0 +1,114 @@
+diff --git a/bsd/kern/EldenSystemGpuStart.inc b/bsd/kern/EldenSystemGpuStart.inc
+--- a/bsd/kern/EldenSystemGpuStart.inc
++++ b/bsd/kern/EldenSystemGpuStart.inc
+@@ -2,6 +2,15 @@
+ static const char elden_gpu_system_root[] = "/private/var/ngpu/elden24b156-5d924b8a50c3";
+ static const uint8_t elden_gpu_system_sha256[] = { 0x5d, 0x92, 0x4b, 0x8a, 0x50, 0xc3, 0x81, 0xab, 0xbb, 0x3, 0xfc, 0xd, 0x18, 0x14, 0x33, 0x75, 0xef, 0xb4, 0x36, 0xcd, 0xcf, 0x87, 0xa5, 0x3d, 0x2c, 0x43, 0xf2, 0x31, 0x30, 0xca, 0x89, 0x38 };
+ static bool elden_gpu_system_ready;
++static mount_t elden_wallpaper_mount;
++
++bool elden_wallpaper_class_d_mount(mount_t mount);
++
++bool
++elden_wallpaper_class_d_mount(mount_t mount)
++{
++	return mount != NULL && mount == elden_wallpaper_mount;
++}
+ 
+ static bool
+ elden_gpu_system_selected(void)
+@@ -35,6 +44,11 @@
+ 	if (memcmp(digest, elden_gpu_system_sha256, sizeof(digest))) {
+ 		printf("ELDEN-GPU-SYSTEM: addon digest mismatch\n");
+ 		return;
++	}
++	unsigned allow_class_d = 0;
++	if (PE_parse_boot_argn("elden-wallpaper-class-d", &allow_class_d, sizeof(allow_class_d)) && allow_class_d == 1) {
++		elden_wallpaper_mount = data_mount;
++		printf("ELDEN-WALLPAPER: class D projection enabled for the qualified original Data\n");
+ 	}
+ 	native_gpu_addon_install(p, scratch, elden_gpu_system_root, data_mount);
+ 	printf("ELDEN-GPU-SYSTEM: addon files=%d new=%d same=%d failed=%d error=%d\n",
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -96,6 +96,8 @@
+ #include <sys/mbuf.h>
+ #include <sys/syslog.h>
+ #include <sys/ubc.h>
++#include <sys/codesign.h>
++#include <sys/content_protection.h>
+ #include <sys/ubc_internal.h>
+ #include <sys/vm.h>
+ #include <sys/sysctl.h>
+@@ -3910,6 +3912,35 @@
+ 	vfs_context_t a_context;
+ };
+ #endif /* 0*/
++#if DEVELOPMENT || DEBUG
++static bool
++elden_wallpaper_has_class_d(vnode_t vp, vfs_context_t context)
++{
++	extern bool elden_wallpaper_class_d_mount(mount_t);
++	mount_t mount = vnode_mount(vp);
++	if (mount == NULL || !elden_wallpaper_class_d_mount(mount) ||
++	    (vfs_flags(mount) & MNT_CPROTECT) || vfs_isrdonly(mount) ||
++	    (!vnode_isreg(vp) && !vnode_isdir(vp))) {
++		return false;
++	}
++	proc_t caller = vfs_context_proc(context);
++	if (caller == PROC_NULL || !csproc_get_platform_binary(caller)) {
++		return false;
++	}
++	const char *identifier = cs_identity_get(caller);
++	return identifier && !strcmp(identifier, "com.apple.PosterBoard");
++}
++
++static void
++elden_wallpaper_note_class(const char *operation, unsigned value)
++{
++	static unsigned samples;
++	if (__atomic_fetch_add(&samples, 1, __ATOMIC_RELAXED) < 16) {
++		printf("ELDEN-WALLPAPER: PosterBoard %s class=%u\n", operation, value);
++	}
++}
++#endif
++
+ errno_t
+ VNOP_GETATTR(vnode_t vp, struct vnode_attr * vap, vfs_context_t ctx)
+ {
+@@ -3923,6 +3954,15 @@
+ 
+ 	_err = (*vp->v_op[vnop_getattr_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(getattr, vnode_t, vp);
++#if DEVELOPMENT || DEBUG
++	if (_err == 0 && VATTR_IS_ACTIVE(vap, va_dataprotect_class) &&
++	    (!VATTR_IS_SUPPORTED(vap, va_dataprotect_class) || vap->va_dataprotect_class == PROTECTION_CLASS_DIR_NONE) &&
++	    elden_wallpaper_has_class_d(vp, ctx)) {
++		vap->va_dataprotect_class = PROTECTION_CLASS_D;
++		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++		elden_wallpaper_note_class("read", PROTECTION_CLASS_D);
++	}
++#endif
+ 
+ 	return _err;
+ }
+@@ -3951,6 +3991,18 @@
+ 	a.a_vap = vap;
+ 	a.a_context = ctx;
+ 
++#if DEVELOPMENT || DEBUG
++	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class) && elden_wallpaper_has_class_d(vp, ctx)) {
++		elden_wallpaper_note_class("request", vap->va_dataprotect_class);
++		if (vap->va_dataprotect_class == PROTECTION_CLASS_D) {
++			VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
++			VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++			if (vap->va_active == 0) {
++				return 0;
++			}
++		}
++	}
++#endif
+ 	_err = (*vp->v_op[vnop_setattr_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(setattr, vnode_t, vp);
+ 

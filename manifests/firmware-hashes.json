@@ -1,0 +1,171 @@
+{
+  "schema_version": 1,
+  "device": {
+    "codename": "elden",
+    "model": "Lenovo Legion Y700 Gen 4 (TB322FC)",
+    "soc": "Qualcomm Snapdragon 8 Elite (SM8750P / Pakala)",
+    "vendor_os_reference": "ZUXOS 1.5.10.259 (Android 15)",
+    "target_os": "iPadOS 27.2.1 (24B156, iPad17,3 / j820ap)"
+  },
+  "policy": "Metadata-only integrity manifest. ZERO proprietary Apple, Qualcomm, Lenovo, Awinic, or Novatek firmware bytes are distributed in this repository. Users must obtain official iPadOS 27.2.1 (24B156) IPSW and extract vendor firmware from their own TB322FC device.",
+  "apple_ipados_24b156": {
+    "ipsw": {
+      "filename": "iPad17,1,iPad17,2,iPad17,3,iPad17,4_27.2.1_24B156_Restore.ipsw",
+      "bytes": 11870981675,
+      "sha256": "00016e2938e9b3c14f05f96cee8a3cf88b8bb5a9f4be6aa8c1d59ad717d27adc",
+      "source": "Official Apple iPadOS 27.2.1 (24B156) Restore IPSW for iPad17,3 (j820ap)"
+    },
+    "build_manifest": {
+      "filename": "BuildManifest.plist",
+      "bytes": 3017357,
+      "sha256": "4ccae02cb1333a3a14920a0dee34bf0d09b891312ae863a1254248a970041f87",
+      "source": "IPSW member BuildManifest.plist"
+    },
+    "kernelcache_im4p": {
+      "filename": "kernelcache.im4p",
+      "bytes": 24178995,
+      "sha256": "3856b7301d15cc3ad30abb816224713f7f5fc174498b6f996c99bf8466469998",
+      "source": "IPSW member kernelcache.release.ipad17"
+    },
+    "kernelcache_decompressed": {
+      "filename": "kernelcache.im4p.decompressed",
+      "bytes": 80396288,
+      "sha256": "26766ede824116440f25d3f21392e6a2882a02927643b9abdd7bf92215de2da4",
+      "source": "Decompressed MH_FILESET Mach-O from kernelcache.release.ipad17"
+    },
+    "appsync_os_executable_pins": {
+      "usr/libexec/installd": {
+        "sha256": "408906e8625f927a9165a13ec07398e4a21f7e1dd60d1ad385d17801bd0fdf06"
+      },
+      "System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/com.apple.MobileInstallationHelperService.xpc/com.apple.MobileInstallationHelperService": {
+        "sha256": "d0a25d6cdc5d99471e18895ba050bff23f9f9f94bba7a2843693de5df00a808c"
+      },
+      "System/Library/CoreServices/SpringBoard.app/SpringBoard": {
+        "sha256": "ff41677ffca18709052d945f27709c5928e22ff36269f0fdfbc981b11fd7119c"
+      }
+    }
+  },
+  "adreno830_gpu": {
+    "gen80000_gmu.bin": {
+      "symbol_prefix": "Gmu",
+      "bytes": 88896,
+      "sha256": "1ad8175e6cd01ea76c64d20b83600038c52dd29844b48d57b11b769b038863a5",
+      "device_path": "/vendor/firmware/gen80000_gmu.bin",
+      "partition_hint": "vendor_a (or linux-firmware qcom/gen80000_gmu.bin)"
+    },
+    "gen80000_sqe.fw": {
+      "symbol_prefix": "Sqe",
+      "bytes": 111892,
+      "sha256": "9c8f009bea112d7c06dd2ccb67e889999459e53b92f0f4859f5ea0db067ad6b5",
+      "device_path": "/vendor/firmware/gen80000_sqe.fw",
+      "partition_hint": "vendor_a"
+    },
+    "gen80000_aqe.fw": {
+      "symbol_prefix": "Aqe",
+      "bytes": 25340,
+      "sha256": "f04cb97e1e629b9003a26c5670b8f7e5b7bfeca95d35b2abd581fd8672efed20",
+      "device_path": "/vendor/firmware/gen80000_aqe.fw",
+      "partition_hint": "vendor_a"
+    },
+    "gen80000_zap.mbn": {
+      "symbol_prefix": "Zap",
+      "bytes": 12088,
+      "sha256": "8cf4191428da972095df365f1d3b171f45bbed806d6c0f3310cfc4dee00e04ae",
+      "device_path": "/vendor/firmware/gen80000_zap.mbn",
+      "partition_hint": "vendor_a (TB322FC OEM-signed ZAP shader)"
+    }
+  },
+  "vendor_blobs": {
+    "aw882xx_acf.bin": {
+      "subsystem": "audio",
+      "bytes": 1792,
+      "sha256": "9f2a14b4148c7dc4bc54f3a38d859a4939101e0e32387a626d62237b88074bb4",
+      "device_path": "/vendor/firmware/aw882xx_acf.bin",
+      "partition_hint": "vendor_a (Dual AW88461 Smart PA Music ACF profile, PID 0x2308)"
+    },
+    "novatek_ts_csot_3k_fw.bin": {
+      "subsystem": "touch",
+      "bytes": 253952,
+      "sha256": "413216d0e8738078414fa681262439ab6d1c181f02974215e0394f102fcc08dc",
+      "device_path": "/vendor/firmware/novatek_ts_csot_3k_fw.bin",
+      "partition_hint": "vendor_a (CSOT 3K Novatek NT36536 TDDI SPI4 firmware)"
+    },
+    "vpu35_4v.mbn": {
+      "subsystem": "iris-vpu",
+      "bytes": 2392776,
+      "sha256": "9cd5dbeda6d64f1a81128b1ab8590bb24d6700b8ecd1d4a52e3953963d751e1f",
+      "device_path": "/vendor/firmware/vpu35_4v.mbn",
+      "partition_hint": "vendor_a (Qualcomm Iris VPU35 H.264/HEVC firmware)"
+    },
+    "pack.bin": {
+      "subsystem": "sensors",
+      "bytes": 1863919,
+      "sha256": "f6b1ce4ea206b3e069788b4d77297cc0f0cd2aa9e48649bb1ed7b28f2a1f09f2",
+      "device_path": "/vendor/etc/sensors/ (assembled SSC registry/config pack)",
+      "partition_hint": "vendor_a + persist (Hexagon ADSP/SSC FastRPC sensor registry pack)"
+    },
+    "uefi_pmic_dxe": {
+      "subsystem": "uefi",
+      "filename_hint": "pmic_dxe_la.efi",
+      "bytes": 274432,
+      "sha256": "e34f2478c1719c5c53fe25255b6d6ec0a20ca544eade294b83e86185f861694a",
+      "device_path": "Extracted from stock TB322FC uefi_a / xbl_a FV",
+      "partition_hint": "uefi_a (Qualcomm PMIC DXE required by mu_wide_platforms PakalaPkg)"
+    }
+  },
+  "on_device_ufs_lun4_firmware": {
+    "note": "Loaded directly read-only from UFS LUN 4 stock partitions at XNU runtime; not embedded in the boot image. Hashes below are enforced by the kernel loaders.",
+    "bluetooth_wcn7861": {
+      "brhperifw20.tlv": {
+        "partition": "bluetooth_a",
+        "fat_path": "image/brhperifw20.tlv",
+        "bytes": 19884,
+        "sha256": "9a8de09a127a5943f8c23d4ee6005531b900f085740a292c9ab5a20e76db6cb5"
+      },
+      "brhperinv20.bin": {
+        "partition": "bluetooth_a",
+        "fat_path": "image/brhperinv20.bin",
+        "bytes": 741,
+        "sha256": "3c73215352ba6422a9f2639124d27f64ec83a4d2aa91b388439ca88ea31098d0"
+      },
+      "tmel_peach_20.elf": {
+        "partition": "modem_a",
+        "fat_path": "image/tmel_peach_20.elf",
+        "bytes": 56752,
+        "sha256": "a175c8d9d0e6b38b5ae23ff0175da795b14b8268919463d2b6e1cb2bfeebc9f8"
+      },
+      "brhbtfw20.tlv": {
+        "partition": "bluetooth_a",
+        "fat_path": "image/brhbtfw20.tlv",
+        "bytes": 219296,
+        "sha256": "837aea39d33e95a4ba272ef2a2306e5ecf9848853332d2f7b8002901d6af771d"
+      },
+      "brhbtnv20.bin": {
+        "partition": "bluetooth_a",
+        "fat_path": "image/brhbtnv20.bin",
+        "bytes": 13319,
+        "sha256": "f91354b0872f1f7680142df6852b2c8e67e3151ee2ad406b3d183a2fb539702e"
+      }
+    },
+    "wifi_wcn7861_paths": {
+      "partition": "modem_a",
+      "files": [
+        "image/peach/amss20.bin",
+        "image/peach/bdwlan.elf",
+        "image/peach/regdb.bin",
+        "image/peach/phy_ucode20.elf",
+        "image/peach/aux_ucode20.elf",
+        "image/peach/data20.msc",
+        "image/peach/qdss_trace_config_v2.cfg",
+        "image/tmel_peach_20.elf"
+      ]
+    },
+    "adsp_split_mdt_paths": {
+      "partition": "modem_a",
+      "files": [
+        "image/adsp.b00..bNN",
+        "image/adsp_dtb.b00..bNN"
+      ]
+    }
+  }
+}

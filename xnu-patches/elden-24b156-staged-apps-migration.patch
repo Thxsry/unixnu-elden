@@ -1,0 +1,122 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8883,12 +8883,58 @@
+ 		kfree_data(pending.pool, NATIVE_STAGED_APPS_POOL);
+ 	}
+ }
++#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
++extern volatile uint32_t native_data_persist_state;
++extern volatile uint64_t native_data_persist_first_lba;
++
++static bool
++elden_data_store_qualified(void)
++{
++	return native_data_persist_first_lba == UINT64_C(10017666) &&
++	       native_owner_data_seed_size == UINT64_C(978178801664) &&
++	       (native_data_persist_state == 2 || native_data_persist_state == 3);
++}
++#endif
++
++static int
++elden_staged_apps_request_migration(mount_t data_mount, vfs_context_t ctx)
++{
++	const char marker_path[] = "/private/var/datamigrator/migrate";
++	vnode_t marker = NULLVP;
++	int error = vnode_open(marker_path, O_CREAT | O_EXCL | FWRITE | O_NOFOLLOW, 0644, 0, &marker, ctx);
++	if (error == EEXIST) {
++		error = vnode_lookup(marker_path, VNODE_LOOKUP_NOFOLLOW, &marker, ctx);
++		if (!error) {
++			error = vnode_mount(marker) == data_mount && vnode_vtype(marker) == VREG ? 0 : EINVAL;
++			vnode_put(marker);
++		}
++		return error;
++	}
++	if (error) {
++		return error;
++	}
++	error = vnode_mount(marker) == data_mount ? VNOP_FSYNC(marker, MNT_WAIT, ctx) : EXDEV;
++	int close_error = vnode_close(marker, FWRITE, ctx);
++	return error ? error : close_error;
++}
++
+ static void
+ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+ {
+ 	uint32_t enabled = 0;
+-	if (!PE_parse_boot_argn("staged-apps", &enabled, sizeof(enabled)) || enabled != 1) {
++	if (!PE_parse_boot_argn("staged-apps", &enabled, sizeof(enabled)) || (enabled != 1 && enabled != 2)) {
+ 		return;
++	}
++	if (enabled == 2) {
++		bool qualified = false;
++#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
++		qualified = elden_data_store_qualified();
++#endif
++		if (!qualified) {
++			native_staged_apps_stage = -3;
++			native_staged_apps_error = EPERM;
++			return;
++		}
+ 	}
+ 	vfs_context_t ctx = vfs_context_current();
+ 	vnode_t vp = NULLVP, covered = data_mount->mnt_vnodecovered;
+@@ -8923,6 +8969,12 @@
+ 		} else {
+ 			native_staged_apps_walk(p, scratch, vp, path, MAXPATHLEN, buffer, chunk, ctx);
+ 		}
++		if (!native_staged_apps_failed && enabled == 2) {
++			error = elden_staged_apps_request_migration(data_mount, ctx);
++			if (error) {
++				native_staged_apps_fail(error);
++			}
++		}
+ 		if (!native_staged_apps_failed) {
+ 			vnode_t marker = NULLVP;
+ 			error = vnode_open(native_staged_apps_marker, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0644, 0, &marker, ctx);
+@@ -8948,10 +9000,6 @@
+ }
+ 
+ #if DEVELOPMENT || DEBUG
+-#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+-extern volatile uint32_t native_data_persist_state;
+-extern volatile uint64_t native_data_persist_first_lba;
+-#endif
+ /* A bounded filesystem round trip on Data. Persistent mode keeps the synced marker for a second boot. */
+ static void
+ elden_data_rw_probe(proc_t p, user_addr_t scratch, mount_t data_mount)
+@@ -8963,24 +9011,26 @@
+ 	DTEntry chosen, memory_map;
+ 	const void *value;
+ 	unsigned int size;
+-	(void) PE_parse_boot_argn("data-persist", &persist, sizeof(persist));
++	(void)PE_parse_boot_argn("data-persist", &persist, sizeof(persist));
++	(void)PE_parse_boot_argn("elden-persist-probe", &persist_probe, sizeof(persist_probe));
+ 	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+-	    SecureDTGetProperty(chosen, "ephemeral-storage", &value, &size) != kSuccess ||
+-	    size != sizeof(uint32_t) || *(const uint32_t *)value != 1 ||
+ 	    SecureDTLookupEntry(NULL, "/chosen/memory-map", &memory_map) != kSuccess ||
+ 	    SecureDTGetProperty(memory_map, "PackedRAMDisk", &value, &size) != kSuccess || size != 16) {
+-		printf("ELDEN_DATA_RW: status=%d temporary_ramdisk=0\n", EPERM);
++		printf("ELDEN_DATA_RW: status=%d packed_seed_missing\n", EPERM);
+ 		return;
+ 	}
+-
+-	(void)PE_parse_boot_argn("elden-persist-probe", &persist_probe, sizeof(persist_probe));
++	bool temporary = SecureDTGetProperty(chosen, "ephemeral-storage", &value, &size) == kSuccess &&
++	    size == sizeof(uint32_t) && *(const uint32_t *)value == 1;
++	if (temporary == (persist_probe != 0)) {
++		printf("ELDEN_DATA_RW: status=%d unexpected_storage_mode\n", EPERM);
++		return;
++	}
++
+ 	if (persist || persist_probe) {
+ 		bool qualified = false;
+ #if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+ 		qualified = persist == 2 && (persist_probe == 1 || persist_probe == 2) &&
+-		    native_data_persist_first_lba == UINT64_C(10017666) &&
+-		    native_owner_data_seed_size == UINT64_C(978178801664) &&
+-		    native_data_persist_state == (persist_probe == 1 ? 3 : 2);
++		    elden_data_store_qualified() && native_data_persist_state == (persist_probe == 1 ? 3 : 2);
+ #endif
+ 		if (!qualified) {
+ 			printf("ELDEN_DATA_RW: status=%d persistent_window_unverified\n", EPERM);

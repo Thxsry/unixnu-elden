@@ -1,0 +1,21 @@
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -965,13 +965,14 @@
+ 					else { b1++; }
+ 				}
+ 			}
+-			/* Progressive per-cluster stepping: absorb brief wakeups at mid-OPP before high-power cliffs. */
+-			if (b0 >= 2) {
++			/* Progressive per-cluster stepping: absorb brief wakeups at mid-OPP before high-power cliffs,
++			 * while allowing sustained single-core work (b0 >= 1, excluding cpugov/usb on cpu0) to boost. */
++			if (b0 >= 1) {
+ 				busy0_streak++;
+-				if (busy0_streak >= 2) {
++				if ((b0 >= 2 && busy0_streak >= 2) || busy0_streak >= 3) {
+ 					act0_until = (act0_until > now + 120ull) ? act0_until : (now + 120ull);
+ 				}
+-				if (b0 >= 3 && busy0_streak >= 4) {
++				if ((b0 >= 3 && busy0_streak >= 4) || busy0_streak >= 6) {
+ 					high0_until = (high0_until > now + 160ull) ? high0_until : (now + 160ull);
+ 				}
+ 				if (b0 >= 4 && busy0_streak >= 6 && elden_cpugov.cpu0_deci < 740) {

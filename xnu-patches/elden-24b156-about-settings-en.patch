@@ -1,0 +1,64 @@
+--- a/bsd/kern/EldenSystemGpuStart.inc
++++ b/bsd/kern/EldenSystemGpuStart.inc
+@@ -1,6 +1,6 @@
+ #if DEVELOPMENT || DEBUG
+-static const char elden_gpu_system_root[] = "/private/var/ngpu/elden24b156-5ea6bad22eb7";
+-static const uint8_t elden_gpu_system_sha256[] = { 0x5e, 0xa6, 0xba, 0xd2, 0x2e, 0xb7, 0x3c, 0x5, 0xc9, 0xcd, 0xa9, 0x47, 0x4a, 0x17, 0xd3, 0xfc, 0xd, 0x6d, 0x11, 0x8e, 0x31, 0x92, 0xd1, 0x7f, 0x1c, 0x11, 0xed, 0x93, 0x3d, 0xc, 0x4e, 0x5a };
++static const char elden_gpu_system_root[] = "/private/var/ngpu/elden24b156-1368f5675cf4";
++static const uint8_t elden_gpu_system_sha256[] = { 0x13, 0x68, 0xf5, 0x67, 0x5c, 0xf4, 0x8c, 0x77, 0x75, 0x27, 0x56, 0x59, 0xa6, 0x5c, 0x24, 0x4c, 0x72, 0xf4, 0x5b, 0xab, 0xea, 0x95, 0x88, 0xd9, 0x9a, 0x61, 0xb1, 0xa1, 0x1f, 0xd1, 0x57, 0x98 };
+ static bool elden_gpu_system_ready;
+ static mount_t elden_wallpaper_mount;
+ 
+@@ -32,7 +32,7 @@
+ 	}
+ 	const uint8_t *addon = NULL;
+ 	uint64_t size = 0;
+-	if (!native_ram_block_gpu_addon || !native_ram_block_gpu_addon(&addon, &size) || size != 24606776) {
++	if (!native_ram_block_gpu_addon || !native_ram_block_gpu_addon(&addon, &size) || size != 24684056) {
+ 		printf("ELDEN-GPU-SYSTEM: missing pinned addon\n");
+ 		return;
+ 	}
+@@ -54,11 +54,11 @@
+ 	printf("ELDEN-GPU-SYSTEM: addon files=%d new=%d same=%d failed=%d error=%d\n",
+ 	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same,
+ 	    native_gpu_addon_failed, native_gpu_addon_error);
+-	if (native_gpu_addon_files != 27 || native_gpu_addon_failed || native_gpu_addon_error ||
+-	    native_gpu_addon_written + native_gpu_addon_same != 27) {
++	if (native_gpu_addon_files != 30 || native_gpu_addon_failed || native_gpu_addon_error ||
++	    native_gpu_addon_written + native_gpu_addon_same != 30) {
+ 		return;
+ 	}
+-	static const char extensions_source[] = "/private/var/ngpu/elden24b156-5ea6bad22eb7/addons";
++	static const char extensions_source[] = "/private/var/ngpu/elden24b156-1368f5675cf4/addons";
+ 	static const char extensions[] = "/System/Library/Extensions";
+ 	static const char own_plugin[] = "/System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist";
+ 	native_gpu_addon_mount(p, scratch, 0x400, extensions_source, sizeof(extensions_source), extensions,
+@@ -74,8 +74,8 @@
+ 	    native_gpu_addon_status, elden_gpu_system_ready ? 1u : 0u);
+ 	if (!elden_gpu_system_ready) return;
+ 
+-	static const char background_source[] = "/private/var/ngpu/elden24b156-5ea6bad22eb7/wallpaper";
+-	static const char floating_source[] = "/private/var/ngpu/elden24b156-5ea6bad22eb7/wallpaper-floating";
++	static const char background_source[] = "/private/var/ngpu/elden24b156-1368f5675cf4/wallpaper";
++	static const char floating_source[] = "/private/var/ngpu/elden24b156-1368f5675cf4/wallpaper-floating";
+ #define ELDEN_DEFAULT_POSTER "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/"
+ #define ELDEN_POSTER_BACKGROUND ELDEN_DEFAULT_POSTER "7570.iPadOS_17_Background-1032w-1376h@2x~ipad.ca"
+ #define ELDEN_POSTER_FLOATING ELDEN_DEFAULT_POSTER "7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca"
+@@ -92,5 +92,17 @@
+ #undef ELDEN_DEFAULT_POSTER
+ 	printf("ELDEN-GPU-SYSTEM: wallpaper background=%d/%d floating=%d/%d\n",
+ 	    native_gpu_addon2_stage, native_gpu_addon2_status, native_gpu_addon3_stage, native_gpu_addon3_status);
++
++	unsigned about = 0;
++	if (PE_parse_boot_argn("elden-about", &about, sizeof(about)) && about == 1) {
++		static const char source[] = "/private/var/ngpu/elden24b156-1368f5675cf4/about-settings";
++		static const char target[] = "/System/Library/PreferenceBundles/AboutSettings.bundle";
++		static volatile int stage, status;
++		native_gpu_addon_mount(p, scratch, 0x400, source, sizeof(source), target, sizeof(target),
++		    "/System/Library/PreferenceBundles/AboutSettings.bundle/ModelNames.loctable",
++		    "/System/Library/PreferenceBundles/AboutSettings.bundle/EldenAbout.dylib",
++		    &stage, &status);
++		printf("ELDEN-ABOUT: mount stage=%d status=%d\n", stage, status);
++	}
+ }
+ #endif

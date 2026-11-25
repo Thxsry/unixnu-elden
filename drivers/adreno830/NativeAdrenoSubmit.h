@@ -1,0 +1,192 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef NATIVE_ADRENO_SUBMIT_H
+#define NATIVE_ADRENO_SUBMIT_H
+#include "NativeAdrenoRing.h"
+#include "NativeAdrenoVm.h"
+#include "NativeAdrenoStatus.h"
+
+/* IBs of one submission: a whole frame, so the ring prologue runs once per frame. */
+enum : size_t {NativeAdrenoSubmitMaxBuffers=128};
+enum : uint32_t {
+    NativeAdrenoSubmitJobs=44,
+    NativeAdrenoSubmitRanges=32,
+    NativeAdrenoSubmitRangeQueues=8,                       /* NativeAdrenoAbiMaxQueues: one client's queues */
+    NativeAdrenoSubmitSharedJobs=NativeAdrenoSubmitJobs-NativeAdrenoSubmitRanges,
+    NativeAdrenoSubmitInitialJobs=64,                      /* heap job pool initial/max capacity (Phase 2A) */
+    NativeAdrenoSubmitMaxJobs=256,
+    NativeAdrenoSubmitMaxPerClient=6,                      /* uniform per-client pipelining depth (no process whitelists) */
+    NativeAdrenoSubmitRetryLimitUs=300000,                 /* longest in-kernel wait for ring space */
+    NativeAdrenoSubmitHighContentionUs=50000,              /* contention window after a high-priority submit (50 ms) */
+    NativeAdrenoSubmitHeavyEmaUs=6000,                     /* heavy low-prio client threshold (>6 ms EMA GPU time) */
+    NativeAdrenoSubmitPostHighWindowUs=2500,               /* post-high-prio completion launch window (<=2.5 ms) */
+    NativeAdrenoSubmitHeavyPaceUs=200000,                  /* minimum spacing between heavy low-prio submits under contention (200 ms, breaks 33 ms resonance) */
+    NativeAdrenoSubmitHistory=64,                          /* fences remembered for fault attribution */
+};
+
+/* Priority admission stats: [0] set_prio_ok, [1] high_submits, [2] low_submits, [3] low_yields,
+ * [4] low_depth_caps, [5] low_starve_bypass, [6] set_prio_err, [7] high_prio_sets, [8] low_heavy_pace. */
+extern "C" {extern volatile uint64_t native_adreno_prio_stats[9];}
+
+static constexpr IOReturn NativeAdrenoSubmitRetry=IOReturn(0xe00002dbu);
+#if defined(kIOReturnNoSpace)
+static_assert(NativeAdrenoSubmitRetry==kIOReturnNoSpace,"NativeAdrenoSubmitRetry is kIOReturnNoSpace's value");
+#endif
+struct NativeAdrenoSubmitBuffer {
+    uint64_t handle;
+    uint64_t iova;
+    size_t bytes;      /* Complete indirect-buffer range in bytes. */
+};
+struct NativeAdrenoSubmitStats {
+    uint32_t submissions,completed,timeouts,poisoned_jobs;
+    uint32_t busy,retries,abandoned,sweeps;
+    size_t references_held,references_retired,peak_jobs;
+};
+enum NativeAdrenoSubmitLock : uint32_t {NativeAdrenoSubmitLockRing,NativeAdrenoSubmitLockMemory};
+struct NativeAdrenoSubmitLocks {
+    void *cookie;
+    void (*lock)(void *cookie,NativeAdrenoSubmitLock which);
+    void (*unlock)(void *cookie,NativeAdrenoSubmitLock which);
+};
+
+class NativeAdrenoSubmit final {
+    struct Job {
+        NativeAdrenoVm *vm=nullptr;
+        uint32_t fence=0;
+        uint32_t queue=0;
+        uint32_t context=0;
+        uint32_t count=0;
+        bool active=false;
+        bool high_prio=false;
+        uint64_t submit_us=0;
+        uint64_t start_us=0;
+        uint64_t handles[NativeAdrenoSubmitMaxBuffers]{};
+    };
+    struct ClientPacing {
+        uint32_t range=0;
+        uint32_t context=0;
+        bool valid=false;
+        bool has_ema=false;
+        uint64_t ema_gpu_us=0;
+        uint64_t last_submit_us=0;
+    };
+    struct HistoryEntry {
+        uint32_t fence=0;
+        uint32_t client_id=0;
+        bool valid=false;
+    };
+    Job *jobs_=nullptr;
+    size_t job_cap_=0;
+    NativeAdrenoVm *vm_=nullptr;         /* default/kernel VM */
+    NativeAdrenoVm *table_vm_=nullptr;   /* VM currently installed/queued on the ring */
+    NativeAdrenoRing *ring_=nullptr;
+    NativeAdrenoSubmitLocks locks_{};
+    NativeAdrenoSubmitStats stats_{};
+    unsigned table_mode_=0;              /* 0 shared VM, 1 CPU TTBR0 switch while idle, 2 CP_SMMU_TABLE_UPDATE */
+    IOReturn (*write_table_)(void *,uint64_t)=nullptr;
+    void *table_cookie_=nullptr;
+    bool attached_=false,poisoned_=false,halted_=false;
+    volatile uint32_t high_prio_waiters_=0;
+    uint64_t last_high_submit_us_=0;
+    uint64_t last_high_complete_us_=0;
+    uint64_t last_job_complete_us_=0;
+    ClientPacing client_pacing_[NativeAdrenoSubmitRanges]{};
+    uint64_t scratch_handles_[NativeAdrenoSubmitMaxBuffers]{};
+    uint32_t scratch_words_[NativeAdrenoSubmitMaxBuffers*4]{};
+    HistoryEntry history_[NativeAdrenoSubmitHistory]{};
+
+    static uint64_t nowUs(uint64_t hint_us=0);
+    Job *findLocked(uint32_t fence);
+    Job *slotLocked(uint32_t range);
+    bool growJobsLocked();
+    bool rangeOutstandingLocked(uint32_t first,uint32_t count) const;
+    uint32_t oldestRangeFenceLocked(uint32_t range,uint32_t *unfinished_count=nullptr) const;
+    uint32_t newestHighFenceLocked(uint32_t *unfinished_count=nullptr) const;
+    bool hasUnfinishedJobLocked() const;
+    void updateClientEmaLocked(uint32_t range,uint32_t context,uint64_t dur_us);
+    bool vmOutstandingLocked(const NativeAdrenoVm *vm) const;
+    size_t outstandingLocked() const;
+    IOReturn releaseLocked(Job &);
+    IOReturn retireCompletedLocked(uint64_t now_us=0);
+    IOReturn poison();
+    void dropReferences(NativeAdrenoVm *vm,const uint64_t *handles,size_t count);
+    uint32_t completedValue() const;
+    NativeAdrenoRingFence state(uint32_t fence,uint32_t *observed) const;
+public:
+    NativeAdrenoSubmit()=default;
+    ~NativeAdrenoSubmit()=default;
+    NativeAdrenoSubmit(const NativeAdrenoSubmit &)=delete;
+    NativeAdrenoSubmit &operator=(const NativeAdrenoSubmit &)=delete;
+
+    IOReturn attach(NativeAdrenoVm *,NativeAdrenoRing *);
+    IOReturn detach();
+    IOReturn attachLocks(const NativeAdrenoSubmitLocks *);
+    void lock(NativeAdrenoSubmitLock which) const {if(locks_.lock)locks_.lock(locks_.cookie,which);}
+    void unlock(NativeAdrenoSubmitLock which) const {if(locks_.unlock)locks_.unlock(locks_.cookie,which);}
+
+    /* Per-process TTBR0 switching configuration (Phase 2A): mode 0 off, 1 CPU TTBR0 write, 2 CP_SMMU_TABLE_UPDATE. */
+    IOReturn setTableSwitching(unsigned mode,IOReturn (*write)(void *,uint64_t),void *cookie);
+    unsigned tableMode() const {return table_mode_;}
+    /* Ensure CB0 TTBR0 no longer points at vm and no job references vm before destroyVm(). */
+    IOReturn forgetVm(NativeAdrenoVm *vm,const NativeAdrenoRingClock *clock,uint32_t timeout_us);
+    /* Reset software TTBR0 tracking back to the kernel VM (post-slumber wake / SMMU restore / CP restart). */
+    void resetTableTracking();
+
+    void enterHighPriority() {__atomic_fetch_add(&high_prio_waiters_,1u,__ATOMIC_ACQ_REL);}
+    void leaveHighPriority() {__atomic_fetch_sub(&high_prio_waiters_,1u,__ATOMIC_ACQ_REL);}
+    uint32_t highPrioWaiters() const {return __atomic_load_n(&high_prio_waiters_,__ATOMIC_ACQUIRE);}
+
+    IOReturn submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitBuffer *,size_t,uint32_t queue,uint32_t *fence,
+        uint32_t *retry_fence=nullptr,uint32_t context=0,uint32_t source=NativeAdrenoRingSourceExternal,
+        bool high_prio=false,uint64_t now_us=0,bool allow_throttle=true,uint32_t *retry_wait_us=nullptr);
+    IOReturn submit(const NativeAdrenoSubmitBuffer *buffers,size_t count,uint32_t queue,uint32_t *fence,
+        uint32_t *retry_fence=nullptr,uint32_t context=0,uint32_t source=NativeAdrenoRingSourceExternal,
+        bool high_prio=false,uint64_t now_us=0,bool allow_throttle=true,uint32_t *retry_wait_us=nullptr)
+    {return submit(vm_,buffers,count,queue,fence,retry_fence,context,source,high_prio,now_us,allow_throttle,retry_wait_us);}
+
+    bool queueOutstanding(uint32_t queue) const;
+    bool rangeOutstanding(uint32_t first,uint32_t count) const;
+    IOReturn waitRange(uint32_t first,uint32_t count,const NativeAdrenoRingClock *,uint32_t timeout_us);
+    IOReturn retireCompleted(uint64_t now_us=0);
+    IOReturn waitAll(const NativeAdrenoRingClock *,uint32_t timeout_us);
+    IOReturn wait(uint32_t fence,const NativeAdrenoRingClock *,uint32_t timeout_us);
+    bool issued(uint64_t fence) const;
+    bool completed(uint32_t fence) const;
+    uint32_t lastSubmitted() const;
+    IOReturn rangesInFlight(uint32_t completed,uint32_t issued,uint32_t *ranges) const;
+    /* Returns kIOReturnSuccess and *client_id when every fence in (completed, issued] belongs to one client_id. */
+    IOReturn clientInFlight(uint32_t completed,uint32_t issued,uint32_t *client_id) const;
+    IOReturn halt(uint32_t *ranges_in_flight,uint32_t *oldest_range=nullptr,uint32_t *client_ids=nullptr,
+        size_t max_client_ids=0,size_t *client_id_count=nullptr);
+    void resume();
+    bool halted() const {return __atomic_load_n(&halted_,__ATOMIC_ACQUIRE);}
+    IOReturn recover(uint32_t *abandoned_ranges);
+    bool poisoned() const {return poisoned_;}
+    size_t outstanding() const;
+    NativeAdrenoSubmitStats stats() const {return stats_;}
+};
+
+class NativeAdrenoSubmitGuard final {
+    const NativeAdrenoSubmit *submit_;
+    NativeAdrenoSubmitLock which_;
+public:
+    NativeAdrenoSubmitGuard(const NativeAdrenoSubmit *submit,NativeAdrenoSubmitLock which):submit_(submit),which_(which)
+    {if(submit_)submit_->lock(which_);}
+    ~NativeAdrenoSubmitGuard() {if(submit_)submit_->unlock(which_);}
+    NativeAdrenoSubmitGuard(const NativeAdrenoSubmitGuard &)=delete;
+    NativeAdrenoSubmitGuard &operator=(const NativeAdrenoSubmitGuard &)=delete;
+};
+
+template<class Call,class Sleep,class Now>
+static inline IOReturn NativeAdrenoSubmitWithRetry(Call call,Sleep sleep,Now now,uint64_t limit_us=NativeAdrenoSubmitRetryLimitUs)
+{
+    const uint64_t began=now();
+    for(;;) {
+        uint32_t retry_fence=0;
+        const IOReturn status=call(&retry_fence);
+        if(status!=NativeAdrenoSubmitRetry)return status;
+        const uint64_t at=now();
+        if(at-began>=limit_us)return kIOReturnBusy;
+        sleep(retry_fence,began+limit_us);
+    }
+}
+#endif

@@ -1,0 +1,2111 @@
+diff --git a/crates/metal2vulkan-runtime/src/clear_reach.rs b/crates/metal2vulkan-runtime/src/clear_reach.rs
+index baa0a58..b6c7866 100644
+--- a/crates/metal2vulkan-runtime/src/clear_reach.rs
++++ b/crates/metal2vulkan-runtime/src/clear_reach.rs
+@@ -329,11 +329,32 @@ pub(super) fn dont_care_clear(pf: PixelFormat) -> vk::ClearColorValue {
+ /// written, `nan_clear.rs`) clears to Metal's answer where the device can hold it, 0 for a
+ /// `Depth16Unorm`, and elsewhere to 1.0, the value Metal's depth test orders a NaN nearest
+ /// ([`DontCareLoads::cleared_depth`]).
++/// Whether a `DontCare` memoryless color attachment needs to be cleared to zero for Metal
++/// semantics: true whenever the pass reaches tiles and any command, resolve, sample-planes fetch,
++/// or store observes its contents; false when nothing reads or stores it (keeping `DontCare`).
++#[inline]
++fn memoryless_dont_care_needs_clear(
++    reach: PassReach,
++    index: usize,
++    memoryless_reads: u32,
++    resolves_or_planes: bool,
++    store: StoreAction,
++) -> bool {
++    if reach == PassReach::Nothing {
++        return false;
++    }
++    1u32.checked_shl(index as u32)
++        .is_some_and(|bit| memoryless_reads & bit != 0)
++        || resolves_or_planes
++        || store != StoreAction::DontCare
++}
++
+ pub(super) fn dont_care_loads(
+     layout: &mut PassLayout,
+     reach: PassReach,
+     unstored: UnstoredLoads,
+     copies_in: [bool; 2],
++    memoryless_reads: u32,
+ ) -> DontCareLoads {
+     let load = match reach {
+         PassReach::Nothing => LoadAction::Load,
+@@ -355,9 +376,20 @@ pub(super) fn dont_care_loads(
+         // A memoryless color reads zero in every tile a draw touches, the only tiles where a
+         // fragment reads it (an Apple M4: a framebuffer fetch of one read 0 in
+         // 52 runs of 52, also after a pass that cleared other bytes into the tiles), and it is
+-        // never stored: a clear to zero is Metal's answer exactly, in a pass that draws.
++        // never stored: a clear to zero is Metal's answer whenever a draw or resolve reads it;
++        // where nothing in the pass reads or resolves it, its initial contents are unobservable
++        // and keeping `DontCare` avoids a full-screen clear.
+         if color.load == LoadAction::DontCare && color.memoryless {
+-            if reach != PassReach::Nothing {
++            let resolves_or_planes = color.resolve.is_some()
++                || color.copied_resolve.is_some()
++                || color.planes.is_some();
++            if memoryless_dont_care_needs_clear(
++                reach,
++                index,
++                memoryless_reads,
++                resolves_or_planes,
++                color.store,
++            ) {
+                 color.load = LoadAction::Clear;
+                 color.clear = dont_care_clear(color.target.texture.pixel_format());
+             }
+@@ -1391,4 +1423,57 @@ mod tests {
+             }
+         }
+     }
++
++    #[test]
++    fn memoryless_dont_care_clears_only_when_read_or_resolved() {
++        use super::{memoryless_dont_care_needs_clear, PassReach};
++        use crate::render_values::StoreAction;
++        // Unread, unresolved, unstored memoryless color stays DontCare even when draws run.
++        assert!(!memoryless_dont_care_needs_clear(
++            PassReach::Draws,
++            1,
++            0,
++            false,
++            StoreAction::DontCare
++        ));
++        assert!(!memoryless_dont_care_needs_clear(
++            PassReach::Every,
++            1,
++            1 << 0, // only color 0 read, not color 1
++            false,
++            StoreAction::DontCare
++        ));
++        // Nothing reached: never clears.
++        assert!(!memoryless_dont_care_needs_clear(
++            PassReach::Nothing,
++            1,
++            1 << 1,
++            true,
++            StoreAction::Store
++        ));
++        // Read by shader/blend/tile/ICB -> clears to zero.
++        assert!(memoryless_dont_care_needs_clear(
++            PassReach::Draws,
++            1,
++            1 << 1,
++            false,
++            StoreAction::DontCare
++        ));
++        // Resolved or sample-planes -> clears to zero.
++        assert!(memoryless_dont_care_needs_clear(
++            PassReach::Draws,
++            1,
++            0,
++            true,
++            StoreAction::DontCare
++        ));
++        // Stored -> clears to zero.
++        assert!(memoryless_dont_care_needs_clear(
++            PassReach::Draws,
++            1,
++            0,
++            false,
++            StoreAction::Store
++        ));
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 151a2bd..a7bf47d 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -1917,6 +1917,10 @@ pub(crate) struct RenderLowering {
+     /// form): its descriptor sets view the attachment's image, which then stays the pass's
+     /// (`kept_bytes.rs`).
+     inputs_read: BTreeSet<u32>,
++    /// Pass color indices (bitmask) whose memoryless attachment's prior contents any command of
++    /// the pass may read (via framebuffer fetch, blending, fragment imageblock, logic op, tile
++    /// dispatch, or indirect execution).
++    memoryless_reads: u32,
+     /// The kept-attachment notices of the layout as it stands (`degrade_kept_attachments`),
+     /// decided at the first draw or execution under it; `None` until then, and again each time
+     /// the encoder changes its layout: installs another, sets a color's store action or resolve,
+@@ -2673,6 +2677,7 @@ impl RenderLowering {
+                 drawn: room.drawn,
+                 coverage: linear_attachment::Coverage::default(),
+                 inputs_read: BTreeSet::new(),
++                memoryless_reads: 0,
+                 kept_attachments: None,
+                 extended_written,
+                 extended,
+@@ -4734,6 +4739,7 @@ impl RenderLowering {
+             drawn,
+             coverage,
+             inputs_read,
++            memoryless_reads,
+             residency,
+             extended,
+             mut reload_at,
+@@ -4763,9 +4769,12 @@ impl RenderLowering {
+         // command buffer the encoder holds for the pass (`render/inline_first.rs`), and the
+         // instances' after a split that recorded inline there too (`render/inline_splits.rs`):
+         // the pass's leading `inlined` instances.
+-        let inline_objects = match inline {
+-            inline_first::Inline::Begun(begun) => Some(begun.objects()),
+-            inline_first::Inline::Never | inline_first::Inline::Open { .. } => None,
++        let (inline_objects, first_backed) = match inline {
++            inline_first::Inline::Begun(begun) => {
++                let first_backed = begun.first_backed;
++                (Some(begun.objects()), first_backed)
++            }
++            inline_first::Inline::Never | inline_first::Inline::Open { .. } => (None, false),
+         };
+         let inline = inline_objects.is_some();
+         let inlined = instances
+@@ -5079,7 +5088,25 @@ impl RenderLowering {
+             },
+             None => [true; 2],
+         };
+-        let dont_care = clear_reach::dont_care_loads(&mut layout, reach, unstored, copies_in);
++        let mut memoryless_reads = memoryless_reads;
++        if !executions.is_empty() || !dispatches.is_empty() {
++            memoryless_reads = u32::MAX;
++        } else {
++            for index in 0..layout.colors.len() {
++                if extended.made(index as u32) {
++                    if let Some(bit) = 1u32.checked_shl(index as u32) {
++                        memoryless_reads |= bit;
++                    }
++                }
++            }
++        }
++        let dont_care = clear_reach::dont_care_loads(
++            &mut layout,
++            reach,
++            unstored,
++            copies_in,
++            memoryless_reads,
++        );
+         // A depth whose `DontCare` load took a clear: at a NaN clear depth, which the device's
+         // clear cannot hold (`clear_reach::dont_care_loads`), and of a `Depth16Unorm` at a depth
+         // a device rounding to nearest takes above Metal's truncation (`clear_value.rs`), as a
+@@ -5716,7 +5743,7 @@ impl RenderLowering {
+         // first instance loaded, which no draw of it wrote over (`render/inline_first.rs`). Where
+         // the instance after it recorded inline too, the backings arrived with it and were
+         // cleared before it (`render/inline_splits.rs`): their uses are these, recorded there.
+-        let backings_after_first = match inline {
++        let backings_after_first = match inline && !first_backed {
+             true => Clears::plan(
+                 (layout.colors.iter().flatten())
+                     .filter(|c| {
+@@ -7230,19 +7257,62 @@ impl RenderLowering {
+             })
+     }
+ 
+-    /// Whether a draw of `pipeline`, its colors routed by `routing` (its variant zeroing the pass
+-    /// colors at no place of its record where `zeroed`), writes a pass color of a memoryless
+-    /// texture rendered in place, through no stand-in (`linear_attachment::pass_writes`): what no
+-    /// instance recorded inline does (`render/inline_first.rs`).
+-    fn writes_memoryless(&self, pipeline: &DrawingState, routing: &Routing, zeroed: bool) -> bool {
+-        let writes = linear_attachment::writes(&pipeline.base().graphics.color_attachments);
+-        let writes = linear_attachment::pass_writes(&writes, routing, zeroed);
+-        (self.layout.colors.iter().zip(writes)).any(|(color, write)| {
+-            write.is_some()
+-                && color.as_ref().is_some_and(|color| {
+-                    color.stand_in.is_none() && (color.memoryless || memoryless(&color.target))
+-                })
+-        })
++    /// Bitmask of pass color indices whose attachments are memoryless (in place or already
++    /// backed).
++    pub(super) fn memoryless_color_mask(&self) -> u32 {
++        let mut mask = 0u32;
++        for (index, color) in self.layout.colors.iter().enumerate() {
++            if color.as_ref().is_some_and(|c| {
++                c.memoryless
++                    || memoryless(&c.target)
++                    || c.stand_in
++                        .as_ref()
++                        .is_some_and(|s| s.cause == Cause::Backing && memoryless(&s.own))
++            }) {
++                if let Some(bit) = 1u32.checked_shl(index as u32) {
++                    mask |= bit;
++                }
++            }
++        }
++        mask
++    }
++
++    /// Bitmask of memoryless pass color indices whose prior contents a draw of `graphics` routed
++    /// by `routing` may read (through framebuffer fetch input/storage attachments, color
++    /// blending, fragment imageblock access, or logic operations).
++    pub(super) fn draw_memoryless_reads(
++        &self,
++        graphics: &GraphicsState,
++        routing: &Routing,
++    ) -> u32 {
++        let ml = self.memoryless_color_mask();
++        if ml == 0 || graphics.rasterizer_discard {
++            return 0;
++        }
++        let mut reads = 0u32;
++        for input in &graphics.input_attachments {
++            if let Some(bit) = 1u32.checked_shl(input.color_index) {
++                reads |= bit;
++            }
++        }
++        for storage in &graphics.storage_attachments {
++            if let Some(bit) = 1u32.checked_shl(storage.color_index) {
++                reads |= bit;
++            }
++        }
++        for (&state_index, &pass_index) in &routing.placed {
++            if let Some(Some(color)) = graphics.color_attachments.get(state_index as usize) {
++                if color.blend.is_some() && !color.write_mask.is_empty() {
++                    if let Some(bit) = 1u32.checked_shl(pass_index) {
++                        reads |= bit;
++                    }
++                }
++            }
++        }
++        if graphics.fragment_imageblock.is_some() || graphics.logic_op.is_some() {
++            reads |= ml;
++        }
++        reads & ml
+     }
+ 
+     /// Whether the pass's color `index` renders into its own target for the rest of the pass,
+@@ -9224,7 +9294,6 @@ impl RenderLowering {
+         if device.argument_pixel_samplers_noted(stages).is_some() {
+             device.degrade_argument_pixel_samplers(stages, argument_samplers.take(device));
+         }
+-        let zeroes_colors = !settings.routed_colors.zeroed.is_empty();
+         let DrawSettings {
+             failing_state,
+             amplification,
+@@ -9707,30 +9776,18 @@ impl RenderLowering {
+         let leading = snapshot.as_ref().is_some_and(|w| w.leading);
+         let storage_colors = self.storage_colors(&facts);
+         let apart = snapshot_split || leading || storage_colors & self.current.feedback.0 != 0;
+-        // A draw that writes a memoryless color the pass renders in place, which no instance
+-        // recorded inline writes: the pass's first draw that records keeps its first instance in
+-        // a secondary, and a later one records into a new instance after the inline one
+-        // (`render/inline_first.rs`).
+-        let deciding = matches!(self.inline, inline_first::Inline::Open { .. });
+-        let unheld_writes = (self.current.inline || deciding)
+-            && self.writes_memoryless(&pipeline, routing, zeroes_colors);
+-        let first_write = self.current.inline && unheld_writes;
+         let (next, stood) = self.next_instance(
+             (&fetched, Some(&pipeline)),
+             (stencil_use.is_some(), tests_use.is_some()),
+             views,
+             (
+-                (ordered || storage_split || after_barrier || apart || first_write)
+-                    && !self.replaying,
++                (ordered || storage_split || after_barrier || apart) && !self.replaying,
+                 behind_loads,
+             ),
+             hidden,
+             &routing.locations,
+             &reformats,
+         )?;
+-        if first_write && matches!(next, Next::New { split: true, .. }) {
+-            device.shared().counts.inline_memoryless_write_split();
+-        }
+         if attached {
+             self.core.counts().attachment_read_through_copy();
+         }
+@@ -11289,7 +11346,7 @@ impl RenderLowering {
+         let inline = self.inline_begin(
+             &next,
+             stood.as_deref(),
+-            (!empty && !culled, made_ahead, unheld_writes),
++            (!empty && !culled, made_ahead),
+             feedback,
+         )?;
+         // And a later instance of such a pass after a split, where it can, the instance before's
+@@ -11337,8 +11394,25 @@ impl RenderLowering {
+         // arriving (`render/draw_again.rs`, re-homed past a split).
+         let split_only = later_instance && stood.is_none() && continuation.is_none();
+         self.snapshots_alone = snapshots_alone && !begun && !later_instance;
++        let deferred_first_draw = match (&inline, &split_inline, &next) {
++            (Some(_), _, _) => inline_first::has_memoryless_color(&self.layout),
++            (None, None, Next::Current) => {
++                self.current
++                    .kept
++                    .as_ref()
++                    .is_some_and(inline_splits::Kept::is_first)
++                    && inline_first::has_memoryless_color(&self.layout)
++            }
++            _ => false,
++        };
++        let unpushed_memoryless_input = deferred_first_draw
++            && set.is_some()
++            && !graphics.input_attachments.is_empty()
++            && writes
++                .iter()
++                .any(|w| w.ty == vk::DescriptorType::INPUT_ATTACHMENT);
+         // Recording starts here: nothing below can be refused.
+-        if let Some(written) = written {
++        if let Some(written) = written.filter(|_| !unpushed_memoryless_input) {
+             self.core.keep_set_zero(written, &writes);
+         }
+         self.driver_restarts |= tessellation.is_some_and(|t| !t.emulated);
+@@ -11368,8 +11442,6 @@ impl RenderLowering {
+             Split::AttachedRead
+         } else if apart {
+             Split::Feedback
+-        } else if first_write {
+-            Split::MemorylessWrite
+         } else if pending_split {
+             Split::PendingPipeline
+         } else if self.replaying {
+@@ -11431,6 +11503,18 @@ impl RenderLowering {
+         // (`Bound::records`): what it holds kept (`Kept::settled`).
+         let (mut barriered, mut draw_alone, mut through_record) = (false, false, None);
+         if !empty && !culled {
++            self.memoryless_reads |= self.draw_memoryless_reads(graphics, routing);
++            if unpushed_memoryless_input {
++                if let (Some(raw_set), Some(kept)) = (set, self.current.kept.as_mut()) {
++                    for w in writes.iter() {
++                        if w.ty == vk::DescriptorType::INPUT_ATTACHMENT {
++                            if let binding::Info::Image(info) = w.info {
++                                kept.note_input_set(raw_set, w.binding, w.element, info);
++                            }
++                        }
++                    }
++                }
++            }
+             for source in index.into_iter().chain(indirect) {
+                 match (source.copy_steps(&mut self.core), before_instance) {
+                     (Some(copy), true) => self.steps_before().push(Before::Copy(copy)),
+@@ -12051,7 +12135,7 @@ impl RenderLowering {
+             && bound_each.is_none()
+             && !reads_tile_memory
+             && !apart
+-            && !first_write
++            && !unpushed_memoryless_input
+             && storage_colors == 0
+             // A draw that reads input attachments ordered between draws alone and writes a color
+             // of its pass meets its own writes: drawn again, it records after a barrier.
+diff --git a/crates/metal2vulkan-runtime/src/render/draw_again/rebound.rs b/crates/metal2vulkan-runtime/src/render/draw_again/rebound.rs
+index 4ce8c9c..ff2e60c 100644
+--- a/crates/metal2vulkan-runtime/src/render/draw_again/rebound.rs
++++ b/crates/metal2vulkan-runtime/src/render/draw_again/rebound.rs
+@@ -710,7 +710,7 @@ impl RenderLowering {
+     /// made, as every step's is.
+     fn begin_carried(&mut self, feedback: Feedback) -> Result<(), Error> {
+         let next = super::super::Next::Current;
+-        let begin = self.inline_begin(&next, None, (true, true, false), feedback)?;
++        let begin = self.inline_begin(&next, None, (true, true), feedback)?;
+         if let Some(begin) = begin {
+             self.begin_inline(begin);
+         }
+@@ -1438,7 +1438,14 @@ impl RenderLowering {
+             .then_some(live.settled.as_ref())
+             .flatten();
+         let unsettled = || crate::error::internal("a draw rebound unsettled");
+-        let objects = kept.ok_or_else(unsettled)?.settled().variant.objects();
++        let settled_draw = kept.ok_or_else(unsettled)?.settled();
++        let objects = settled_draw.variant.objects();
++        let draw_ml_reads = self.again.kept.as_ref().map_or(0, |kept| {
++            self.draw_memoryless_reads(
++                &settled_draw.variant.pipeline().graphics,
++                &kept.settings.routing,
++            )
++        });
+         // Of a draw carried in (`render/carried.rs`), what every step retains beyond its tables'
+         // objects and index buffer: its pipeline state, its variant's objects and the `VkPipeline`
+         // its recording names. The command buffer of one carried across a commit holds none of
+@@ -1521,6 +1528,17 @@ impl RenderLowering {
+             true => &live.pushed,
+             false => &[],
+         };
++        let unpushed_input = set.is_some()
++            && self
++                .current
++                .kept
++                .as_ref()
++                .is_some_and(crate::render::inline_splits::Kept::is_first)
++            && live
++                .kept
++                .writes
++                .iter()
++                .any(|w| w.ty == vk::DescriptorType::INPUT_ATTACHMENT);
+         let uses = &live.uses;
+         let prefix = uses.prefix();
+         // Its uses are of the kept draw's access types, its plan's: none writes or reads
+@@ -1719,6 +1737,18 @@ impl RenderLowering {
+         // An instance recorded inline after a split keeps its draws' recordings in its room until
+         // its copies are known, recorded then through the pass's record (`render/inline_splits.rs`):
+         // this one's too, through no record of its own.
++        self.memoryless_reads |= draw_ml_reads;
++        if unpushed_input {
++            if let (Some(raw_set), Some(held)) = (set, self.current.kept.as_mut()) {
++                for w in &live.kept.writes {
++                    if w.ty == vk::DescriptorType::INPUT_ATTACHMENT {
++                        if let crate::binding::Info::Image(info) = w.info {
++                            held.note_input_set(raw_set, w.binding, w.element, info);
++                        }
++                    }
++                }
++            }
++        }
+         let room = self.current.kept.is_some();
+         match (pairs, &mut self.current.kept) {
+             // A reader that reads the copy taken before the pass keeps its query's begin and end
+@@ -1788,7 +1818,7 @@ impl RenderLowering {
+             }
+         }
+         let settled = bound.records();
+-        if let Some(written) = written {
++        if let Some(written) = written.filter(|_| !unpushed_input) {
+             self.core.keep_set_zero(written, &live.kept.writes);
+         }
+         let kept = (self.again.kept.as_mut())
+diff --git a/crates/metal2vulkan-runtime/src/render/executions.rs b/crates/metal2vulkan-runtime/src/render/executions.rs
+index 1f2971f..fe87c74 100644
+--- a/crates/metal2vulkan-runtime/src/render/executions.rs
++++ b/crates/metal2vulkan-runtime/src/render/executions.rs
+@@ -668,6 +668,7 @@ impl RenderLowering {
+             continuation,
+             crate::work_counts::Split::Execution,
+         );
++        self.memoryless_reads |= self.memoryless_color_mask();
+         let draws = self
+             .core
+             .command_buffer()
+@@ -3352,6 +3353,7 @@ impl RenderExecution {
+             // A pass that executes render commands keeps its attachments over buffers in place
+             // (`kept_bytes.rs`), whatever its draws read.
+             inputs_read: BTreeSet::new(),
++            memoryless_reads: 0,
+             kept_attachments: None,
+             // The executing encoder announces for the execution (`defer_execution`).
+             extended_written: BTreeSet::new(),
+diff --git a/crates/metal2vulkan-runtime/src/render/inline_first.rs b/crates/metal2vulkan-runtime/src/render/inline_first.rs
+index d4a61e2..d4df4a7 100644
+--- a/crates/metal2vulkan-runtime/src/render/inline_first.rs
++++ b/crates/metal2vulkan-runtime/src/render/inline_first.rs
+@@ -169,7 +169,7 @@ use super::{Instance, Next, RenderLowering, ViewSetup};
+ use crate::clear_reach;
+ use crate::device::Device;
+ use crate::error::Error;
+-use crate::render_pass::{ColorTarget, DepthStencilTarget, PassLayout};
++use crate::render_pass::{DepthStencilTarget, PassLayout};
+ use crate::render_target::{
+     self, Feedback, FramebufferObject, PassShape, Position, RenderPassObject,
+ };
+@@ -206,6 +206,9 @@ pub(super) struct Begun {
+     /// How many times memoryless colors' backings arrived at a split such an instance began
+     /// (`render/inline_splits.rs`), each changing the attachments a framebuffer holds.
+     pub(super) stood: u32,
++    /// Whether the pass's first instance rendered directly into memoryless colors' backings
++    /// (deferred until its split arrived), so no transfer clear of those backings runs after it.
++    pub(super) first_backed: bool,
+ }
+ 
+ impl Begun {
+@@ -230,23 +233,46 @@ pub(super) struct InlineBegin {
+     /// The extent its render area and framebuffer cover ([`inline_area`]).
+     area: [u32; 2],
+     /// It renders what the render pass instance its command buffer's tail holds open renders,
+-    /// loading every attachment: its draws are kept, to record into that instance where the
+-    /// pass may continue it (`encoder_fold.rs`'s **Continued passes**).
++    /// loading every non-memoryless attachment: its draws are kept, to record into that instance
++    /// where the pass may continue it (`encoder_fold.rs`'s **Continued passes**).
+     continues: bool,
++    /// The pass has a memoryless color attachment: its first instance keeps its draws until a
++    /// real split or the pass's end (`render/inline_splits.rs`), so single-instance writes stay
++    /// in the transient image without splitting and unread memoryless colors stay `DontCare`.
++    defer_memoryless: bool,
+ }
+ 
+-/// Whether every attachment of `layout`, each color and each aspect of its depth/stencil
+-/// attachment it names, loads with `Load`: a pass whose first instance may continue a render pass
+-/// instance left open (`encoder_fold.rs`'s **Continued passes**), which loads nothing.
++/// Whether `layout` has any memoryless color attachment (in place or already backed).
++pub(super) fn has_memoryless_color(layout: &PassLayout) -> bool {
++    layout.colors.iter().flatten().any(|color| {
++        color.memoryless
++            || super::memoryless(&color.target)
++            || color.stand_in.as_ref().is_some_and(|s| {
++                s.cause == crate::attachment_stand_in::Cause::Backing && super::memoryless(&s.own)
++            })
++    })
++}
++
++/// Whether every non-memoryless attachment of `layout`, each stored color and each aspect of its
++/// depth/stencil attachment it names, loads with `Load`, and each memoryless color loads with
++/// `DontCare`: a pass whose first instance may continue a render pass instance left open
++/// (`encoder_fold.rs`'s **Continued passes**), which loads nothing (provided no draw of the pass
++/// reads a memoryless color, checked as its kept first instance records).
+ fn loads_all(layout: &PassLayout) -> bool {
+-    let colors = layout.colors.iter().flatten().map(|color| color.load);
+-    let aspects = (layout.depth_stencil.iter()).flat_map(|ds| {
++    let colors = layout.colors.iter().flatten().all(|color| {
++        if color.memoryless || super::memoryless(&color.target) {
++            color.load == LoadAction::DontCare
++        } else {
++            color.load == LoadAction::Load
++        }
++    });
++    let mut aspects = (layout.depth_stencil.iter()).flat_map(|ds| {
+         ds.depth
+             .iter()
+             .map(|d| d.load)
+             .chain(ds.stencil.iter().map(|s| s.load))
+     });
+-    colors.chain(aspects).all(|load| load == LoadAction::Load)
++    colors && aspects.all(|load| load == LoadAction::Load)
+ }
+ 
+ /// Whether a pass of `layout` on `device`, rate-mapped where `rate_mapped` says, with the
+@@ -441,11 +467,11 @@ impl RenderLowering {
+         &mut self,
+         next: &Next,
+         stood: Option<&PassLayout>,
+-        (records, made, writes): (bool, bool, bool),
++        (records, made): (bool, bool),
+         feedback: Feedback,
+     ) -> Result<Option<InlineBegin>, Error> {
+         let begin = match feedback == Feedback::NONE {
+-            true => self.decide_inline(next, stood, (records, made, writes))?,
++            true => self.decide_inline(next, stood, (records, made))?,
+             false => {
+                 // Decided at this draw: the pass records its first instance in a secondary.
+                 if matches!(self.inline, Inline::Open { .. }) && records {
+@@ -470,7 +496,7 @@ impl RenderLowering {
+         &mut self,
+         next: &Next,
+         stood: Option<&PassLayout>,
+-        (records, made, writes): (bool, bool, bool),
++        (records, made): (bool, bool),
+     ) -> Result<Option<InlineBegin>, Error> {
+         let Inline::Open { splits } = self.inline else {
+             return Ok(None);
+@@ -500,10 +526,6 @@ impl RenderLowering {
+             counts.pass_not_inline(NotInline::Storage);
+             return Ok(None);
+         }
+-        if writes {
+-            counts.pass_not_inline(NotInline::MemorylessWrites);
+-            return Ok(None);
+-        }
+         let plain = made
+             && !self.replaying
+             && !self.rerouting
+@@ -529,30 +551,16 @@ impl RenderLowering {
+         }
+         // Borrowed from the core, which the pass's hold below takes once the objects are found.
+         let device = self.core.device();
+-        // As its colors' loads stand at the open, before a memoryless color's below.
+         let area = inline_area(&self.layout);
+-        // A memoryless color loaded `DontCare` reads zero where a draw reaches a tile, as the
+-        // pass's end makes it where the pass draws (`clear_reach::dont_care_loads`); where no draw
+-        // reaches one, no fragment reads it (the module docs).
+-        // Only where one is: the layout is versioned, and a draw's shape is kept while it holds
+-        // (`render/draw_shape.rs`).
+-        let unread = |color: &ColorTarget| color.load == LoadAction::DontCare && color.memoryless;
+-        if self.layout.colors.iter().flatten().any(unread) {
+-            self.kept_attachments = None;
+-            for color in self
+-                .layout
+-                .colors
+-                .iter_mut()
+-                .flatten()
+-                .filter(|c| unread(c))
+-            {
+-                color.load = LoadAction::Clear;
+-                color.clear = clear_reach::dont_care_clear(color.target.texture.pixel_format());
+-            }
+-        }
+-        // Its load operations, and its store operations as the last instance's: every color
+-        // `Store` (`opens_inline`), as an instance before the last stores it, but a memoryless one,
+-        // `DontCare` (the module docs).
++        // A pass with memoryless colors defers beginning its first render pass instance until a
++        // real split or its end (`defer_memoryless`): if no draw reads a memoryless color, it
++        // keeps `DontCare` (no full-screen clear) and can still continue an open pass; if a draw
++        // writes one without a subsequent split, it renders in the transient image with no split
++        // or DRAM backing; if a real split arrives later, the first instance begins directly on
++        // the arriving backings with `Clear` and `Store`.
++        let defer_memoryless = has_memoryless_color(&self.layout);
++        // Its load operations, and its store operations as the last instance's: every stored
++        // color `Store` (`opens_inline`), and every memoryless color `DontCare`.
+         let at = Position {
+             first: true,
+             last: true,
+@@ -565,8 +573,9 @@ impl RenderLowering {
+         let framebuffer =
+             render_target::framebuffer_over(device, &pass, &self.layout, shape, views, none, area)?;
+         // Where the render pass instance its command buffer's tail holds open renders what this
+-        // one would, and the pass loads every attachment, its draws may go on in that instance
+-        // (`encoder_fold.rs`'s **Continued passes**); else the group that holds it closes now.
++        // one would, and the pass loads every non-memoryless attachment, its draws may go on in
++        // that instance (`encoder_fold.rs`'s **Continued passes**); else the group that holds it
++        // closes now.
+         let continues = (self.core.continuable()).is_some_and(|open| {
+             *open == render_target::PassKey::of(shape, &framebuffer, area)
+                 && loads_all(&self.layout)
+@@ -584,6 +593,7 @@ impl RenderLowering {
+             splits,
+             area,
+             continues,
++            defer_memoryless,
+         }))
+     }
+ 
+@@ -600,6 +610,7 @@ impl RenderLowering {
+             splits,
+             area,
+             continues,
++            defer_memoryless,
+         } = begin;
+         let [width, height] = area;
+         let shared = self.core.device().shared();
+@@ -612,17 +623,19 @@ impl RenderLowering {
+                 shared.counts.unrun_instance_ended();
+             }
+         }
+-        // Its draws kept, to record into the render pass instance its command buffer's tail holds
+-        // open, or into one of its own begun then (`render/inline_splits.rs`), at its first split
+-        // or its end.
+-        if continues {
++        // Its draws kept, to continue an open render pass instance (`continues`) or to finalize
++        // memoryless colors' loads and backings at the pass's first real split or its end
++        // (`defer_memoryless`, `render/inline_splits.rs`).
++        if continues || defer_memoryless {
+             let objects = (pass.raw, framebuffer.raw);
+             self.current.draws = vk::CommandBuffer::null();
+             self.current.inline = true;
+             let room = &shared.kept_rooms;
+             self.current.kept = Some(super::inline_splits::Kept::first(room, objects, area));
+             self.current.rerecord = None;
+-            self.continuing = Some(Box::default());
++            if continues {
++                self.continuing = Some(Box::default());
++            }
+             self.inline = Inline::Begun(Box::new(Begun {
+                 pass,
+                 framebuffer,
+@@ -630,6 +643,7 @@ impl RenderLowering {
+                 splits,
+                 later: Vec::new(),
+                 stood: 0,
++                first_backed: false,
+             }));
+             shared.counts.inline_pass();
+             return;
+@@ -659,6 +673,7 @@ impl RenderLowering {
+             splits,
+             later: Vec::new(),
+             stood: 0,
++            first_backed: false,
+         }));
+         shared.counts.inline_pass();
+     }
+diff --git a/crates/metal2vulkan-runtime/src/render/inline_splits.rs b/crates/metal2vulkan-runtime/src/render/inline_splits.rs
+index ab47f83..5416cab 100644
+--- a/crates/metal2vulkan-runtime/src/render/inline_splits.rs
++++ b/crates/metal2vulkan-runtime/src/render/inline_splits.rs
+@@ -126,6 +126,10 @@ pub(super) struct Kept {
+     /// buffer's tail holds open (`encoder_fold.rs`'s **Continued passes**): the extent its own
+     /// render pass instance renders over from the origin, where it begins one.
+     first: Option<[u32; 2]>,
++    /// Allocated (non-pushed) set-0 `INPUT_ATTACHMENT` descriptors written by draws in a deferred
++    /// first instance (`Kept::first`), patched before recording if a real split swaps memoryless
++    /// color attachments onto backings ([`Kept::patch_input_views`]).
++    input_sets: Vec<(vk::DescriptorSet, u32, u32, vk::DescriptorImageInfo)>,
+ }
+ 
+ /// The instances of a pass whose first instance waits to continue the render pass instance its
+@@ -225,6 +229,7 @@ impl Kept {
+             clears: None,
+             moved: Vec::new(),
+             first: Some(area),
++            input_sets: Vec::new(),
+         }
+     }
+ 
+@@ -233,6 +238,66 @@ impl Kept {
+         self.first.is_some()
+     }
+ 
++    /// Record an allocated set-0 `INPUT_ATTACHMENT` descriptor write from a draw in a deferred
++    /// first instance so it can be updated if a real split replaces memoryless attachments with
++    /// backings before recording.
++    pub(super) fn note_input_set(
++        &mut self,
++        set: vk::DescriptorSet,
++        binding: u32,
++        element: u32,
++        info: vk::DescriptorImageInfo,
++    ) {
++        self.input_sets.push((set, binding, element, info));
++    }
++
++    /// Patch `INPUT_ATTACHMENT` image views (both pushed and allocated sets) in this deferred
++    /// first instance when a real split swaps memoryless transient images to DRAM backings before
++    /// the instance's commands are recorded.
++    fn patch_input_views(
++        &mut self,
++        device: &crate::device::Device,
++        swaps: &[(vk::ImageView, vk::ImageView)],
++    ) {
++        if swaps.is_empty() {
++            return;
++        }
++        for (owned, _) in &mut self.room.recordings[..self.draws] {
++            for write in &mut owned.pushed {
++                if write.ty != vk::DescriptorType::INPUT_ATTACHMENT {
++                    continue;
++                }
++                if let crate::binding::Info::Image(info) = &mut write.info {
++                    if let Some(&(_, new_view)) =
++                        swaps.iter().find(|&&(old, _)| old == info.image_view)
++                    {
++                        info.image_view = new_view;
++                    }
++                }
++            }
++        }
++        if !self.input_sets.is_empty() {
++            let raw = device.shared().vk();
++            for &(set, binding, element, mut info) in &self.input_sets {
++                let Some(&(_, new_view)) = swaps.iter().find(|&&(old, _)| old == info.image_view)
++                else {
++                    continue;
++                };
++                info.image_view = new_view;
++                let write = vk::WriteDescriptorSet::default()
++                    .dst_set(set)
++                    .dst_binding(binding)
++                    .dst_array_element(element)
++                    .descriptor_type(vk::DescriptorType::INPUT_ATTACHMENT)
++                    .image_info(std::slice::from_ref(&info));
++                // SAFETY: `set` was allocated for this deferred first instance and has not been
++                // recorded into any command buffer yet; `new_view` is the arriving backing's
++                // input-attachment view, live until the command buffer completes.
++                unsafe { raw.update_descriptor_sets(std::slice::from_ref(&write), &[]) };
++            }
++        }
++    }
++
+     /// Its colors in the feedback loop layout, which move back to `GENERAL` right after its render
+     /// pass instance ends.
+     pub(super) fn moved(&self) -> &[MovedImage] {
+@@ -314,6 +379,87 @@ pub(super) struct Later {
+     framebuffer: Option<FramebufferObject>,
+ }
+ 
++/// Rebuilt render pass and framebuffer for a deferred inline first instance when a real split
++/// arrives: renders directly into arriving memoryless color backings (`STORE_OP_STORE`,
++/// `LOAD_OP_CLEAR` to zero) while reverting any later non-memoryless stand-ins or hidden
++/// depth/stencil so the first instance still renders the attachments themselves.
++struct FirstSplit {
++    pass: RenderPassObject,
++    framebuffer: FramebufferObject,
++    swaps: Vec<(vk::ImageView, vk::ImageView)>,
++    backed: bool,
++}
++
++fn prepare_first_split(
++    device: &crate::device::Device,
++    layout: &PassLayout,
++    shape: &PassShape,
++    area: [u32; 2],
++) -> Result<FirstSplit, Error> {
++    let mut first_layout = layout.clone();
++    let mut swaps = Vec::new();
++    let mut backed = false;
++    for color in first_layout.colors.iter_mut().flatten() {
++        color.planes = None;
++        if let Some(stand_in) = color.stand_in.clone() {
++            if stand_in.cause == Cause::Backing
++                && (color.memoryless || super::memoryless(&stand_in.own))
++            {
++                backed = true;
++                if color.load == LoadAction::DontCare {
++                    color.load = LoadAction::Clear;
++                    color.clear =
++                        clear_reach::dont_care_clear(color.target.texture.pixel_format());
++                }
++                if first_layout.fetch_inputs {
++                    let old_view = render_target::color_view(&stand_in.own, true)?;
++                    let new_view = render_target::color_view(&color.target, true)?;
++                    if old_view != new_view {
++                        swaps.push((old_view, new_view));
++                    }
++                }
++            } else {
++                color.target = stand_in.own;
++                color.stand_in = None;
++            }
++        } else if (color.memoryless || super::memoryless(&color.target))
++            && color.load == LoadAction::DontCare
++        {
++            color.load = LoadAction::Clear;
++            color.clear = clear_reach::dont_care_clear(color.target.texture.pixel_format());
++        }
++    }
++    if let Some(ds) = first_layout.depth_stencil.as_mut() {
++        if ds.hidden {
++            first_layout.depth_stencil = None;
++        } else if let Some(stand_in) = ds.stand_in.as_ref().filter(|s| s.copies()) {
++            ds.target = stand_in.own.clone();
++            ds.stand_in = None;
++        }
++    }
++    let at = Position {
++        first: true,
++        last: false,
++    };
++    let (none, general) = (Feedback::NONE, vk::ImageLayout::GENERAL);
++    let pass = render_target::final_pass(device, &first_layout, shape, at, none, general)?;
++    let framebuffer = render_target::framebuffer_over(
++        device,
++        &pass,
++        &first_layout,
++        shape,
++        ViewSetup::default(),
++        none,
++        area,
++    )?;
++    Ok(FirstSplit {
++        pass,
++        framebuffer,
++        swaps,
++        backed,
++    })
++}
++
+ /// The copies of the instance a split ends, planned as the split's draw is admitted
+ /// ([`RenderLowering::inline_split`]), recorded once its new instance is installed
+ /// ([`RenderLowering::begin_inline_split`]); and the new instance's objects and clears
+@@ -323,6 +469,7 @@ pub(super) struct SplitBegin {
+     objects: (vk::RenderPass, vk::Framebuffer),
+     clears: Option<Clears>,
+     moved: Vec<MovedImage>,
++    first_split: Option<FirstSplit>,
+ }
+ 
+ impl RenderLowering {
+@@ -426,11 +573,25 @@ impl RenderLowering {
+                 })
+             }
+         };
+-        let backings = (arriving.iter()).filter_map(|&index| {
+-            let color = layout.colors.get(index)?.as_ref()?;
+-            Some((&color.target, color.clear))
+-        });
+-        let clears = Clears::plan(backings).ok()?;
++        let deferred_area = self
++            .earlier
++            .is_empty()
++            .then(|| self.current.kept.as_ref().and_then(|kept| kept.first))
++            .flatten();
++        let (first_split, clears) = match (deferred_area, !arriving.is_empty()) {
++            (Some(area), true) => {
++                let device = self.core.device().clone();
++                let split = prepare_first_split(&device, layout, &begun.shape, area).ok()?;
++                (Some(split), None)
++            }
++            _ => {
++                let backings = (arriving.iter()).filter_map(|&index| {
++                    let color = layout.colors.get(index)?.as_ref()?;
++                    Some((&color.target, color.clear))
++                });
++                (None, Clears::plan(backings).ok()?)
++            }
++        };
+         let general = vk::ImageLayout::GENERAL;
+         let moved = render_target::moved_images(layout, instance.views, feedback, general).ok()?;
+         let copies = self.plan_one(None).ok()?;
+@@ -453,9 +614,107 @@ impl RenderLowering {
+             objects,
+             clears,
+             moved,
++            first_split,
+         })
+     }
+ 
++    /// Apply a rebuilt [`FirstSplit`] to a deferred inline first instance before flushing it:
++    /// cancels any pass continuation, updates memoryless `DontCare` loads to `Clear` (zero) on
++    /// `self.layout`, swaps the render pass and framebuffer to the arriving backings, and patches
++    /// any deferred `INPUT_ATTACHMENT` views.
++    fn apply_first_split(&mut self, first_split: FirstSplit, at: Option<usize>) {
++        self.continuing = None;
++        self.core.let_go_of_group();
++        let mut changed_layout = false;
++        for color in self.layout.colors.iter_mut().flatten() {
++            let ml = color.memoryless
++                || super::memoryless(&color.target)
++                || color
++                    .stand_in
++                    .as_ref()
++                    .is_some_and(|s| s.cause == Cause::Backing && super::memoryless(&s.own));
++            if ml && color.load == LoadAction::DontCare {
++                color.load = LoadAction::Clear;
++                color.clear = clear_reach::dont_care_clear(color.target.texture.pixel_format());
++                changed_layout = true;
++            }
++        }
++        if changed_layout {
++            self.kept_attachments = None;
++        }
++        let inline_first::Inline::Begun(begun) = &mut self.inline else {
++            return;
++        };
++        begun.pass = first_split.pass;
++        begun.framebuffer = first_split.framebuffer;
++        begun.first_backed |= first_split.backed;
++        let objects = (begun.pass.raw, begun.framebuffer.raw);
++        let device = self.core.device().clone();
++        let instance = match at {
++            Some(at) => &mut self.earlier[at],
++            None => &mut self.current,
++        };
++        if let Some(kept) = instance.kept.as_mut() {
++            kept.objects = objects;
++            kept.patch_input_views(&device, &first_split.swaps);
++        }
++    }
++
++    /// Finalize an unsplit deferred inline first instance before beginning its render pass: any
++    /// memoryless color whose `DontCare` contents a draw of the pass read is promoted to `Clear`
++    /// (zero) and the render pass rebuilt (reusing the compatible framebuffer); unread memoryless
++    /// colors stay `DontCare` with zero Vulkan work.
++    fn prepare_first_unsplit(&mut self, at: Option<usize>) -> Result<(), Error> {
++        if self.memoryless_reads == 0 {
++            return Ok(());
++        }
++        let mut changed = false;
++        for (index, color) in self.layout.colors.iter_mut().enumerate() {
++            let Some(color) = color.as_mut() else {
++                continue;
++            };
++            let ml = color.memoryless || super::memoryless(&color.target);
++            let read = 1u32
++                .checked_shl(index as u32)
++                .is_some_and(|bit| self.memoryless_reads & bit != 0);
++            if ml && color.load == LoadAction::DontCare && read {
++                color.load = LoadAction::Clear;
++                color.clear = clear_reach::dont_care_clear(color.target.texture.pixel_format());
++                changed = true;
++            }
++        }
++        if !changed {
++            return Ok(());
++        }
++        self.kept_attachments = None;
++        let device = self.core.device().clone();
++        let inline_first::Inline::Begun(begun) = &mut self.inline else {
++            return Ok(());
++        };
++        let at_pos = Position {
++            first: true,
++            last: true,
++        };
++        let pass = render_target::final_pass(
++            &device,
++            &self.layout,
++            &begun.shape,
++            at_pos,
++            Feedback::NONE,
++            vk::ImageLayout::GENERAL,
++        )?;
++        let raw_pass = pass.raw;
++        begun.pass = pass;
++        let instance = match at {
++            Some(at) => &mut self.earlier[at],
++            None => &mut self.current,
++        };
++        if let Some(kept) = instance.kept.as_mut() {
++            kept.objects.0 = raw_pass;
++        }
++        Ok(())
++    }
++
+     /// Begin the instance a split's draw installed inline after the one before
+     /// ([`inline_split`](Self::inline_split)): the instance before's copies recorded (before the
+     /// pass for the pass's first instance; else with its kept commands, `flush_inline`'s), and
+@@ -470,7 +729,11 @@ impl RenderLowering {
+             objects,
+             clears,
+             moved,
++            first_split,
+         } = begin;
++        if let Some(first_split) = first_split {
++            self.apply_first_split(first_split, Some(before));
++        }
+         self.flush_planned(Some(before), copies);
+         let device = self.core.device().clone();
+         self.current.inline = true;
+@@ -481,6 +744,7 @@ impl RenderLowering {
+             clears,
+             moved,
+             first: None,
++            input_sets: Vec::new(),
+         });
+         self.current.rerecord = None;
+         device.shared().counts.inline_split_instance();
+@@ -493,15 +757,38 @@ impl RenderLowering {
+         let waiting = |instance: &Instance| instance.kept.is_some() && !instance.planned;
+         if waiting(&self.current) {
+             let copies = self.plan_one(None)?;
++            let is_first = self.current.kept.as_ref().is_some_and(Kept::is_first);
++            let may_continue = is_first
++                && self.continuing.is_some()
++                && self.memoryless_reads == 0
++                && copies.is_empty()
++                && self.current.before.is_empty()
++                && self.touches_attachments_alone(None);
++            if is_first && !may_continue {
++                self.prepare_first_unsplit(None)?;
++            }
+             self.flush_planned(None, copies);
+         } else if let Some(at) = self.earlier.iter().position(waiting) {
+             let copies = self.plan_one(Some(at))?;
++            let deferred_area = (at == 0)
++                .then(|| self.earlier[0].kept.as_ref().and_then(|kept| kept.first))
++                .flatten();
++            if let Some(area) = deferred_area {
++                if inline_first::has_memoryless_color(&self.layout) {
++                    let device = self.core.device().clone();
++                    if let inline_first::Inline::Begun(begun) = &self.inline {
++                        let shape = begun.shape.clone();
++                        let split = prepare_first_split(&device, &self.layout, &shape, area)?;
++                        self.apply_first_split(split, Some(0));
++                    }
++                }
++            }
+             self.flush_planned(Some(at), copies);
+         }
+         // The pass's first instance, waiting to continue the render pass instance its command
+         // buffer's tail holds open, and the instances planned after it.
+         if let Some(waiting) = self.continuing.take() {
+-            self.record_waiting(*waiting);
++            self.record_waiting(*waiting)?;
+         }
+         Ok(())
+     }
+@@ -573,7 +860,9 @@ impl RenderLowering {
+         let instance = at.map_or(&self.current, |at| &self.earlier[at]);
+         let first = (instance.kept.as_ref()).is_some_and(Kept::is_first);
+         if first {
+-            let waits = copies.is_empty()
++            let waits = self.continuing.is_some()
++                && self.memoryless_reads == 0
++                && copies.is_empty()
+                 && instance.before.is_empty()
+                 && self.touches_attachments_alone(at);
+             if !waits {
+@@ -582,7 +871,13 @@ impl RenderLowering {
+                 // Its copies before the pass, as the pass's first instance's go.
+                 self.core.shadow_copies(&copies);
+                 let instance = at.map_or(&self.current, |at| &self.earlier[at]);
+-                record_first(&mut self.core, &mut self.held_bound, instance, true);
++                record_first(
++                    &mut self.core,
++                    &mut self.held_bound,
++                    instance,
++                    &self.layout,
++                    true,
++                );
+             }
+         } else if let Some(waiting) = self.continuing.as_mut() {
+             waiting.later.push((at, copies));
+@@ -615,15 +910,23 @@ impl RenderLowering {
+     /// pass continues it (`EncoderCore::continue_pass`), its draws still touching nothing but its
+     /// attachments; else into a render pass instance of its own, begun in the pass's own command
+     /// buffer, the group that held the open one closed.
+-    fn record_waiting(&mut self, waiting: Waiting) {
++    fn record_waiting(&mut self, waiting: Waiting) -> Result<(), Error> {
+         let at = (!self.earlier.is_empty()).then_some(0);
+-        let continues = self.touches_attachments_alone(at)
++        let continues = self.memoryless_reads == 0
++            && self.touches_attachments_alone(at)
+             && (self.waiting_uses(&waiting)).is_some_and(|uses| self.core.continue_pass(&uses));
+         if !continues {
+             self.core.let_go_of_group();
++            self.prepare_first_unsplit(at)?;
+         }
+         let first = at.map_or(&self.current, |at| &self.earlier[at]);
+-        record_first(&mut self.core, &mut self.held_bound, first, !continues);
++        record_first(
++            &mut self.core,
++            &mut self.held_bound,
++            first,
++            &self.layout,
++            !continues,
++        );
+         for (at, copies) in waiting.later {
+             let instance = at.map_or(&self.current, |at| &self.earlier[at]);
+             let before = match at {
+@@ -638,6 +941,7 @@ impl RenderLowering {
+                 &self.layout,
+             );
+         }
++        Ok(())
+     }
+ 
+     /// What the pass records into the command buffer its tail's open render pass instance lies
+@@ -751,7 +1055,7 @@ fn arriving_backings(layout: &PassLayout, stood: &PassLayout) -> Option<ColorLis
+             (None, Some(stand_in))
+                 if stand_in.cause == Cause::Backing
+                     && now.memoryless
+-                    && now.load == LoadAction::Clear =>
++                    && matches!(now.load, LoadAction::DontCare | LoadAction::Clear) =>
+             {
+                 arriving.push(index).ok()?;
+             }
+@@ -847,7 +1151,13 @@ fn record_kept(
+ /// is nothing where it continues another encoder's instance (the encoder's own record). Its
+ /// copies and steps before it went before the pass, where it had any: it continues no instance
+ /// then.
+-fn record_first(core: &mut EncoderCore, bound: &mut Bound, instance: &Instance, begins: bool) {
++fn record_first(
++    core: &mut EncoderCore,
++    bound: &mut Bound,
++    instance: &Instance,
++    layout: &PassLayout,
++    begins: bool,
++) {
+     let (Some(held), Some(kept)) = (core.held_pass(), instance.kept.as_ref()) else {
+         return;
+     };
+@@ -859,14 +1169,15 @@ fn record_first(core: &mut EncoderCore, bound: &mut Bound, instance: &Instance,
+     let raw = shared.vk();
+     if begins {
+         let (pass, framebuffer) = kept.objects;
+-        // It loads every attachment (`inline_first::loads_all`): no clear value is read.
++        let clear_values = render_target::clear_values(layout);
+         let info = vk::RenderPassBeginInfo::default()
+             .render_pass(pass)
+             .framebuffer(framebuffer)
+             .render_area(vk::Rect2D {
+                 offset: vk::Offset2D { x: 0, y: 0 },
+                 extent: vk::Extent2D { width, height },
+-            });
++            })
++            .clear_values(clear_values.as_slice());
+         // SAFETY: the held command buffer, the encoder's own, is recording outside a render pass
+         // instance, and only this encoder records it; the pass and framebuffer are live until it
+         // completes (the encoder holds them to its end, which retains them), the render area is
+diff --git a/crates/metal2vulkan-runtime/src/render/tile_dispatch.rs b/crates/metal2vulkan-runtime/src/render/tile_dispatch.rs
+index e85c761..522ecd6 100644
+--- a/crates/metal2vulkan-runtime/src/render/tile_dispatch.rs
++++ b/crates/metal2vulkan-runtime/src/render/tile_dispatch.rs
+@@ -1243,6 +1243,7 @@ impl RenderLowering {
+             shadows,
+         });
+         self.dispatched = true;
++        self.memoryless_reads |= self.memoryless_color_mask();
+         // Its writes of an extended-range color are the codes' alone: the shadows end.
+         self.end_extended_shadows();
+         self.called = true;
+diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless_inline.rs b/crates/metal2vulkan-runtime/src/tests/memoryless_inline.rs
+new file mode 100644
+index 0000000..7c5f37c
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/memoryless_inline.rs
+@@ -0,0 +1,874 @@
++//! Memoryless color attachments recorded inline without mid-pass `split mlw` or redundant
++//! `LOAD_OP_CLEAR` on unread `DontCare` attachments (`render/inline_first.rs`,
++//! `render/inline_splits.rs`, `clear_reach.rs`):
++//!
++//! - Writing a memoryless color in an inline pass (whether on Draw 1 or a later draw) stays inline
++//!   in the transient image with `passes_not_inline_memoryless_writes == 0`,
++//!   `inline_memoryless_write_splits == 0`, and zero pooled backings taken when no real split
++//!   occurs.
++//! - Consecutive passes over the same stored + unread memoryless attachments merge via Continued
++//!   Passes (`encoder_fold.rs`) because the unread memoryless color keeps `LoadAction::DontCare`;
++//!   a following pass that reads the memoryless color (via framebuffer fetch or blending) breaks
++//!   continuation and clears the memoryless attachment to exact zero.
++//! - Real splits (inline `AttachedRead` / storage interlock splits and secondary-CB
++//!   `PendingPipeline` splits) after a deferred memoryless write render the first instance
++//!   directly into the arriving pooled backing (`STORE_OP_STORE`, `LOAD_OP_CLEAR` to zero), patch
++//!   both pushed and allocated `INPUT_ATTACHMENT` descriptors, and preserve the first instance's
++//!   memoryless writes for all later instances.
++//! - Framebuffer fetch reading an unwritten `DontCare` memoryless color reads exact zero across
++//!   consecutive passes under both pixel interlock and input-attachment forms (pushed and
++//!   unpushed).
++
++use super::blit_holds::{Scratch, WAIT};
++use super::rebind_behind_a_wait::{Page, BYTES};
++use crate::pipeline::pool::held;
++use crate::{
++    BlitOption, ClearColor, CommandBufferStatus, CommandQueue, CpuCacheMode, Device, DeviceKind,
++    DeviceOptions, Error, HazardTrackingMode, Library, LoadAction, Origin, PipelineOptions, Region,
++    RenderPassDescriptor, RenderPipelineState, ResourceOptions, ShaderCacheOptions, Size,
++    StorageMode, StoreAction, Texture, TextureDescriptor,
++};
++use metal2vulkan::device::{PipelineWaitPolicy, VkExtension, VkFeature};
++use metal2vulkan::metal::{
++    BarrierScope, BlendFactor, BlendOperation, ColorWriteMask, PixelFormat, PrimitiveType,
++    RenderStages, TextureType, TextureUsage,
++};
++use metal2vulkan::pipeline::{ColorAttachmentDescriptor, RenderPipelineDescriptor, StageSource};
++use std::path::Path;
++
++const SIDE: u64 = 16;
++
++fn make_device(cache: &Path, withheld: &[VkExtension], exact_waits: bool) -> Device {
++    let mut withheld_features = std::collections::BTreeSet::new();
++    if withheld.contains(&VkExtension::ExtFragmentShaderInterlock) {
++        withheld_features.insert(VkFeature::FragmentShaderPixelInterlock);
++        withheld_features.insert(VkFeature::FragmentShaderSampleInterlock);
++    }
++    let mut options = DeviceOptions {
++        kinds: match cfg!(m2v_cpu_icd) {
++            true => vec![DeviceKind::Cpu],
++            false => vec![
++                DeviceKind::Discrete,
++                DeviceKind::Integrated,
++                DeviceKind::Virtual,
++            ],
++        },
++        withheld_features,
++        withheld_extensions: withheld.iter().copied().collect(),
++        shader_cache: ShaderCacheOptions {
++            directory: Some(cache.to_owned()),
++            ..ShaderCacheOptions::default()
++        },
++        ..DeviceOptions::default()
++    };
++    if exact_waits {
++        options.policy.pipeline_waits = PipelineWaitPolicy::Exact;
++    }
++    Device::system_default_with(&options).unwrap()
++}
++
++fn engine_library(device: &Device, name: &str) -> Library {
++    let ll = metal2vulkan_devtools::engine_dir().join(format!("{name}.ll"));
++    let bitcode = metal2vulkan_devtools::llvm_assemble(&ll).unwrap();
++    let library = metal2vulkan::library::Library::from_air(&bitcode).unwrap();
++    device.new_library_with_compile_library(library)
++}
++
++fn memoryless_2d(device: &Device, pf: PixelFormat) -> Texture {
++    let mut d = TextureDescriptor::texture_2d(pf, SIDE, SIDE, false);
++    d.texture_type = TextureType::Type2D;
++    d.usage = TextureUsage::RENDER_TARGET;
++    d.resource_options = ResourceOptions::new(
++        StorageMode::Memoryless,
++        CpuCacheMode::DefaultCache,
++        HazardTrackingMode::Default,
++    );
++    device.new_texture(&d).unwrap()
++}
++
++fn stored_2d(device: &Device, pf: PixelFormat, usage: TextureUsage) -> Texture {
++    let mut d = TextureDescriptor::texture_2d(pf, SIDE, SIDE, false);
++    d.usage = usage;
++    d.resource_options = ResourceOptions::private();
++    device.new_texture(&d).unwrap()
++}
++
++fn read_bytes(device: &Device, queue: &CommandQueue, texture: &Texture, bpp: u64) -> Vec<u8> {
++    let length = SIDE * SIDE * bpp;
++    let out = device
++        .new_buffer(length, ResourceOptions::shared())
++        .unwrap();
++    let cb = queue.command_buffer().unwrap();
++    let mut blit = cb.blit_command_encoder().unwrap();
++    blit.copy_from_texture_to_buffer(
++        texture,
++        0,
++        0,
++        Origin::new(0, 0, 0),
++        Size::new(SIDE, SIDE, 1),
++        &out,
++        0,
++        SIDE * bpp,
++        length,
++        BlitOption::None,
++    )
++    .unwrap();
++    blit.end_encoding().unwrap();
++    cb.commit().unwrap();
++    cb.wait_until_completed_for(WAIT).unwrap();
++    assert_eq!(cb.status(), CommandBufferStatus::Completed);
++    // SAFETY: `out` is shared and no command references it after completion.
++    unsafe { std::slice::from_raw_parts(out.contents().unwrap().as_ptr(), length as usize) }
++        .to_vec()
++}
++
++fn floats(v: [f32; 4]) -> Vec<u8> {
++    v.iter().flat_map(|f| f.to_le_bytes()).collect()
++}
++
++fn corners([x0, y0, x1, y1]: [u64; 4]) -> Vec<u8> {
++    let x = |p: u64| p as f32 / SIDE as f32 * 2.0 - 1.0;
++    let y = |p: u64| 1.0 - p as f32 / SIDE as f32 * 2.0;
++    floats([x(x0), y(y1), x(x1), y(y0)])
++}
++
++fn full_pipeline(
++    device: &Device,
++    vert_lib: &Library,
++    vert: &str,
++    frag_lib: &Library,
++    frag: &str,
++    attachments: &[ColorAttachmentDescriptor],
++) -> RenderPipelineState {
++    let v = vert_lib.new_function_with_name(vert).unwrap();
++    let f = frag_lib.new_function_with_name(frag).unwrap();
++    let mut desc = RenderPipelineDescriptor::new(StageSource::Function(v.function_descriptor()));
++    desc.fragment = Some(StageSource::Function(f.function_descriptor()));
++    for (i, att) in attachments.iter().enumerate() {
++        desc.color_attachments[i] = Some(att.clone());
++    }
++    device
++        .new_render_pipeline_state(&desc, &PipelineOptions::default())
++        .unwrap()
++}
++
++/// Memoryless color writes on Draw 1 or on a later draw stay inline with zero `out mlw`, zero
++/// `split mlw`, zero inline split instances, and zero pooled backings allocated/taken.
++#[test]
++fn memoryless_color_writes_stay_inline_without_splitting() {
++    let scratch = Scratch::new("ml-inline-writes");
++    let device = make_device(&scratch.0, &[], true);
++    let queue = device.new_command_queue().unwrap();
++    let lib = engine_library(&device, "rt6_resolves");
++    let pf = PixelFormat::RGBA8Unorm;
++
++    let write_ml = full_pipeline(
++        &device,
++        &lib,
++        "rt6_resolve_full",
++        &lib,
++        "rt6_resolve_white",
++        &[
++            ColorAttachmentDescriptor::new(pf),
++            ColorAttachmentDescriptor::new(pf),
++        ],
++    );
++    let mut skip_att = ColorAttachmentDescriptor::new(pf);
++    skip_att.write_mask = ColorWriteMask::NONE;
++    let skip_ml = full_pipeline(
++        &device,
++        &lib,
++        "rt6_resolve_full",
++        &lib,
++        "rt6_resolve_white",
++        &[skip_att, ColorAttachmentDescriptor::new(pf)],
++    );
++
++    let ml = memoryless_2d(&device, pf);
++    let stored = stored_2d(&device, pf, TextureUsage::RENDER_TARGET);
++    let mut pass = RenderPassDescriptor::new();
++    pass.color_attachments[0].texture = Some(ml.clone());
++    pass.color_attachments[0].load_action = LoadAction::DontCare;
++    pass.color_attachments[0].store_action = StoreAction::DontCare;
++    pass.color_attachments[1].texture = Some(stored.clone());
++    pass.color_attachments[1].load_action = LoadAction::Clear;
++    pass.color_attachments[1].clear_color = ClearColor::new(0.0, 0.5, 0.0, 1.0);
++    pass.color_attachments[1].store_action = StoreAction::Store;
++
++    let z = 0.5f32.to_le_bytes();
++    let before = device.work_counts();
++
++    // Case 1: Draw 1 writes memoryless Color 0 directly (previously `out mlw`).
++    let cb1 = queue.command_buffer().unwrap();
++    let mut enc = cb1.render_command_encoder(&pass).unwrap();
++    enc.set_render_pipeline_state(&write_ml).unwrap();
++    enc.set_vertex_bytes(&z, 0).unwrap();
++    enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++        .unwrap();
++    enc.end_encoding().unwrap();
++    cb1.commit().unwrap();
++    cb1.wait_until_completed_for(WAIT).unwrap();
++    assert_eq!(cb1.error(), None);
++
++    // Case 2: Draw 1 leaves memoryless Color 0 unwritten, Draw 2 writes it (previously `split mlw`).
++    let cb2 = queue.command_buffer().unwrap();
++    let mut enc = cb2.render_command_encoder(&pass).unwrap();
++    enc.set_render_pipeline_state(&skip_ml).unwrap();
++    enc.set_vertex_bytes(&z, 0).unwrap();
++    enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++        .unwrap();
++    enc.set_render_pipeline_state(&write_ml).unwrap();
++    enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++        .unwrap();
++    enc.end_encoding().unwrap();
++    cb2.commit().unwrap();
++    cb2.wait_until_completed_for(WAIT).unwrap();
++    assert_eq!(cb2.error(), None);
++
++    let after = device.work_counts();
++    assert_eq!(after.inline_passes - before.inline_passes, 2);
++    assert_eq!(
++        after.passes_not_inline_memoryless_writes - before.passes_not_inline_memoryless_writes,
++        0
++    );
++    assert_eq!(
++        after.inline_memoryless_write_splits - before.inline_memoryless_write_splits,
++        0
++    );
++    assert_eq!(
++        after.inline_split_instances - before.inline_split_instances,
++        0
++    );
++    assert_eq!(
++        after.pooled_backings_made - before.pooled_backings_made,
++        0
++    );
++    assert_eq!(
++        after.pooled_backings_taken - before.pooled_backings_taken,
++        0
++    );
++
++    let bytes = read_bytes(&device, &queue, &stored, 4);
++    for px in bytes.chunks_exact(4) {
++        assert_eq!(px[0], 0);
++        assert!((127..=128).contains(&px[1]), "green={}", px[1]);
++        assert_eq!(px[2], 0);
++        assert_eq!(px[3], 255);
++    }
++}
++
++/// Consecutive screen-size passes in one command buffer with an unread memoryless `DontCare`
++/// color attachment continue the same open Vulkan render pass (`render_passes_continued >= 1`),
++/// whereas a second pass that reads the memoryless color (via framebuffer fetch or color blending)
++/// breaks continuation and clears the memoryless color to exact zero.
++#[test]
++fn unread_memoryless_color_continues_and_read_breaks_continuation() {
++    let scratch = Scratch::new("ml-continues");
++    let device = make_device(&scratch.0, &[VkExtension::ExtFragmentShaderInterlock], true);
++    let page = Page::new();
++    // SAFETY: `page` outlives `_host` and `device`, and no command uses `_host`.
++    let _host = match unsafe {
++        device.new_buffer_with_bytes_no_copy(
++            page.memory(),
++            BYTES as u64,
++            ResourceOptions::shared(),
++            None,
++        )
++    } {
++        Ok(buf) => buf,
++        Err(Error::Unsupported(_)) => return,
++        Err(e) => panic!("new_buffer_with_bytes_no_copy: {e:?}"),
++    };
++    let queue = device.new_command_queue().unwrap();
++    let tob = engine_library(&device, "tob_renders");
++    let pf8 = PixelFormat::RGBA8Unorm;
++
++    // Plain write (no blend) to stored Color 0 beside unread memoryless Color 1.
++    let solid = full_pipeline(
++        &device,
++        &tob,
++        "tob_rect",
++        &tob,
++        "tob_solid",
++        &[
++            ColorAttachmentDescriptor::new(pf8),
++            ColorAttachmentDescriptor::new(pf8),
++        ],
++    );
++    // Blending enabled on memoryless Color 0 (`tob_solid` writes `[[color(0)]]`, so Color 0 has a
++    // non-empty write mask and blending reads its prior contents!).
++    let mut blend_ml = ColorAttachmentDescriptor::new(pf8);
++    blend_ml.blending_enabled = true;
++    blend_ml.source_rgb_blend_factor = BlendFactor::One;
++    blend_ml.destination_rgb_blend_factor = BlendFactor::One;
++    blend_ml.rgb_blend_operation = BlendOperation::Add;
++    let solid_blend_ml = full_pipeline(
++        &device,
++        &tob,
++        "tob_rect",
++        &tob,
++        "tob_solid",
++        &[blend_ml, ColorAttachmentDescriptor::new(pf8)],
++    );
++    let solid_ml0 = full_pipeline(
++        &device,
++        &tob,
++        "tob_rect",
++        &tob,
++        "tob_solid",
++        &[
++            ColorAttachmentDescriptor::new(pf8),
++            ColorAttachmentDescriptor::new(pf8),
++        ],
++    );
++
++    let stored = stored_2d(&device, pf8, TextureUsage::RENDER_TARGET);
++    let ml = memoryless_2d(&device, pf8);
++
++    // Warm up the target once so `Private` initial-move barriers don't split the test CB.
++    let mut clear_pass = RenderPassDescriptor::new();
++    clear_pass.color_attachments[0].texture = Some(stored.clone());
++    clear_pass.color_attachments[0].load_action = LoadAction::Clear;
++    clear_pass.color_attachments[0].clear_color = ClearColor::new(0.0, 0.0, 1.0, 1.0);
++    clear_pass.color_attachments[0].store_action = StoreAction::Store;
++    clear_pass.color_attachments[1].texture = Some(ml.clone());
++    clear_pass.color_attachments[1].load_action = LoadAction::DontCare;
++    clear_pass.color_attachments[1].store_action = StoreAction::DontCare;
++
++    let mut load_pass = clear_pass.clone();
++    load_pass.color_attachments[0].load_action = LoadAction::Load;
++
++    // Warm pass.
++    let warm_cb = queue.command_buffer().unwrap();
++    warm_cb
++        .render_command_encoder(&clear_pass)
++        .unwrap()
++        .end_encoding()
++        .unwrap();
++    warm_cb.commit().unwrap();
++    warm_cb.wait_until_completed_for(WAIT).unwrap();
++
++    // Part A: Pass 1 (Clear Color 0, DontCare ML Color 1) + Pass 2 (Load Color 0, DontCare ML
++    // Color 1, unread) -> MUST merge into 1 render pass (`render_passes_continued == 1`).
++    let before = device.work_counts();
++    let cb = queue.command_buffer().unwrap();
++    {
++        let mut e1 = cb.render_command_encoder(&clear_pass).unwrap();
++        e1.set_render_pipeline_state(&solid).unwrap();
++        e1.set_vertex_bytes(&corners([0, 0, SIDE, SIDE]), 0)
++            .unwrap();
++        e1.set_fragment_bytes(&floats([0.0, 0.0, 1.0, 1.0]), 0)
++            .unwrap();
++        e1.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0)
++            .unwrap();
++        e1.end_encoding().unwrap();
++
++        let mut e2 = cb.render_command_encoder(&load_pass).unwrap();
++        e2.set_render_pipeline_state(&solid).unwrap();
++        e2.set_vertex_bytes(&corners([4, 4, 12, 12]), 0).unwrap();
++        e2.set_fragment_bytes(&floats([1.0, 0.0, 0.0, 1.0]), 0)
++            .unwrap();
++        e2.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0)
++            .unwrap();
++        e2.end_encoding().unwrap();
++    }
++    cb.commit().unwrap();
++    cb.wait_until_completed_for(WAIT).unwrap();
++    assert_eq!(cb.error(), None);
++    let after = device.work_counts();
++    assert_eq!(
++        after.render_passes_continued - before.render_passes_continued,
++        1,
++        "unread memoryless color must allow Continued Passes"
++    );
++    assert_eq!(
++        after.render_passes_begun_inline - before.render_passes_begun_inline,
++        1,
++        "both passes share one begun Vulkan render pass"
++    );
++    let bytes = read_bytes(&device, &queue, &stored, 4);
++    for y in 0..SIDE {
++        for x in 0..SIDE {
++            let at = ((y * SIDE + x) * 4) as usize;
++            let inside = (4..12).contains(&x) && (4..12).contains(&y);
++            let expected = if inside {
++                [255, 0, 0, 255]
++            } else {
++                [0, 0, 255, 255]
++            };
++            assert_eq!(&bytes[at..at + 4], &expected, "pixel ({x}, {y})");
++        }
++    }
++
++    // Part B: Pass 1 writes non-zero to memoryless `RGBA32Uint` Color 1 (`mli_tag_step`);
++    // Pass 2 in the same CB loads Color 0 and READS memoryless Color 1 via framebuffer fetch
++    // (`exf2_fetch_unwritten`). Pass 2 MUST NOT continue Pass 1, and MUST read exact ZERO from
++    // memoryless Color 1 (leaving `3 * (1,2,3,4) + 0 = (3,6,9,12)` in Color 0, NOT `(4,8,12,16)`).
++    let verts = engine_library(&device, "rt6_resolves");
++    let step_lib = engine_library(&device, "mli_memoryless_step");
++    let fold_lib = engine_library(&device, "exf2_fetch_unwritten");
++    let pf32 = PixelFormat::RGBA32Uint;
++    let step = full_pipeline(
++        &device,
++        &verts,
++        "rt6_resolve_full",
++        &step_lib,
++        "mli_tag_step",
++        &[
++            ColorAttachmentDescriptor::new(pf32),
++            ColorAttachmentDescriptor::new(pf32),
++        ],
++    );
++    let fold = full_pipeline(
++        &device,
++        &verts,
++        "rt6_resolve_full",
++        &fold_lib,
++        "exf2_fetch_unwritten",
++        &[
++            ColorAttachmentDescriptor::new(pf32),
++            ColorAttachmentDescriptor::new(pf32),
++        ],
++    );
++    let count = stored_2d(&device, pf32, TextureUsage::RENDER_TARGET);
++    let tag = memoryless_2d(&device, pf32);
++    let mut p1 = RenderPassDescriptor::new();
++    p1.color_attachments[0].texture = Some(count.clone());
++    p1.color_attachments[0].load_action = LoadAction::Clear;
++    p1.color_attachments[0].clear_color = ClearColor::new(1.0, 2.0, 3.0, 4.0);
++    p1.color_attachments[0].store_action = StoreAction::Store;
++    p1.color_attachments[1].texture = Some(tag.clone());
++    p1.color_attachments[1].load_action = LoadAction::DontCare;
++    p1.color_attachments[1].store_action = StoreAction::DontCare;
++    let mut p2 = p1.clone();
++    p2.color_attachments[0].load_action = LoadAction::Load;
++
++    let z = 0.5f32.to_le_bytes();
++    let before = device.work_counts();
++    let cb = queue.command_buffer().unwrap();
++    {
++        let mut e1 = cb.render_command_encoder(&p1).unwrap();
++        e1.set_render_pipeline_state(&step).unwrap();
++        e1.set_vertex_bytes(&z, 0).unwrap();
++        e1.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++            .unwrap();
++        e1.end_encoding().unwrap();
++
++        let mut e2 = cb.render_command_encoder(&p2).unwrap();
++        e2.set_render_pipeline_state(&fold).unwrap();
++        e2.set_vertex_bytes(&z, 0).unwrap();
++        e2.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++            .unwrap();
++        e2.end_encoding().unwrap();
++    }
++    cb.commit().unwrap();
++    cb.wait_until_completed_for(WAIT).unwrap();
++    assert_eq!(cb.error(), None);
++    let after = device.work_counts();
++    assert_eq!(
++        after.render_passes_continued - before.render_passes_continued,
++        0,
++        "a pass reading a memoryless color must not continue the previous pass"
++    );
++    let expected_texel: Vec<u8> = [3u32, 6, 9, 12]
++        .iter()
++        .flat_map(|v| v.to_le_bytes())
++        .collect();
++    let got = read_bytes(&device, &queue, &count, 16);
++    assert_eq!(
++        got,
++        expected_texel.repeat((SIDE * SIDE) as usize),
++        "Pass 2 must read exact zero from DontCare memoryless Color 1, not Pass 1's tag"
++    );
++
++    // Part C: Blending on memoryless Color 0 in Pass 2 marks Color 0 read (`draw_memoryless_reads`)
++    // and breaks Continued Passes (`render_passes_continued == 0`) so Pass 2 clears Color 0 to 0.
++    let mut b1 = RenderPassDescriptor::new();
++    b1.color_attachments[0].texture = Some(ml.clone());
++    b1.color_attachments[0].load_action = LoadAction::DontCare;
++    b1.color_attachments[0].store_action = StoreAction::DontCare;
++    b1.color_attachments[1].texture = Some(stored.clone());
++    b1.color_attachments[1].load_action = LoadAction::Clear;
++    b1.color_attachments[1].clear_color = ClearColor::new(0.0, 0.0, 0.0, 1.0);
++    b1.color_attachments[1].store_action = StoreAction::Store;
++    let mut b2 = b1.clone();
++    b2.color_attachments[1].load_action = LoadAction::Load;
++
++    let before = device.work_counts();
++    let cb = queue.command_buffer().unwrap();
++    {
++        let mut e1 = cb.render_command_encoder(&b1).unwrap();
++        e1.set_render_pipeline_state(&solid_ml0).unwrap();
++        e1.set_vertex_bytes(&corners([0, 0, SIDE, SIDE]), 0)
++            .unwrap();
++        e1.set_fragment_bytes(&floats([1.0, 0.0, 0.0, 1.0]), 0)
++            .unwrap();
++        e1.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0)
++            .unwrap();
++        e1.end_encoding().unwrap();
++
++        let mut e2 = cb.render_command_encoder(&b2).unwrap();
++        e2.set_render_pipeline_state(&solid_blend_ml).unwrap();
++        e2.set_vertex_bytes(&corners([0, 0, SIDE, SIDE]), 0)
++            .unwrap();
++        e2.set_fragment_bytes(&floats([0.25, 0.0, 0.0, 1.0]), 0)
++            .unwrap();
++        e2.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0)
++            .unwrap();
++        e2.end_encoding().unwrap();
++    }
++    cb.commit().unwrap();
++    cb.wait_until_completed_for(WAIT).unwrap();
++    assert_eq!(cb.error(), None);
++    let after = device.work_counts();
++    assert_eq!(
++        after.render_passes_continued - before.render_passes_continued,
++        0,
++        "blending onto a memoryless color must break Continued Passes"
++    );
++}
++
++/// A deferred inline first instance that reads & writes a memoryless color (`INPUT_ATTACHMENT`)
++/// followed by a real secondary-CB split (`PendingPipeline`) renders the first instance directly
++/// into the arriving pooled backing (`STORE_OP_STORE`), patches both pushed and allocated
++/// `INPUT_ATTACHMENT` descriptors, and preserves the first instance's memoryless writes into the
++/// second instance.
++#[test]
++fn memoryless_write_followed_by_pending_split_preserves_writes_pushed_and_unpushed() {
++    let modes: [(&str, &[VkExtension]); 2] = [
++        (
++            "pushed-input-attachments",
++            &[VkExtension::ExtFragmentShaderInterlock],
++        ),
++        (
++            "unpushed-input-attachments",
++            &[
++                VkExtension::ExtFragmentShaderInterlock,
++                VkExtension::KhrPushDescriptor,
++            ],
++        ),
++    ];
++    for (label, withheld) in modes {
++        let scratch = Scratch::new(&format!("ml-split-{label}"));
++        let device = make_device(&scratch.0, withheld, true);
++        let queue = device.new_command_queue().unwrap();
++        let verts = engine_library(&device, "rt6_resolves");
++        let step_lib = engine_library(&device, "mli_memoryless_step");
++        let fold_lib = engine_library(&device, "exf2_fetch_unwritten");
++        let pf = PixelFormat::RGBA32Uint;
++
++        let step = full_pipeline(
++            &device,
++            &verts,
++            "rt6_resolve_full",
++            &step_lib,
++            "mli_tag_step",
++            &[
++                ColorAttachmentDescriptor::new(pf),
++                ColorAttachmentDescriptor::new(pf),
++            ],
++        );
++        let fold = full_pipeline(
++            &device,
++            &verts,
++            "rt6_resolve_full",
++            &fold_lib,
++            "exf2_fetch_unwritten",
++            &[
++                ColorAttachmentDescriptor::new(pf),
++                ColorAttachmentDescriptor::new(pf),
++            ],
++        );
++        // No-write pipeline drawn as a Line (unpredicted topology) while `held::hold()` is active
++        // to force a real `Split::PendingPipeline` after Draw 1!
++        let mut no_write = ColorAttachmentDescriptor::new(pf);
++        no_write.write_mask = ColorWriteMask::NONE;
++        let line_noop = full_pipeline(
++            &device,
++            &verts,
++            "rt6_resolve_full",
++            &step_lib,
++            "mli_count_seed",
++            &[no_write.clone(), no_write],
++        );
++
++        let count = stored_2d(&device, pf, TextureUsage::RENDER_TARGET);
++        let tag = memoryless_2d(&device, pf);
++        let mut pass = RenderPassDescriptor::new();
++        pass.color_attachments[0].texture = Some(count.clone());
++        pass.color_attachments[0].load_action = LoadAction::Clear;
++        pass.color_attachments[0].clear_color = ClearColor::new(1.0, 2.0, 3.0, 4.0);
++        pass.color_attachments[0].store_action = StoreAction::Store;
++        pass.color_attachments[1].texture = Some(tag.clone());
++        pass.color_attachments[1].load_action = LoadAction::DontCare;
++        pass.color_attachments[1].store_action = StoreAction::DontCare;
++
++        let z = 0.5f32.to_le_bytes();
++        let before = device.work_counts();
++        let hold = held::hold();
++
++        let cb = queue.command_buffer().unwrap();
++        let mut enc = cb.render_command_encoder(&pass).unwrap();
++        // Draw 1 (deferred inline first instance): fetches Color 1 (reads 0) and writes (1,2,3,4).
++        enc.set_render_pipeline_state(&step).unwrap();
++        enc.set_vertex_bytes(&z, 0).unwrap();
++        enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++            .unwrap();
++        // Draw 2: unpredicted Line topology under `held::hold()` -> triggers real PendingPipeline
++        // split; allocates pooled backing for Color 1 and leaves Instance 1 deferred until flush.
++        enc.set_render_pipeline_state(&line_noop).unwrap();
++        enc.draw_primitives(PrimitiveType::Line, 0, 2, 1, 0)
++            .unwrap();
++        // Draw 3 (Instance 2): reads Color 1 from pooled backing -> MUST see (1,2,3,4) -> writes
++        // (2,4,6,8).
++        enc.set_render_pipeline_state(&step).unwrap();
++        enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++            .unwrap();
++        // Draw 4 (Instance 2): folds Color 1 into Color 0: 3*(1,2,3,4) + (2,4,6,8) = (5,10,15,20).
++        enc.set_render_pipeline_state(&fold).unwrap();
++        enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++            .unwrap();
++        enc.end_encoding().unwrap();
++        drop(hold);
++
++        cb.commit().unwrap();
++        cb.wait_until_completed_for(WAIT).unwrap();
++        assert_eq!(cb.error(), None, "{label}");
++
++        let after = device.work_counts();
++        assert_eq!(after.inline_passes - before.inline_passes, 1, "{label}");
++        assert_eq!(
++            after.inline_memoryless_write_splits - before.inline_memoryless_write_splits,
++            0,
++            "{label}"
++        );
++        assert!(
++            after.instance_splits_pending_pipeline - before.instance_splits_pending_pipeline >= 1,
++            "{label}: expected a real PendingPipeline split"
++        );
++
++        let expected: Vec<u8> = [5u32, 10, 15, 20]
++            .iter()
++            .flat_map(|v| v.to_le_bytes())
++            .collect();
++        let got = read_bytes(&device, &queue, &count, 16);
++        assert_eq!(
++            got,
++            expected.repeat((SIDE * SIDE) as usize),
++            "{label}: Draw 1's memoryless write must survive the real split into Instance 2"
++        );
++    }
++}
++
++/// Real inline split (`Split::AttachedRead` behind a render-target barrier) after a deferred
++/// inline memoryless write builds `FirstSplit` directly on the arriving backing (`clears = None`),
++/// records the split instance inline (`inline_split_instances == 1`), and produces exact pixels.
++#[test]
++fn memoryless_write_followed_by_real_inline_barrier_split_records_inline() {
++    let scratch = Scratch::new("ml-inline-barrier-split");
++    let device = make_device(&scratch.0, &[], true);
++    let queue = device.new_command_queue().unwrap();
++    let tob = engine_library(&device, "tob_renders");
++    let pf = PixelFormat::RGBA8Unorm;
++
++    let solid = full_pipeline(
++        &device,
++        &tob,
++        "tob_rect",
++        &tob,
++        "tob_solid",
++        &[
++            ColorAttachmentDescriptor::new(pf),
++            ColorAttachmentDescriptor::new(pf),
++        ],
++    );
++    let reader = full_pipeline(
++        &device,
++        &tob,
++        "tob_rect",
++        &tob,
++        "tob_read",
++        &[
++            ColorAttachmentDescriptor::new(pf),
++            ColorAttachmentDescriptor::new(pf),
++        ],
++    );
++
++    let mut d = TextureDescriptor::texture_2d(pf, SIDE, SIDE, false);
++    d.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
++    d.resource_options = ResourceOptions::shared();
++    let stored = device.new_texture(&d).unwrap();
++    let before_px = [40u8, 0, 0, 255].repeat((SIDE * SIDE) as usize);
++    stored
++        .replace_region(Region::new_2d(0, 0, SIDE, SIDE), 0, 0, &before_px, SIDE * 4, 0)
++        .unwrap();
++    let ml = memoryless_2d(&device, pf);
++
++    let mut pass = RenderPassDescriptor::new();
++    pass.color_attachments[0].texture = Some(stored.clone());
++    pass.color_attachments[0].load_action = LoadAction::Load;
++    pass.color_attachments[0].store_action = StoreAction::Store;
++    pass.color_attachments[1].texture = Some(ml.clone());
++    pass.color_attachments[1].load_action = LoadAction::DontCare;
++    pass.color_attachments[1].store_action = StoreAction::DontCare;
++
++    let before = device.work_counts();
++    let cb = queue.command_buffer().unwrap();
++    let mut enc = cb.render_command_encoder(&pass).unwrap();
++    enc.set_fragment_texture(Some(&stored), 0).unwrap();
++    // Draw 1: writes stored Color 0 (and sits beside memoryless Color 1 in deferred Kept::first).
++    enc.set_render_pipeline_state(&solid).unwrap();
++    enc.set_vertex_bytes(&corners([0, 0, SIDE, SIDE]), 0)
++        .unwrap();
++    enc.set_fragment_bytes(&floats([180.0 / 255.0, 0.0, 0.0, 1.0]), 0)
++        .unwrap();
++    enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0)
++        .unwrap();
++    // Barrier + sampling stored Color 0 forces a real inline AttachedRead split!
++    enc.memory_barrier_with_scope(
++        BarrierScope::RENDER_TARGETS,
++        RenderStages::FRAGMENT,
++        RenderStages::FRAGMENT,
++    );
++    enc.set_render_pipeline_state(&reader).unwrap();
++    enc.set_vertex_bytes(&corners([4, 4, 12, 12]), 0).unwrap();
++    enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0)
++        .unwrap();
++    enc.end_encoding().unwrap();
++    cb.commit().unwrap();
++    cb.wait_until_completed_for(WAIT).unwrap();
++    assert_eq!(cb.error(), None);
++
++    let after = device.work_counts();
++    assert_eq!(after.inline_passes - before.inline_passes, 1);
++    assert_eq!(
++        after.inline_split_instances - before.inline_split_instances,
++        1
++    );
++    assert_eq!(
++        after.inline_memoryless_write_splits - before.inline_memoryless_write_splits,
++        0
++    );
++    assert_eq!(
++        after.instance_splits_attached_read - before.instance_splits_attached_read,
++        1
++    );
++    let got = read_bytes(&device, &queue, &stored, 4);
++    for px in got.chunks_exact(4) {
++        assert_eq!(px[0], 180);
++    }
++}
++
++/// Framebuffer fetch reading an unwritten `DontCare` memoryless color reads exact zero across
++/// consecutive passes under pixel interlock, pushed input attachments, and unpushed input
++/// attachments, with zero `split mlw` and zero pooled backings in the unsplit input-attachment
++/// form.
++#[test]
++fn framebuffer_fetch_unwritten_memoryless_reads_zero_all_forms() {
++    let modes: [(&str, &[VkExtension], bool); 3] = [
++        ("interlock", &[], false),
++        (
++            "pushed-inputs",
++            &[VkExtension::ExtFragmentShaderInterlock],
++            true,
++        ),
++        (
++            "unpushed-inputs",
++            &[
++                VkExtension::ExtFragmentShaderInterlock,
++                VkExtension::KhrPushDescriptor,
++            ],
++            true,
++        ),
++    ];
++    for (label, withheld, expect_unsplit_inline) in modes {
++        let scratch = Scratch::new(&format!("ml-ff-zero-{label}"));
++        let device = make_device(&scratch.0, withheld, true);
++        let queue = device.new_command_queue().unwrap();
++        let verts = engine_library(&device, "rt6_resolves");
++        let step_lib = engine_library(&device, "mli_memoryless_step");
++        let fold_lib = engine_library(&device, "exf2_fetch_unwritten");
++        let pf = PixelFormat::RGBA32Uint;
++
++        let fold = full_pipeline(
++            &device,
++            &verts,
++            "rt6_resolve_full",
++            &fold_lib,
++            "exf2_fetch_unwritten",
++            &[
++                ColorAttachmentDescriptor::new(pf),
++                ColorAttachmentDescriptor::new(pf),
++            ],
++        );
++        let step = full_pipeline(
++            &device,
++            &verts,
++            "rt6_resolve_full",
++            &step_lib,
++            "mli_tag_step",
++            &[
++                ColorAttachmentDescriptor::new(pf),
++                ColorAttachmentDescriptor::new(pf),
++            ],
++        );
++        let count = stored_2d(&device, pf, TextureUsage::RENDER_TARGET);
++        let tag = memoryless_2d(&device, pf);
++        let mut pass = RenderPassDescriptor::new();
++        pass.color_attachments[0].texture = Some(count.clone());
++        pass.color_attachments[0].load_action = LoadAction::Clear;
++        pass.color_attachments[0].clear_color = ClearColor::new(1.0, 2.0, 3.0, 4.0);
++        pass.color_attachments[0].store_action = StoreAction::Store;
++        pass.color_attachments[1].texture = Some(tag.clone());
++        pass.color_attachments[1].load_action = LoadAction::DontCare;
++        pass.color_attachments[1].store_action = StoreAction::DontCare;
++
++        let z = 0.5f32.to_le_bytes();
++        let before = device.work_counts();
++        let expected: Vec<u8> = (1u32..=4).flat_map(|c| (c * 11).to_le_bytes()).collect();
++        for run_idx in 0..2 {
++            let cb = queue.command_buffer().unwrap();
++            let mut enc = cb.render_command_encoder(&pass).unwrap();
++            for pso in [&fold, &step, &step, &fold] {
++                enc.set_render_pipeline_state(pso).unwrap();
++                enc.set_vertex_bytes(&z, 0).unwrap();
++                enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++                    .unwrap();
++            }
++            enc.end_encoding().unwrap();
++            cb.commit().unwrap();
++            cb.wait_until_completed_for(WAIT).unwrap();
++            assert_eq!(cb.error(), None, "{label} pass {run_idx}");
++            let got = read_bytes(&device, &queue, &count, 16);
++            assert_eq!(
++                got,
++                expected.repeat((SIDE * SIDE) as usize),
++                "{label} pass {run_idx}: unwritten memoryless must read exact zero"
++            );
++        }
++        let after = device.work_counts();
++        assert_eq!(
++            after.inline_memoryless_write_splits - before.inline_memoryless_write_splits,
++            0,
++            "{label}"
++        );
++        assert_eq!(
++            after.passes_not_inline_memoryless_writes - before.passes_not_inline_memoryless_writes,
++            0,
++            "{label}"
++        );
++        if expect_unsplit_inline {
++            assert_eq!(after.inline_passes - before.inline_passes, 2, "{label}");
++            assert_eq!(
++                after.inline_split_instances - before.inline_split_instances,
++                0,
++                "{label}"
++            );
++            assert_eq!(
++                after.pooled_backings_taken - before.pooled_backings_taken,
++                0,
++                "{label}"
++            );
++        }
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index e61a126..a59fc24 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -553,6 +553,8 @@ mod memory_reads;
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod memoryless_fresh;
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
++mod memoryless_inline;
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod merge_scratch;
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod mesh_reflection_derived;
+diff --git a/crates/metal2vulkan-runtime/src/work_counts.rs b/crates/metal2vulkan-runtime/src/work_counts.rs
+index 6949e14..c628e66 100644
+--- a/crates/metal2vulkan-runtime/src/work_counts.rs
++++ b/crates/metal2vulkan-runtime/src/work_counts.rs
+@@ -4254,6 +4254,7 @@ impl Counters {
+ 
+     /// A pass whose first instance recorded inline split before a draw that writes a memoryless
+     /// color attachment, which no instance recorded inline writes (`render/inline_first.rs`).
++    #[allow(dead_code)]
+     pub(crate) fn inline_memoryless_write_split(&self) {
+         self.inline_memoryless_write_splits
+             .fetch_add(1, Ordering::Relaxed);

@@ -1,0 +1,33 @@
+--- a/bsd/kern/kern_exec.c	2026-11-20 15:38:36
++++ b/bsd/kern/kern_exec.c	2026-11-20 15:38:36
+@@ -4452,6 +4452,11 @@
+ 			 * This is a bit fragile: <rdar://problem/16427422>
+ 			 */
+ 
++			_Static_assert(__builtin_offsetof(struct _posix_spawnattr, psa_crash_count) == 0xb4 &&
++			    __builtin_offsetof(struct _posix_spawnattr, psa_kqworkloop_soft_limit) == 0xbc &&
++			    __builtin_offsetof(struct _posix_spawnattr, psa_conclave_mem_limit) == 0xc4 &&
++			    __builtin_offsetof(struct _posix_spawnattr, psa_ports) == 0xc8,
++			    "posix_spawnattr layout must match iOS 27 libsystem_kernel");
+ 			if ((error = copyin(px_args.attrp, &px_sa, px_sa_offset)) != 0) {
+ 				goto bad;
+ 			}
+--- a/bsd/sys/spawn_internal.h	2026-11-20 15:38:36
++++ b/bsd/sys/spawn_internal.h	2026-11-20 15:38:36
+@@ -251,6 +251,16 @@
+ 	uint64_t        psa_crash_behavior_deadline; /* crash behavior deadline */
+ 	uint8_t         psa_launch_type;         /* type of launch for launch constraint enforcement */
+ 	uint16_t        psa_sec_flags;           /* flags for task_sec */
++	/*
++	 * iOS 27 (24B156) libsystem_kernel inserts two fields here:
++	 * posix_spawnattr_set_task_security_policy_np stores a uint32_t at 0xac
++	 * and posix_spawnattr_set_use_sanitizers_np a byte at 0xb0, moving
++	 * crash_count to 0xb4, the kqworkloop limits to 0xbc and psa_ports to
++	 * 0xc8. Keep the kernel copy in step so those limits are read from the
++	 * fields userland actually wrote.
++	 */
++	uint32_t        psa_task_security_policy;
++	bool            psa_use_sanitizers;
+ 
+ 	/* For exponential backoff */
+ 	uint32_t        psa_crash_count;

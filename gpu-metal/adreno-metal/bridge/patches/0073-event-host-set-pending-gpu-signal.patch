@@ -1,0 +1,26 @@
+diff --git a/crates/metal2vulkan-runtime/src/event.rs b/crates/metal2vulkan-runtime/src/event.rs
+--- a/crates/metal2vulkan-runtime/src/event.rs
++++ b/crates/metal2vulkan-runtime/src/event.rs
+@@ -777,7 +777,12 @@
+             let cur = unsafe { raw.get_semaphore_counter_value(self.semaphore) }.unwrap_or(0);
+             let due = {
+                 let mut state = lock(&self.state);
+-                let floor = state.direct_promised.max(cur);
++                // Only the counter itself bounds a host set: a GPU signal that is merely pending
++                // (`direct_promised`) must not swallow a smaller host value, or
++                // `encodeWait(1); encodeSignal(2); commit; setSignaledValue(1)` never releases the
++                // wait. Vulkan allows it too (VUID-VkSemaphoreSignalInfo-value-03258 only requires
++                // a value above the current counter).
++                let floor = cur;
+                 if value <= floor {
+                     drop(state);
+                     self.device.degrade(Degradation::SharedEventNotIncreasing, || {
+@@ -795,7 +800,7 @@
+                 if unsafe { raw.signal_semaphore(&info) }.is_err() {
+                     return;
+                 }
+-                state.direct_promised = value;
++                state.direct_promised = state.direct_promised.max(value);
+                 self.rose(&state);
+                 due_at(&mut state, value)
+             };

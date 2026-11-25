@@ -1,0 +1,93 @@
+--- a/security/mac_base.c	2026-11-20 15:17:01
++++ b/security/mac_base.c	2026-11-20 15:39:03
+@@ -86,6 +86,7 @@
+ #include <sys/filedesc.h>
+ #include <sys/proc.h>
+ #include <sys/proc_internal.h>
++#include <pexpert/pexpert.h>
+ #include <sys/kauth.h>
+ #include <sys/sysproto.h>
+ 
+@@ -1560,6 +1561,74 @@
+  *                !0                      Not success
+  *
+  */
++/*
++ * elden-amfi-lwcr-trace=1: after a failed AMFI process-constraint query
++ * (mac_syscall("AppleMobileFileIntegrity", 0x66): {audit_token_t, constraint,
++ * size, errbuf, errsize}), print caller, target and the constraint bytes.
++ */
++static void
++elden_amfi_lwcr_trace(proc_t p, const char *target, int call, user_addr_t arg, int rv)
++{
++	static int on = -1;
++	if (on < 0) {
++		unsigned v = 0;
++		on = (PE_parse_boot_argn("elden-amfi-lwcr-trace", &v, sizeof(v)) && v) ? 1 : 0;
++	}
++	if (!on || call != 0x66 || strcmp(target, "AppleMobileFileIntegrity") != 0) {
++		return;
++	}
++	uint64_t a[8] = {0};
++	if (copyin(arg, a, sizeof(a)) != 0) {
++		return;
++	}
++	static int raw_count;
++	if (raw_count < 64) {
++		raw_count++;
++		printf("ELDEN_LWCR_RAW %d %s rv=%d a=%llx %llx %llx %llx %llx %llx %llx %llx\n",
++		    proc_getpid(p), proc_best_name(p), rv, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
++	}
++	user_addr_t cptr = (user_addr_t)a[4], eptr = (user_addr_t)a[6];
++	size_t clen = (size_t)a[5];
++	char ebuf[100] = {0};
++	if (eptr == 0 || copyin(eptr, ebuf, sizeof(ebuf) - 1) != 0) {
++		return;
++	}
++	uint32_t ecode = 0;
++	memcpy(&ecode, ebuf, sizeof(ecode));
++	if (ecode == 0) {
++		return;
++	}
++	int tpid = (int)(uint32_t)(a[2] >> 32);
++	char tname[MAXCOMLEN + 1] = "?";
++	proc_name(tpid, tname, sizeof(tname));
++	printf("ELDEN_LWCR caller=%d %s target=%d %s len=%zu err=%u %s\n", proc_getpid(p),
++	    proc_best_name(p), tpid, tname, clen, ecode, ebuf + 4);
++	uint8_t blob[512];
++	size_t n = clen < sizeof(blob) ? clen : sizeof(blob);
++	if (cptr == 0 || n == 0 || copyin(cptr, blob, n) != 0) {
++		return;
++	}
++	for (size_t off = 0; off < n; off += 96) {
++		char line[97];
++		size_t k = 0;
++		for (; k < 96 && off + k < n; k++) {
++			uint8_t c = blob[off + k];
++			line[k] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
++		}
++		line[k] = 0;
++		printf("ELDEN_LWCR  +%03zx %s\n", off, line);
++	}
++	for (size_t off = 0; off < n && off < 128; off += 32) {
++		char hex[65];
++		size_t k = 0;
++		for (; k < 32 && off + k < n; k++) {
++			snprintf(hex + 2 * k, 3, "%02x", blob[off + k]);
++		}
++		hex[2 * k] = 0;
++		printf("ELDEN_LWCR  x%03zx %s\n", off, hex);
++	}
++}
++
+ int
+ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ {
+@@ -1614,6 +1683,7 @@
+ 	}
+ 
+ done:
++	elden_amfi_lwcr_trace(p, target, uap->call, uap->arg, error);
+ 	return error;
+ }
+ 

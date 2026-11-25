@@ -1,0 +1,90 @@
+# Reproducible Build Guide — TB322FC (`elden`) iPadOS 27.2.1 (24B156)
+
+> **Reminder:** This repository contains source code, patches, and SHA-256 manifests only. You must supply your own official Apple iPadOS 27.2.1 (24B156) IPSW and vendor firmware extracted from your own Lenovo Legion Y700 Gen 4 (TB322FC).
+
+## 1. Host Prerequisites
+
+- **macOS** (Apple Silicon or Intel) with Xcode Command Line Tools (`iphoneos` & `macosx` SDKs)
+- **Homebrew LLVM 20** (`clang`, `lld`, `llvm-objcopy`), `python3` (3.11+), `dtc`, `mtools` (`mcopy`), `rustup` / `cargo` (for `metal2vulkan`), `meson` + `ninja` (for Mesa Turnip)
+- Upstream checkouts pinned in `gpu-metal/adreno-metal/UPSTREAM-PIN.json` and `UniXNU`:
+  - `UniXNU` (arm64e iPadOS 27.x build harness)
+  - `mu_wide_platforms` (EDK2 PakalaPkg UEFI base)
+  - `metal2vulkan` @ `46e7cc96`
+  - `mesa` @ `85fda3b36405bcaea8bffc64aa4f2651dc90770d`
+
+## 2. Prepare Your Local Inputs (Git-Ignored)
+
+### 2.1 Apple iPadOS 27.2.1 (24B156) IPSW
+1. Download the official IPSW `iPad17,1,iPad17,2,iPad17,3,iPad17,4_27.2.1_24B156_Restore.ipsw` for `iPad17,3` (`j820ap`).
+2. Verify its SHA-256 matches `manifests/firmware-hashes.json` (`apple_ipados_24b156.ipsw.sha256`).
+3. Extract `kernelcache.release.ipad17` (`kernelcache.im4p`) and decompress it to `kernelcache.im4p.decompressed` (verify SHA-256 against `apple_ipados_24b156.kernelcache_decompressed`).
+
+### 2.2 TB322FC Vendor Firmware
+Extract the required firmware files read-only from your own TB322FC device (running stock ZUXOS 1.5.10.259) or from a local backup dump:
+
+```bash
+# View required extraction paths & SHA-256 expectations
+python3 tools/extract-vendor-fw.py --print-commands
+
+# Stage and verify from a local dump directory into ./local-inputs/firmware/
+python3 tools/extract-vendor-fw.py   --dump-dir /path/to/your/tb322fc-dump   --out-dir ./local-inputs/firmware
+```
+
+### 2.3 Generate Build-Time Firmware Headers
+Generate `drivers/adreno830/EldenAdreno830MetalFirmware.h` locally (git-ignored):
+
+```bash
+export ELDEN_FW_DIR="$PWD/local-inputs/firmware"
+python3 tools/gen-firmware-headers.py   --fw-dir "$ELDEN_FW_DIR"   --out drivers/adreno830/EldenAdreno830MetalFirmware.h   --check-vendor
+```
+
+Optional AW88461 profile regeneration/verification from `aw882xx_acf.bin`:
+
+```bash
+python3 tools/gen-firmware-headers.py   --aw88461-acf "$ELDEN_FW_DIR/aw882xx_acf.bin"   --verify-aw88461 drivers/audio/EldenAw88461Profile.h
+```
+
+## 3. Configure `local.toml` and Defconfig
+
+1. Copy `local.toml.example` → `local.toml` and populate your local directories.
+2. In your staged copy of `configs/elden-ufs_ipados27_display_defconfig`, replace the placeholder `CONFIG_XNU_OWNER_DATA_VOLUME_UUID="00000000-0000-0000-0000-000000000000"` with your own APFS Data volume UUID on TB322FC UFS LUN 0.
+
+## 4. Build Userspace GPU Stack (`gpu-metal/`)
+
+1. Apply `gpu-metal/mesa-patches/*.patch` onto Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d` (validated by `mesa_patch_identity.py`) and build `libvulkan_freedreno.dylib` via `build-turnip-darwin.py --target ios`.
+2. Compile `gpu-metal/adreno-metal/shaders/scanout_scale.metal` to `ScanoutScaleMetallib.h` using `xcrun -sdk iphoneos metal`.
+3. Apply `gpu-metal/adreno-metal/bridge/patches/0065..0092` on top of `metal2vulkan` (`46e7cc96` + upstream `0063`–`0064`) and build `NativeAdrenoMetal.bundle` via `build-adreno-metal-bridge.py` and `build-adreno-metal-plugin.py`.
+
+## 5. Build UEFI Firmware (`uefi/`)
+
+1. Overlay `uefi/overlays/` and `uefi/drivers/` onto pinned `mu_wide_platforms` + `UniXNUPkg` and apply `uefi/patches/uefi/*.patch`.
+2. Place your own verified `uefi_pmic_dxe` blob (see `manifests/firmware-hashes.json`) into the local git-ignored `PatchedBinaries/` directory during EDK2 build.
+3. Build `SILICIUM_UEFI-release.fd` (includes `UniXNU` fastboot action, `DarwinBoot` AppOS loader, `EldenPayloadDxe`, and `ButtonsDxe`; excludes `EldenRamDiskDxe` and `UFSDxe`).
+
+## 6. Build Stripped RELEASE Kernel & Boot Image
+
+1. Stage XNU with `xnu-patches/arm64e-console-series` plus `xnu-patches/release/0001-release-xnu-compat.patch` and `0002-offline-reboot-and-keepalive.patch`.
+2. Compile `drivers/adreno830/` (`libEldenAdreno830Metal.a`), `drivers/wifi/` (`libEldenAth12kPeach-24b156.a`), and `drivers/build-elden-buttons-audio-24b156.py` (Buttons + Audio + Sensors + Haptics + Bluetooth + Display/Touch/Iris/SD).
+3. Run UniXNU `defconfig` → `build kernel` (`XNU_KERNEL_CONFIG=RELEASE`) → `prelink` (including `com.apple.filesystems.lifs` with 0 missing symbols) → pack `payload.img` → assemble Android boot v4 `ram.img` (`<= 100,663,296` bytes / 96 MiB).
+4. See [`tools/build-release.sh`](../tools/build-release.sh) for the parameterized driver script.
+
+## 7. Build Optional Companion Apps (`apps/`)
+
+```bash
+# Native UIKit one-tap fastboot utility (outputs build/EldenBoot.ipa, git-ignored)
+bash apps/EldenBoot/build.sh
+```
+
+## 8. Safe Device Testing
+
+Always validate new builds via RAM boot first:
+
+```bash
+fastboot boot out/24b156-release/ram.img
+```
+
+Before opening a pull request or publishing any changes, run:
+
+```bash
+python3 tools/ci-audit.py
+```

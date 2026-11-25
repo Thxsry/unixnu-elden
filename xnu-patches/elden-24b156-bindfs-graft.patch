@@ -1,0 +1,213 @@
+--- a/bsd/miscfs/bindfs/bindfs.h
++++ b/bsd/miscfs/bindfs/bindfs.h
+@@ -88,13 +88,22 @@
+ 
+ typedef int (*vop_t)(void *);
+ 
++#define BIND_MAX_GRAFTS 2
++struct bind_graft {
++	struct vnode * bg_stubvp;       /* VREFed stub dir in lower tree */
++	struct vnode * bg_targetvp;     /* VREFed target dir in grafted tree */
++	uint32_t bg_targetvid;
++};
++
+ struct bind_mount {
+ 	struct vnode * bindm_rootvp;       /* Reference to root bind_node (inode 1) */
+ 	struct vnode * bindm_lowerrootvp;  /* reference to the root of the tree we are
+ 	                                    * relocating (in the other file system) */
+ 	uint32_t bindm_lowerrootvid;       /* store the lower root vid so we can check
+ 	                                    * before we build the shadow vnode lazily */
+ 	uint64_t bindm_flags;
++	struct bind_graft bindm_grafts[BIND_MAX_GRAFTS];
++	int bindm_ngrafts;
+ };
+ 
+ #ifdef KERNEL
+@@ -139,6 +148,7 @@
+ void bind_hashrem(struct bind_node * xp);
+ 
+ int bindfs_getbackingvnode(vnode_t in_vp, vnode_t* out_vpp);
++int bindfs_add_graft(struct mount * mp, const char * stub_path, const char * target_path, vfs_context_t ctx);
+ 
+ #define BINDVPTOLOWERVP(vp) (VTOBIND(vp)->bind_lowervp)
+ #define BINDVPTOLOWERVID(vp) (VTOBIND(vp)->bind_lowervid)
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -359,6 +359,19 @@
+ 
+ 	vfs_setfsprivate(mp, NULL);
+ 
++	for (int i = 0; i < mntdata->bindm_ngrafts; ++i) {
++		if (mntdata->bindm_grafts[i].bg_stubvp) {
++			vnode_getalways(mntdata->bindm_grafts[i].bg_stubvp);
++			vnode_rele(mntdata->bindm_grafts[i].bg_stubvp);
++			vnode_put(mntdata->bindm_grafts[i].bg_stubvp);
++		}
++		if (mntdata->bindm_grafts[i].bg_targetvp) {
++			vnode_getalways(mntdata->bindm_grafts[i].bg_targetvp);
++			vnode_rele(mntdata->bindm_grafts[i].bg_targetvp);
++			vnode_put(mntdata->bindm_grafts[i].bg_targetvp);
++		}
++	}
++
+ 	vnode_getalways(mntdata->bindm_lowerrootvp);
+ 	vnode_rele(mntdata->bindm_lowerrootvp);
+ 	vnode_put(mntdata->bindm_lowerrootvp);
+@@ -571,3 +584,62 @@
+ 	.vfs_sysctl             = NULL,
+ 	.vfs_setattr            = NULL,
+ };
++
++int
++bindfs_add_graft(struct mount * mp, const char * stub_path, const char * target_path, vfs_context_t ctx)
++{
++	struct bind_mount * xmp;
++	struct vnode * stub_vp = NULLVP;
++	struct vnode * target_vp = NULLVP;
++	int error;
++
++	if (mp == NULL || stub_path == NULL || target_path == NULL) {
++		return EINVAL;
++	}
++	if (strcmp(vfs_statfs(mp)->f_fstypename, "bindfs") != 0) {
++		return EINVAL;
++	}
++	xmp = MOUNTTOBINDMOUNT(mp);
++	if (xmp == NULL || xmp->bindm_ngrafts >= BIND_MAX_GRAFTS) {
++		return ENOSPC;
++	}
++	error = vnode_lookup(stub_path, VNODE_LOOKUP_NOFOLLOW_ANY, &stub_vp, ctx);
++	if (error) {
++		return error;
++	}
++	if (!vnode_isdir(stub_vp)) {
++		vnode_put(stub_vp);
++		return ENOTDIR;
++	}
++	error = vnode_lookup(target_path, VNODE_LOOKUP_NOFOLLOW, &target_vp, ctx);
++	if (error) {
++		vnode_put(stub_vp);
++		return error;
++	}
++	if (!vnode_isdir(target_vp)) {
++		vnode_put(target_vp);
++		vnode_put(stub_vp);
++		return ENOTDIR;
++	}
++	error = vnode_ref(stub_vp);
++	vnode_put(stub_vp);
++	if (error) {
++		vnode_put(target_vp);
++		return error;
++	}
++	error = vnode_ref(target_vp);
++	uint32_t target_vid = vnode_vid(target_vp);
++	vnode_put(target_vp);
++	if (error) {
++		vnode_getalways(stub_vp);
++		vnode_rele(stub_vp);
++		vnode_put(stub_vp);
++		return error;
++	}
++	int idx = xmp->bindm_ngrafts;
++	xmp->bindm_grafts[idx].bg_stubvp = stub_vp;
++	xmp->bindm_grafts[idx].bg_targetvp = target_vp;
++	xmp->bindm_grafts[idx].bg_targetvid = target_vid;
++	__atomic_store_n(&xmp->bindm_ngrafts, idx + 1, __ATOMIC_RELEASE);
++	return 0;
++}
+--- a/bsd/miscfs/bindfs/bind_vnops.c
++++ b/bsd/miscfs/bindfs/bind_vnops.c
+@@ -245,6 +245,19 @@
+ 	vnode_put(ldvp);
+ 
+ 	if ((error == 0 || error == EJUSTRETURN) && lvp != NULL) {
++		int ngrafts = __atomic_load_n(&bind_mp->bindm_ngrafts, __ATOMIC_ACQUIRE);
++		for (int i = 0; i < ngrafts; ++i) {
++			if (lvp == bind_mp->bindm_grafts[i].bg_stubvp) {
++				struct vnode * tvp = bind_mp->bindm_grafts[i].bg_targetvp;
++				int gerr = vnode_getwithvid(tvp, bind_mp->bindm_grafts[i].bg_targetvid);
++				vnode_put(lvp);
++				if (gerr != 0) {
++					return gerr;
++				}
++				lvp = tvp;
++				break;
++			}
++		}
+ 		if (ldvp == lvp) {
+ 			vp    = dvp;
+ 			error = vnode_get(vp);
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8508,11 +8508,14 @@
+ 	native_bindfs_boot_mount = 0;
+ 	return error;
+ }
++extern int bindfs_add_graft(struct mount * mp, const char * stub_path, const char * target_path, vfs_context_t ctx);
+ static void
+ native_cryptex_os_view(proc_t p, user_addr_t scratch)
+ {
+ 	static const char *const points[] = {"/private/var/ngpu/preboot/Cryptexes/OS/System/", "/private/var/ngpu/preboot/Cryptexes/OS/usr/"};
+-	vnode_t probe = NULLVP;
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t preboot_vp = NULLVP, probe = NULLVP;
++	mount_t preboot_mp = NULL;
+ 	int error = 0;
+ 	for (size_t i = 0; i < sizeof(points) / sizeof(points[0]) && !error; ++i) {
+ 		error = native_gpu_addon_parents(p, scratch, points[i], NULL);
+@@ -8522,26 +8525,38 @@
+ 		return;
+ 	}
+ 	native_cryptex_os_stage = 1;
+-	if ((error = native_cryptex_os_bind(p, scratch, "/private/var/ngpu/preboot", "/private/preboot", MNT_UNION))) {
++	if ((error = native_cryptex_os_bind(p, scratch, "/private/var/ngpu/preboot", "/private/preboot", 0))) {
+ 		native_cryptex_os_status = error;
+ 		return;
+ 	}
++	if ((error = vnode_lookup("/private/preboot", VNODE_LOOKUP_NOFOLLOW_ANY, &preboot_vp, ctx))) {
++		native_cryptex_os_status = error;
++		return;
++	}
++	preboot_mp = vnode_mount(preboot_vp);
+ 	native_cryptex_os_stage = 2;
+-	if ((error = native_cryptex_os_bind(p, scratch, "/System", "/private/preboot/Cryptexes/OS/System", 0))) {
++	if ((error = bindfs_add_graft(preboot_mp, "/private/var/ngpu/preboot/Cryptexes/OS/System", "/System", ctx))) {
++		vnode_put(preboot_vp);
+ 		native_cryptex_os_status = error;
+ 		return;
+ 	}
+ 	native_cryptex_os_stage = 3;
+-	if ((error = native_cryptex_os_bind(p, scratch, "/usr", "/private/preboot/Cryptexes/OS/usr", 0))) {
++	if ((error = bindfs_add_graft(preboot_mp, "/private/var/ngpu/preboot/Cryptexes/OS/usr", "/usr", ctx))) {
++		vnode_put(preboot_vp);
+ 		native_cryptex_os_status = error;
+ 		return;
+ 	}
++	vnode_put(preboot_vp);
+ 	native_cryptex_os_stage = 4;
+ 	error = vnode_lookup("/System/Cryptexes/OS/System/Library/ExtensionKit/Extensions/WebContentExtension.appex/Info.plist", 0, &probe,
+-	    vfs_context_current());
++	    ctx);
+ 	if (!error) {
++		if (vnode_mount(probe) != preboot_mp) {
++			error = EXDEV;
++		} else {
++			native_cryptex_os_stage = 5;
++		}
+ 		vnode_put(probe);
+-		native_cryptex_os_stage = 5;
+ 	}
+ 	native_cryptex_os_status = error;
+ }
+--- a/bsd/kern/EldenSystemGpuStart.inc
++++ b/bsd/kern/EldenSystemGpuStart.inc
+@@ -263,7 +263,7 @@
+ 	int ls_removed = -1;
+ 	int ls_dirs = 0;
+ 	if (native_cryptex_os_stage == 5) {
+-		static const char marker[] = "/private/var/ngpu/ls-store-rebuilt-3";
++		static const char marker[] = "/private/var/ngpu/ls-store-rebuilt-4";
+ 		vfs_context_t ctx = vfs_context_current();
+ 		vnode_t vp = NULLVP;
+ 		if (!vnode_lookup(marker, 0, &vp, ctx)) {

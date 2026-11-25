@@ -1,0 +1,168 @@
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -127,6 +127,10 @@
+ 
+ #define PMAP_L1_MAX_ENTRY (ARM_PTE_T1_REGION_MASK(TCR_EL1_BOOT) >> ARM_TT_L1_SHIFT)
+ #define PMAP_ROOT_ALLOC_SIZE ((PMAP_L1_MAX_ENTRY + 1) * sizeof(tt_entry_t))
++#if ELDEN_ARM64E_4K_USER_VA
++_Static_assert(((ARM_PTE_T0_REGION_MASK(TCR_EL1_4KB) >> ARM_4K_TT_L0_SHIFT) + 1) *
++    sizeof(tt_entry_t) == PMAP_ROOT_ALLOC_SIZE, "TTBR0 and TTBR1 root allocation units must agree");
++#endif
+ 
+ #ifndef __ARM64_PMAP_SUBPAGE_L1__
+ _Static_assert(ARM_PGBYTES == PMAP_ROOT_ALLOC_SIZE, "Unexpected L1 Size");
+@@ -307,6 +311,39 @@
+ 	.pta_page_shift = 12,
+ 	.pta_va_valid_mask = ARM_PTE_T0_REGION_MASK(TCR_EL1_4KB),
+ };
++
++#if ELDEN_ARM64E_4K_USER_VA
++/* TTBR1 keeps the L1 geometry built by start.s and arm_vm_init (in __DATA, see arm_vm_init.c). */
++__attribute__((section("__DATA,__data")))
++const struct page_table_attr elden_kernel_pt_attr = {
++	.pta_level_info = pmap_table_level_info_4k,
++	.pta_root_level = PMAP_TT_L1_LEVEL,
++#if __ARM_MIXED_PAGE_SIZE__
++	.pta_commpage_level = PMAP_TT_L2_LEVEL,
++#else /* __ARM_MIXED_PAGE_SIZE__ */
++#if __ARM_16K_PG__
++	.pta_commpage_level = PMAP_TT_L2_LEVEL,
++#else /* __ARM_16K_PG__ */
++	.pta_commpage_level = PMAP_TT_L1_LEVEL,
++#endif /* __ARM_16K_PG__ */
++#endif /* __ARM_MIXED_PAGE_SIZE__ */
++	.pta_max_level  = PMAP_TT_L3_LEVEL,
++	.pta_ops = &native_pt_ops,
++	.ap_ro = ARM_PTE_AP(AP_RORO),
++	.ap_rw = ARM_PTE_AP(AP_RWRW),
++	.ap_rona = ARM_PTE_AP(AP_RONA),
++	.ap_rwna = ARM_PTE_AP(AP_RWNA),
++	.ap_xn = ARM_PTE_PNX | ARM_PTE_NX,
++	.ap_x = ARM_PTE_PNX,
++#if __ARM_MIXED_PAGE_SIZE__
++	.pta_tcr_value  = TCR_EL1_4KB,
++#endif /* __ARM_MIXED_PAGE_SIZE__ */
++	.pta_page_size  = 4096,
++	.pta_pagezero_size = 4096,
++	.pta_page_shift = 12,
++	.pta_va_valid_mask = ARM_PTE_T1_REGION_MASK(TCR_EL1_4KB),
++};
++#endif /* ELDEN_ARM64E_4K_USER_VA */
+ 
+ const struct page_table_attr pmap_pt_attr_16k = {
+ 	.pta_level_info = pmap_table_level_info_16k,
+--- a/osfmk/arm/pmap/pmap_pt_geometry.h	2026-11-20 13:15:42
++++ b/osfmk/arm/pmap/pmap_pt_geometry.h	2026-11-20 13:16:06
+@@ -166,6 +166,13 @@
+ #define pmap_get_pt_attr(pmap) ((pmap)->pmap_pt_attr)
+ #define pmap_get_pt_ops(pmap) ((pmap)->pmap_pt_attr->pta_ops)
+ 
++#elif ELDEN_ARM64E_4K_USER_VA
++
++extern const struct page_table_attr elden_kernel_pt_attr;
++extern const pmap_t kernel_pmap;
++#define pmap_get_pt_attr(pmap) ((pmap) == kernel_pmap ? &elden_kernel_pt_attr : native_pt_attr)
++#define pmap_get_pt_ops(pmap) (&native_pt_ops)
++
+ #else /* ARM_PARAMETERIZED_PMAP */
+ 
+ /* The page table attributes are fixed (to allow for const propagation) */
+--- a/osfmk/arm64/arm_vm_init.c	2026-11-20 13:15:42
++++ b/osfmk/arm64/arm_vm_init.c	2026-11-20 13:19:09
+@@ -84,6 +84,15 @@
+  * the bootstrap page tables.
+  */
+ SECURITY_READ_ONLY_LATE(uint8_t) bootstrap_pagetables[BOOTSTRAP_TABLE_SIZE] __attribute__((aligned(ARM_PGBYTES)));
++#if ELDEN_ARM64E_4K_USER_VA
++/*
++ * 47-bit TTBR0 root; entry 0 points at the bootstrap V=P L1 table. Kept in
++ * initialized __DATA (not zerofill, not __DATA_CONST) so the prelinked
++ * __DATA_CONST layout and the retained-data page offsets stay unchanged.
++ */
++tt_entry_t elden_bootstrap_user_l0[TTE_PGENTRIES]
++__attribute__((aligned(ARM_PGBYTES), section("__DATA,__data"))) = { 0 };
++#endif
+ 
+ /*
+  * Denotes the end of xnu.
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -1089,7 +1089,19 @@
+  * the kernel.
+  */
+ #endif /* __ARM_KERNEL_PROTECT__ */
+-#ifdef __ARM_16K_PG__
++#if defined(__arm64e__) && !defined(__ARM_16K_PG__) && __ARM64_PMAP_SUBPAGE_L1__ && \
++    !CONFIG_SPTM && !ARM_PARAMETERIZED_PMAP && !HAS_ARM_INDEPENDENT_TNSZ
++/*
++ * Elden: iOS 27 libobjc strips signed isa pointers with a 43-bit mask, so the
++ * PAC field must start above bit 42 as it does with 47-bit user VA on Apple
++ * hardware. The SoC has no 16 KiB granule: give TTBR0 a 4 KiB L0 root
++ * (47-bit) and keep TTBR1 on its existing 38-bit L1 geometry.
++ */
++#define ELDEN_ARM64E_4K_USER_VA 1
++#endif
++#if ELDEN_ARM64E_4K_USER_VA
++#define T0SZ_BOOT 17ULL
++#elif defined(__ARM_16K_PG__)
+ #if __ARM64_PMAP_SUBPAGE_L1__
+ #define T0SZ_BOOT 25ULL
+ #else /* !__ARM64_PMAP_SUBPAGE_L1__ */
+@@ -1121,6 +1133,8 @@
+ #define T1SZ_BOOT 25ULL
+ #endif /*__ARM64_PMAP_KERN_SUBPAGE_L1__*/
+ #endif /* __ARM_16K_PG__ */
++#elif ELDEN_ARM64E_4K_USER_VA
++#define T1SZ_BOOT 26ULL
+ #else /* HAS_ARM_INDEPENDENT_TNSZ */
+ #define T1SZ_BOOT T0SZ_BOOT
+ #endif /* HAS_ARM_INDEPENDENT_TNSZ */
+--- a/osfmk/arm64/start.s	2026-11-20 13:15:42
++++ b/osfmk/arm64/start.s	2026-11-20 13:16:06
+@@ -634,6 +634,19 @@
+ 	// the early debugger rather than corrupting memory or forging a map.
+ 	b Lbootstrap_tables_exhausted
+ Lbootstrap_tables_ready:
++#if ELDEN_ARM64E_4K_USER_VA
++	/* The V=P window (all of DRAM and MMIO) lies in L0 entry 0. */
++	adrp	x0, EXT(elden_bootstrap_user_l0)@page
++	add		x0, x0, EXT(elden_bootstrap_user_l0)@pageoff
++	mov		x1, x0
++	mov		x2, #(PGBYTES / 16)
++1:
++	stp		xzr, xzr, [x1], #16
++	subs	x2, x2, #1
++	b.ne	1b
++	orr		x1, x25, #(ARM_TTE_BOOT_TABLE)
++	str		x1, [x0]
++#endif
+ 	/* Ensure TTEs are visible */
+ 	dsb		ish
+ 
+@@ -678,7 +691,12 @@
+ 	 * arm_vm_init.c.
+ 	 */
+ #endif
++#if ELDEN_ARM64E_4K_USER_VA
++	adrp	x0, EXT(elden_bootstrap_user_l0)@page
++	add		x0, x0, EXT(elden_bootstrap_user_l0)@pageoff
++#else
+ 	and		x0, x25, #(TTBR_BADDR_MASK)
++#endif
+ 	mov		x19, lr
+ 	bl		EXT(set_mmu_ttb)
+ 	mov		lr, x19
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -882,6 +882,11 @@
+ 		printf("ELDEN_SHARED_REGION: base=%#llx size=%#llx page_shift=%u signed_map=%u\n",
+ 		    (unsigned long long)base_address, (unsigned long long)size,
+ 		    (unsigned int)vm_map_page_shift(sub_map), (unsigned int)vm_map_cs_enforcement(sub_map));
++#if defined(__arm64__)
++		const uint64_t elden_tcr = __builtin_arm_rsr64("TCR_EL1");
++		printf("ELDEN_USER_VA: T0SZ=%llu T1SZ=%llu TG0=%llu TG1=%llu\n",
++		    elden_tcr & 0x3f, (elden_tcr >> 16) & 0x3f, (elden_tcr >> 14) & 3, (elden_tcr >> 30) & 3);
++#endif
+ 	}
+ #endif
+ 

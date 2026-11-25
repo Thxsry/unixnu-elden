@@ -1,0 +1,28 @@
+--- a/bsd/vfs/vfs_syscalls.c	2026-11-20 15:58:02
++++ b/bsd/vfs/vfs_syscalls.c	2026-11-20 15:58:02
+@@ -2696,6 +2696,25 @@
+ 	vnode_t old_rvp = NULL;
+ 
+ 	/*
++	 * kernproc's fd_cdir owns no usecount of its own: set_rootvnode() points
++	 * it at rootvnode and shares the reference held for rootvnode, which
++	 * checkdirs() moves itself when rootvnode is covered (the union SystemOS
++	 * mount on "/"). Only repoint it here; releasing olddp as well dropped
++	 * the old root's usecount twice and panicked the reboot-time unmount
++	 * (vnode_rele_ext: usecount -ve).
++	 */
++	if (p == kernproc) {
++		proc_dirs_lock_exclusive(p);
++		proc_fdlock(p);
++		if (fdp->fd_cdir == olddp && rootvnode == olddp) {
++			fdp->fd_cdir = newdp;
++		}
++		proc_fdunlock(p);
++		proc_dirs_unlock_exclusive(p);
++		return PROC_RETURNED;
++	}
++
++	/*
+ 	 * XXX Also needs to iterate each thread in the process to see if it
+ 	 * XXX is using a per-thread current working directory, and, if so,
+ 	 * XXX update that as well.

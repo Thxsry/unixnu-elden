@@ -1,0 +1,59 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8068,6 +8068,32 @@
+ 	cache_authorized = cache_authorized && native_union;
+ #endif
+ 	if (!cache_authorized) { error = EAUTH; goto done; }
++#if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
++	/* Check the original cache through the filesystem that launchd will see. */
++	const char cache_path[] = "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e";
++	const char cache_magic[16] = "dyld_v1  arm64e";
++	char magic[sizeof(cache_magic)];
++	int remaining = sizeof(magic);
++	vnode_t cache_file = NULLVP;
++	vfs_context_t ctx = vfs_context_current();
++
++	error = vnode_lookup(cache_path, VNODE_LOOKUP_NOFOLLOW, &cache_file, ctx);
++	if (!error) {
++		if (vnode_mount(cache_file) != cache_mount || !vnode_isreg(cache_file)) {
++			error = EAUTH;
++		} else {
++			error = vn_rdwr(UIO_READ, cache_file, magic, sizeof(magic), 0, UIO_SYSSPACE,
++			    0, vfs_context_ucred(ctx), &remaining, p);
++			if (!error && (remaining || memcmp(magic, cache_magic, sizeof(magic)))) {
++				error = EFTYPE;
++			}
++		}
++		vnode_put(cache_file);
++	}
++	printf("ELDEN_SYSTEMOS: cache_header_status=%d bytes=%d\n", error,
++	    (int)sizeof(magic) - remaining);
++	if (error) goto done;
++#endif
+ 	native_owner_cache_stage = 5;
+ #if !defined(XNU_OWNER_UNION_SYSTEMOS) || !XNU_OWNER_UNION_SYSTEMOS
+ 	if ((error = copyout(environment, environment_vector[0], strlen(environment) + 1)) != 0 ||
+@@ -9122,6 +9148,10 @@
+ 	boot_progress_stage("SystemOS mount enter");
+ 	int cache_error = native_owner_cache_prepare(p, (user_addr_t)scratch_addr, &init_envp);
+ 	boot_progress_stage("SystemOS mount returned");
++	printf("ELDEN_SYSTEMOS: status=%d mount_status=%d stage=%d readonly=%d union=%d authorized=%d device=%s\n",
++	    cache_error, native_owner_cache_mount_status, native_owner_cache_stage,
++	    native_owner_cache_readonly, native_owner_cache_native_union,
++	    native_owner_cache_authorized, native_owner_cache_device_path);
+ 	if (cache_error) panic("offline owner SystemOS mount failed: %d", cache_error);
+ #endif
+ #if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
+@@ -9140,6 +9170,12 @@
+ #if CONFIG_MEMORYSTATUS
+ 	(void) memorystatus_init_at_boot_snapshot();
+ #endif /* CONFIG_MEMORYSTATUS */
++
++	/* Complete the verified filesystem composition before registering AES. */
++	extern void elden_aes_late_start(void) __attribute__((weak_import));
++	if (&elden_aes_late_start) {
++		elden_aes_late_start();
++	}
+ 
+ #if (DEBUG || DEVELOPMENT) && defined(XNU_NATIVE_AIR_INIT) && XNU_NATIVE_AIR_INIT
+ 	int offline_air = 0;

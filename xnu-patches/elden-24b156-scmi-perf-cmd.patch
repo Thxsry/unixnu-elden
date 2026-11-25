@@ -1,0 +1,253 @@
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -509,6 +509,230 @@
+ 		kfree_data(to, size);
+ 	}
+ 	printf("ELDEN-CPUPERF: end\n");
++}
++
++/* SCMI PERF client for the SM8750 CPUCP (USB "scmi" query, "scmi set DOMAIN INDEX"). Transport and message layout follow the
++ * BSD-2-Clause-Patent PaganiArmCpu ScmiPerf.h client (Linux arm_scmi shmem.c/mailbox.c over qcom-cpucp-mbox.c): TX shared memory
++ * at 0x17b4e000 (status +0x04, flags +0x10, length +0x14, header +0x18, payload +0x1c), doorbell 0x17830000+0x104 (channel 0),
++ * completion polled (flags 0), 30 ms per wait. Nothing is written to the RX window. Any failure stops the command; a channel the
++ * platform still holds is never written over. Runs only when asked over USB. */
++#define ELDEN_SCMI_SHMEM_PA 0x17b4e000ull
++#define ELDEN_SCMI_TX_PA    0x17830000ull
++static volatile uint32_t *elden_scmi_shm, *elden_scmi_tx;
++static uint32_t elden_scmi_seq;
++static char elden_scmi_args[48];
++static struct {
++	uint32_t perf_ver, domains;
++	uint32_t flags[2], count[2];
++	uint32_t value[2][32], khz[2][32];
++} elden_scmi;
++static uint32_t elden_scmi_rx[124];
++
++static int
++elden_scmi_xfer(uint32_t proto, uint32_t msg, const uint32_t *txw, unsigned txn, unsigned rxn, uint32_t *rxbytes, int32_t *status)
++{
++	volatile uint32_t *s = elden_scmi_shm;
++	uint64_t lim = 0, t0 = mach_absolute_time();
++	nanoseconds_to_absolutetime(30 * NSEC_PER_MSEC, &lim);
++	*status = 0;
++	*rxbytes = 0;
++	if (txn > 8 || rxn > 124) {
++		return -9;
++	}
++	while (!(s[1] & 1)) {
++		if (mach_absolute_time() - t0 > lim) {
++			return -1;      /* channel still held */
++		}
++		delay(10);
++	}
++	elden_scmi_seq = elden_scmi_seq + 1 ? elden_scmi_seq + 1 : 1;
++	const uint32_t token = elden_scmi_seq & 0x3ff, hdr = (msg & 0xff) | ((proto & 0xff) << 10) | (token << 18);
++	s[1] = 0;
++	s[4] = 0;
++	s[5] = 4 + 4 * txn;
++	s[6] = hdr;
++	for (unsigned i = 0; i < txn; i++) {
++		s[7 + i] = txw[i];
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	elden_scmi_tx[0x104 / 4] = elden_scmi_seq;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	t0 = mach_absolute_time();
++	uint32_t st;
++	for (;;) {
++		st = s[1];
++		if ((st & 3) && ((s[6] >> 18) & 0x3ff) == token) {
++			break;
++		}
++		if (mach_absolute_time() - t0 > lim) {
++			return -2;      /* no answer */
++		}
++		delay(5);
++	}
++	if (st & 2) {
++		return -3;              /* channel error */
++	}
++	const uint32_t ans = s[6];
++	if ((ans & 0xff) != msg || ((ans >> 10) & 0xff) != proto) {
++		return -4;
++	}
++	const uint32_t len = s[5];
++	if (len < 8 || len > 0x200 - 0x18) {
++		return -5;
++	}
++	*status = (int32_t)s[7];
++	if (*status) {
++		return -6;
++	}
++	const uint32_t bytes = len - 8;
++	*rxbytes = bytes;
++	unsigned n = (bytes + 3) / 4;
++	n = n < rxn ? n : rxn;
++	for (unsigned i = 0; i < n; i++) {
++		elden_scmi_rx[i] = s[8 + i];
++	}
++	return 0;
++}
++
++static bool
++elden_scmi_call(const char *what, uint32_t proto, uint32_t msg, const uint32_t *txw, unsigned txn, unsigned rxn, uint32_t *bytes)
++{
++	int32_t status = 0;
++	const int rc = elden_scmi_xfer(proto, msg, txw, txn, rxn, bytes, &status);
++	if (rc) {
++		printf("ELDEN-SCMI: %s failed rc=%d status=%d (channel status %#x header %#x)\n", what, rc, status,
++		    elden_scmi_shm[1], elden_scmi_shm[6]);
++	}
++	return rc == 0;
++}
++
++static unsigned
++elden_scmi_parse(const char **p)
++{
++	unsigned v = 0;
++	while (**p == ' ') {
++		(*p)++;
++	}
++	while (**p >= '0' && **p <= '9') {
++		v = v * 10 + (unsigned)(*(*p)++ - '0');
++	}
++	return v;
++}
++
++static bool
++elden_scmi_describe(void)
++{
++	uint32_t bytes = 0;
++	if (!elden_scmi_call("base version", 0x10, 0, NULL, 0, 1, &bytes)) {
++		return false;
++	}
++	printf("ELDEN-SCMI: base version %#x\n", elden_scmi_rx[0]);
++	if (!elden_scmi_call("perf version", 0x13, 0, NULL, 0, 1, &bytes)) {
++		return false;
++	}
++	elden_scmi.perf_ver = elden_scmi_rx[0];
++	if (!elden_scmi_call("perf attributes", 0x13, 1, NULL, 0, 4, &bytes)) {
++		return false;
++	}
++	elden_scmi.domains = elden_scmi_rx[0] & 0xffff;
++	printf("ELDEN-SCMI: perf version %#x attributes %#x %#x %#x %#x domains=%u\n", elden_scmi.perf_ver, elden_scmi_rx[0],
++	    elden_scmi_rx[1], elden_scmi_rx[2], elden_scmi_rx[3], elden_scmi.domains);
++	const bool v4 = (elden_scmi.perf_ver >> 16) >= 4;
++	for (uint32_t d = 0; d < 2 && d < elden_scmi.domains; d++) {
++		uint32_t tx[2] = {d, 0};
++		if (!elden_scmi_call("domain attributes", 0x13, 3, tx, 1, 8, &bytes)) {
++			return false;
++		}
++		char name[17] = {0};
++		for (unsigned i = 0; bytes >= 32 && i < 16; i++) {
++			const char c = (char)(elden_scmi_rx[4 + i / 4] >> (8 * (i % 4)));
++			if (!c) {
++				break;
++			}
++			name[i] = c >= 32 && c <= 126 ? c : '?';
++		}
++		elden_scmi.flags[d] = elden_scmi_rx[0];
++		const bool indexing = v4 && (elden_scmi.flags[d] & (1u << 25));
++		const uint32_t skhz = elden_scmi_rx[2], sperf = elden_scmi_rx[3];
++		const uint64_t mult = (skhz && sperf && sperf <= skhz) ? (uint64_t)skhz * 1000 / sperf : 1;
++		printf("ELDEN-SCMI: domain %u '%s' flags %#x (set-level %u set-limits %u indexing %u) rate-limit-us %u sustained-khz %u sustained-perf %u\n",
++		    d, name, elden_scmi.flags[d], (elden_scmi.flags[d] >> 30) & 1, (elden_scmi.flags[d] >> 31) & 1, indexing, elden_scmi_rx[1],
++		    skhz, sperf);
++		const uint32_t entry = v4 ? 5 : 3;
++		uint32_t got = 0;
++		for (unsigned round = 0; round < 33; round++) {
++			tx[1] = got;
++			if (!elden_scmi_call("describe levels", 0x13, 4, tx, 2, 124, &bytes)) {
++				return false;
++			}
++			const uint32_t returned = elden_scmi_rx[0] & 0xffff, remaining = elden_scmi_rx[0] >> 16;
++			if (bytes < 4 + returned * entry * 4 || 1 + returned * entry > 124 || got + returned > 32) {
++				printf("ELDEN-SCMI: describe levels malformed returned=%u remaining=%u bytes=%u\n", returned, remaining, bytes);
++				return false;
++			}
++			for (uint32_t i = 0; i < returned; i++) {
++				const uint32_t *e = elden_scmi_rx + 1 + i * entry;
++				const uint32_t ind = v4 ? e[3] : 0;
++				elden_scmi.value[d][got + i] = indexing ? e[4] : e[0];
++				elden_scmi.khz[d][got + i] = ind ? ind : (uint32_t)((uint64_t)e[0] * mult / 1000);
++				printf("ELDEN-SCMI: domain %u level %u perf %u power %u latency-us %u khz %u value %u\n", d, got + i, e[0], e[1],
++				    e[2] & 0xffff, elden_scmi.khz[d][got + i], elden_scmi.value[d][got + i]);
++			}
++			got += returned;
++			if (!remaining || !returned) {
++				break;
++			}
++		}
++		elden_scmi.count[d] = got;
++	}
++	return true;
++}
++
++static void
++elden_scmi_state(uint32_t d)
++{
++	uint32_t tx[1] = {d}, bytes = 0;
++	if (elden_scmi_call("level get", 0x13, 8, tx, 1, 1, &bytes)) {
++		printf("ELDEN-SCMI: domain %u level-get %u\n", d, elden_scmi_rx[0]);
++	}
++	if (elden_scmi_call("limits get", 0x13, 6, tx, 1, 2, &bytes)) {
++		printf("ELDEN-SCMI: domain %u limits max %u min %u\n", d, elden_scmi_rx[0], elden_scmi_rx[1]);
++	}
++}
++
++static void
++elden_scmi_command(void)
++{
++	if (!elden_scmi_shm) {
++		elden_scmi_shm = (volatile uint32_t *)ml_io_map(ELDEN_SCMI_SHMEM_PA, 0x200);
++		elden_scmi_tx = (volatile uint32_t *)ml_io_map(ELDEN_SCMI_TX_PA, 0x300);
++	}
++	if (!elden_scmi_shm || !elden_scmi_tx) {
++		printf("ELDEN-SCMI: mapping failed\n");
++		printf("ELDEN-SCMI: end\n");
++		return;
++	}
++	printf("ELDEN-SCMI: shmem status %#x flags %#x length %#x header %#x args '%s'\n", elden_scmi_shm[1], elden_scmi_shm[4],
++	    elden_scmi_shm[5], elden_scmi_shm[6], elden_scmi_args);
++	if (elden_scmi.domains || elden_scmi_describe()) {
++		const char *p = elden_scmi_args;
++		if (!strncmp(p, "set", 3)) {
++			p += 3;
++			const uint32_t d = elden_scmi_parse(&p), idx = elden_scmi_parse(&p);
++			if (d < 2 && d < elden_scmi.domains && idx < elden_scmi.count[d] && (elden_scmi.flags[d] & (1u << 30))) {
++				uint32_t tx[2] = {d, elden_scmi.value[d][idx]}, bytes = 0;
++				if (elden_scmi_call("level set", 0x13, 7, tx, 2, 0, &bytes)) {
++					printf("ELDEN-SCMI: domain %u level-set index %u value %u khz %u\n", d, idx, tx[1], elden_scmi.khz[d][idx]);
++				}
++			} else {
++				printf("ELDEN-SCMI: set refused domain %u index %u\n", d, idx);
++			}
++		}
++		for (uint32_t d = 0; d < 2 && d < elden_scmi.domains; d++) {
++			elden_scmi_state(d);
++		}
++	}
++	printf("ELDEN-SCMI: end\n");
+ }
+ 
+ static void
+@@ -530,6 +754,8 @@
+ 		elden_panel_latch_report();
+ 	} else if ((uintptr_t)arg == 9) {
+ 		elden_cpuperf_report();
++	} else if ((uintptr_t)arg == 10) {
++		elden_scmi_command();
+ 	} else if ((uintptr_t)arg == 8) {
+ 		char out[320];
+ 		if (elden_display_color_command) {
+@@ -602,6 +828,10 @@
+ 		strlcpy(elden_color_args, cmd[5] ? cmd + 6 : "", sizeof(elden_color_args));
+ 		elden_display_report_request = 8;
+ 		(void)dwc3_queue(dev(), "\r\nELDEN COLOR queued\r\n", 22);
++	} else if (!cmd_overflow && !strncmp(cmd, "scmi", 4) && (cmd[4] == 0 || cmd[4] == ' ')) {
++		strlcpy(elden_scmi_args, cmd[4] ? cmd + 5 : "", sizeof(elden_scmi_args));
++		elden_display_report_request = 10;
++		(void)dwc3_queue(dev(), "\r\nELDEN SCMI queued\r\n", 21);
+ 	} else if (!cmd_overflow && !strcmp(cmd, "cpuperf")) {
+ 		elden_display_report_request = 9;
+ 		(void)dwc3_queue(dev(), "\r\nELDEN CPUPERF queued\r\n", 24);

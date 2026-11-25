@@ -1,0 +1,217 @@
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -112,6 +112,7 @@
+ #include <kern/assert.h>
+ #include <kern/zalloc.h>
+ #include <kern/task.h>
++#include <pexpert/pexpert.h>
+ #include <kern/policy_internal.h>
+ 
+ #include <libkern/OSByteOrder.h>
+@@ -3620,6 +3621,9 @@
+ };
+ #endif /* 0 */
+ 
++static bool native_dataprotect_emulated(vnode_t vp);
++static void native_dataprotect_store(vnode_t vp, uint32_t dp_class, vfs_context_t ctx);
++
+ int
+ VNOP_COMPOUND_OPEN(vnode_t dvp, vnode_t *vpp, struct nameidata *ndp, int32_t flags, int32_t fmode, uint32_t *statusp, struct vnode_attr *vap, vfs_context_t ctx)
+ {
+@@ -3655,6 +3659,15 @@
+ 		panic("Don't want create, but have a vap?");
+ 	}
+ 
++	bool elden_dp_saved = false;
++	uint32_t elden_dp_class = 0;
++	if (want_create && vap != NULL && VATTR_IS_ACTIVE(vap, va_dataprotect_class) &&
++	    vap->va_dataprotect_class <= PROTECTION_CLASS_MAX && native_dataprotect_emulated(dvp)) {
++		elden_dp_class = vap->va_dataprotect_class;
++		elden_dp_saved = true;
++		VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
++	}
++
+ 	_err = (*dvp->v_op[vnop_compound_open_desc.vdesc_offset])(&a);
+ 	if (want_create) {
+ 		if (_err == 0 && *vpp) {
+@@ -3673,6 +3682,12 @@
+ 	if (did_create && !want_create) {
+ 		panic("Filesystem did a create, even though none was requested?");
+ 	}
++	if (elden_dp_saved && _err == 0) {
++		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++		if (did_create && vpp != NULL && *vpp != NULLVP && elden_dp_class != PROTECTION_CLASS_DIR_NONE) {
++			native_dataprotect_store(*vpp, elden_dp_class, ctx);
++		}
++	}
+ 
+ 	if (did_create) {
+ #if CONFIG_APPLEDOUBLE
+@@ -3719,8 +3734,21 @@
+ 	a.a_vap = vap;
+ 	a.a_context = ctx;
+ 
++	bool elden_dp_saved = false;
++	uint32_t elden_dp_class = 0;
++	if (vap != NULL && VATTR_IS_ACTIVE(vap, va_dataprotect_class) &&
++	    vap->va_dataprotect_class <= PROTECTION_CLASS_MAX && native_dataprotect_emulated(dvp)) {
++		elden_dp_class = vap->va_dataprotect_class;
++		elden_dp_saved = true;
++		VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
++	}
++
+ 	_err = (*dvp->v_op[vnop_create_desc.vdesc_offset])(&a);
+ 	if (_err == 0 && *vpp) {
++		if (elden_dp_saved) {
++			VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++			if (elden_dp_class != PROTECTION_CLASS_DIR_NONE) native_dataprotect_store(*vpp, elden_dp_class, ctx);
++		}
+ 		DTRACE_FSINFO(create, vnode_t, *vpp);
+ 	}
+ 
+@@ -3912,34 +3940,72 @@
+ 	vfs_context_t a_context;
+ };
+ #endif /* 0*/
+-#if DEVELOPMENT || DEBUG
+-static bool
+-elden_wallpaper_has_class_d(vnode_t vp, vfs_context_t context)
++/*
++ * Emulate protection-class metadata via xattr on unencrypted writable Data mounts
++ * (MNT_CPROTECT stays clear; no encryption is faked). Enabled by owner-dataprotect=1
++ * or elden-wallpaper-class-d=1. Prevents APFS from rejecting Class A/B/F with ENOTSUP/EINVAL
++ * and lets PosterBoard/securityd/wifid read back the class they requested.
++ */
++#define NATIVE_DATAPROTECT_XATTR "com.unixnu.dataprotect-class"
++
++static bool
++native_dataprotect_emulated(vnode_t vp)
+ {
+-	extern bool elden_wallpaper_class_d_mount(mount_t);
++	static int enabled = -1;
++	if (enabled < 0) {
++		unsigned v1 = 0, v2 = 0;
++		enabled = ((PE_parse_boot_argn("owner-dataprotect", &v1, sizeof(v1)) && v1 == 1) ||
++		    (PE_parse_boot_argn("elden-wallpaper-class-d", &v2, sizeof(v2)) && v2 == 1)) ? 1 : 0;
++	}
++	if (!enabled || vp == NULLVP) {
++		return false;
++	}
+ 	mount_t mount = vnode_mount(vp);
+-	if (mount == NULL || !elden_wallpaper_class_d_mount(mount) ||
+-	    (vfs_flags(mount) & MNT_CPROTECT) || vfs_isrdonly(mount) ||
+-	    (!vnode_isreg(vp) && !vnode_isdir(vp))) {
+-		return false;
+-	}
+-	proc_t caller = vfs_context_proc(context);
+-	if (caller == PROC_NULL || !csproc_get_platform_binary(caller)) {
+-		return false;
+-	}
+-	const char *identifier = cs_identity_get(caller);
+-	return identifier && !strcmp(identifier, "com.apple.PosterBoard");
++	return mount != NULL && !(vfs_flags(mount) & MNT_CPROTECT) && !vfs_isrdonly(mount) &&
++	    (vnode_isreg(vp) || vnode_isdir(vp));
+ }
+ 
+ static void
+-elden_wallpaper_note_class(const char *operation, unsigned value)
++native_dataprotect_store(vnode_t vp, uint32_t dp_class, vfs_context_t ctx)
+ {
+-	static unsigned samples;
+-	if (__atomic_fetch_add(&samples, 1, __ATOMIC_RELAXED) < 16) {
+-		printf("ELDEN-WALLPAPER: PosterBoard %s class=%u\n", operation, value);
+-	}
++	uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
++	if (uio == NULL) {
++		return;
++	}
++	uio_addiov(uio, CAST_USER_ADDR_T(&dp_class), sizeof(dp_class));
++	(void)vn_setxattr(vp, NATIVE_DATAPROTECT_XATTR, uio, XATTR_NOSECURITY, ctx);
++	uio_free(uio);
+ }
+-#endif
++
++static void
++native_dataprotect_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
++{
++	uint32_t dp_class = 0;
++	size_t size = sizeof(dp_class);
++	uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++	if (uio != NULL) {
++		uio_addiov(uio, CAST_USER_ADDR_T(&dp_class), sizeof(dp_class));
++		if (vn_getxattr(vp, NATIVE_DATAPROTECT_XATTR, uio, &size, XATTR_NOSECURITY, ctx) != 0 ||
++		    dp_class == 0 || dp_class > PROTECTION_CLASS_MAX) {
++			dp_class = PROTECTION_CLASS_D;
++		}
++		uio_free(uio);
++	} else {
++		dp_class = PROTECTION_CLASS_D;
++	}
++	vap->va_dataprotect_class = dp_class;
++	VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++}
++
++static void
++native_dataprotect_setattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
++{
++	if (vap->va_dataprotect_class <= PROTECTION_CLASS_MAX) {
++		native_dataprotect_store(vp, vap->va_dataprotect_class, ctx);
++		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++		VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
++	}
++}
+ 
+ errno_t
+ VNOP_GETATTR(vnode_t vp, struct vnode_attr * vap, vfs_context_t ctx)
+@@ -3954,15 +4018,11 @@
+ 
+ 	_err = (*vp->v_op[vnop_getattr_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(getattr, vnode_t, vp);
+-#if DEVELOPMENT || DEBUG
+ 	if (_err == 0 && VATTR_IS_ACTIVE(vap, va_dataprotect_class) &&
+ 	    (!VATTR_IS_SUPPORTED(vap, va_dataprotect_class) || vap->va_dataprotect_class == PROTECTION_CLASS_DIR_NONE) &&
+-	    elden_wallpaper_has_class_d(vp, ctx)) {
+-		vap->va_dataprotect_class = PROTECTION_CLASS_D;
+-		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
+-		elden_wallpaper_note_class("read", PROTECTION_CLASS_D);
++	    native_dataprotect_emulated(vp)) {
++		native_dataprotect_getattr(vp, vap, ctx);
+ 	}
+-#endif
+ 
+ 	return _err;
+ }
+@@ -3991,18 +4051,12 @@
+ 	a.a_vap = vap;
+ 	a.a_context = ctx;
+ 
+-#if DEVELOPMENT || DEBUG
+-	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class) && elden_wallpaper_has_class_d(vp, ctx)) {
+-		elden_wallpaper_note_class("request", vap->va_dataprotect_class);
+-		if (vap->va_dataprotect_class == PROTECTION_CLASS_D) {
+-			VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
+-			VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
+-			if (vap->va_active == 0) {
+-				return 0;
+-			}
++	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class) && native_dataprotect_emulated(vp)) {
++		native_dataprotect_setattr(vp, vap, ctx);
++		if (vap->va_active == 0) {
++			return 0;
+ 		}
+ 	}
+-#endif
+ 	_err = (*vp->v_op[vnop_setattr_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(setattr, vnode_t, vp);
+ 
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -2983,7 +2983,7 @@
+ 
+ 	ret = IOProvideCoreFileAccess(kdp_core_handle_new_encryption_key, (void *)&key_descriptor);
+ 	if (KERN_SUCCESS != ret) {
+-		printf("Failed to handle the new encryption key. Error 0x%x", ret);
++		printf("coredump_encryption_key: no polled corefile (0x%x)\n", ret);
+ 		error = EFAULT;
+ 	}
+ 

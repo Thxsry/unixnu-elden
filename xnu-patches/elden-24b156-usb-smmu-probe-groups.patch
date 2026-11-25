@@ -1,0 +1,13 @@
+diff --git a/osfmk/arm64/elden/elden_usb_probe.c b/osfmk/arm64/elden/elden_usb_probe.c
+index c0d55c5..ea2873b 100644
+--- a/osfmk/arm64/elden/elden_usb_probe.c
++++ b/osfmk/arm64/elden/elden_usb_probe.c
+@@ -67,7 +67,7 @@ static void
+ prb_smmu(uintptr_t s, int all_groups)
+ {
+ 	uint32_t cr0 = prb_rd(s, 0x0), id0 = prb_rd(s, 0x20), id1 = prb_rd(s, 0x24), id2 = prb_rd(s, 0x28);
+-	uint32_t groups = id0 & 255, banks = id1 & 255, stage2 = (id1 >> 16) & 255;
++	uint32_t groups = (id0 & 255) > 128 ? 128 : (id0 & 255), banks = id1 & 255, stage2 = (id1 >> 16) & 255;
+ 	uint32_t pages = 1u << (((id1 >> 28) & 7) + 1), pagesz64 = id1 >> 31;
+ 	uint32_t i, b, matches = 0, valid = 0, free_slot = 0xffffffffu;
+ 	uint64_t used[2] = { 0, 0 }, enabled[2] = { 0, 0 };

@@ -1,0 +1,232 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9178,6 +9178,218 @@
+ #include "elden_rtc_calibration.inc"
+ #endif
+ 
++#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
++extern int elden_appos_publish(void);
++extern int elden_appos_volume_device(dev_t *, char *, size_t);
++extern int elden_appos_volume_authorized(dev_t);
++
++#define ELDEN_APPOS_PREBOOT "/private/preboot"
++#define ELDEN_APPOS_BACKING "/private/var/ngpu/preboot"
++#define ELDEN_APPOS_POINT ELDEN_APPOS_PREBOOT "/Cryptexes/App"
++
++static int
++elden_appos_scaffold(proc_t p, user_addr_t scratch, mount_t data_mount,
++    vfs_context_t ctx)
++{
++	static const char *const paths[] = {
++		"/private/var/ngpu",
++		ELDEN_APPOS_BACKING,
++		ELDEN_APPOS_BACKING "/Cryptexes",
++		ELDEN_APPOS_BACKING "/Cryptexes/App",
++	};
++	for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
++		vnode_t directory = NULLVP;
++		int error = vnode_lookup(paths[i], VNODE_LOOKUP_NOFOLLOW_ANY, &directory, ctx);
++		if (error == ENOENT) {
++			struct mkdir_args request = {.path = scratch + 0xc00, .mode = 0755};
++			int32_t result = 0;
++			error = copyout(paths[i], request.path, strlen(paths[i]) + 1);
++			if (!error) {
++				error = mkdir(p, &request, &result);
++			}
++			if (!error) {
++				error = vnode_lookup(paths[i], VNODE_LOOKUP_NOFOLLOW_ANY, &directory, ctx);
++			}
++		}
++		if (error) {
++			return error;
++		}
++		struct vnode_attr attr;
++		VATTR_INIT(&attr);
++		VATTR_WANTED(&attr, va_uid);
++		VATTR_WANTED(&attr, va_mode);
++		const bool leaf = i == sizeof(paths) / sizeof(paths[0]) - 1;
++		if (leaf) {
++			VATTR_WANTED(&attr, va_nchildren);
++		}
++		if (!vnode_isdir(directory) || vnode_mount(directory) != data_mount ||
++		    vnode_mountedhere(directory)) {
++			error = EAUTH;
++		} else {
++			error = vnode_getattr(directory, &attr, ctx);
++			if (!error && (!VATTR_IS_SUPPORTED(&attr, va_uid) || attr.va_uid != 0 ||
++			    !VATTR_IS_SUPPORTED(&attr, va_mode) || (attr.va_mode & 0022) ||
++			    (leaf && (!VATTR_IS_SUPPORTED(&attr, va_nchildren) || attr.va_nchildren)))) {
++				error = EAUTH;
++			}
++		}
++		vnode_put(directory);
++		if (error) {
++			return error;
++		}
++	}
++	return 0;
++}
++
++static void
++elden_appos_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
++{
++	static const char *const probes[] = {
++		"/System/Cryptexes/App/usr/libexec/SafariBookmarksSyncAgent",
++		"/System/Cryptexes/App/usr/libexec/com.apple.Safari.History",
++	};
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t preboot = NULLVP, point = NULLVP, mounted = NULLVP;
++	mount_t new_preboot = NULL, app_mount = NULL;
++	dev_t selected = NODEV;
++	char device_path[64] = {0};
++	unsigned stage = 0;
++	int rollback = 0;
++	int error = elden_appos_publish();
++	if (error == ENOENT) {
++		return; /* Optional handoff. */
++	}
++	if (error) {
++		goto done;
++	}
++	stage = 1;
++	if ((error = elden_appos_volume_device(&selected, device_path, sizeof(device_path))) ||
++	    (error = elden_appos_scaffold(p, scratch, data_mount, ctx))) {
++		goto done;
++	}
++	stage = 2;
++	error = vnode_lookup(ELDEN_APPOS_PREBOOT, VNODE_LOOKUP_NOFOLLOW_ANY, &preboot, ctx);
++	if (error) {
++		goto done;
++	}
++	if (native_cryptex_os_stage < 2) {
++		/* The existing OS cryptex view was skipped. Use its backing and
++		 * mount helper without rerunning GPU or adding OS child mounts. */
++		if (!vnode_isdir(preboot) || vnode_isvroot(preboot) || vnode_mountedhere(preboot) ||
++		    !(vfs_flags(vnode_mount(preboot)) & MNT_RDONLY)) {
++			error = EAUTH;
++			goto done;
++		}
++		error = native_cryptex_os_bind(p, scratch, ELDEN_APPOS_BACKING,
++		    ELDEN_APPOS_PREBOOT, MNT_UNION);
++		if (error) {
++			goto done;
++		}
++		new_preboot = vnode_mountedhere(preboot);
++		if (!new_preboot) {
++			error = EIO;
++			goto done;
++		}
++	}
++	error = vnode_lookup(ELDEN_APPOS_POINT, VNODE_LOOKUP_NOFOLLOW_ANY, &point, ctx);
++	if (error) {
++		goto done;
++	}
++	mount_t view = new_preboot ? new_preboot : vnode_mount(preboot);
++	if (!vnode_isdir(point) || vnode_isvroot(point) || vnode_mountedhere(point) ||
++	    vnode_mount(point) != view || !(vfs_flags(view) & MNT_RDONLY) ||
++	    strcmp(vfs_statfs(view)->f_fstypename, "bindfs") ||
++	    strcmp(vfs_statfs(view)->f_mntfromname, ELDEN_APPOS_BACKING)) {
++		error = EAUTH;
++		goto done;
++	}
++	stage = 3;
++
++	/* Original 24B156 APFS user-mount ABI, as used for the SystemOS mount. */
++	uint8_t payload[0x150] = {0};
++	user64_addr_t spec = scratch + 0x160;
++	uint64_t apfs_flags = MNT_RDONLY;
++	uint16_t mode = 1;
++	uint32_t anonymous_owner = 99;
++	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
++	    .flags = MNT_RDONLY | MNT_DONTBROWSE | MNT_NODEV | MNT_NOSUID,
++	    .data = scratch + 0x200};
++	int32_t result = 0;
++	_Static_assert(sizeof(ELDEN_APPOS_POINT) <= 0x40, "AppOS mount path overlaps device path");
++	memcpy(payload, &spec, sizeof(spec));
++	memcpy(payload + 8, &apfs_flags, sizeof(apfs_flags));
++	memcpy(payload + 16, &mode, sizeof(mode));
++	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
++	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
++	if ((error = copyout("apfs", request.type, 5)) ||
++	    (error = copyout(ELDEN_APPOS_POINT, request.path, sizeof(ELDEN_APPOS_POINT))) ||
++	    (error = copyout(device_path, spec, strlen(device_path) + 1)) ||
++	    (error = copyout(payload, request.data, sizeof(payload))) ||
++	    (error = mount(p, &request, &result))) {
++		goto done;
++	}
++	stage = 4;
++	/* Take the rollback identity from the covered vnode, even if a
++	 * subsequent lookup of the mounted root or an executable fails. */
++	app_mount = vnode_mountedhere(point);
++	if (!app_mount) {
++		error = EIO;
++		goto done;
++	}
++	error = vnode_lookup(ELDEN_APPOS_POINT, VNODE_LOOKUP_NOFOLLOW_ANY, &mounted, ctx);
++	if (error) {
++		goto done;
++	}
++	vnode_t device = vfs_devvp(app_mount);
++	dev_t actual = device ? vnode_specrdev(device) : NODEV;
++	if (device) {
++		vnode_put(device);
++	}
++	if (!vnode_isvroot(mounted) || vnode_mount(mounted) != app_mount ||
++	    (vfs_flags(app_mount) & (MNT_RDONLY | MNT_UNION | MNT_NOEXEC)) != MNT_RDONLY ||
++	    strcmp(vfs_statfs(app_mount)->f_fstypename, "apfs") ||
++	    actual != selected || !elden_appos_volume_authorized(actual)) {
++		error = EAUTH;
++		goto done;
++	}
++	stage = 5;
++	for (size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); ++i) {
++		vnode_t executable = NULLVP;
++		error = vnode_lookup(probes[i], VNODE_LOOKUP_NOFOLLOW, &executable, ctx);
++		if (error) {
++			goto done;
++		}
++		const bool valid = vnode_isreg(executable) && vnode_mount(executable) == app_mount;
++		vnode_put(executable);
++		if (!valid) {
++			error = EAUTH;
++			goto done;
++		}
++	}
++	stage = 6;
++done:
++	if (mounted) {
++		vnode_put(mounted);
++	}
++	if (point) {
++		vnode_put(point);
++	}
++	if (preboot) {
++		vnode_put(preboot);
++	}
++	if (error && app_mount) {
++		fsid_t fsid = vfs_statfs(app_mount)->f_fsid;
++		rollback = vfs_unmountbyfsid(&fsid, MNT_FORCE, ctx);
++	}
++	if (error && new_preboot && !rollback) {
++		fsid_t fsid = vfs_statfs(new_preboot)->f_fsid;
++		rollback = vfs_unmountbyfsid(&fsid, MNT_FORCE, ctx);
++	}
++	printf("ELDEN_APPOS: stage=%u status=%d rollback=%d device=%s\n",
++	    stage, error, rollback, device_path);
++}
++#endif
++
+ static int
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -9250,6 +9462,9 @@
+ 	}
+ #endif
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
++#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
++	if (!error) elden_appos_prepare(p, scratch, data_mount);
++#endif
+ 	if (!error) {
+ 		native_staged_apps_prepare(p, scratch, data_mount);
+ 		if (native_staged_apps_stage) {

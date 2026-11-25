@@ -1,0 +1,79 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9131,8 +9131,74 @@
+ 		if (!error) error = cleanup;
+ 	}
+ 	kfree_data(buffer, length);
+-	printf("ELDEN_DATA_RW: status=%d written=%d read=%d sync=%d cleanup=%d persist_probe=%u logical_bytes=%llu\n",
+-	    error, written, read, sync_error, cleanup, persist_probe, native_owner_data_seed_size);
++	if (persist_probe == 2) {
++		printf("ELDEN_DATA_RW: status=%d written=%d read=%d sync=skip cleanup=skip persist_probe=%u logical_bytes=%llu\n",
++		    error, written, read, persist_probe, native_owner_data_seed_size);
++		/* Also run a live 4 KiB write + VNOP_FSYNC + readback + unlink health check on persistent Data. */
++		if (!error) {
++			const char live_path[] = "/private/var/.elden-apfs-live-check";
++			const int live_len = 4096;
++			char *lbuf = kalloc_data(live_len, Z_WAITOK);
++			int lerr = ENOMEM, lwr = 0, lrd = 0, lsync = -1, lclean = -1;
++			if (lbuf != NULL) {
++				struct unlink_args lreq = {.path = scratch + 0x600};
++				lerr = copyout(live_path, lreq.path, sizeof(live_path));
++				vnode_t lf = NULLVP;
++				bool lcreated = false;
++				if (!lerr) {
++					int32_t dummy = 0;
++					(void)unlink(p, &lreq, &dummy);
++					lerr = vnode_open(live_path, O_CREAT | O_EXCL | FWRITE | O_NOFOLLOW, 0600, 0, &lf, ctx);
++				}
++				if (!lerr) {
++					lcreated = true;
++					if (vnode_mount(lf) != data_mount) {
++						lerr = EXDEV;
++					} else {
++						for (int i = 0; i < live_len; i++) lbuf[i] = (char)((i * 7 + 0x5a) & 0xff);
++						int lres = live_len;
++						lerr = vn_rdwr(UIO_WRITE, lf, lbuf, live_len, 0, UIO_SYSSPACE,
++						    IO_NOCACHE | IO_SYNC | IO_UNIT, vfs_context_ucred(ctx), &lres, p);
++						lwr = live_len - lres;
++						if (!lerr && lres) lerr = EIO;
++						if (!lerr) {
++							lsync = VNOP_FSYNC(lf, MNT_WAIT, ctx);
++							lerr = lsync;
++						}
++					}
++					int lc = vnode_close(lf, FWRITE, ctx);
++					if (!lerr) lerr = lc;
++				}
++				if (!lerr) {
++					lerr = vnode_open(live_path, FREAD | O_NOFOLLOW, 0, 0, &lf, ctx);
++					if (!lerr) {
++						bzero(lbuf, live_len);
++						int lres = live_len;
++						lerr = vn_rdwr(UIO_READ, lf, lbuf, live_len, 0, UIO_SYSSPACE,
++						    IO_NOCACHE, vfs_context_ucred(ctx), &lres, p);
++						lrd = live_len - lres;
++						if (!lerr && lres) lerr = EIO;
++						for (int i = 0; !lerr && i < live_len; i++) {
++							if (lbuf[i] != (char)((i * 7 + 0x5a) & 0xff)) lerr = EIO;
++						}
++						int lc = vnode_close(lf, FREAD, ctx);
++						if (!lerr) lerr = lc;
++					}
++				}
++				if (lcreated) {
++					int32_t lres = 0;
++					lclean = unlink(p, &lreq, &lres);
++					if (!lerr) lerr = lclean;
++				}
++				kfree_data(lbuf, live_len);
++			}
++			printf("ELDEN_DATA_LIVE_RW: status=%d written=%d read=%d sync=%d cleanup=%d\n",
++			    lerr, lwr, lrd, lsync, lclean);
++		}
++	} else {
++		printf("ELDEN_DATA_RW: status=%d written=%d read=%d sync=%d cleanup=%d persist_probe=%u logical_bytes=%llu\n",
++		    error, written, read, sync_error, cleanup, persist_probe, native_owner_data_seed_size);
++	}
+ }
+ #endif
+ 

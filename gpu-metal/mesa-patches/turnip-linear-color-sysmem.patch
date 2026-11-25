@@ -1,0 +1,27 @@
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -1466,6 +1466,23 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+       return true;
+    }
+ 
++   /* A pass that renders to a linear colour image (the render server's imported IOSurfaces, which the display scans out) renders in
++    * system memory, ahead of the transient rule below (its transient attachments are backed at the pass). On the compositor's main
++    * pass (1520x2432, a linear loaded colour and two transients) GMEM took 1.39 ms a pass against 0.92 ms in system memory, and the
++    * GMEM runs showed 33 transient (flicker) frames against 2 (Root-417 against Root-419, tum=s); tiled passes (the blur and material
++    * passes) were 10-23% faster in GMEM and stay with the rules below. tum=g still renders it in GMEM (above). */
++   for (unsigned s = 0; s < cmd->state.pass->subpass_count; s++) {
++      const struct tu_subpass *subpass = &cmd->state.pass->subpasses[s];
++      for (unsigned i = 0; i < subpass->color_count; i++) {
++         const uint32_t a = subpass->color_attachments[i].attachment;
++         const struct tu_image_view *iview = a != VK_ATTACHMENT_UNUSED ? cmd->state.attachments[a] : NULL;
++         if (iview && iview->image->layout[0].tile_mode == TILE6_LINEAR) {
++            cmd->state.rp.gmem_disable_reason = "Linear colour attachment";
++            return true;
++         }
++      }
++   }
++
+    /* An attachment in lazily allocated memory that has none yet (a transient attachment, Metal's memoryless texture) keeps none in
+     * GMEM rendering, where it lives in tile memory alone, while SYSMEM rendering makes its memory for good
+     * (tu_allocate_transient_attachments). The autotuner's choice, SYSMEM by default for passes of few draws, is a matter of bandwidth,

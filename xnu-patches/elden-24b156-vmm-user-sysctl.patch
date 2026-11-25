@@ -1,0 +1,49 @@
+--- a/bsd/kern/hvg_sysctl.c
++++ b/bsd/kern/hvg_sysctl.c
+@@ -30,6 +30,8 @@
+ #include <libkern/libkern.h>
+ #include <kern/hvg_hypercall.h>
+ #include <stdbool.h>
++#include <sys/proc_internal.h>
++#include <pexpert/pexpert.h>
+ 
+ /* Translate hypercall error code to syscall error code */
+ static int
+@@ -147,6 +149,37 @@
+ #endif
+ 
+ 	vmm_present = !!vmm_present;
++#if defined(__arm64__)
++	/*
++	 * Elden: the ADT keeps vmm-present for AMFI and other in-kernel callers
++	 * (no Apple PMGR). elden-vmm-user=0 answers 0 to every user process;
++	 * Root-185 showed watchdogd then expects the hardware watchdog and exits
++	 * (launchd panic). elden-vmm-user=2 answers 0 only to backboardd, the
++	 * QuartzCore render server and CoreBrightness host, so the display takes
++	 * its physical-device paths (8-bit framebuffer, physical brightness).
++	 */
++	static int elden_vmm_user = -1;
++	if (elden_vmm_user < 0) {
++		int value = 1;
++		if (!PE_parse_boot_argn("elden-vmm-user", &value, sizeof(value))) {
++			value = 1;
++		}
++		elden_vmm_user = (value == 0 || value == 2) ? value : 1;
++	}
++	/*
++	 * WebKit's GPU process (com.apple.WebKit.GPU, or GPUExtension) is answered 0 in
++	 * every mode: WebGPU refuses an adapter on a VM (WebKit HardwareCapabilities
++	 * isPhysicalHardware), and the GPU is this device's own. p_name, not p_comm:
++	 * p_comm keeps 16 characters, the same for every com.apple.WebKit.* process.
++	 */
++	if (vmm_present && req->p != NULL && req->p != kernproc) {
++		if (elden_vmm_user == 0 ||
++		    (elden_vmm_user == 2 && strncmp(req->p->p_comm, "backboardd", MAXCOMLEN) == 0) ||
++		    strncmp(req->p->p_name, "com.apple.WebKit.GPU", strlen("com.apple.WebKit.GPU")) == 0) {
++			vmm_present = 0;
++		}
++	}
++#endif
+ 	return SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present));
+ }
+ 

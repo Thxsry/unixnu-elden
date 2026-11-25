@@ -1,0 +1,79 @@
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -1745,6 +1745,10 @@
+ 	int error;
+ 	boolean_t unlocked_node_found = FALSE;
+ 	boolean_t namestring_started = FALSE;
++#if DEBUG || DEVELOPMENT
++	static unsigned int elden_pid1_sysctl_count;
++	unsigned int elden_trace_id = 0;
++#endif
+ 
+ 	/* Get the read lock on the geometry */
+ 	lck_rw_lock_shared(&sysctl_geometry_lock);
+@@ -1919,6 +1923,20 @@
+ 
+ 	lck_rw_done(&sysctl_geometry_lock);
+ 
++#if DEBUG || DEVELOPMENT
++	if (!from_kernel && req->p && proc_pid(req->p) == 1) {
++		unsigned int trace_enabled = 0;
++		if (PE_parse_boot_argn("elden-pid1-sysctl", &trace_enabled, sizeof(trace_enabled)) &&
++		    trace_enabled && os_atomic_load(&elden_pid1_sysctl_count, relaxed) < 64) {
++			unsigned int count = os_atomic_inc_orig(&elden_pid1_sysctl_count, relaxed);
++			if (count < 64) {
++				elden_trace_id = count + 1;
++				printf("ELDEN_PID1_SYSCTL %u enter %.128s\n", elden_trace_id, namestring);
++			}
++		}
++	}
++#endif
++
+ #if CONFIG_MACF
+ 	if (!from_kernel) {
+ 		error = mac_system_check_sysctlbyname(kauth_cred_get(),
+@@ -1955,6 +1973,11 @@
+ 	    ptrauth_function_pointer_type_discriminator(typeof(oid_handler)));
+ #endif /* defined(HAS_APPLE_PAC) */
+ 
++#if DEBUG || DEVELOPMENT
++	if (elden_trace_id) {
++		printf("ELDEN_PID1_SYSCTL %u dispatch\n", elden_trace_id);
++	}
++#endif
+ 	if ((oid->oid_kind & CTLTYPE) == CTLTYPE_NODE) {
+ 		i = oid_handler(oid, name + indx, (int)(namelen - indx), req);
+ 	} else {
+@@ -1969,6 +1992,11 @@
+ #if CONFIG_MACF
+ 	/* only used from another CONFIG_MACF block */
+ dropref:
++#endif
++#if DEBUG || DEVELOPMENT
++	if (elden_trace_id) {
++		printf("ELDEN_PID1_SYSCTL %u return %d\n", elden_trace_id, error);
++	}
+ #endif
+ 
+ 	/*
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -6724,6 +6724,18 @@
+ 	if (!matching) {
+ 		return NULL;
+ 	}
++
++#if DEBUG || DEVELOPMENT
++	static volatile SInt32 elden_aes_waits;
++	unsigned int trace_enabled = 0;
++	const OSString *provider = OSDynamicCast(OSString, matching->getObject(gIOProviderClassKey));
++	if (provider && provider->isEqualTo("IOAESAccelerator") &&
++	    PE_parse_boot_argn("elden-pid1-sysctl", &trace_enabled, sizeof(trace_enabled)) &&
++	    trace_enabled && OSIncrementAtomic(&elden_aes_waits) < 4) {
++		printf("ELDEN_PID1_IOKIT wait IOAESAccelerator timeout=%llu\n",
++		    (unsigned long long)timeout);
++	}
++#endif
+ 
+ 	result = NULL;
+ 	cancelArgs.ref = &result;

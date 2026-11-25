@@ -1,0 +1,195 @@
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -43,6 +43,12 @@
+ #include <kern/thread.h>
+ #include <kern/debug.h>
+ #include <kern/extmod_statistics.h>
++#if DEVELOPMENT || DEBUG
++#include <kern/clock.h>
++#include <kern/startup.h>
++#include <mach/mach_time.h>
++#include <os/atomic_private.h>
++#endif
+ #include <mach/mach_traps.h>
+ #include <mach/port.h>
+ #include <mach/sdt.h>
+@@ -1206,6 +1212,102 @@
+ SYSCTL_INT(_vm, OID_AUTO, shared_region_persistence, CTLFLAG_RW | CTLFLAG_LOCKED,
+     &shared_region_persistence, 0, "");
+ 
++/* Elden PID 1 cache latency instrumentation. */
++#if DEVELOPMENT || DEBUG
++static TUNABLE(uint32_t, elden_sc_latency, "elden-pid1-cache-latency", 0);
++
++#if defined(ELDEN_PID1_CACHE_UFS_COUNTERS) && ELDEN_PID1_CACHE_UFS_COUNTERS
++/* Enable only when this board already links both UFS counter definitions. */
++extern volatile uint64_t native_ufs_read_ticks;
++extern volatile uint64_t native_ufs_verify_ticks;
++#endif
++
++struct elden_sc_sample {
++	uint64_t at;
++	uint64_t cs_bytes, cs_read, cs_hash;
++	uint64_t ufs_read, ufs_verify;
++	bool cs_available, ufs_available;
++};
++
++enum {
++	ELDEN_SC_WAIT_EMPTY,
++	ELDEN_SC_SAVING_EMPTY,
++	ELDEN_SC_ARMED,
++	ELDEN_SC_CLAIMED,
++};
++static unsigned int elden_sc_phase;
++static struct elden_sc_sample elden_sc_empty, elden_sc_map;
++
++static struct elden_sc_sample
++elden_sc_snapshot(void)
++{
++	struct elden_sc_sample sample = { .at = mach_absolute_time() };
++
++	sample.cs_available = ubc_elden_pid1_cache_stats(&sample.cs_bytes, &sample.cs_read, &sample.cs_hash);
++#if defined(ELDEN_PID1_CACHE_UFS_COUNTERS) && ELDEN_PID1_CACHE_UFS_COUNTERS
++	sample.ufs_available = true;
++	sample.ufs_read = os_atomic_load(&native_ufs_read_ticks, relaxed);
++	sample.ufs_verify = os_atomic_load(&native_ufs_verify_ticks, relaxed);
++#endif
++	return sample;
++}
++
++static inline void
++elden_sc_note_empty(proc_t p, kern_return_t kr)
++{
++	if (__improbable(elden_sc_latency == 1 && kr == KERN_INVALID_ADDRESS &&
++	    proc_getpid(p) == 1) &&
++	    os_atomic_cmpxchg(&elden_sc_phase, ELDEN_SC_WAIT_EMPTY, ELDEN_SC_SAVING_EMPTY, relaxed)) {
++		elden_sc_empty = elden_sc_snapshot();
++		os_atomic_store(&elden_sc_phase, ELDEN_SC_ARMED, release);
++	}
++}
++
++static inline bool
++elden_sc_map_begin(proc_t p, unsigned int files_count, unsigned int mappings_count)
++{
++	if (__improbable(elden_sc_latency == 1 && files_count != 0 &&
++	    mappings_count != 0 && proc_getpid(p) == 1) &&
++	    os_atomic_cmpxchg(&elden_sc_phase, ELDEN_SC_ARMED, ELDEN_SC_CLAIMED, acquire)) {
++		elden_sc_map = elden_sc_snapshot();
++		return true;
++	}
++	return false;
++}
++
++static unsigned long long
++elden_sc_us(uint64_t ticks)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(ticks, &ns);
++	return ns / 1000;
++}
++
++static void
++elden_sc_map_end(unsigned int files, unsigned int mappings, kern_return_t result)
++{
++	struct elden_sc_sample end = elden_sc_snapshot();
++	const struct elden_sc_sample *empty = &elden_sc_empty;
++	const struct elden_sc_sample *map = &elden_sc_map;
++
++	/* Keep each USB console record below the console's 255-byte payload. */
++	printf("ELDEN_PID1_CACHE pre_map_us=%llu map_us=%llu rc=%d files=%u mappings=%u "
++	    "cs_available=%u ufs_available=%u\n",
++	    elden_sc_us(map->at - empty->at), elden_sc_us(end.at - map->at), result, files, mappings,
++	    (unsigned int)end.cs_available, (unsigned int)end.ufs_available);
++	printf("ELDEN_PID1_CACHE_PRE pre_cs_bytes=%llu pre_cs_read_us=%llu pre_cs_hash_us=%llu "
++	    "pre_ufs_read_us=%llu pre_ufs_verify_us=%llu\n",
++	    (unsigned long long)(map->cs_bytes - empty->cs_bytes),
++	    elden_sc_us(map->cs_read - empty->cs_read), elden_sc_us(map->cs_hash - empty->cs_hash),
++	    elden_sc_us(map->ufs_read - empty->ufs_read), elden_sc_us(map->ufs_verify - empty->ufs_verify));
++	printf("ELDEN_PID1_CACHE_MAP map_cs_bytes=%llu map_cs_read_us=%llu map_cs_hash_us=%llu "
++	    "map_ufs_read_us=%llu map_ufs_verify_us=%llu\n",
++	    (unsigned long long)(end.cs_bytes - map->cs_bytes),
++	    elden_sc_us(end.cs_read - map->cs_read), elden_sc_us(end.cs_hash - map->cs_hash),
++	    elden_sc_us(end.ufs_read - map->ufs_read), elden_sc_us(end.ufs_verify - map->ufs_verify));
++}
++#endif
++
+ /*
+  * shared_region_check_np:
+  *
+@@ -1285,6 +1387,9 @@
+ 				    proc_getpid(p), p->p_comm,
+ 				    (uint64_t)uap->start_address, kr));
+ 				error = ENOMEM;
++#if DEVELOPMENT || DEBUG
++				elden_sc_note_empty(p, kr);
++#endif
+ 			}
+ 			if (error == 0) {
+ 				/* Insert the shared region submap and various bits of debug info into the task. */
+@@ -2261,6 +2366,9 @@
+ 
+ 	files_count = uap->files_count;
+ 	mappings_count = uap->mappings_count;
++#if DEVELOPMENT || DEBUG
++	bool elden_measure = elden_sc_map_begin(p, files_count, mappings_count);
++#endif
+ 
+ 	SHARED_REGION_TRACE_DEBUG(
+ 		("shared_region: %p [%d(%s)] -> map_and_slide(0x%llx)\n",
+@@ -2436,6 +2544,11 @@
+ 		(void *)VM_KERNEL_ADDRPERM(current_thread()),
+ 		proc_getpid(p), p->p_comm,
+ 		(uint64_t)uap->mappings_u, kr));
++#if DEVELOPMENT || DEBUG
++	if (__improbable(elden_measure)) {
++		elden_sc_map_end(uap->files_count, uap->mappings_count, kr);
++	}
++#endif
+ 
+ 	return kr;
+ }
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -5998,6 +5998,26 @@
+ 	return error;
+ }
+ #endif
++
++/* Elden PID 1 signature counter accessor. */
++#if DEVELOPMENT || DEBUG
++bool
++ubc_elden_pid1_cache_stats(uint64_t *bytes, uint64_t *read_ticks, uint64_t *hash_ticks)
++{
++#if defined(XNU_NATIVE_CS_HASH_CACHE) && XNU_NATIVE_CS_HASH_CACHE
++	*bytes = os_atomic_load(&cs_native4k_bytes, relaxed);
++	*read_ticks = os_atomic_load(&cs_native4k_read_ticks, relaxed);
++	*hash_ticks = os_atomic_load(&cs_native4k_hash_ticks, relaxed);
++	return true;
++#else
++	*bytes = 0;
++	*read_ticks = 0;
++	*hash_ticks = 0;
++	return false;
++#endif
++}
++#endif
++
+ static boolean_t
+ cs_validate_hash(
+ 	struct cs_blob          *blobs,
+diff --git a/bsd/sys/ubc_internal.h b/bsd/sys/ubc_internal.h
+--- a/bsd/sys/ubc_internal.h
++++ b/bsd/sys/ubc_internal.h
+@@ -257,6 +257,10 @@
+ 
+ struct cs_blob;
+ void    cs_blob_require(struct cs_blob *, vnode_t);
++#if DEVELOPMENT || DEBUG
++bool    ubc_elden_pid1_cache_stats(uint64_t *bytes, uint64_t *read_ticks, uint64_t *hash_ticks);
++#endif
++
+ int     ubc_cs_blob_add(
+ 	vnode_t, uint32_t, cpu_type_t, cpu_subtype_t, off_t,
+ 	vm_address_t *, vm_size_t, struct image_params *,

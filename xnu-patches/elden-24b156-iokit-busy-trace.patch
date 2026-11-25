@@ -1,0 +1,72 @@
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1362,17 +1362,23 @@
+ 	return PROC_RETURNED;
+ }
+ 
++extern void elden_iokit_busy_report(void);
++
+ static void
+ elden_ps_thread(void *param, __unused wait_result_t wr)
+ {
+ 	const uint32_t secs = (uint32_t)(uintptr_t)param;
+ 	static int elden_ps_event;
+-	uint32_t rounds = 3;
++	uint32_t rounds = 3, iokit_busy = 0;
++	(void)PE_parse_boot_argn("elden-iokit-busy", &iokit_busy, sizeof(iokit_busy));
+ 	(void)elden_ps_cfg_u32("elden-ps-rounds", &rounds);
+ 	for (int round = 1; round <= (int)rounds; round++) {
+ 		assert_wait_timeout((event_t)&elden_ps_event, THREAD_UNINT, secs, NSEC_PER_SEC);
+ 		thread_block(THREAD_CONTINUE_NULL);
+ 		printf("ELDEN_PS begin round %d\n", round);
++		if (iokit_busy == 1) {
++			elden_iokit_busy_report();
++		}
+ 		proc_iterate(PROC_ALLPROCLIST, elden_ps_callout, NULL, NULL, NULL);
+ 		printf("ELDEN_PS end round %d\n", round);
+ 	}
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -5756,6 +5756,42 @@
+ IOService::getBusyState( void )
+ {
+ 	return __state[1] & kIOServiceBusyStateMask;
++}
++
++extern "C" void elden_iokit_busy_report(void);
++void
++elden_iokit_busy_report(void)
++{
++	IOService *root = IOService::getServiceRoot();
++	if (!root) {
++		IOLog("ELDEN_IOBUSY no service root\n");
++		return;
++	}
++	const unsigned busy = root->getBusyState();
++	IOLog("ELDEN_IOBUSY root=%u daemon=%u pending=%u\n", busy,
++	    OSKext::iokitDaemonActive(), OSKext::pendingIOKitDaemonRequests());
++	if (!busy) {
++		return;
++	}
++	IORegistryIterator *iter = IORegistryIterator::iterateOver(root, gIOServicePlane, kIORegistryIterateRecursively);
++	if (!iter) {
++		return;
++	}
++	unsigned printed = 0;
++	while (printed < 24) {
++		IOService *service = OSDynamicCast(IOService, iter->getNextObject());
++		if (!service) {
++			break;
++		}
++		if (unsigned count = service->getBusyState()) {
++			IOService *provider = service->getProvider();
++			IOLog("ELDEN_IOBUSY %s class=%s busy=%u provider=%s\n",
++			    service->getName(), service->getMetaClass()->getClassName(), count,
++			    provider ? provider->getName() : "-");
++			++printed;
++		}
++	}
++	iter->release();
+ }
+ 
+ IOReturn

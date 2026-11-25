@@ -1,0 +1,129 @@
+--- a/bsd/sys/event_private.h
++++ b/bsd/sys/event_private.h
+@@ -269,7 +269,8 @@
+ #define NOTE_WL_END_OWNERSHIP    0x00000020
+ #define NOTE_WL_DISCOVER_OWNER   0x00000080
+ #define NOTE_WL_IGNORE_ESTALE    0x00000100
+-#define NOTE_WL_UPDATES_MASK     0x000001f0 /* Mask of all the [in] updates above */
++#define NOTE_WL_DISCOVER_OWNER_ONLY 0x00000200 /* Darwin 27: ephemeral owner discovery, never attach/wake */
++#define NOTE_WL_UPDATES_MASK     0x000003f0 /* Mask of all the [in] updates above */
+ 
+ #define NOTE_WL_UPDATE_OWNER     0 /* ... compatibility define ... */
+ 
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -1998,6 +1998,7 @@
+ #pragma mark workloop_filtops
+ 
+ #define EPREEMPTDISABLED (-1)
++#define EWL_NO_ATTACH    (-2)
+ 
+ static inline void
+ filt_wllock(struct kqworkloop *kqwl)
+@@ -2072,6 +2073,14 @@
+ 	uint64_t udata = 0;
+ 	struct turnstile *ts = TURNSTILE_NULL;
+ 
++	/*
++	 * Darwin 27 (24B156) libdispatch submits NOTE_WL_DISCOVER_OWNER_ONLY (0x200)
++	 * with NOTE_WL_SYNC_WAKE for nested dispatch_sync owner discovery. Never touch
++	 * or wake an existing waiter knote for the owner thread port.
++	 */
++	if (op == FILT_WLTOUCH && (kev->fflags & NOTE_WL_DISCOVER_OWNER_ONLY)) {
++		return EWL_NO_ATTACH;
++	}
+ 	filt_wllock(kqwl);
+ 
+ again:
+@@ -2189,6 +2198,11 @@
+ 	 * Commit ownership and QoS changes if any, possibly wake up waiters
+ 	 */
+ 
++	if ((kev->fflags & NOTE_WL_DISCOVER_OWNER_ONLY) &&
++	    (cur_owner != THREAD_NULL || kqr_thread(kqr) != THREAD_NULL || new_owner == THREAD_NULL)) {
++		goto out;
++	}
++
+ 	if (cur_owner == new_owner && action == KQWL_UTQ_NONE && !needs_wake) {
+ 		goto out;
+ 	}
+@@ -2317,6 +2331,9 @@
+ 	if (extra_thread_ref) {
+ 		thread_deallocate_safe(extra_thread_ref);
+ 	}
++	if (error == 0 && (kev->fflags & NOTE_WL_DISCOVER_OWNER_ONLY)) {
++		return EWL_NO_ATTACH;
++	}
+ 	return error;
+ }
+ 
+@@ -2429,6 +2446,10 @@
+ 	uint32_t command = (kn->kn_sfflags & NOTE_WL_COMMANDS_MASK);
+ 	switch (command) {
+ 	case NOTE_WL_THREAD_REQUEST:
++		if (kn->kn_sfflags & NOTE_WL_DISCOVER_OWNER_ONLY) {
++			error = EINVAL;
++			goto out;
++		}
+ 		if (kn->kn_id != kqwl->kqwl_dynamicid) {
+ 			error = EINVAL;
+ 			goto out;
+@@ -2461,6 +2482,15 @@
+ 			error = EINVAL;
+ 			goto out;
+ 		}
++		if ((kn->kn_sfflags & (NOTE_WL_DISCOVER_OWNER_ONLY | NOTE_WL_DISCOVER_OWNER)) ==
++		    NOTE_WL_DISCOVER_OWNER_ONLY) {
++			error = EINVAL;
++			goto out;
++		}
++		if ((kn->kn_sfflags & NOTE_WL_DISCOVER_OWNER_ONLY) && kn->kn_qos != 0) {
++			error = EINVAL;
++			goto out;
++		}
+ 		break;
+ 
+ 	case NOTE_WL_SYNC_IPC:
+@@ -2468,7 +2498,8 @@
+ 			error = EINVAL;
+ 			goto out;
+ 		}
+-		if (kn->kn_sfflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER)) {
++		if (kn->kn_sfflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER |
++		    NOTE_WL_DISCOVER_OWNER_ONLY)) {
+ 			error = EINVAL;
+ 			goto out;
+ 		}
+@@ -2490,8 +2521,11 @@
+ 	}
+ out:
+ 	if (error) {
++		if (error == EWL_NO_ATTACH) {
++			error = 0;
++		}
+ 		/* If userland wants ESTALE to be hidden, fail the attach anyway */
+-		if (error == ESTALE && (kn->kn_sfflags & NOTE_WL_IGNORE_ESTALE)) {
++		else if (error == ESTALE && (kn->kn_sfflags & NOTE_WL_IGNORE_ESTALE)) {
+ 			error = 0;
+ 		}
+ 		knote_set_error(kn, error);
+@@ -2653,7 +2687,8 @@
+ 	uint32_t new_commands = kev->fflags & NOTE_WL_COMMANDS_MASK;
+ 	uint32_t sav_commands = kn->kn_sfflags & NOTE_WL_COMMANDS_MASK;
+ 
+-	if ((kev->fflags & NOTE_WL_DISCOVER_OWNER) && (kev->flags & EV_DELETE)) {
++	if ((kev->fflags & (NOTE_WL_DISCOVER_OWNER | NOTE_WL_DISCOVER_OWNER_ONLY)) &&
++	    (kev->flags & EV_DELETE)) {
+ 		return EINVAL;
+ 	}
+ 	if (kev->fflags & NOTE_WL_UPDATE_QOS) {
+@@ -2733,6 +2768,9 @@
+ 
+ out:
+ 	if (error) {
++		if (error == EWL_NO_ATTACH) {
++			return result;
++		}
+ 		if (error == ESTALE && (kev->fflags & NOTE_WL_IGNORE_ESTALE)) {
+ 			/* If userland wants ESTALE to be hidden, do not activate */
+ 			return result;

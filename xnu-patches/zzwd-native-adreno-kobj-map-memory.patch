@@ -1,0 +1,103 @@
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index e3c0911..deb97d7 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4792,6 +4845,34 @@ is_io_connect_map_shared_memory
+ 
+ 	return err;
+ }
++/*
++ * Returns true only for an IOKit user-client connection whose provider publishes
++ * NativeSandboxGrantAll = true (or whose client carries NativeSandboxGrant = true).
++ * Used by ipc_kobject_server_internal to allow IOConnectMapMemory64 / UnmapMemory64
++ * on our native Adreno GPU user client when a hardened seatbelt profile (e.g.
++ * temporary-sandbox on iconservicesagent / mediaanalysisd) filters out MIG 2863/2864.
++ */
++extern io_object_t iokit_lookup_connect_port(ipc_port_t port);
++
++bool
++native_iokit_connect_allows_map_memory(ipc_port_t port)
++{
++	io_object_t conn = iokit_lookup_connect_port(port);
++	if (!conn) {
++		return false;
++	}
++	bool allow = false;
++	IOUserClient *uc = OSDynamicCast(IOUserClient, conn);
++	if (uc) {
++		IOService *provider = uc->getProvider();
++		if ((provider && provider->getProperty("NativeSandboxGrantAll") == kOSBooleanTrue) ||
++		    uc->getProperty("NativeSandboxGrant") == kOSBooleanTrue) {
++			allow = true;
++		}
++	}
++	iokit_remove_connect_reference(conn);
++	return allow;
++}
+ /* Routine io_connect_map_memory_into_task */
+ kern_return_t
+ is_io_connect_map_memory_into_task
+diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
+index d4272a1..9d8d53c 100644
+--- a/osfmk/kern/ipc_kobject.c
++++ b/osfmk/kern/ipc_kobject.c
+@@ -454,9 +454,14 @@ ipc_kobject_alloc_mig_error(void)
+  *	Conditions:
+  *		Nothing locked.
+  */
++#if CONFIG_MACF
++extern bool native_iokit_connect_allows_map_memory(ipc_port_t port);
++extern void proc_selfname(void *buf, int size);
++#endif
++
+ static kern_return_t
+ ipc_kobject_server_internal(
+-	__unused ipc_port_t port,
++	ipc_port_t          port,
+ 	ipc_kmsg_t          request,
+ 	ipc_kmsg_t          *replyp)
+ {
+@@ -570,8 +575,41 @@ ipc_kobject_server_internal(
+ 		kern_return_t kr = mac_task_kobj_msg_evaluate(curproc,
+ 		    request_msgh_id, idx);
+ 		if (kr != KERN_SUCCESS) {
+-			ipc_kobject_set_reply_error_status(reply, kr);
+-			goto skip_kobjcall;
++			/*
++			 * Native Adreno (Turnip/Darwin) maps and unmaps GPU BOs via
++			 * IOConnectMapMemory64/UnmapMemory64 (MIG 2863/2864, legacy 2819/2853).
++			 * Hardened sandbox profiles (e.g. temporary-sandbox on iconservicesagent
++			 * and mediaanalysisd) allow AGXDeviceUserClient open + externalMethod
++			 * but filter map/unmap because Apple AGX uses IOSurface/IOAccel methods.
++			 * Grant map/unmap ONLY on user clients carrying NativeSandboxGrantAll/Grant.
++			 */
++			bool allow_native_gpu_map = false;
++			if (ip_type(port) == IKOT_IOKIT_CONNECT &&
++			    native_iokit_connect_allows_map_memory(port)) {
++				if (request_msgh_id == 2863 || request_msgh_id == 2864 ||
++				    request_msgh_id == 2819 || request_msgh_id == 2853) {
++					allow_native_gpu_map = true;
++					static uint32_t elden_kobj_grant_logs;
++					if (__atomic_fetch_add(&elden_kobj_grant_logs, 1, __ATOMIC_RELAXED) < 16) {
++						char pname[32] = {};
++						proc_selfname(pname, sizeof(pname));
++						printf("ELDEN-KOBJ-GRANT: proc=%s id=%d kr=0x%x\n",
++						    pname, request_msgh_id, kr);
++					}
++				} else {
++					static uint32_t elden_kobj_deny_logs;
++					if (__atomic_fetch_add(&elden_kobj_deny_logs, 1, __ATOMIC_RELAXED) < 8) {
++						char pname[32] = {};
++						proc_selfname(pname, sizeof(pname));
++						printf("ELDEN-KOBJ-DENY: proc=%s id=%d kr=0x%x\n",
++						    pname, request_msgh_id, kr);
++					}
++				}
++			}
++			if (!allow_native_gpu_map) {
++				ipc_kobject_set_reply_error_status(reply, kr);
++				goto skip_kobjcall;
++			}
+ 		}
+ 	}
+ #endif /* CONFIG_MACF */

@@ -1,0 +1,718 @@
+# Source-only distribution note: 1 binary `.glir` app shader fixture
+# (`crates/metal2vulkan-air/tests/glir/apps/sampler-arg-phi-fs.glir`) was
+# stripped from this patch to comply with the repository source-only policy.
+# All Rust decoder sources, text `.ll` printout, and test code remain intact;
+# supply a local `.glir` fixture to run `sampler_argument_phis_*` tests.
+
+diff --git a/crates/metal2vulkan-air/src/glir/insts.rs b/crates/metal2vulkan-air/src/glir/insts.rs
+index 5878a3d..a2e9c2c 100644
+--- a/crates/metal2vulkan-air/src/glir/insts.rs
++++ b/crates/metal2vulkan-air/src/glir/insts.rs
+@@ -728,21 +728,31 @@ impl Replay<'_, '_> {
+         Ok(())
+     }
+ 
++    /// `LLVMAddIncoming(phi, values, blocks, count)`: the phi, the count, then `count` (value, block) pairs. Apple's GLSL front end
++    /// emits a phi with two edges for a `sampler2D` passed to a user function (a switch on the texture unit picks the texture and
++    /// sampler arguments; bili-universal's video blur), which shows the pairs are interleaved: the edges of two phis at one merge
++    /// name the same blocks, and each takes values of one kind (textures, samplers) only.
+     fn add_incoming(&mut self) -> R<()> {
+-        let (p, n, v, k) = (self.id()?, self.id()?, self.id()?, self.id()?);
+-        if n != 1 {
+-            return Err(self.unsupported("add_incoming with a count other than 1 (unverified)"));
++        let (p, n) = (self.id()?, self.id()?);
++        if n == 0 {
++            return Err(self.bad("add_incoming with no edges"));
+         }
+         let What::Inst { body, id } = self.val(p)?.what else {
+             return Err(self.bad("add_incoming to a value that is not a phi"));
+         };
+-        let (v, _) = self.operand(v)?;
+-        let from = self.block(k)?;
++        let mut edges = Vec::new();
++        self.m.grow(&mut edges, n as usize)?;
++        for _ in 0..n {
++            let (v, k) = (self.id()?, self.id()?);
++            let (v, _) = self.operand(v)?;
++            let from = self.block(k)?;
++            edges.push((v, from.real));
++        }
+         let err = self.bad("body does not exist");
+         let b = self.bodies.get_mut(body as usize).ok_or(err)?;
+         let list = b.incoming.entry(id).or_default();
+-        self.m.grow(list, 1)?;
+-        list.push((v, from.real));
++        self.m.grow(list, edges.len())?;
++        list.extend(edges);
+         Ok(())
+     }
+ 
+diff --git a/crates/metal2vulkan-air/tests/glir/apps/decoded/sampler-arg-phi-fs.ll b/crates/metal2vulkan-air/tests/glir/apps/decoded/sampler-arg-phi-fs.ll
+new file mode 100644
+index 0000000..e275e6a
+--- /dev/null
++++ b/crates/metal2vulkan-air/tests/glir/apps/decoded/sampler-arg-phi-fs.ll
+@@ -0,0 +1,583 @@
++; GL IR v3: 1295 records, 524 values, 291 types, 121 blocks, 6114 bytes (all consumed)
++; basic types (type ids 1..9): ty0, i32, i16, i8, i1, float, half, void, ty8   (ty0/ty8 unidentified; i8/i1 inferred from air.sample_*)
++%struct._sampler_t = type opaque   ; t10
++%struct._texture_2d_t = type opaque   ; t12
++%struct._sampler_t = type opaque   ; t14
++%struct._texture_2d_t = type opaque   ; t16
++%struct._sampler_t = type opaque   ; t79
++%struct._texture_2d_t = type opaque   ; t81
++
++declare half @air.exp.f16(half)   ; call attrs 1,3
++declare half @air.convert.f.f16.s.i16(i16)   ; call attrs 1,3
++declare { <4 x half>, i8 } @air.sample_texture_2d.v4f16(%struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*, <2 x float>, i1, <2 x i32>, i1, float, float, i32)   ; call attrs 1,4
++declare <4 x half> @air.clamp.v4f16(<4 x half>, <4 x half>, <4 x half>)   ; call attrs 1,3
++declare <4 x float> @air.mad.v4f32(<4 x float>, <4 x float>, <4 x float>)   ; call attrs 1,3
++declare <3 x float> @air.clamp.v3f32(<3 x float>, <3 x float>, <3 x float>)   ; call attrs 1,3
++declare <3 x half> @air.mad.v3f16(<3 x half>, <3 x half>, <3 x half>)   ; call attrs 1,3
++
++define void @#inReact@vec2@vec4(i1* %arg0, <2 x half>* %arg1, <4 x half>* %arg2) {
++bb1:   ; allocaBlock
++  br label %bb2
++bb2:   ; globalBlock
++  br label %bb3
++bb3:   ; block
++  %3 = load <2 x half>, <2 x half>* %arg1
++  %5 = extractelement <2 x half> %3, i32 0
++  %7 = load <4 x half>, <4 x half>* %arg2
++  %8 = extractelement <4 x half> %7, i32 0
++  %9 = fcmp oge half %5, %8
++  %10 = load <2 x half>, <2 x half>* %arg1
++  %11 = extractelement <2 x half> %10, i32 0
++  %12 = load <4 x half>, <4 x half>* %arg2
++  %14 = extractelement <4 x half> %12, i32 2
++  %15 = fcmp ole half %11, %14
++  %16 = and i1 %9, %15
++  %17 = load <2 x half>, <2 x half>* %arg1
++  %19 = extractelement <2 x half> %17, i32 1
++  %20 = load <4 x half>, <4 x half>* %arg2
++  %21 = extractelement <4 x half> %20, i32 1
++  %22 = fcmp oge half %19, %21
++  %23 = and i1 %16, %22
++  %24 = load <2 x half>, <2 x half>* %arg1
++  %25 = extractelement <2 x half> %24, i32 1
++  %26 = load <4 x half>, <4 x half>* %arg2
++  %28 = extractelement <4 x half> %26, i32 3
++  %29 = fcmp ole half %25, %28
++  %30 = and i1 %23, %29
++  store i1 %30, i1* %arg0
++  ret void
++}
++
++define void @#normpdf@float@float(half* %arg0, half* %arg1, half* %arg2) {
++bb4:   ; allocaBlock
++  br label %bb5
++bb5:   ; globalBlock
++  br label %bb6
++bb6:   ; block
++  %37 = load half, half* %arg1
++  %38 = fmul half -0.5, %37
++  %39 = load half, half* %arg1
++  %40 = fmul half %38, %39
++  %42 = load half, half* %arg2
++  %43 = load half, half* %arg2
++  %44 = fmul half %42, %43
++  %45 = fdiv half %40, %44
++  %46 = call half @air.exp.f16(half %45) attrs(1,3)
++  %47 = fmul half 0.39893999695777893, %46
++  %48 = load half, half* %arg2
++  %49 = fdiv half %47, %48
++  store half %49, half* %arg0
++  ret void
++}
++
++define void @#blur@sampler2D@vec2@vec2@vec2(half* %arg0, half* %arg1, half* %arg2, <2 x half>* %arg3, <2 x half>* %arg4, <2 x half>* %arg5, i32* %arg6, <4 x half>* %arg7, %struct._texture_2d_t addrspace(1)* %arg8, %struct._texture_2d_t addrspace(1)* %arg9, %struct._sampler_t addrspace(2)* %arg10, %struct._sampler_t addrspace(2)* %arg11) {
++bb7:   ; allocaBlock
++  %57 = alloca i16
++  %58 = alloca [15 x half]
++  %59 = alloca <3 x half>
++  %62 = alloca half
++  %64 = alloca i16
++  %70 = alloca half
++  %71 = alloca half
++  %74 = alloca half
++  %83 = alloca half
++  %95 = alloca i16
++  %100 = alloca i16
++  %109 = alloca i16
++  %114 = alloca i16
++  %118 = alloca <3 x half>
++  %128 = alloca <2 x half>
++  %135 = alloca half
++  %138 = alloca half
++  %140 = alloca half
++  %143 = alloca half
++  %145 = alloca <2 x half>
++  %159 = alloca <4 x half>
++  %194 = alloca <4 x half>
++  %195 = alloca <3 x half>
++  %204 = alloca <4 x half>
++  %214 = alloca <4 x half>
++  br label %bb8
++bb8:   ; globalBlock
++  br label %bb9
++bb9:   ; block
++  store <3 x half> <half 0.0, half 0.0, half 0.0>, <3 x half>* %59
++  store half 0.0, half* %62
++  store i16 0, i16* %64
++  br label %bb15
++bb15:   ; while.body0
++  %66 = load i16, i16* %64
++  %68 = icmp sle i16 %66, 7
++  %69 = not i1 %68
++  ; [0x69]
++  br i1 %69, label %bb18, label %bb19
++bb18:   ; if.then
++  ; [0x69]
++  br label %bb17   ; 0x61
++  ; (skipped: block already terminated) br label %bb19
++bb19:   ; if.end
++  %72 = load i16, i16* %64
++  %73 = call half @air.convert.f.f16.s.i16(i16 %72) attrs(1,3)
++  store half %73, half* %71
++  %75 = load half, half* %71
++  store half %75, half* %74
++  %76 = load half, half* %74
++  store half %76, half* %70
++  %77 = load half, half* %70
++  store half %77, half* %arg0
++  store half 7.0, half* %arg1
++  %82 = call void @#normpdf@float@float(half* %arg2, half* %arg0, half* %arg1)   ; raw_call(curfn=@#blur@sampler2D@vec2@vec2@vec2)
++  %84 = load half, half* %arg2
++  store half %84, half* %83
++  %85 = load half, half* %83
++  %86 = load i16, i16* %64
++  %87 = sub i16 7, %86
++  %88 = getelementptr [15 x half]* %58, i32 0, i16 %87   ; -> half*
++  store half %85, half* %88
++  %89 = load i16, i16* %64
++  %90 = add i16 7, %89
++  %91 = getelementptr [15 x half]* %58, i32 0, i16 %90   ; -> half*
++  store half %85, half* %91
++  br label %bb16
++bb16:   ; while.body1
++  %92 = load i16, i16* %64
++  %94 = add i16 %92, 1
++  store i16 %94, i16* %64
++  br label %bb15
++bb17:   ; while.end
++  store i16 0, i16* %95
++  br label %bb25
++bb25:   ; while.body0
++  %96 = load i16, i16* %95
++  %98 = icmp slt i16 %96, 15
++  %99 = not i1 %98
++  ; [0x69]
++  br i1 %99, label %bb28, label %bb29
++bb28:   ; if.then
++  ; [0x69]
++  br label %bb27   ; 0x61
++  ; (skipped: block already terminated) br label %bb29
++bb29:   ; if.end
++  %101 = load i16, i16* %95
++  store i16 %101, i16* %100
++  %102 = load half, half* %62
++  %103 = load i16, i16* %100
++  %104 = getelementptr [15 x half]* %58, i32 0, i16 %103   ; -> half*
++  %105 = load half, half* %104
++  %106 = fadd half %102, %105
++  store half %106, half* %62
++  br label %bb26
++bb26:   ; while.body1
++  %107 = load i16, i16* %95
++  %108 = add i16 %107, 1
++  store i16 %108, i16* %95
++  br label %bb25
++bb27:   ; while.end
++  store i16 -7, i16* %109
++  br label %bb32
++bb32:   ; while.body0
++  %111 = load i16, i16* %109
++  %112 = icmp sle i16 %111, 7
++  %113 = not i1 %112
++  ; [0x69]
++  br i1 %113, label %bb35, label %bb36
++bb35:   ; if.then
++  ; [0x69]
++  br label %bb34   ; 0x61
++  ; (skipped: block already terminated) br label %bb36
++bb36:   ; if.end
++  store i16 -7, i16* %114
++  br label %bb38
++bb38:   ; while.body0
++  %115 = load i16, i16* %114
++  %116 = icmp sle i16 %115, 7
++  %117 = not i1 %116
++  ; [0x69]
++  br i1 %117, label %bb41, label %bb42
++bb41:   ; if.then
++  ; [0x69]
++  br label %bb40   ; 0x61
++  ; (skipped: block already terminated) br label %bb42
++bb42:   ; if.end
++  %119 = load i16, i16* %114
++  %120 = add i16 7, %119
++  %121 = getelementptr [15 x half]* %58, i32 0, i16 %120   ; -> half*
++  %122 = load half, half* %121
++  %123 = load i16, i16* %109
++  %124 = add i16 7, %123
++  %125 = getelementptr [15 x half]* %58, i32 0, i16 %124   ; -> half*
++  %126 = load half, half* %125
++  %127 = fmul half %122, %126
++  %130 = load <2 x half>, <2 x half>* %arg3
++  %132 = shufflevector <2 x half> %130, <2 x half> %130, <2 x i32> <i32 0, i32 1>
++  %134 = load <2 x half>, <2 x half>* %arg4
++  %136 = load i16, i16* %109
++  %137 = call half @air.convert.f.f16.s.i16(i16 %136) attrs(1,3)
++  store half %137, half* %135
++  %139 = load half, half* %135
++  store half %139, half* %138
++  %141 = load i16, i16* %114
++  %142 = call half @air.convert.f.f16.s.i16(i16 %141) attrs(1,3)
++  store half %142, half* %140
++  %144 = load half, half* %140
++  store half %144, half* %143
++  %146 = load half, half* %138
++  %147 = load <2 x half>, <2 x half>* %145
++  %148 = insertelement <2 x half> %147, half %146, i32 0
++  store <2 x half> %148, <2 x half>* %145
++  %149 = load half, half* %143
++  %150 = load <2 x half>, <2 x half>* %145
++  %151 = insertelement <2 x half> %150, half %149, i32 1
++  store <2 x half> %151, <2 x half>* %145
++  %152 = load <2 x half>, <2 x half>* %145
++  %154 = load <2 x half>, <2 x half>* %arg5
++  %155 = shufflevector <2 x half> %154, <2 x half> %154, <2 x i32> <i32 0, i32 1>
++  %156 = fdiv <2 x half> %152, %155
++  %157 = fmul <2 x half> %134, %156
++  %158 = fadd <2 x half> %132, %157
++  store <2 x half> %158, <2 x half>* %128
++  %160 = load <2 x half>, <2 x half>* %128
++  %162 = shufflevector <2 x half> %160, <2 x half> %160, <4 x i32> <i32 0, i32 1, i32 1, i32 1>
++  %164 = pointercast i32* %arg6 to i32*
++  %165 = load i32, i32* %164
++  switch i32 %165, label %bb51 [{ i32 15, label %bb53 }]   ; ncases=1
++bb53:   ; case
++  br label %bb51
++bb51:   ; afterSwitch
++  %168 = phi %struct._texture_2d_t addrspace(1)*
++  ; incoming of %168: [%struct._texture_2d_t addrspace(1)* %arg8, %bb42], [%struct._texture_2d_t addrspace(1)* %arg9, %bb53]
++  %169 = phi %struct._sampler_t addrspace(2)*
++  ; incoming of %169: [%struct._sampler_t addrspace(2)* %arg10, %bb42], [%struct._sampler_t addrspace(2)* %arg11, %bb53]
++  %171 = shufflevector <4 x half> %162, <4 x half> undef, <2 x i32> <i32 0, i32 1>
++  %172 = fpext <2 x half> %171 to <2 x float>
++  %176 = call { <4 x half>, i8 } @air.sample_texture_2d.v4f16(%struct._texture_2d_t addrspace(1)* %168, %struct._sampler_t addrspace(2)* %169, <2 x float> %172, i1 0, <2 x i32> zeroinitializer, i1 0, float zeroinitializer, float zeroinitializer, i32 0) attrs(1,4)
++  %177 = extractvalue { <4 x half>, i8 } %176, 0
++  store <4 x half> %177, <4 x half>* %159
++  %178 = load <4 x half>, <4 x half>* %159
++  %180 = shufflevector <4 x half> %178, <4 x half> %178, <3 x i32> <i32 0, i32 1, i32 2>
++  %181 = fpcast <3 x half> %180 to <3 x half>
++  %183 = insertelement <3 x half> undef, half %127, i32 0
++  %185 = shufflevector <3 x half> %183, <3 x half> %183, <3 x i32> <i32 0, i32 0, i32 0>
++  %186 = fmul <3 x half> %185, %181
++  store <3 x half> %186, <3 x half>* %118
++  %187 = load <3 x half>, <3 x half>* %59
++  %188 = load <3 x half>, <3 x half>* %118
++  %189 = fadd <3 x half> %187, %188
++  store <3 x half> %189, <3 x half>* %59
++  br label %bb39
++bb39:   ; while.body1
++  %190 = load i16, i16* %114
++  %191 = add i16 %190, 1
++  store i16 %191, i16* %114
++  br label %bb38
++bb40:   ; while.end
++  br label %bb33
++bb33:   ; while.body1
++  %192 = load i16, i16* %109
++  %193 = add i16 %192, 1
++  store i16 %193, i16* %109
++  br label %bb32
++bb34:   ; while.end
++  %196 = load <3 x half>, <3 x half>* %59
++  %197 = load half, half* %62
++  %198 = load half, half* %62
++  %199 = fmul half %197, %198
++  %201 = insertelement <3 x half> undef, half %199, i32 0
++  %202 = shufflevector <3 x half> %201, <3 x half> %201, <3 x i32> <i32 0, i32 0, i32 0>
++  %203 = fdiv <3 x half> %196, %202
++  store <3 x half> %203, <3 x half>* %195
++  %205 = load <3 x half>, <3 x half>* %195
++  %212 = shufflevector <3 x half> %205, <3 x half> <half 1.0, half undef, half undef>, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
++  store <4 x half> %212, <4 x half>* %204
++  %213 = load <4 x half>, <4 x half>* %204
++  store <4 x half> %213, <4 x half>* %194
++  %215 = load <4 x half>, <4 x half>* %194
++  %217 = insertelement <4 x half> undef, half 0.0, i32 0
++  %219 = shufflevector <4 x half> %217, <4 x half> %217, <4 x i32> <i32 0, i32 0, i32 0, i32 0>
++  %221 = insertelement <4 x half> undef, half 1.0, i32 0
++  %222 = shufflevector <4 x half> %221, <4 x half> %221, <4 x i32> <i32 0, i32 0, i32 0, i32 0>
++  %223 = call <4 x half> @air.clamp.v4f16(<4 x half> %215, <4 x half> %219, <4 x half> %222) attrs(1,3)
++  store <4 x half> %223, <4 x half>* %214
++  %224 = load <4 x half>, <4 x half>* %214
++  store <4 x half> %224, <4 x half>* %arg7
++  ret void
++}
++
++define void @#OutputTransform@vec3(<3 x float>* %arg0, <3 x float>* %arg1, <4 x float> addrspace(2)* %arg2) {
++bb58:   ; allocaBlock
++  %229 = alloca [4 x <4 x float>]
++  %230 = alloca [4 x <4 x float>]
++  %271 = alloca <4 x float>
++  %272 = alloca <4 x float>
++  %282 = alloca <4 x float>
++  %302 = alloca <3 x float>
++  br label %bb59
++bb59:   ; globalBlock
++  %232 = getelementptr <4 x float> addrspace(2)* %arg2, i32 9   ; -> <4 x float> addrspace(2)*
++  %238 = getelementptr [4 x <4 x float>]* %230, i32 0, i32 0   ; -> <4 x float>*
++  %240 = getelementptr <4 x float> addrspace(2)* %arg2, i32 10   ; -> <4 x float> addrspace(2)*
++  %246 = getelementptr [4 x <4 x float>]* %230, i32 0, i32 1   ; -> <4 x float>*
++  %248 = getelementptr <4 x float> addrspace(2)* %arg2, i32 11   ; -> <4 x float> addrspace(2)*
++  %254 = getelementptr [4 x <4 x float>]* %230, i32 0, i32 2   ; -> <4 x float>*
++  %256 = getelementptr <4 x float> addrspace(2)* %arg2, i32 12   ; -> <4 x float> addrspace(2)*
++  %262 = getelementptr [4 x <4 x float>]* %230, i32 0, i32 3   ; -> <4 x float>*
++  %264 = getelementptr [4 x <4 x float>]* %229, i32 0, i32 0   ; -> <4 x float>*
++  %266 = getelementptr [4 x <4 x float>]* %229, i32 0, i32 1   ; -> <4 x float>*
++  %268 = getelementptr [4 x <4 x float>]* %229, i32 0, i32 2   ; -> <4 x float>*
++  %270 = getelementptr [4 x <4 x float>]* %229, i32 0, i32 3   ; -> <4 x float>*
++  br label %bb60
++bb60:   ; block
++  %233 = pointercast <4 x float> addrspace(2)* %232 to <4 x float> addrspace(2)*
++  %234 = load <4 x float>, <4 x float> addrspace(2)* %233
++  %235 = fpcast <4 x float> %234 to <4 x half>
++  %236 = fpcast <4 x half> %235 to <4 x float>
++  store <4 x float> %236, <4 x float>* %238
++  %241 = pointercast <4 x float> addrspace(2)* %240 to <4 x float> addrspace(2)*
++  %242 = load <4 x float>, <4 x float> addrspace(2)* %241
++  %243 = fpcast <4 x float> %242 to <4 x half>
++  %244 = fpcast <4 x half> %243 to <4 x float>
++  store <4 x float> %244, <4 x float>* %246
++  %249 = pointercast <4 x float> addrspace(2)* %248 to <4 x float> addrspace(2)*
++  %250 = load <4 x float>, <4 x float> addrspace(2)* %249
++  %251 = fpcast <4 x float> %250 to <4 x half>
++  %252 = fpcast <4 x half> %251 to <4 x float>
++  store <4 x float> %252, <4 x float>* %254
++  %257 = pointercast <4 x float> addrspace(2)* %256 to <4 x float> addrspace(2)*
++  %258 = load <4 x float>, <4 x float> addrspace(2)* %257
++  %259 = fpcast <4 x float> %258 to <4 x half>
++  %260 = fpcast <4 x half> %259 to <4 x float>
++  store <4 x float> %260, <4 x float>* %262
++  %263 = load <4 x float>, <4 x float>* %238
++  store <4 x float> %263, <4 x float>* %264
++  %265 = load <4 x float>, <4 x float>* %246
++  store <4 x float> %265, <4 x float>* %266
++  %267 = load <4 x float>, <4 x float>* %254
++  store <4 x float> %267, <4 x float>* %268
++  %269 = load <4 x float>, <4 x float>* %262
++  store <4 x float> %269, <4 x float>* %270
++  %274 = load <3 x float>, <3 x float>* %arg1
++  %280 = shufflevector <3 x float> %274, <3 x float> <float 1.0, float undef, float undef>, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
++  store <4 x float> %280, <4 x float>* %272
++  %281 = load <4 x float>, <4 x float>* %272
++  store <4 x float> %281, <4 x float>* %271
++  %283 = load <4 x float>, <4 x float>* %270
++  %284 = load <4 x float>, <4 x float>* %271
++  %286 = shufflevector <4 x float> %284, <4 x float> %284, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
++  %287 = load <4 x float>, <4 x float>* %268
++  %288 = load <4 x float>, <4 x float>* %271
++  %290 = shufflevector <4 x float> %288, <4 x float> %288, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
++  %291 = load <4 x float>, <4 x float>* %266
++  %292 = load <4 x float>, <4 x float>* %271
++  %294 = shufflevector <4 x float> %292, <4 x float> %292, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
++  %295 = load <4 x float>, <4 x float>* %264
++  %296 = load <4 x float>, <4 x float>* %271
++  %297 = shufflevector <4 x float> %296, <4 x float> %296, <4 x i32> <i32 0, i32 0, i32 0, i32 0>
++  %298 = fmul <4 x float> %295, %297
++  %299 = call <4 x float> @air.mad.v4f32(<4 x float> %291, <4 x float> %294, <4 x float> %298) attrs(1,3)
++  %300 = call <4 x float> @air.mad.v4f32(<4 x float> %287, <4 x float> %290, <4 x float> %299) attrs(1,3)
++  %301 = call <4 x float> @air.mad.v4f32(<4 x float> %283, <4 x float> %286, <4 x float> %300) attrs(1,3)
++  store <4 x float> %301, <4 x float>* %282
++  %303 = load <4 x float>, <4 x float>* %282
++  %305 = shufflevector <4 x float> %303, <4 x float> undef, <3 x i32> <i32 0, i32 1, i32 2>
++  store <3 x float> %305, <3 x float>* %302
++  %306 = load <3 x float>, <3 x float>* %302
++  %309 = insertelement <3 x float> undef, float 0.0, i32 0
++  %310 = shufflevector <3 x float> %309, <3 x float> %309, <3 x i32> <i32 0, i32 0, i32 0>
++  %312 = insertelement <3 x float> undef, float 1.0, i32 0
++  %313 = shufflevector <3 x float> %312, <3 x float> %312, <3 x i32> <i32 0, i32 0, i32 0>
++  %314 = call <3 x float> @air.clamp.v3f32(<3 x float> %306, <3 x float> %310, <3 x float> %313) attrs(1,3)
++  store <3 x float> %314, <3 x float>* %arg0
++  ret void
++}
++
++define { <4 x half> } @#main(<2 x half> %arg0, <4 x float> addrspace(2)* %arg1, %struct._texture_2d_t addrspace(1)* %arg2, %struct._texture_2d_t addrspace(1)* %arg3, %struct._sampler_t addrspace(2)* %arg4, %struct._sampler_t addrspace(2)* %arg5) {
++bb79:   ; allocaBlock
++  %358 = alloca <2 x half>
++  %361 = alloca <2 x half>
++  %362 = alloca <3 x half>
++  %363 = alloca <3 x half>
++  %365 = alloca <2 x half>
++  %371 = alloca <4 x half>
++  %372 = alloca i1
++  %374 = alloca i1
++  %377 = alloca i32
++  %380 = alloca <2 x half>
++  %386 = alloca <2 x half>
++  %392 = alloca <2 x half>
++  %393 = alloca half
++  %394 = alloca half
++  %395 = alloca half
++  %396 = alloca <4 x half>
++  %398 = alloca <4 x half>
++  %406 = alloca <4 x half>
++  %421 = alloca <4 x half>
++  %442 = alloca <3 x half>
++  %471 = alloca <4 x half>
++  %480 = alloca <4 x half>
++  %487 = alloca <3 x float>
++  %492 = alloca <3 x float>
++  %493 = alloca <3 x float>
++  %495 = alloca <3 x float>
++  %497 = alloca <4 x float>
++  %507 = alloca <4 x half>
++  br label %bb80
++bb80:   ; globalBlock
++  %367 = getelementptr <4 x float> addrspace(2)* %arg1, i32 4   ; -> <4 x float> addrspace(2)*
++  %382 = getelementptr <4 x float> addrspace(2)* %arg1, i32 16   ; -> <4 x float> addrspace(2)*
++  %388 = getelementptr <4 x float> addrspace(2)* %arg1, i32 13   ; -> <4 x float> addrspace(2)*
++  %444 = getelementptr <4 x float> addrspace(2)* %arg1, i32 8   ; -> <4 x float> addrspace(2)*
++  %452 = getelementptr <4 x float> addrspace(2)* %arg1, i32 7   ; -> <4 x float> addrspace(2)*
++  %460 = getelementptr <4 x float> addrspace(2)* %arg1, i32 6   ; -> <4 x float> addrspace(2)*
++  %482 = getelementptr <4 x float> addrspace(2)* %arg1, i32 14   ; -> <4 x float> addrspace(2)*
++  br label %bb81
++bb81:   ; block
++  %359 = pointercast <2 x half>* %358 to <2 x half>*
++  store <2 x half> %arg0, <2 x half>* %359
++  %360 = load <2 x half>, <2 x half>* %358
++  store <2 x half> %360, <2 x half>* %361
++  %364 = load <2 x half>, <2 x half>* %361
++  store <2 x half> %364, <2 x half>* %365
++  %368 = pointercast <4 x float> addrspace(2)* %367 to <4 x float> addrspace(2)*
++  %369 = load <4 x float>, <4 x float> addrspace(2)* %368
++  %370 = fpcast <4 x float> %369 to <4 x half>
++  store <4 x half> %370, <4 x half>* %371
++  %373 = call void @#inReact@vec2@vec4(i1* %372, <2 x half>* %365, <4 x half>* %371)   ; raw_call(curfn=@#main)
++  %375 = load i1, i1* %372
++  store i1 %375, i1* %374
++  %376 = load i1, i1* %374
++  ; [0x69]
++  br i1 %376, label %bb91, label %bb92
++bb91:   ; if.then
++  %378 = pointercast i32* %377 to i32*
++  store i32 5, i32* %378
++  %379 = load <2 x half>, <2 x half>* %361
++  store <2 x half> %379, <2 x half>* %380
++  %383 = pointercast <4 x float> addrspace(2)* %382 to <2 x float> addrspace(2)*
++  %384 = load <2 x float>, <2 x float> addrspace(2)* %383
++  %385 = fpcast <2 x float> %384 to <2 x half>
++  store <2 x half> %385, <2 x half>* %386
++  %389 = pointercast <4 x float> addrspace(2)* %388 to <2 x float> addrspace(2)*
++  %390 = load <2 x float>, <2 x float> addrspace(2)* %389
++  %391 = fpcast <2 x float> %390 to <2 x half>
++  store <2 x half> %391, <2 x half>* %392
++  %397 = call void @#blur@sampler2D@vec2@vec2@vec2(half* %393, half* %394, half* %395, <2 x half>* %380, <2 x half>* %392, <2 x half>* %386, i32* %377, <4 x half>* %396, %struct._texture_2d_t addrspace(1)* %arg2, %struct._texture_2d_t addrspace(1)* %arg3, %struct._sampler_t addrspace(2)* %arg4, %struct._sampler_t addrspace(2)* %arg5)   ; raw_call(curfn=@#main)
++  %399 = load <4 x half>, <4 x half>* %396
++  store <4 x half> %399, <4 x half>* %398
++  %400 = load <4 x half>, <4 x half>* %398
++  %401 = extractelement <4 x half> %400, i32 0
++  %403 = fsub half %401, 0.062745101749897
++  %404 = load <3 x half>, <3 x half>* %362
++  %405 = insertelement <3 x half> %404, half %403, i32 0
++  store <3 x half> %405, <3 x half>* %362
++  br label %bb93
++bb92:   ; if.else
++  %407 = load <2 x half>, <2 x half>* %361
++  %408 = shufflevector <2 x half> %407, <2 x half> %407, <4 x i32> <i32 0, i32 1, i32 1, i32 1>
++  %410 = shufflevector <4 x half> %408, <4 x half> undef, <2 x i32> <i32 0, i32 1>
++  %411 = fpext <2 x half> %410 to <2 x float>
++  %413 = call { <4 x half>, i8 } @air.sample_texture_2d.v4f16(%struct._texture_2d_t addrspace(1)* %arg2, %struct._sampler_t addrspace(2)* %arg4, <2 x float> %411, i1 0, <2 x i32> zeroinitializer, i1 0, float zeroinitializer, float zeroinitializer, i32 0) attrs(1,4)
++  %414 = extractvalue { <4 x half>, i8 } %413, 0
++  store <4 x half> %414, <4 x half>* %406
++  %415 = load <4 x half>, <4 x half>* %406
++  %416 = extractelement <4 x half> %415, i32 0
++  %417 = fsub half %416, 0.062745101749897
++  %418 = fpcast half %417 to half
++  %419 = load <3 x half>, <3 x half>* %362
++  %420 = insertelement <3 x half> %419, half %418, i32 0
++  store <3 x half> %420, <3 x half>* %362
++  br label %bb93
++bb93:   ; if.end
++  %422 = load <2 x half>, <2 x half>* %361
++  %423 = shufflevector <2 x half> %422, <2 x half> %422, <4 x i32> <i32 0, i32 1, i32 1, i32 1>
++  %425 = shufflevector <4 x half> %423, <4 x half> undef, <2 x i32> <i32 0, i32 1>
++  %426 = fpext <2 x half> %425 to <2 x float>
++  %428 = call { <4 x half>, i8 } @air.sample_texture_2d.v4f16(%struct._texture_2d_t addrspace(1)* %arg3, %struct._sampler_t addrspace(2)* %arg5, <2 x float> %426, i1 0, <2 x i32> zeroinitializer, i1 0, float zeroinitializer, float zeroinitializer, i32 0) attrs(1,4)
++  %429 = extractvalue { <4 x half>, i8 } %428, 0
++  store <4 x half> %429, <4 x half>* %421
++  %430 = load <4 x half>, <4 x half>* %421
++  %431 = shufflevector <4 x half> %430, <4 x half> %430, <2 x i32> <i32 0, i32 1>
++  %434 = fsub <2 x half> %431, <half 0.5, half 0.5>
++  %435 = fpcast <2 x half> %434 to <2 x half>
++  %436 = load <3 x half>, <3 x half>* %362
++  %439 = shufflevector <2 x half> %435, <2 x half> undef, <3 x i32> <i32 2, i32 0, i32 1>
++  %441 = shufflevector <3 x half> %436, <3 x half> %439, <3 x i32> <i32 0, i32 4, i32 5>
++  store <3 x half> %441, <3 x half>* %362
++  %445 = pointercast <4 x float> addrspace(2)* %444 to <3 x float> addrspace(2)*
++  %446 = load <3 x float>, <3 x float> addrspace(2)* %445
++  %447 = fpcast <3 x float> %446 to <3 x half>
++  %448 = load <3 x half>, <3 x half>* %362
++  %450 = shufflevector <3 x half> %448, <3 x half> %448, <3 x i32> <i32 2, i32 2, i32 2>
++  %453 = pointercast <4 x float> addrspace(2)* %452 to <3 x float> addrspace(2)*
++  %454 = load <3 x float>, <3 x float> addrspace(2)* %453
++  %455 = fpcast <3 x float> %454 to <3 x half>
++  %456 = load <3 x half>, <3 x half>* %362
++  %458 = shufflevector <3 x half> %456, <3 x half> %456, <3 x i32> <i32 1, i32 1, i32 1>
++  %461 = pointercast <4 x float> addrspace(2)* %460 to <3 x float> addrspace(2)*
++  %462 = load <3 x float>, <3 x float> addrspace(2)* %461
++  %463 = fpcast <3 x float> %462 to <3 x half>
++  %464 = load <3 x half>, <3 x half>* %362
++  %465 = shufflevector <3 x half> %464, <3 x half> %464, <3 x i32> <i32 0, i32 0, i32 0>
++  %466 = fmul <3 x half> %463, %465
++  %467 = call <3 x half> @air.mad.v3f16(<3 x half> %455, <3 x half> %458, <3 x half> %466) attrs(1,3)
++  %468 = call <3 x half> @air.mad.v3f16(<3 x half> %447, <3 x half> %450, <3 x half> %467) attrs(1,3)
++  store <3 x half> %468, <3 x half>* %442
++  %469 = load <3 x half>, <3 x half>* %442
++  %470 = fpcast <3 x half> %469 to <3 x half>
++  store <3 x half> %470, <3 x half>* %363
++  %472 = load <3 x half>, <3 x half>* %363
++  %477 = shufflevector <3 x half> %472, <3 x half> <half 1.0, half undef, half undef>, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
++  store <4 x half> %477, <4 x half>* %471
++  %478 = load <4 x half>, <4 x half>* %471
++  %479 = fpcast <4 x half> %478 to <4 x half>
++  store <4 x half> %479, <4 x half>* %480
++  %483 = pointercast <4 x float> addrspace(2)* %482 to i32 addrspace(2)*
++  %484 = load i32, i32 addrspace(2)* %483
++  %485 = intcast i32 %484 to i16
++  %486 = icmp sgt i16 %485, 0
++  ; [0x69]
++  br i1 %486, label %bb114, label %bb115
++bb114:   ; if.then
++  %488 = load <4 x half>, <4 x half>* %480
++  %489 = shufflevector <4 x half> %488, <4 x half> %488, <3 x i32> <i32 0, i32 1, i32 2>
++  %490 = fpcast <3 x half> %489 to <3 x float>
++  store <3 x float> %490, <3 x float>* %487
++  %491 = load <3 x float>, <3 x float>* %487
++  store <3 x float> %491, <3 x float>* %492
++  %494 = call void @#OutputTransform@vec3(<3 x float>* %493, <3 x float>* %492, <4 x float> addrspace(2)* %arg1)   ; raw_call(curfn=@#main)
++  %496 = load <3 x float>, <3 x float>* %493
++  store <3 x float> %496, <3 x float>* %495
++  %498 = load <3 x float>, <3 x float>* %495
++  %503 = shufflevector <3 x float> %498, <3 x float> <float 1.0, float undef, float undef>, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
++  store <4 x float> %503, <4 x float>* %497
++  %504 = load <4 x float>, <4 x float>* %497
++  %505 = fpcast <4 x float> %504 to <4 x half>
++  store <4 x half> %505, <4 x half>* %480
++  br label %bb115
++bb115:   ; if.end
++  %506 = load <4 x half>, <4 x half>* %480
++  store <4 x half> %506, <4 x half>* %507
++  %509 = pointercast <4 x half>* %507 to <4 x half>*
++  %510 = load <4 x half>, <4 x half>* %509
++  %511 = insertvalue { <4 x half> } undef, <4 x half> %510, 0
++  ret { <4 x half> } %511
++}
++
++!329 = !{i32 0, !"air.fragment_input", !"user(slot8)", !"air.perspective", !"air.center", !"air.arg_type_name", !"half2"}
++!335 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 272, !"air.location_index", i32 12, i32 1, !"air.read"}
++!341 = !{i32 2, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>"}
++!345 = !{i32 4, !"air.sampler", !"air.location_index", i32 0, i32 1}
++!351 = !{i32 3, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>"}
++!355 = !{i32 5, !"air.sampler", !"air.location_index", i32 1, i32 1}
++!356 = !{!329, !335, !341, !351, !345, !355}
++!514 = !{!"air.render_target", i32 0, i32 0}
++!515 = !{!514}
++!516 = !{{ <4 x half> } (<2 x half>, <4 x float> addrspace(2)*, %struct._texture_2d_t addrspace(1)*, %struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*, %struct._sampler_t addrspace(2)*)* @#main, !515, !356}
++!518 = !{!"OpenGL ES GLSL", i32 1, i32 0, i32 0}
++!520 = !{!"air.compile.fast_math_enable"}
++!522 = !{!"air.compile.denorms_disable"}
++!524 = !{!"air.compile.native_double_disable"}
++!air.fragment = !{!516}   ; append
++!air.language_version = !{!518}   ; append
++!air.compile_options = !{!520}   ; append
++!air.compile_options = !{!522}   ; append
++!air.compile_options = !{!524}   ; append
+diff --git a/crates/metal2vulkan-air/tests/glir_corpus.rs b/crates/metal2vulkan-air/tests/glir_corpus.rs
+index dbbd693..5935e8c 100644
+--- a/crates/metal2vulkan-air/tests/glir_corpus.rs
++++ b/crates/metal2vulkan-air/tests/glir_corpus.rs
+@@ -213,3 +213,44 @@ fn bitcode_decode_accepts_gl_ir() {
+     let d = metal2vulkan_air::decode(&blob("07-texture-vs"), &mut m).expect("decodes");
+     assert_eq!(d.abi.entries.len(), 1);
+ }
++
++/// A video app's fragment program (`tests/glir/apps/sampler-arg-phi-fs`, 6114 bytes: a 15-tap blur
++/// in a user function taking a `sampler2D`) carries the front end's two-edge phis: the texture unit
++/// argument switches between the texture and sampler arguments, merged by `phi` + `add_incoming`
++/// with a count of 2. The edges come as (value, block) pairs; both phis name the switch's block and
++/// its case block.
++#[test]
++fn sampler_argument_phis_take_every_edge() {
++    use metal2vulkan_air::ir::InstKind;
++    let bytes = std::fs::read(dir().join("apps/sampler-arg-phi-fs.glir")).expect("app blob");
++    let mut m = Meter::new(&Budget::default());
++    let d = decode_glir_with(&bytes, &mut m).expect("decodes with its ABI");
++    assert_eq!(d.abi.entries.len(), 1);
++    let parts = d.module.parts();
++    let phis: Vec<Vec<_>> = parts
++        .funcs
++        .values()
++        .filter_map(|f| f.body.as_ref())
++        .flat_map(|b| b.insts.values())
++        .filter_map(|i| match &i.kind {
++            InstKind::Phi { incoming, .. } => Some(incoming.iter().map(|&(_, b)| b).collect()),
++            _ => None,
++        })
++        .collect();
++    assert_eq!(phis.len(), 2, "two phis");
++    assert!(phis.iter().all(|b| b.len() == 2 && b[0] != b[1]), "two distinct edges each: {phis:?}");
++    assert_eq!(phis[0], phis[1], "both phis merge the same two blocks");
++    // Every block's instruction count equals the Python reference printout's
++    // (`tests/glir/apps/decoded`, glir-spike/glir_decode.py with count-N add_incoming).
++    let text = std::fs::read_to_string(dir().join("apps/decoded/sampler-arg-phi-fs.ll")).expect("reference");
++    let mine: Vec<(String, Vec<usize>)> = parts
++        .funcs
++        .iter()
++        .filter_map(|(_, f)| {
++            let body = f.body.as_ref()?;
++            let n = parts.symbols.as_str(f.name).unwrap_or("").to_owned();
++            Some((n, body.blocks.values().map(|b| b.len()).collect()))
++        })
++        .collect();
++    assert_eq!(mine, reference_counts(&text));
++}
+diff --git a/crates/metal2vulkan/src/tests/glir_front_end.rs b/crates/metal2vulkan/src/tests/glir_front_end.rs
+index 78fb61d..700b854 100644
+--- a/crates/metal2vulkan/src/tests/glir_front_end.rs
++++ b/crates/metal2vulkan/src/tests/glir_front_end.rs
+@@ -65,6 +65,26 @@ fn every_sample_blob_compiles_to_valid_spirv() {
+     assert!(failed.is_empty(), "{}", failed.join("\n"));
+ }
+ 
++/// A video app's blur program, whose `sampler2D` argument is merged by two-edge phis, lowers on
++/// every committed profile (it was refused as "add_incoming with a count other than 1" and fell back
++/// to Apple's GLVM bitcode, which drew nothing).
++#[test]
++fn sampler_argument_phis_compile_to_valid_spirv() {
++    let bytes = std::fs::read(dir().join("apps/sampler-arg-phi-fs.glir")).expect("app blob");
++    let mut failed = Vec::new();
++    for (stem, p) in committed_profiles().expect("profiles").iter() {
++        match compile(&bytes, "#main", p) {
++            Ok(a) => {
++                if let Err(e) = link_and_validate(&a, p) {
++                    failed.push(format!("{stem}: L3: {e}"));
++                }
++            }
++            Err(e) => failed.push(format!("{stem}: {e}")),
++        }
++    }
++    assert!(failed.is_empty(), "{}", failed.join("\n"));
++}
++
+ /// A GL IR blob is a bare module as far as `Library` goes: it lists `#main` with the stage its
+ /// metadata states, like `newFunctionWithGLESIR:` would name it.
+ #[test]

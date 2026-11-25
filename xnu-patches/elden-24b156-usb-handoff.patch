@@ -1,0 +1,170 @@
+diff --git a/osfmk/arm64/elden/elden_usb_console.c b/osfmk/arm64/elden/elden_usb_console.c
+index 9dc9422..99aba74 100644
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -67,6 +67,11 @@ void elden_usb_putc(char c);
+ void elden_usb_early_init(void);
+ void elden_usb_thread_start(void);
+ void elden_usb_panic(unsigned site, unsigned long ra);
++int elden_usb_console_release(void);
++int elden_usb_console_reclaim(void);
++uint64_t elden_usb_ring_total(void);
++size_t elden_usb_ring_copy(uint64_t from, void *out, size_t cap, uint64_t *next);
++uint32_t elden_usb_console_pet_age_ms(void);
+ void elden_usb_panic_note(unsigned kind, const char *fmt, va_list *args, unsigned long caller, uint64_t opts);
+ 
+ static uint8_t ring[ELDEN_RING_BYTES];
+@@ -86,6 +91,11 @@ static bool cmd_overflow, sync_reboot_requested;
+ int (*elden_usb_input_hook)(const char *);
+ static uint32_t trace_ev, trace_a, trace_b;
+ static const char *hw_err;
++static volatile uint32_t handed_off;
++/* Set by EldenUsb24B156 while it owns the controller: undo its SMMU context and soft-reset the core to the device role (0 = ready). */
++int (*elden_usb_panic_reclaim_cb)(void);
++static const char *hw_init(void);
++static const char *console_reinit(void);
+ 
+ static void pet_due(void);
+ static struct dwc3 *dev(void) { return (struct dwc3 *)(void *)ctx; }
+@@ -252,15 +262,15 @@ hw_init(void)
+ 	if ((4u << ((ctr >> 16) & 15)) != 64) {
+ 		return "cache-line";
+ 	}
+-	gcc = ml_io_map(ELDEN_USB_GCC_PHYS, 0x1000);
++	gcc = gcc ? gcc : ml_io_map(ELDEN_USB_GCC_PHYS, 0x1000);    /* mapped once: console_reinit() may run in the panic path */
+ 	power = rd(gcc, ELDEN_USB_GDSCR);
+ 	if (!(power & 0x80000000u) || (power & 1) ||
+ 	    ((rd(gcc, ELDEN_USB_MASTER_CLK) | rd(gcc, ELDEN_USB_CFG_CLK) | rd(gcc, ELDEN_USB_AGGRE_CLK)) & 0x80000000u)) {
+ 		return "inherited-power";
+ 	}
+-	regs = ml_io_map(ELDEN_USB_DWC_PHYS, ELDEN_USB_DWC_BYTES);
+-	smmu = ml_io_map(ELDEN_USB_SMMU_PHYS, ELDEN_USB_SMMU_BYTES);
+-	qs = ml_io_map(ELDEN_USB_QSCRATCH_PHYS & ~0xfffULL, 0x1000) + (ELDEN_USB_QSCRATCH_PHYS & 0xfff);
++	regs = regs ? regs : ml_io_map(ELDEN_USB_DWC_PHYS, ELDEN_USB_DWC_BYTES);
++	smmu = smmu ? smmu : ml_io_map(ELDEN_USB_SMMU_PHYS, ELDEN_USB_SMMU_BYTES);
++	qs = qs ? qs : ml_io_map(ELDEN_USB_QSCRATCH_PHYS & ~0xfffULL, 0x1000) + (ELDEN_USB_QSCRATCH_PHYS & 0xfff);
+ 	id = rd(regs, 0xc120); ctl = rd(regs, 0xc110); width = rd(regs, 0xc140) >> 24;
+ 	if (((id >> 16) != 0x5533 && (id >> 16) != 0x3331) || ((ctl >> 12) & 3) != 2 || width < 32 || width > 64) {
+ 		return "device-role";
+@@ -1858,7 +1868,15 @@ elden_usb_panic(unsigned site, unsigned long ra)
+ 	for (unsigned i = 0; i < 1000 && !trylock(&dev_lock); i++) {
+ 		spin_us(100);    /* a halted CPU may hold it; take over after 100 ms */
+ 	}
+-	uint64_t until = ticks() + (uint64_t)panic_wait * freq;
++	/*
++	 * The Apple USB stack owns the controller (elden-usb=1): give it back to this console, or fall through to the screen path.
++	 * No callback yet (released, SMMU not taken over) or no longer (teardown): the core is stopped and the console can restart it.
++	 */
++	if (!active && handed_off && (elden_usb_panic_reclaim_cb == NULL || elden_usb_panic_reclaim_cb() == 0)) {
++		active = console_reinit() == NULL;
++	}
++	/* After a handoff the host must enumerate the console again and its reader reopen the port: wait at least 30 s for it. */
++	uint64_t until = ticks() + (uint64_t)(handed_off && panic_wait < 30 ? 30 : panic_wait) * freq;
+ 	while (active && !dwc3_ready(dev()) && ticks() < until) {
+ 		if (dwc3_poll(dev(), 16) < 0) {
+ 			break;
+@@ -1904,3 +1922,104 @@ elden_usb_panic(unsigned site, unsigned long ra)
+ 	(void)smc4(ELDEN_PSCI_RESET2, ELDEN_RESET_BOOTLOADER, 2, NULL);
+ 	(void)smc4(ELDEN_PSCI_RESET, 0, 0, NULL);
+ }
++
++/*
++ * Handoff to the Apple USB device stack (EldenUsb24B156, boot-arg elden-usb=1) and a USB-independent reader of the log ring.
++ * The ring keeps filling from the console hook whether or not the controller is ours; only the transmit side stops.
++ */
++static const char *
++console_reinit(void)
++{
++	const char *err = hw_init();
++	hw_err = err;
++	return err;
++}
++
++/* 0 released (controller halted, event ring detached, nothing of ours touches it any more); 1 nothing to release; <0 refused, console kept. */
++int
++elden_usb_console_release(void)
++{
++	if (!capture || !active) {
++		return 1;
++	}
++	int owned = 0;
++	for (unsigned i = 0; i < 20000 && !(owned = trylock(&dev_lock)); i++) {
++		spin_us(100);
++	}
++	if (!owned) {
++		return -1;
++	}
++	drain(2000000);
++	int rc = dwc3_stop(dev());
++	if (rc != 0) {
++		unlock(&dev_lock);
++		ring_puts("ELDEN_USB: release refused: dwc3_stop failed, console kept\r\n");
++		return -2;
++	}
++	active = 0;
++	handed_off = 1;
++	unlock(&dev_lock);
++	ring_puts("ELDEN_USB: console released to the Apple USB stack; log continues in the ring\r\n");
++	return 0;
++}
++
++/* After the stack gave the controller back in the console's pre-state (SMMU context undone, core in device role). 0 console live again. */
++int
++elden_usb_console_reclaim(void)
++{
++	if (!capture || !handed_off) {
++		return -1;
++	}
++	int owned = 0;
++	for (unsigned i = 0; i < 20000 && !(owned = trylock(&dev_lock)); i++) {
++		spin_us(100);
++	}
++	if (!owned) {
++		return -2;
++	}
++	const char *err = console_reinit();
++	if (err == NULL) {
++		active = 1;
++		handed_off = 0;
++	}
++	unlock(&dev_lock);
++	ring_puts(err ? "ELDEN_USB: reclaim failed\r\n" : "ELDEN_USB: console reclaimed\r\n");
++	return err ? -3 : 0;
++}
++
++/* Total bytes ever put in the ring, and a copy from a byte cursor (clamped to what the ring still holds). Lock-free, any context but panic. */
++uint64_t
++elden_usb_ring_total(void)
++{
++	return ring_end;
++}
++
++size_t
++elden_usb_ring_copy(uint64_t from, void *out, size_t cap, uint64_t *next)
++{
++	uint64_t end = ring_end, start = end > ELDEN_RING_BYTES ? end - ELDEN_RING_BYTES : 0;
++	uint8_t *o = out;
++	size_t n = 0;
++	if (from < start) {
++		from = start;
++	}
++	while (from < end && n < cap) {
++		o[n++] = ring[from++ % ELDEN_RING_BYTES];
++	}
++	/* The producer may have lapped the bytes just copied; tell the caller by returning the cursor it must resume from. */
++	if (ring_end > from + ELDEN_RING_BYTES - n && next) {
++		from = ring_end - ELDEN_RING_BYTES;
++	}
++	if (next) {
++		*next = from;
++	}
++	return n;
++}
++
++/* Milliseconds since the last Gunyah watchdog pet (0xffffffff: keepalive off), for the USB stack's window heartbeat. */
++uint32_t
++elden_usb_console_pet_age_ms(void)
++{
++	uint64_t last = next_pet > 5 * freq ? next_pet - 5 * freq : 0, now = ticks();
++	return !keepalive || !freq ? 0xffffffffu : (uint32_t)((now > last ? now - last : 0) * 1000u / freq);
++}

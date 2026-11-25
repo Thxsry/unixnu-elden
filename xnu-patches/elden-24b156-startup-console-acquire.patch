@@ -1,0 +1,16 @@
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -827,7 +827,12 @@
+ 	/*
+ 	 * This will start displaying progress to the user, start as early as possible
+ 	 */
+-	initialize_screen(NULL, kPEAcquireScreen);
++	uint32_t elden_gop_text = 1;
++	if (PE_parse_boot_argn("elden-gop-text", &elden_gop_text, sizeof(elden_gop_text)) && !elden_gop_text) {
++		PE_initialize_console(NULL, kPEAcquireScreen);
++	} else {
++		initialize_screen(NULL, kPEAcquireScreen);
++	}
+ 
+ 	/*
+ 	 *	Initialize the shared region module.

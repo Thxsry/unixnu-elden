@@ -1,0 +1,44 @@
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -6182,7 +6182,10 @@
+ /// process-wide cap (the guest's about 1.34 GiB) is not any one type's or heap's, so a type's
+ /// kept blocks alone leave the cap taken by the others'. Every placement that makes a block comes
+ /// through here, the encodings' and commits' (argument, uniform, descriptor and upload memory)
+-/// as well as the program's; the failure that is left is the last attempt's.
++/// as well as the program's; the failure that is left is the last attempt's. A host-visible
++/// block whose mapping the driver refused (`VK_ERROR_MEMORY_MAP_FAILED`: the task's address space
++/// had no range of the block's length) failed for room too: the blocks the device keeps hold
++/// CPU views of their own, and they go as for `OutOfMemory` ([`failed_for_room`]).
+ fn make_with_room(
+     memory: &Mutex<Memory>,
+     device: &ash::Device,
+@@ -6190,15 +6193,27 @@
+     make: impl Fn() -> Result<Block, Error>,
+ ) -> Result<Block, Error> {
+     let mut made = make();
+-    if matches!(made, Err(Error::OutOfMemory(_))) && make_room(memory, device, type_index) {
++    if failed_for_room(&made) && make_room(memory, device, type_index) {
+         made = make();
+     }
+-    if matches!(made, Err(Error::OutOfMemory(_))) && reclaim_idle(memory, device) {
++    if failed_for_room(&made) && reclaim_idle(memory, device) {
+         made = make();
+     }
+     made
+ }
+ 
++/// Whether a block's making failed for room ([`make_with_room`]): out of memory, or its mapping
++/// refused (`VK_ERROR_MEMORY_MAP_FAILED`, which [`vulkan`] leaves a raw code). An address-space
++/// refusal of a 512 MiB or 1 GiB buffer's block (Root-403/405 `stress/large-buffers`) came back nil
++/// without the relief an `OutOfMemory` gets.
++fn failed_for_room(made: &Result<Block, Error>) -> bool {
++    match made {
++        Err(Error::OutOfMemory(_)) => true,
++        Err(Error::Vulkan(code)) => code.0 == vk::Result::ERROR_MEMORY_MAP_FAILED.as_raw(),
++        _ => false,
++    }
++}
++
+ /// [`reclaim_idle`] for a caller outside this module whose own Vulkan call was refused for device
+ /// memory (`DeviceShared::relieved`): whether anything went.
+ pub(super) fn relieve(memory: &Mutex<Memory>, device: &ash::Device) -> bool {

@@ -1,0 +1,17 @@
+--- a/osfmk/arm/pmap/pmap.h	2026-11-20 16:25:48
++++ b/osfmk/arm/pmap/pmap.h	2026-11-20 16:25:48
+@@ -116,10 +116,11 @@
+  */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+ #elif !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-/* Native 4 KiB: two roots plus up to seven L2 pages per 6 GiB mapping.
+- * The physical and virtual bases may each straddle an extra 1 GiB region.
++/* Native 4 KiB: two roots plus one L2 page per GiB of each mapping (V=P and
++ * KVA), and the physical and virtual bases may each straddle an extra 1 GiB
++ * region. 48 pages cover a window of up to 21 GiB (elden: 16 GiB DRAM).
+  */
+-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 16)
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 48)
+ #else /* defined(ARM_LARGE_MEMORY) */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
+ #endif /* defined(ARM_LARGE_MEMORY) */

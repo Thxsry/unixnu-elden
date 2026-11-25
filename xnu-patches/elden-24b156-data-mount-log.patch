@@ -1,0 +1,12 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9158,6 +9158,9 @@
+ 	boot_progress_stage("Data mount enter");
+ 	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
+ 	boot_progress_stage("Data mount returned");
++	printf("ELDEN_DATA: status=%d stage=%d readonly=%d seed_bytes=%llu device=%s\n",
++	    data_error, native_owner_data_stage, native_owner_data_readonly,
++	    (unsigned long long)native_owner_data_seed_size, native_owner_data_device_path);
+ 	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
+ #if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
+ 	extern int sheng_boot_watchdog_policy(void *, uint64_t);

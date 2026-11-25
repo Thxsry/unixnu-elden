@@ -1,0 +1,462 @@
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -697,17 +697,431 @@
+ 	}
+ 	if (elden_scmi_call("limits get", 0x13, 6, tx, 1, 2, &bytes)) {
+ 		printf("ELDEN-SCMI: domain %u limits max %u min %u\n", d, elden_scmi_rx[0], elden_scmi_rx[1]);
++	}
++}
++
++/* Dynamic SM8750 CPU SCMI + TSENS0/1/2 thermal governor.
++ * Opt-in boot-arg cpugov=<mode>:
++ *   1: balanced (2746/2842 MHz touch, 75/83/90 C tiers, 40 ms tick)
++ *   2: high     (2918/3283 MHz touch, 75/83/90 C tiers, 40 ms tick)
++ *   3: turbo    (full SM8750P 3533/4320 MHz short-burst turbo + load-aware + 10 ms tick + 85/90/95/100 C tiers)
++ *   4: sustain  (full SM8750P 3533/4090 MHz sustained ceiling + load-aware + 10 ms tick + 85/90/95/100 C tiers) */
++#define ELDEN_TSENS0_TM_PA 0x0c228000ull
++#define ELDEN_TSENS1_TM_PA 0x0c229000ull
++#define ELDEN_TSENS2_TM_PA 0x0c22a000ull
++extern volatile uint32_t pagani_input_touch_events;
++extern volatile uint32_t native_legacy_direct[14];
++extern uint32_t adreno830_cpu_hint(void);
++
++static volatile uint32_t elden_scmi_lock;
++static volatile uint32_t *elden_tsens0, *elden_tsens1, *elden_tsens2;
++static struct {
++	uint32_t mode, started, tier, cur[2], peak_mhz[2], sets, busy_retries, errs;
++	int32_t cpu0_deci, cpu1_deci, gpu_deci;
++	int32_t max_cpu0_deci, max_cpu1_deci, max_gpu_deci;
++} elden_cpugov;
++
++static bool
++elden_scmi_lock_take(unsigned max_ms)
++{
++	for (unsigned i = 0; i < max_ms; i++) {
++		if (__atomic_exchange_n(&elden_scmi_lock, 1u, __ATOMIC_ACQ_REL) == 0) {
++			return true;
++		}
++		assert_wait_timeout((event_t)(uintptr_t)&elden_scmi_lock, THREAD_UNINT, 1, NSEC_PER_MSEC);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++	return false;
++}
++
++static void
++elden_scmi_lock_drop(void)
++{
++	__atomic_store_n(&elden_scmi_lock, 0u, __ATOMIC_RELEASE);
++}
++
++static bool
++elden_tsens_max(volatile uint32_t *base, unsigned first, unsigned last, int32_t *out_deci)
++{
++	if (!base) {
++		return false;
++	}
++	bool ok = false;
++	int32_t best = -1000;
++	for (unsigned s = first; s <= last; s++) {
++		uint32_t raw = 0;
++		for (unsigned t = 0; t < 3; t++) {
++			raw = base[(0xa0u + 4u * s) / 4u];
++			if (raw & (1u << 21)) {
++				break;
++			}
++		}
++		if (!(raw & (1u << 21))) {
++			continue;
++		}
++		int32_t d = (int32_t)(raw & 0xfffu);
++		if (d & 0x800) {
++			d -= 0x1000;
++		}
++		if (d < -400 || d > 1500) {
++			continue;
++		}
++		if (!ok || d > best) {
++			best = d;
++			ok = true;
++		}
++	}
++	if (ok) {
++		*out_deci = best;
++	}
++	return ok;
++}
++
++static uint64_t
++elden_cpugov_now_ms(void)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000000ull;
++}
++
++static void
++elden_cpugov_log(const char *tag)
++{
++	const uint32_t c0 = elden_cpugov.cur[0], c1 = elden_cpugov.cur[1];
++	const uint32_t m0 = (c0 < elden_scmi.count[0]) ? elden_scmi.khz[0][c0] / 1000u : 0;
++	const uint32_t m1 = (c1 < elden_scmi.count[1]) ? elden_scmi.khz[1][c1] / 1000u : 0;
++	printf("ELDEN-CPUGOV: %s mode=%u cpu0=%d.%dC(max=%d.%d) cpu1=%d.%dC(max=%d.%d) gpu=%d.%dC(max=%d.%d) tier=%u ncc0=%u(%uMHz/pk%u) ncc1=%u(%uMHz/pk%u) sets=%u busy=%u err=%u\n",
++	    tag, elden_cpugov.mode,
++	    elden_cpugov.cpu0_deci / 10, (elden_cpugov.cpu0_deci < 0 ? -elden_cpugov.cpu0_deci : elden_cpugov.cpu0_deci) % 10,
++	    elden_cpugov.max_cpu0_deci / 10, (elden_cpugov.max_cpu0_deci < 0 ? -elden_cpugov.max_cpu0_deci : elden_cpugov.max_cpu0_deci) % 10,
++	    elden_cpugov.cpu1_deci / 10, (elden_cpugov.cpu1_deci < 0 ? -elden_cpugov.cpu1_deci : elden_cpugov.cpu1_deci) % 10,
++	    elden_cpugov.max_cpu1_deci / 10, (elden_cpugov.max_cpu1_deci < 0 ? -elden_cpugov.max_cpu1_deci : elden_cpugov.max_cpu1_deci) % 10,
++	    elden_cpugov.gpu_deci / 10, (elden_cpugov.gpu_deci < 0 ? -elden_cpugov.gpu_deci : elden_cpugov.gpu_deci) % 10,
++	    elden_cpugov.max_gpu_deci / 10, (elden_cpugov.max_gpu_deci < 0 ? -elden_cpugov.max_gpu_deci : elden_cpugov.max_gpu_deci) % 10,
++	    elden_cpugov.tier, c0, m0, elden_cpugov.peak_mhz[0], c1, m1, elden_cpugov.peak_mhz[1],
++	    elden_cpugov.sets, elden_cpugov.busy_retries, elden_cpugov.errs);
++}
++
++static bool
++elden_cpugov_set_one(uint32_t d, uint32_t idx, bool *was_busy)
++{
++	*was_busy = false;
++	if (d >= 2 || d >= elden_scmi.domains || idx >= elden_scmi.count[d] || !(elden_scmi.flags[d] & (1u << 30))) {
++		return false;
++	}
++	uint32_t tx[2] = {d, elden_scmi.value[d][idx]}, bytes = 0;
++	int32_t status = 0;
++	const int rc = elden_scmi_xfer(0x13, 7, tx, 2, 0, &bytes, &status);
++	if (rc == 0) {
++		elden_cpugov.cur[d] = idx;
++		const uint32_t mhz = elden_scmi.khz[d][idx] / 1000u;
++		if (mhz > elden_cpugov.peak_mhz[d]) {
++			elden_cpugov.peak_mhz[d] = mhz;
++		}
++		elden_cpugov.sets++;
++		return true;
++	}
++	if (rc == -6 && status == -6) {
++		elden_cpugov.busy_retries++;
++		*was_busy = true;
++		return false;
++	}
++	elden_cpugov.errs++;
++	if (elden_cpugov.errs <= 8) {
++		printf("ELDEN-CPUGOV: set d=%u idx=%u failed rc=%d status=%d\n", d, idx, rc, status);
++	}
++	return false;
++}
++
++static void
++elden_cpugov_thread(void *arg, wait_result_t wr __unused)
++{
++	const uint32_t mode = (uint32_t)(uintptr_t)arg;
++	/* Let early UFS/root mount complete before starting periodic SCMI traffic. */
++	assert_wait_timeout((event_t)(uintptr_t)&elden_cpugov, THREAD_UNINT, 5000, NSEC_PER_MSEC);
++	thread_block(THREAD_CONTINUE_NULL);
++
++	if (!elden_scmi_lock_take(500)) {
++		printf("ELDEN-CPUGOV: lock timeout at start\n");
++		thread_terminate(current_thread());
++	}
++	if (!elden_scmi_shm) {
++		elden_scmi_shm = (volatile uint32_t *)ml_io_map(ELDEN_SCMI_SHMEM_PA, 0x200);
++		elden_scmi_tx = (volatile uint32_t *)ml_io_map(ELDEN_SCMI_TX_PA, 0x300);
++	}
++	elden_tsens0 = (volatile uint32_t *)ml_io_map(ELDEN_TSENS0_TM_PA, 0x200);
++	elden_tsens1 = (volatile uint32_t *)ml_io_map(ELDEN_TSENS1_TM_PA, 0x200);
++	elden_tsens2 = (volatile uint32_t *)ml_io_map(ELDEN_TSENS2_TM_PA, 0x200);
++	bool ready = (elden_scmi_shm && elden_scmi_tx && (elden_scmi.domains || elden_scmi_describe()) && elden_scmi.domains >= 2);
++	if (ready) {
++		elden_cpugov.cur[0] = 8 < elden_scmi.count[0] ? 8 : elden_scmi.count[0] - 1;
++		elden_cpugov.cur[1] = 0;
++		for (uint32_t d = 0; d < 2; d++) {
++			uint32_t tx[1] = {d}, bytes = 0;
++			int32_t st = 0;
++			if (elden_scmi_xfer(0x13, 8, tx, 1, 1, &bytes, &st) == 0 && bytes >= 4) {
++				for (uint32_t i = 0; i < elden_scmi.count[d]; i++) {
++					if (elden_scmi.value[d][i] == elden_scmi_rx[0]) {
++						elden_cpugov.cur[d] = i;
++						break;
++					}
++				}
++			}
++			elden_cpugov.peak_mhz[d] = elden_scmi.khz[d][elden_cpugov.cur[d]] / 1000u;
++		}
++	}
++	elden_scmi_lock_drop();
++	if (!ready) {
++		printf("ELDEN-CPUGOV: SCMI unavailable, disabled\n");
++		thread_terminate(current_thread());
++	}
++
++	const uint32_t orig0 = elden_cpugov.cur[0], orig1 = elden_cpugov.cur[1];
++	const bool turbo_mode = (mode >= 3);
++	const uint32_t boost0  = (mode >= 3) ? 15u : ((mode == 2) ? 12u : 11u);  /* 3533 / 2918 / 2746 MHz */
++	const uint32_t boost1  = (mode == 3) ? 15u : ((mode >= 4) ? 13u : ((mode == 2) ? 10u : 8u)); /* 4320 / 4090 / 3283 / 2842 MHz */
++	const uint32_t boot0   = (mode >= 3) ? 10u : ((mode == 2) ? 11u : 10u);  /* 2400 MHz moderate boot (load bursts higher) */
++	const uint32_t boot1   = (mode >= 3) ? 8u  : ((mode == 2) ? 8u  : 7u);   /* 2842 MHz moderate boot */
++	const uint32_t active0 = (mode >= 3) ? 11u : ((mode == 2) ? 11u : 10u);  /* 2746 MHz */
++	const uint32_t active1 = (mode >= 3) ? 10u : ((mode == 2) ? 8u  : 7u);   /* 3283 MHz (only when Prime active!) */
++	const uint32_t idle0   = turbo_mode ? 0u : 5u;                           /* 384 MHz true SM8750P min OPP */
++	const uint32_t idle1   = turbo_mode ? 0u : 2u;                           /* 1018 MHz true SM8750P min OPP */
++	const uint32_t tick_ms = turbo_mode ? 20u : 40u;
++
++	const uint64_t start_ms = elden_cpugov_now_ms();
++	const uint64_t boot_until = start_ms + (turbo_mode ? 15000ull : 55000ull);
++	uint64_t touch_until = 0, load0_until = 0, load1_until = 0;
++	uint64_t act0_until = 0, act1_until = 0, flip_until = 0, backoff_until = 0, next_log = start_ms + 10000ull;
++	uint64_t next_tsens = 0;
++	uint32_t seen_touch = __atomic_load_n(&pagani_input_touch_events, __ATOMIC_RELAXED);
++	uint32_t seen_flips = __atomic_load_n(&native_legacy_direct[0], __ATOMIC_RELAXED);
++	uint32_t seen_gpu = adreno830_cpu_hint();
++	uint32_t busy0_streak = 0, busy1_streak = 0;
++	bool verified_turbo = false;
++	bool have_tsens = false;
++	elden_cpugov.mode = mode;
++	elden_cpugov.started = 1;
++	elden_cpugov_log("started");
++
++	for (;;) {
++		if (in_reset || panic_once || sync_reboot_requested) {
++			if (elden_scmi_lock_take(100)) {
++				bool b = false;
++				if (elden_cpugov.cur[0] != orig0) { (void)elden_cpugov_set_one(0, orig0, &b); }
++				if (elden_cpugov.cur[1] != orig1) { (void)elden_cpugov_set_one(1, orig1, &b); }
++				elden_scmi_lock_drop();
++			}
++			elden_cpugov_log("stopped");
++			break;
++		}
++
++		const uint64_t now = elden_cpugov_now_ms();
++		const uint32_t cur_touch = __atomic_load_n(&pagani_input_touch_events, __ATOMIC_RELAXED);
++		if (cur_touch != seen_touch) {
++			seen_touch = cur_touch;
++			touch_until = now + (turbo_mode ? 600ull : 1500ull);
++		}
++		const uint32_t cur_flips = __atomic_load_n(&native_legacy_direct[0], __ATOMIC_RELAXED);
++		const uint32_t cur_gpu = adreno830_cpu_hint();
++		if (cur_flips != seen_flips || cur_gpu != seen_gpu) {
++			seen_flips = cur_flips;
++			seen_gpu = cur_gpu;
++			flip_until = now + (turbo_mode ? 180ull : 500ull);
++		}
++
++		unsigned b0 = 0, b1 = 0;
++		if (turbo_mode) {
++			const unsigned me = (unsigned)cpu_number();
++			for (unsigned c = 0; c < 8; c++) {
++				if (c == me) {
++					continue;
++				}
++				processor_t pr = processor_array[c];
++				if (pr && pr->state >= PROCESSOR_DISPATCHING && pr->active_thread && pr->active_thread != pr->idle_thread) {
++					if (c < 6) { b0++; }
++					else { b1++; }
++				}
++			}
++			/* Decoupled per-cluster load demand: never drag idle Prime cores to 3.8-4.3 GHz when b1==0. */
++			if (b0 >= 3) {
++				if (++busy0_streak >= 2) {
++					load0_until = now + 200ull;
++				}
++				act0_until = (act0_until > now + 100ull) ? act0_until : (now + 100ull);
++			} else {
++				busy0_streak = 0;
++				if (b0 >= 2) {
++					act0_until = (act0_until > now + 100ull) ? act0_until : (now + 100ull);
++				}
++			}
++			if (b1 >= 1) {
++				if (++busy1_streak >= 2) {
++					load1_until = now + 200ull;
++				}
++				act1_until = (act1_until > now + 100ull) ? act1_until : (now + 100ull);
++			} else {
++				busy1_streak = 0;
++			}
++		}
++
++		if (now >= next_tsens) {
++			int32_t d0 = 0, d1 = 0, dg = 0;
++			const bool ok0 = elden_tsens_max(elden_tsens0, 1, 14, &d0);
++			const bool ok1 = elden_tsens_max(elden_tsens1, 0, 6, &d1);
++			const bool okg = elden_tsens_max(elden_tsens2, 1, 8, &dg);
++			if (ok0) {
++				elden_cpugov.cpu0_deci = d0;
++				if (d0 > elden_cpugov.max_cpu0_deci) { elden_cpugov.max_cpu0_deci = d0; }
++			}
++			if (ok1) {
++				elden_cpugov.cpu1_deci = d1;
++				if (d1 > elden_cpugov.max_cpu1_deci) { elden_cpugov.max_cpu1_deci = d1; }
++			}
++			if (okg) {
++				elden_cpugov.gpu_deci = dg;
++				if (dg > elden_cpugov.max_gpu_deci) { elden_cpugov.max_gpu_deci = dg; }
++			}
++			have_tsens = ok0 || ok1 || okg;
++			if (have_tsens) {
++				int32_t hot = -1000;
++				if (ok0 && d0 > hot) { hot = d0; }
++				if (ok1 && d1 > hot) { hot = d1; }
++				if (okg && dg > hot) { hot = dg; }
++				uint32_t t = elden_cpugov.tier;
++				if (turbo_mode) {
++					/* Respect SM8750P 90 C passive trip: full burst <78 C, taper 78/84/89/94 C. */
++					if (hot >= 940) { t = 4; }
++					else if (hot >= 890 && t < 3) { t = 3; }
++					else if (hot >= 840 && t < 2) { t = 2; }
++					else if (hot >= 780 && t < 1) { t = 1; }
++					else if (t == 4 && hot < 880) { t = 3; }
++					else if (t == 3 && hot < 840) { t = 2; }
++					else if (t == 2 && hot < 790) { t = 1; }
++					else if (t == 1 && hot < 730) { t = 0; }
++				} else {
++					if (hot >= 900) { t = 3; }
++					else if (hot >= 830 && t < 2) { t = 2; }
++					else if (hot >= 750 && t < 1) { t = 1; }
++					else if (t == 3 && hot < 870) { t = 2; }
++					else if (t == 2 && hot < 800) { t = 1; }
++					else if (t == 1 && hot < 720) { t = 0; }
++				}
++				elden_cpugov.tier = t;
++			}
++			next_tsens = now + 50ull;
++		}
++
++		uint32_t cap0 = boost0, cap1 = boost1;
++		if (!have_tsens) {
++			cap0 = 8u; cap1 = 4u;
++		} else if (turbo_mode) {
++			const uint32_t t = elden_cpugov.tier;
++			if (t == 1) { cap0 = 13u; cap1 = 11u; }       /* 3072 / 3514 MHz */
++			else if (t == 2) { cap0 = 10u; cap1 = 8u; }   /* 2400 / 2842 MHz */
++			else if (t == 3) { cap0 = 7u; cap1 = 4u; }    /* 1786 / 1958 MHz */
++			else if (t >= 4) { cap0 = 4u; cap1 = 2u; }    /* 1152 / 1402 MHz */
++		} else {
++			const uint32_t t = elden_cpugov.tier;
++			if (t == 1) { cap0 = 9u; cap1 = 6u; }
++			else if (t == 2) { cap0 = 7u; cap1 = 3u; }
++			else if (t >= 3) { cap0 = 4u; cap1 = 0u; }
++		}
++
++		uint32_t want0 = idle0, want1 = idle1;
++		if (turbo_mode) {
++			if (now < load0_until) { want0 = boost0; }
++			else if (now < touch_until) { want0 = 13u; }      /* 3072 MHz touch burst */
++			else if (now < act0_until) { want0 = active0; }   /* 2746 MHz multi-core active */
++			else if (now < boot_until) { want0 = boot0; }     /* 2400 MHz early boot */
++			else if (now < flip_until) { want0 = active0; }       /* 2746 MHz active display/GPU */
++
++			if (now < load1_until) { want1 = boost1; }        /* 4320 MHz sustained Prime burst */
++			else if (now < act1_until) { want1 = active1; }   /* 3283 MHz Prime active */
++			else if (now < touch_until) { want1 = (b1 > 0) ? 13u : 8u; } /* 4090 / 2842 MHz touch */
++			else if (now < boot_until) { want1 = boot1; }     /* 2842 MHz early boot */
++			else if (now < flip_until) { want1 = 8u; }           /* 2842 MHz active display/GPU */
++		} else {
++			if (now < touch_until) { want0 = boost0; want1 = boost1; }
++			else if (now < boot_until) { want0 = boot0; want1 = boot1; }
++			else if (now < flip_until) { want0 = active0; want1 = active1; }
++		}
++		if (want0 > cap0) { want0 = cap0; }
++		if (want1 > cap1) { want1 = cap1; }
++		if (want0 >= elden_scmi.count[0]) { want0 = elden_scmi.count[0] - 1; }
++		if (want1 >= elden_scmi.count[1]) { want1 = elden_scmi.count[1] - 1; }
++
++		if (now >= backoff_until && (want0 != elden_cpugov.cur[0] || want1 != elden_cpugov.cur[1])) {
++			if (elden_scmi_lock_take(5)) {
++				bool busy = false;
++				if (want1 != elden_cpugov.cur[1]) {
++					(void)elden_cpugov_set_one(1, want1, &busy);
++				}
++				if (!busy && want0 != elden_cpugov.cur[0]) {
++					(void)elden_cpugov_set_one(0, want0, &busy);
++				}
++				if (turbo_mode && !verified_turbo && !busy &&
++				    elden_cpugov.cur[0] == boost0 && elden_cpugov.cur[1] == boost1) {
++					uint32_t g0 = 0xffffffffu, g1 = 0xffffffffu, bytes = 0;
++					int32_t st0 = 0, st1 = 0;
++					uint32_t t0 = 0, t1 = 1;
++					delay(200);
++					if (elden_scmi_xfer(0x13, 8, &t0, 1, 1, &bytes, &st0) == 0 && bytes >= 4) { g0 = elden_scmi_rx[0]; }
++					if (elden_scmi_xfer(0x13, 8, &t1, 1, 1, &bytes, &st1) == 0 && bytes >= 4) { g1 = elden_scmi_rx[0]; }
++					printf("ELDEN-CPUGOV: turbo-verify want=%u/%u get=%u/%u khz=%u/%u\n",
++					    boost0, boost1, g0, g1, elden_scmi.khz[0][boost0], elden_scmi.khz[1][boost1]);
++					verified_turbo = true;
++				}
++				elden_scmi_lock_drop();
++				if (busy) {
++					backoff_until = now + 80ull;
++				}
++			}
++		}
++
++		if (now >= next_log) {
++			elden_cpugov_log("tick");
++			next_log = now + 15000ull;
++		}
++		if (elden_cpugov.errs >= 16) {
++			printf("ELDEN-CPUGOV: too many SCMI errors, stopping\n");
++			break;
++		}
++		assert_wait_timeout((event_t)(uintptr_t)&elden_cpugov, THREAD_UNINT, (turbo_mode && (now < touch_until || now < flip_until)) ? 10u : tick_ms, NSEC_PER_MSEC);
++		thread_block(THREAD_CONTINUE_NULL);
+ 	}
++	thread_terminate(current_thread());
+ }
+ 
+ static void
++elden_cpugov_start_if_enabled(void)
++{
++	unsigned mode = 0;
++	if (!PE_parse_boot_argn("cpugov", &mode, sizeof(mode)) || !mode) {
++		return;
++	}
++	thread_t t = THREAD_NULL;
++	if (kernel_thread_start(elden_cpugov_thread, (void *)(uintptr_t)mode, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	} else {
++		printf("ELDEN-CPUGOV: failed to start thread\n");
++	}
++}
++
++static void
+ elden_scmi_command(void)
+ {
++	if (!elden_scmi_lock_take(250)) {
++		printf("ELDEN-SCMI: busy (cpugov)\n");
++		printf("ELDEN-SCMI: end\n");
++		return;
++	}
+ 	if (!elden_scmi_shm) {
+ 		elden_scmi_shm = (volatile uint32_t *)ml_io_map(ELDEN_SCMI_SHMEM_PA, 0x200);
+ 		elden_scmi_tx = (volatile uint32_t *)ml_io_map(ELDEN_SCMI_TX_PA, 0x300);
+ 	}
+ 	if (!elden_scmi_shm || !elden_scmi_tx) {
++		elden_scmi_lock_drop();
+ 		printf("ELDEN-SCMI: mapping failed\n");
+ 		printf("ELDEN-SCMI: end\n");
+ 		return;
+@@ -722,6 +1136,7 @@
+ 			if (d < 2 && d < elden_scmi.domains && idx < elden_scmi.count[d] && (elden_scmi.flags[d] & (1u << 30))) {
+ 				uint32_t tx[2] = {d, elden_scmi.value[d][idx]}, bytes = 0;
+ 				if (elden_scmi_call("level set", 0x13, 7, tx, 2, 0, &bytes)) {
++					elden_cpugov.cur[d] = idx;
+ 					printf("ELDEN-SCMI: domain %u level-set index %u value %u khz %u\n", d, idx, tx[1], elden_scmi.khz[d][idx]);
+ 				}
+ 			} else {
+@@ -731,7 +1146,11 @@
+ 		for (uint32_t d = 0; d < 2 && d < elden_scmi.domains; d++) {
+ 			elden_scmi_state(d);
+ 		}
++	}
++	if (elden_cpugov.started) {
++		elden_cpugov_log("query");
+ 	}
++	elden_scmi_lock_drop();
+ 	printf("ELDEN-SCMI: end\n");
+ }
+ 
+@@ -874,6 +1293,7 @@
+ 	thread_block(THREAD_CONTINUE_NULL);    /* migrate to the boot CPU */
+ 	thread_running = 1;
+ 	printf("ELDEN_USB: poll thread running\n");
++	elden_cpugov_start_if_enabled();
+ 	for (;;) {
+ 		if (trylock(&dev_lock)) {
+ 			pump(64);

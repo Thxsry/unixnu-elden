@@ -1,0 +1,70 @@
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -1478,7 +1478,7 @@ vk_darwin_sync_wait_many(struct vk_device *_device, uint32_t wait_count,
+        * ring sequence (A830 g.ring), so waiting on the minimum wrap-safe fence wakes on the earliest
+        * completion; unsignaled syncs transition only under submit_mutex which broadcasts timeline_cond. */
+       for (;;) {
+-         bool have_fence = false;
++         bool have_fence = false, have_unsignaled = false;
+          uint32_t min_fence = 0;
+          pthread_mutex_lock(&device->submit_mutex);
+          for (uint32_t i = 0; i < wait_count; i++) {
+@@ -1492,6 +1492,8 @@ vk_darwin_sync_wait_many(struct vk_device *_device, uint32_t wait_count,
+                   min_fence = s->fence;
+                   have_fence = true;
+                }
++            } else if (s->state == DARWIN_SYNC_UNSIGNALED) {
++               have_unsignaled = true;
+             }
+          }
+          if (!have_fence) {
+@@ -1522,7 +1524,15 @@ vk_darwin_sync_wait_many(struct vk_device *_device, uint32_t wait_count,
+             continue;
+          }
+          pthread_mutex_unlock(&device->submit_mutex);
+-         return dw_wait_fence_locked_free(device, min_fence, abs_timeout_ns);
++         if (!have_unsignaled)
++            return dw_wait_fence_locked_free(device, min_fence, abs_timeout_ns);
++         /* An unsignaled sync may be signaled by a later submission (or by a fence-0 submit) before min_fence retires: wait on the
++          * fence in short slices and re-scan, so that completion is not missed until min_fence. */
++         const uint64_t slice_end = os_time_get_nano() + 2000000ull;
++         const uint64_t until = abs_timeout_ns < slice_end ? abs_timeout_ns : slice_end;
++         VkResult r = dw_wait_fence_locked_free(device, min_fence, until);
++         if (r != VK_TIMEOUT || until == abs_timeout_ns)
++            return r;
+       }
+    }
+ 
+@@ -1713,8 +1723,10 @@ const struct vk_sync_type vk_darwin_ktimeline_type = {
+                 VK_SYNC_FEATURE_CPU_WAIT |
+                 VK_SYNC_FEATURE_CPU_SIGNAL |
+                 VK_SYNC_FEATURE_WAIT_ANY |
+-                VK_SYNC_FEATURE_WAIT_PENDING |
+-                VK_SYNC_FEATURE_WAIT_BEFORE_SIGNAL),
++                VK_SYNC_FEATURE_WAIT_PENDING),
++   /* No WAIT_BEFORE_SIGNAL: the device then runs in Mesa's ASSISTED timeline mode (submit thread on demand). A submission waiting on
++    * a value nobody has promised yet is deferred to Mesa's submit thread instead of blocking the caller's thread in
++    * darwin_queue_submit (Metal: encodeWaitForEvent:5, commit, then setSignaledValue:5 on the same thread). */
+    .init = vk_darwin_ktimeline_init,
+    .finish = vk_darwin_ktimeline_finish,
+    .signal = vk_darwin_ktimeline_signal,
+@@ -1874,13 +1886,17 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
+    rec.sync_wait_us = (uint32_t)((tu_trace_clock_ns() - rec.ns) / 1000);
+ 
+    /* Partition signals into kernel timelines (attached atomically on last chunk) and binary syncs. */
+-   NativeAdrenoAbiSyncPoint ksigs[64];
++   NativeAdrenoAbiSyncPoint ksigs[256];
+    uint32_t ksig_total = 0;
+    for (uint32_t i = 0; i < signal_count; i++) {
+       if (signals[i].sync->type == &vk_darwin_ktimeline_type) {
+          if (ksig_total < ARRAY_SIZE(ksigs)) {
+             struct vk_darwin_ktimeline *ks = container_of(signals[i].sync, struct vk_darwin_ktimeline, vk);
+             ksigs[ksig_total++] = { .handle = ks->handle, .value = signals[i].signal_value };
++         } else {
++            mesa_loge("darwin: submission signals more than %u timeline semaphores; the rest are not signaled",
++                      (unsigned)ARRAY_SIZE(ksigs));
++            break;
+          }
+       }
+    }

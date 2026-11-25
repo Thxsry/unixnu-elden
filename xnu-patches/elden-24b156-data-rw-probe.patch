@@ -1,0 +1,107 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8934,6 +8934,94 @@
+ 	vnode_put(vp);
+ }
+ 
++#if DEVELOPMENT || DEBUG
++/* A bounded filesystem round trip on the verified temporary Data volume. */
++static void
++elden_data_rw_probe(proc_t p, user_addr_t scratch, mount_t data_mount)
++{
++	unsigned int enabled = 0, persist = 0;
++	if (!PE_parse_boot_argn("elden-data-rw-probe", &enabled, sizeof(enabled)) || enabled != 1) {
++		return;
++	}
++	DTEntry chosen, memory_map;
++	const void *value;
++	unsigned int size;
++	(void) PE_parse_boot_argn("data-persist", &persist, sizeof(persist));
++	if (persist || SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "ephemeral-storage", &value, &size) != kSuccess ||
++	    size != sizeof(uint32_t) || *(const uint32_t *)value != 1 ||
++	    SecureDTLookupEntry(NULL, "/chosen/memory-map", &memory_map) != kSuccess ||
++	    SecureDTGetProperty(memory_map, "PackedRAMDisk", &value, &size) != kSuccess || size != 16) {
++		printf("ELDEN_DATA_RW: status=%d temporary_ramdisk=0\n", EPERM);
++		return;
++	}
++
++	const char path[] = "/private/var/.elden-apfs-rw-check";
++	const int length = 8192;
++	char *buffer = kalloc_data(length, Z_WAITOK);
++	if (buffer == NULL) {
++		printf("ELDEN_DATA_RW: status=%d\n", ENOMEM);
++		return;
++	}
++	struct unlink_args request = {.path = scratch + 0x600};
++	int error = copyout(path, request.path, sizeof(path));
++	int written = 0, read = 0, sync_error = -1, cleanup = -1, residual;
++	bool created = false;
++	vnode_t file = NULLVP;
++	vfs_context_t ctx = vfs_context_current();
++	if (error) goto done;
++	error = vnode_open(path, O_CREAT | O_EXCL | FWRITE | O_NOFOLLOW, 0600, 0, &file, ctx);
++	if (error) goto done;
++	created = true;
++	if (vnode_mount(file) != data_mount) {
++		error = EXDEV;
++	} else {
++		for (int index = 0; index < length; index++) {
++			buffer[index] = (char)(index ^ (index >> 8));
++		}
++		residual = length;
++		error = vn_rdwr(UIO_WRITE, file, buffer, length, 0, UIO_SYSSPACE,
++		    IO_NOCACHE | IO_SYNC | IO_UNIT, vfs_context_ucred(ctx), &residual, p);
++		written = length - residual;
++		if (!error && residual) error = EIO;
++		if (!error) {
++			sync_error = VNOP_FSYNC(file, MNT_WAIT, ctx);
++			error = sync_error;
++		}
++	}
++	int close_error = vnode_close(file, FWRITE, ctx);
++	if (!error) error = close_error;
++	if (error) goto done;
++
++	error = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &file, ctx);
++	if (error) goto done;
++	if (vnode_mount(file) != data_mount) {
++		error = EXDEV;
++	} else {
++		bzero(buffer, length);
++		residual = length;
++		error = vn_rdwr(UIO_READ, file, buffer, length, 0, UIO_SYSSPACE,
++		    IO_NOCACHE, vfs_context_ucred(ctx), &residual, p);
++		read = length - residual;
++		if (!error && residual) error = EIO;
++		for (int index = 0; !error && index < length; index++) {
++			if (buffer[index] != (char)(index ^ (index >> 8))) error = EIO;
++		}
++	}
++	close_error = vnode_close(file, FREAD, ctx);
++	if (!error) error = close_error;
++done:
++	if (created) {
++		int32_t result = 0;
++		cleanup = unlink(p, &request, &result);
++		if (!error) error = cleanup;
++	}
++	kfree_data(buffer, length);
++	printf("ELDEN_DATA_RW: status=%d written=%d read=%d sync=%d cleanup=%d\n",
++	    error, written, read, sync_error, cleanup);
++}
++#endif
++
+ static int
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -8992,6 +9080,9 @@
+ 	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
+ 	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
+ 	if (!error) native_owner_data_stage = 4;
++#if DEVELOPMENT || DEBUG
++	if (!error) elden_data_rw_probe(p, scratch, data_mount);
++#endif
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
+ done:

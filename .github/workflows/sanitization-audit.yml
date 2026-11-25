@@ -1,0 +1,20 @@
+name: Sanitization & Source-Only Audit
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  sanitization-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run source-only & sanitization gatekeeper
+        run: python3 tools/ci-audit.py --root .

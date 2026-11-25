@@ -1,0 +1,30 @@
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -115,6 +115,16 @@
+ //  1 : normal
+ //  2 : overhead simulation (delay & flags)
+ TUNABLE(unsigned int, wfi, "wfi", 1);
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++/*
++ * On SM8750 (BCM2837 profile without __ARM_COHERENT_IO__), platform_cache_idle_enter()
++ * flushes and invalidates the entire L1D by set/way (FlushPoU_Dcache) before every WFI
++ * on every core once SMP is up, causing thousands of full L1D evictions and cold refill
++ * storms per second. SM8750 Oryon cores stay hardware-coherent through WFI and PSCI
++ * retention states, so default to 0 (override with elden-idle-flush=1 for A/B).
++ */
++static TUNABLE(unsigned int, elden_idle_cache_flush, "elden-idle-flush", 0);
++#endif /* !defined(APPLE_ARM64_ARCH_FAMILY) */
+ #if DEVELOPMENT || DEBUG
+ 
+ // wfi_flags
+@@ -587,7 +597,9 @@
+ 
+ 	if (wfi) {
+ #if !defined(APPLE_ARM64_ARCH_FAMILY)
+-		platform_cache_idle_enter();
++		if (elden_idle_cache_flush) {
++			platform_cache_idle_enter();
++		}
+ #endif
+ 
+ #if HAS_MTE

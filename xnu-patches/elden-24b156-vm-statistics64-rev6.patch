@@ -1,0 +1,181 @@
+--- a/osfmk/mach/vm_statistics.h
++++ b/osfmk/mach/vm_statistics.h
+@@ -207,6 +207,33 @@
+ 	uint64_t tagged_decompressions;
+ 	/* The current number of bytes consumed by compressed tag storage data */
+ 	uint64_t compressed_tag_storage_bytes;
++
++	/* Added in rev4 (Darwin 27 / iPadOS 27.2.1 24B156 ABI) */
++	uint64_t speculative_pages_created;
++	uint64_t speculative_pages_activated;
++
++	/* Added in rev5 */
++	uint64_t swap_count;
++	uint64_t empty_tag_storing_tag_storage_pages;
++
++	/* Added in rev6 */
++	uint64_t executable_count;
++	uint64_t shared_region_count;
++	uint64_t boot_stolen_count;
++	uint64_t secluded_count;
++	uint64_t active_internal_count;
++	uint64_t inactive_internal_count;
++	uint64_t active_external_count;
++	uint64_t inactive_external_count;
++	uint64_t purgeable_pageable_count;
++	uint64_t purgeable_wired_count;
++	uint64_t background_internal_count;
++	uint64_t background_external_count;
++	uint64_t donated_count;
++	uint64_t realtime_count;
++	uint64_t max_mem_count;
++	uint64_t phantom_ghosts_found;
++	uint64_t phantom_ghosts_added;
+ } __attribute__((aligned(8)));
+ 
+ typedef struct vm_statistics64  *vm_statistics64_t;
+--- a/osfmk/mach/host_info.h
++++ b/osfmk/mach/host_info.h
+@@ -248,7 +248,13 @@
+ 
+ /* size of the latest version of the structure */
+ #define HOST_VM_INFO64_LATEST_COUNT HOST_VM_INFO64_COUNT
+-#define HOST_VM_INFO64_REV3_COUNT HOST_VM_INFO64_COUNT
++#define HOST_VM_INFO64_REV6_COUNT HOST_VM_INFO64_COUNT
++#define HOST_VM_INFO64_REV5_COUNT ((mach_msg_type_number_t) \
++	 (offsetof(vm_statistics64_data_t, executable_count) / sizeof(integer_t)))
++#define HOST_VM_INFO64_REV4_COUNT ((mach_msg_type_number_t) \
++	 (offsetof(vm_statistics64_data_t, swap_count) / sizeof(integer_t)))
++#define HOST_VM_INFO64_REV3_COUNT ((mach_msg_type_number_t) \
++	 (offsetof(vm_statistics64_data_t, speculative_pages_created) / sizeof(integer_t)))
+ #define HOST_VM_INFO64_REV2_COUNT ((mach_msg_type_number_t) \
+ 	 (offsetof(vm_statistics64_data_t, total_tag_storage_pages) / sizeof(integer_t)))
+ #define HOST_VM_INFO64_REV1_COUNT ((mach_msg_type_number_t) \
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -104,6 +104,7 @@
+ #endif
+ #include <vm/vm_purgeable_xnu.h>
+ #include <vm/vm_pageout.h>
++#include <vm/vm_pageout_xnu.h>
+ #include <vm/vm_kern_xnu.h>
+ #include <vm/vm_log.h>
+ 
+@@ -125,6 +126,8 @@
+ #include <pexpert/pexpert.h>
+ 
+ extern bool proc_sdk_26_4_or_later(proc_t);
++extern uint64_t booter_size;
++extern unsigned int vm_page_speculative_created;
+ 
+ SCALABLE_COUNTER_DEFINE(vm_statistics_zero_fill_count);        /* # of zero fill pages */
+ SCALABLE_COUNTER_DEFINE(vm_statistics_reactivations);          /* # of pages reactivated */
+@@ -605,12 +607,18 @@
+ #define HOST_VM_COMPRESSOR_Q_LEN_REV0   10
+ #define HOST_VM_INFO64_REV2             11
+ #define HOST_VM_INFO64_REV3             12
+-#define NUM_HOST_INFO_DATA_TYPES        13
++#define HOST_VM_INFO64_REV4             13
++#define HOST_VM_INFO64_REV5             14
++#define HOST_VM_INFO64_REV6             15
++#define NUM_HOST_INFO_DATA_TYPES        16
+ 
+ static vm_statistics64_data_t host_vm_info64_rev0 = {};
+ static vm_statistics64_data_t host_vm_info64_rev1 = {};
+ static vm_statistics64_data_t host_vm_info64_rev2 = {};
+ static vm_statistics64_data_t host_vm_info64_rev3 = {};
++static vm_statistics64_data_t host_vm_info64_rev4 = {};
++static vm_statistics64_data_t host_vm_info64_rev5 = {};
++static vm_statistics64_data_t host_vm_info64_rev6 = {};
+ static vm_extmod_statistics_data_t host_extmod_info64 = {};
+ static host_load_info_data_t host_load_info = {};
+ static vm_statistics_data_t host_vm_info_rev0 = {};
+@@ -643,6 +651,9 @@
+ 	[HOST_VM_COMPRESSOR_Q_LEN_REV0] = { .last_access = 0, .current_requests = 0, .max_requests = 0, .data = (uintptr_t)&host_vm_compressor_q_lens, .count = VM_COMPRESSOR_Q_LENS_COUNT},
+ 	[HOST_VM_INFO64_REV2] = { .last_access = 0, .current_requests = 0, .max_requests = 0, .data = (uintptr_t)&host_vm_info64_rev2, .count = HOST_VM_INFO64_REV2_COUNT },
+ 	[HOST_VM_INFO64_REV3] = { .last_access = 0, .current_requests = 0, .max_requests = 0, .data = (uintptr_t)&host_vm_info64_rev3, .count = HOST_VM_INFO64_REV3_COUNT },
++	[HOST_VM_INFO64_REV4] = { .last_access = 0, .current_requests = 0, .max_requests = 0, .data = (uintptr_t)&host_vm_info64_rev4, .count = HOST_VM_INFO64_REV4_COUNT },
++	[HOST_VM_INFO64_REV5] = { .last_access = 0, .current_requests = 0, .max_requests = 0, .data = (uintptr_t)&host_vm_info64_rev5, .count = HOST_VM_INFO64_REV5_COUNT },
++	[HOST_VM_INFO64_REV6] = { .last_access = 0, .current_requests = 0, .max_requests = 0, .data = (uintptr_t)&host_vm_info64_rev6, .count = HOST_VM_INFO64_REV6_COUNT },
+ };
+ 
+ 
+@@ -693,6 +704,15 @@
+ 			return -1;
+ 		}
+ 
++		if (*count >= HOST_VM_INFO64_REV6_COUNT) {
++			return HOST_VM_INFO64_REV6;
++		}
++		if (*count >= HOST_VM_INFO64_REV5_COUNT) {
++			return HOST_VM_INFO64_REV5;
++		}
++		if (*count >= HOST_VM_INFO64_REV4_COUNT) {
++			return HOST_VM_INFO64_REV4;
++		}
+ 		if (*count >= HOST_VM_INFO64_REV3_COUNT) {
+ 			return HOST_VM_INFO64_REV3;
+ 		}
+@@ -964,7 +984,61 @@
+ 	stat->total_tagged_pages = 0;
+ #endif /* HAS_MTE */
+ 
+-	*count = HOST_VM_INFO64_REV3_COUNT;
++	if (original_count < HOST_VM_INFO64_REV4_COUNT) {
++		*count = HOST_VM_INFO64_REV3_COUNT;
++		return KERN_SUCCESS;
++	}
++
++#if DEVELOPMENT || DEBUG
++	stat->speculative_pages_created = vm_page_speculative_created;
++	stat->speculative_pages_activated = vm_page_speculative_used;
++#else
++	stat->speculative_pages_created = 0;
++	stat->speculative_pages_activated = 0;
++#endif
++
++	if (original_count < HOST_VM_INFO64_REV5_COUNT) {
++		*count = HOST_VM_INFO64_REV4_COUNT;
++		return KERN_SUCCESS;
++	}
++
++	stat->swap_count = os_atomic_load(&vm_page_swap_count, relaxed);
++	stat->empty_tag_storing_tag_storage_pages = 0;
++
++	if (original_count < HOST_VM_INFO64_REV6_COUNT) {
++		*count = HOST_VM_INFO64_REV5_COUNT;
++		return KERN_SUCCESS;
++	}
++
++	uint64_t inact_int = vm_page_anonymous_count;
++	uint64_t inact_ext = (vm_page_inactive_count > vm_page_anonymous_count) ?
++	    (uint64_t)(vm_page_inactive_count - vm_page_anonymous_count) : 0;
++	uint64_t total_int = (uint64_t)vm_page_pageable_internal_count + local_q_internal_count;
++	uint64_t total_ext = (uint64_t)vm_page_pageable_external_count + local_q_external_count;
++
++	stat->executable_count = vm_page_xpmapped_external_count;
++	stat->shared_region_count = os_atomic_load(&vm_page_shared_region_count, relaxed);
++	stat->boot_stolen_count = atop_64(booter_size);
++#if CONFIG_SECLUDED_MEMORY
++	stat->secluded_count = vm_page_secluded_count;
++#else
++	stat->secluded_count = 0;
++#endif
++	stat->active_internal_count = (total_int > inact_int) ? (total_int - inact_int) : 0;
++	stat->inactive_internal_count = inact_int;
++	stat->active_external_count = (total_ext > inact_ext) ? (total_ext - inact_ext) : 0;
++	stat->inactive_external_count = inact_ext;
++	stat->purgeable_pageable_count = counter_load(&vm_page_purgeable_count);
++	stat->purgeable_wired_count = counter_load(&vm_page_purgeable_wired_count);
++	stat->background_internal_count = vm_page_background_internal_count;
++	stat->background_external_count = vm_page_background_external_count;
++	stat->donated_count = vm_page_donate_count;
++	stat->realtime_count = vm_page_realtime_count;
++	stat->max_mem_count = atop_64(max_mem);
++	stat->phantom_ghosts_found = vm_pageout_vminfo.vm_phantom_cache_found_ghost;
++	stat->phantom_ghosts_added = vm_pageout_vminfo.vm_phantom_cache_added_ghost;
++
++	*count = HOST_VM_INFO64_REV6_COUNT;
+ 	return KERN_SUCCESS;
+ }
+ 

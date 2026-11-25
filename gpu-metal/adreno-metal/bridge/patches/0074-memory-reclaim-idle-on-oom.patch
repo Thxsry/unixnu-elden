@@ -1,0 +1,236 @@
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -248,7 +248,16 @@
+ /// ([`Memory::kept_budget`]): 2 GiB, the eighth of an RTX 5080 Laptop GPU's 16 GiB. There a guest's
+ /// page of two 4K HEVC clips made 12 pooled blocks and 66 decoded pictures of about 15 MiB each in
+ /// exportable buffers (`exported_memory.rs`), 1.8 GB in all, and the clips' ends freed them.
++#[cfg(not(target_vendor = "apple"))]
+ pub(super) const KEPT_EMPTY_BYTES: u64 = 2 << 30;
++
++/// On Apple targets (the Adreno bridge's guest, and the host simulation): 256 MiB, four blocks. A
++/// guest process there holds about 1.34 GiB of GPU memory in all (its kernel's per-process cap,
++/// which no Vulkan heap reports: the heap is the system's, 16 GiB), so a budget of an eighth of
++/// the heap, 2 GiB, let the empty blocks kept for reuse alone fill the cap: a test that freed
++/// everything left 1292 MB live, and the next one's first block failed with `OutOfMemory`.
++#[cfg(target_vendor = "apple")]
++pub(super) const KEPT_EMPTY_BYTES: u64 = 256 << 20;
+ 
+ /// The share of its heap's size a heap keeps of empty blocks, at most [`KEPT_EMPTY_BYTES`]: an
+ /// eighth ([`Memory::kept_budget`]).
+@@ -273,7 +282,15 @@
+ /// How long a kept empty block stays empty before it is freed, but the last pooled one of a pool
+ /// that keeps room ([`Pool::stale`], [`Memory::keeps_room`]): a frame's dip comes back well
+ /// within it, and a guest's next video clip started 1 s after the last one ended.
++#[cfg(not(target_vendor = "apple"))]
+ pub(super) const KEPT_EMPTY_FOR: Duration = Duration::from_secs(10);
++
++/// On Apple targets: 2 s, still past a frame's dip and a clip started 1 s after the last one
++/// ended. Ten seconds held a test's blocks across the next several tests (each a second or two
++/// long), and the process's cap with them: freed blocks came back only after five seconds of
++/// display tests.
++#[cfg(target_vendor = "apple")]
++pub(super) const KEPT_EMPTY_FOR: Duration = Duration::from_secs(2);
+ 
+ /// How often the device's creation calls look for kept empty blocks past [`KEPT_EMPTY_FOR`] in
+ /// every pool ([`Memory::sweep_stale`]), beside each release's look in its own pool and the
+@@ -2632,10 +2649,18 @@
+     /// The device's idle sweep, told when a block kept empty or made ahead may go, once set
+     /// ([`Memory::sweep_through`], `idle_sweep.rs`).
+     sweep: Option<Arc<Due>>,
++    /// What lets go of the device's parked images and buffers, which keep their blocks live,
++    /// once set ([`Memory::reclaim_through`], [`reclaim_idle`]).
++    reclaim: Option<Arc<Reclaim>>,
+     /// The device was lost and its recovery carried its objects on (`device/carry.rs`): it keeps
+     /// no empty block for placements it never makes again ([`keep_none`]).
+     keeps_none: bool,
+ }
++
++/// What lets go of what the device keeps outside its memory but in its blocks: its parked images
++/// and buffers (`recycle.rs`), each holding a placement. Called with none of the device's locks
++/// held, it takes each recycler's before the memory's, as everywhere; how many objects went.
++pub(super) type Reclaim = dyn Fn(&Mutex<Memory>, &ash::Device) -> usize + Send + Sync;
+ 
+ /// What a making ahead is made through ([`Memory::ahead_with`]).
+ struct AheadWith {
+@@ -2803,6 +2828,7 @@
+             ahead: AheadBlocks::default(),
+             next_sweep: Instant::now() + KEPT_SWEEP_EVERY,
+             sweep: None,
++            reclaim: None,
+             keeps_none: false,
+             #[cfg(all(test, unix))]
+             import_hold: None,
+@@ -3021,6 +3047,12 @@
+         self.frees = Some(frees);
+     }
+ 
++    /// Let go of the device's parked images and buffers through `reclaim` as a block fails to be
++    /// made ([`reclaim_idle`]).
++    pub(super) fn reclaim_through(&mut self, reclaim: Arc<Reclaim>) {
++        self.reclaim = Some(reclaim);
++    }
++
+     /// Tell `due`, the device's idle sweep, when each block kept empty or made ahead from now on
+     /// may go (`idle_sweep.rs`).
+     pub(super) fn sweep_through(&mut self, due: Arc<Due>) {
+@@ -5957,7 +5989,11 @@
+             frees.wait();
+         }
+         let export = Exportable::For(buffer, exported);
+-        match maker.make_as(device, type_index, size, None, export, false) {
++        // As a block of [`place`]'s: what the device keeps idle goes before it fails to be made.
++        let made = make_with_room(memory, device, type_index, || {
++            maker.make_as(device, type_index, size, None, export, false)
++        });
++        match made {
+             Ok(block) => {
+                 let pool = (Holds::Buffers, type_index);
+                 let mut memory = lock(memory);
+@@ -6068,12 +6104,10 @@
+             frees.wait();
+         }
+         // The type's kept empty blocks go, and the frees posted complete, before a block of it
+-        // fails to be made.
+-        let make = || maker.make(device, pool, block_size, addressed);
+-        let made = match make() {
+-            Err(Error::OutOfMemory(_)) if make_room(memory, device, type_index) => make(),
+-            made => made,
+-        };
++        // fails to be made; then everything the device keeps idle ([`make_with_room`]).
++        let made = make_with_room(memory, device, type_index, || {
++            maker.make(device, pool, block_size, addressed)
++        });
+         match made {
+             Ok(block) => {
+                 trace_handle(trace, block.memory);
+@@ -6128,6 +6162,53 @@
+     released > 0 || waited
+ }
+ 
++/// `make`, a block of memory type `type_index` made with `memory`'s lock released, and where it
++/// fails for room (`OutOfMemory`), made again once, after each of two reliefs where the one before
++/// freed nothing or was not enough: [`make_room`], the type's kept empty blocks and the frees
++/// posted, then [`reclaim_idle`], everything the device keeps idle in any type. The device's
++/// process-wide cap (the guest's about 1.34 GiB) is not any one type's or heap's, so a type's
++/// kept blocks alone leave the cap taken by the others'. Every placement that makes a block comes
++/// through here, the encodings' and commits' (argument, uniform, descriptor and upload memory)
++/// as well as the program's; the failure that is left is the last attempt's.
++fn make_with_room(
++    memory: &Mutex<Memory>,
++    device: &ash::Device,
++    type_index: u32,
++    make: impl Fn() -> Result<Block, Error>,
++) -> Result<Block, Error> {
++    let mut made = make();
++    if matches!(made, Err(Error::OutOfMemory(_))) && make_room(memory, device, type_index) {
++        made = make();
++    }
++    if matches!(made, Err(Error::OutOfMemory(_))) && reclaim_idle(memory, device) {
++        made = make();
++    }
++    made
++}
++
++/// Let go of everything the device keeps idle, in every memory type: the parked images and
++/// buffers (`recycle.rs`, each keeps its placement and so its block live), the kept empty blocks
++/// of every pool ([`Memory::release_all_kept`]), the blocks made ahead that no call waits for
++/// ([`Memory::give_back_ahead`]), and the frees posted complete, waited for with `memory`'s lock
++/// released. Whether anything went. Not the spare command pools (`spares.rs`): their trim is the
++/// scheduler's, where no kept barrier command buffer is named (`Spares::trim_round`).
++fn reclaim_idle(memory: &Mutex<Memory>, device: &ash::Device) -> bool {
++    let reclaim = lock(memory).reclaim.clone();
++    let parked = reclaim.map_or(0, |reclaim| reclaim(memory, device));
++    let (released, frees) = {
++        let mut memory = lock(memory);
++        let unused = memory.ahead.unused;
++        let released = memory.release_all_kept(device);
++        memory.give_back_ahead(device);
++        (
++            released + (memory.ahead.unused - unused) as usize,
++            memory.posted_frees(),
++        )
++    };
++    let waited = frees.is_some_and(|frees| frees.wait());
++    parked > 0 || released > 0 || waited
++}
++
+ /// Give back `memory`'s blocks made ahead and not yet added that no call waits for
+ /// ([`Memory::give_back_ahead`]): on the thread of the give-back of what the device allocated
+ /// ahead, as its allocations came within the margin of their limit (`allocations.rs`), in a
+--- a/crates/metal2vulkan-runtime/src/device/mod.rs
++++ b/crates/metal2vulkan-runtime/src/device/mod.rs
+@@ -57,6 +57,7 @@
+ use super::address::AddressSpace;
+ use super::attachmentless::KeptPasses;
+ use super::capabilities::DeviceProperties;
++use super::churn_counts::Recycled;
+ use super::color_resolve::ColorResolveObjects;
+ use super::command_buffer::fences::Fences;
+ use super::command_buffer::{Completion, Item};
+@@ -3326,6 +3327,32 @@
+             crate::pipeline::region_ledger::DEVICE_REGION_PIPELINES,
+             Arc::clone(&carried.counts),
+         ));
++        // A block that fails to be made for room lets go of what the device keeps first: the
++        // parked images and buffers, whose placements keep their blocks live, then the kept
++        // empty blocks (`memory::reclaim_idle`). The memory holds the recyclers' handles, never
++        // the device's.
++        let recycled_buffers = Arc::new(Mutex::new(Recycler::new(recycle::BUFFERS)));
++        {
++            let images = Arc::clone(&textures.recycled);
++            let buffers = Arc::clone(&recycled_buffers);
++            let counts = Arc::clone(&carried.counts);
++            memory.reclaim_through(Arc::new(move |memory: &Mutex<Memory>, device: &ash::Device| {
++                // Each recycler's lock before the memory's, as everywhere, and each released
++                // before the next is taken.
++                let images = lock(&images).aged(Instant::now(), true);
++                let buffers = lock(&buffers).aged(Instant::now(), true);
++                let count = images.len() + buffers.len();
++                if !images.is_empty() {
++                    counts.churn.evicted(Recycled::Image, images.len());
++                    recycle::destroy(device, &mut lock(memory), images);
++                }
++                if !buffers.is_empty() {
++                    counts.churn.evicted(Recycled::Buffer, buffers.len());
++                    recycle::destroy(device, &mut lock(memory), buffers);
++                }
++                count
++            }));
++        }
+         let shared = Arc::new(DeviceShared {
+             addresses: Arc::clone(&carried.addresses),
+             identifiers: Arc::clone(&carried.identifiers),
+@@ -3373,7 +3400,7 @@
+                 limits.max_descriptor_set_storage_buffers_dynamic,
+             ],
+             memory: Arc::new(Mutex::new(memory)),
+-            recycled_buffers: Arc::new(Mutex::new(Recycler::new(recycle::BUFFERS))),
++            recycled_buffers,
+             resource_ids,
+             passing_holds,
+             keepers: Keepers::default(),
+--- a/crates/metal2vulkan-runtime/src/tests/memory.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memory.rs
+@@ -983,8 +983,8 @@
+ fn unified_memory_keeps_one_budget_for_its_heaps() {
+     const MIB: u64 = 1 << 20;
+     let radeon = [5660 * MIB, 11319 * MIB];
+-    assert_eq!(kept_budget(&radeon, 0, false), 5660 * MIB / 8);
+-    assert_eq!(kept_budget(&radeon, 1, false), 11319 * MIB / 8);
++    assert_eq!(kept_budget(&radeon, 0, false), (5660 * MIB / 8).min(KEPT_EMPTY_BYTES));
++    assert_eq!(kept_budget(&radeon, 1, false), (11319 * MIB / 8).min(KEPT_EMPTY_BYTES));
+     for heap in 0..2 {
+         assert_eq!(kept_budget(&radeon, heap, true), KEPT_EMPTY_BYTES);
+     }
+@@ -992,8 +992,9 @@
+     let discrete = [16 << 30, 47 << 30];
+     assert_eq!(kept_budget(&discrete, 0, false), KEPT_EMPTY_BYTES);
+     // One heap of 4 GiB, unified or not: an eighth.
+-    assert_eq!(kept_budget(&[4 << 30], 0, true), 512 * MIB);
+-    assert_eq!(kept_budget(&[4 << 30], 0, false), 512 * MIB);
++    // (An eighth of 4 GiB, 512 MiB, where `KEPT_EMPTY_BYTES` is no less: Apple targets' is 256.)
++    assert_eq!(kept_budget(&[4 << 30], 0, true), (512 * MIB).min(KEPT_EMPTY_BYTES));
++    assert_eq!(kept_budget(&[4 << 30], 0, false), (512 * MIB).min(KEPT_EMPTY_BYTES));
+ }
+ 
+ /// A pooled block is `BLOCK_BYTES` in every heap of 1 GiB or more, and in a

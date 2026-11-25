@@ -1,0 +1,258 @@
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -959,6 +959,10 @@
+ #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
+ 	read_lbr();
+ #endif
++	{
++		extern void elden_usb_panic_note(unsigned, const char *, va_list *, unsigned long, uint64_t);
++		elden_usb_panic_note(2, message, NULL, debugger_caller, debugger_options_mask);
++	}
+ 	previous_interrupts_state = ml_set_interrupts_enabled(FALSE);
+ 	disable_preemption();
+ 
+@@ -1257,6 +1261,11 @@
+ 	read_lbr();
+ #endif
+ 
++	{
++		extern void elden_usb_panic_note(unsigned, const char *, va_list *, unsigned long, uint64_t);
++		elden_usb_panic_note(1, panic_format_str, panic_args, panic_caller, panic_options_mask);
++	}
++
+ 	/* For very early panics before XNU serial initialization. */
+ 	if (PE_kputc == NULL) {
+ 		char buf[EARLY_PANIC_BUFLEN];
+@@ -1360,8 +1369,12 @@
+ 	    panic_args, panic_options_mask, panic_data_ptr, TRUE, panic_caller, panic_initiator);
+ 
+ 	/*
+-	 * Not reached.
++	 * Not reached, except when this CPU lost the debugger lock (handle_debugger_trap() returned early).
+ 	 */
++	{
++		extern void elden_usb_panic_note(unsigned, const char *, va_list *, unsigned long, uint64_t);
++		elden_usb_panic_note(3, "DebuggerTrapWithState returned: lost debugger lock", NULL, panic_caller, panic_options_mask);
++	}
+ 	panic_stop();
+ 	__builtin_unreachable();
+ }
+@@ -1370,8 +1383,8 @@
+ void __attribute__((noinline, optnone))
+ panic_spin_forever(void)
+ {
+-	extern void elden_usb_panic(void);
+-	elden_usb_panic();
++	extern void elden_usb_panic(unsigned, unsigned long);
++	elden_usb_panic(1, (unsigned long)__builtin_return_address(0));
+ 	for (;;) {
+ #if defined(__arm__) || defined(__arm64__)
+ 		/* On arm32, which doesn't have a WFE timeout, this may not return.  But that should be OK on this path. */
+@@ -1392,8 +1405,8 @@
+ static void
+ kdp_machine_reboot_type(unsigned int type, uint64_t debugger_flags)
+ {
+-	extern void elden_usb_panic(void);
+-	elden_usb_panic();
++	extern void elden_usb_panic(unsigned, unsigned long);
++	elden_usb_panic(2, (unsigned long)__builtin_return_address(0));
+ 	if ((type == kPEPanicRestartCPU) && (debugger_flags & DEBUGGER_OPTION_SKIP_PANICEND_CALLOUTS)) {
+ 		PEHaltRestart(kPEPanicRestartCPUNoCallouts);
+ 	} else {
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -23,6 +23,7 @@
+  * SMMU stream 0x40 is bypass or an identity-capable stage-2-disabled bank.
+  */
+ #include <stdint.h>
++#include <stdarg.h>
+ #include <stddef.h>
+ #include <string.h>
+ #include <kern/clock.h>
+@@ -61,7 +62,8 @@
+ void elden_usb_putc(char c);
+ void elden_usb_early_init(void);
+ void elden_usb_thread_start(void);
+-void elden_usb_panic(void);
++void elden_usb_panic(unsigned site, unsigned long ra);
++void elden_usb_panic_note(unsigned kind, const char *fmt, va_list *args, unsigned long caller, uint64_t opts);
+ 
+ static uint8_t ring[ELDEN_RING_BYTES];
+ static uint64_t ring_end, tx_cursor, ring_lost;
+@@ -115,9 +117,12 @@
+ static void
+ ring_put(uint8_t b)
+ {
+-	if (!trylock(&ring_lock)) {
+-		__atomic_fetch_add(&ring_lost, 1, __ATOMIC_RELAXED);
+-		return;
++	unsigned spins = 0;
++	while (!trylock(&ring_lock)) {
++		if (++spins > 512) {    /* SMP: hold times are a few instructions; a halted holder costs ~512 tries */
++			__atomic_fetch_add(&ring_lost, 1, __ATOMIC_RELAXED);
++			return;
++		}
+ 	}
+ 	ring[ring_end % ELDEN_RING_BYTES] = b;
+ 	ring_end++;
+@@ -528,14 +533,115 @@
+ 	}
+ }
+ 
+-/* Called from panic_spin_forever() and kdp_machine_reboot_type(); other CPUs halted. */
+-void
+-elden_usb_panic(void)
++/*
++ * SMP diagnostics. Every entry into panic_trap_to_debugger()/DebuggerWithContext() leaves a record here before
++ * anything else runs, so a panic whose debug_buf stays empty (a CPU that lost the debugger lock and reached
++ * panic_spin_forever() first) can still be attributed. Lock-free; capture-gated.
++ */
++#define ELDEN_NOTES 16
++struct elden_note {
++	volatile uint32_t valid;
++	uint32_t kind;          /* 1 panic entry, 2 Debugger entry, 3 DebuggerTrapWithState returned (lost the debugger lock) */
++	uint64_t mpidr, caller, opts, when;
++	int dbgcpu;             /* debugger_cpu (-1 none) at entry */
++	char text[112];
++};
++static struct elden_note notes[ELDEN_NOTES];
++static volatile uint32_t note_n;
++extern int debugger_cpu;     /* atomic_int in kern/debug.c */
++extern int vsnprintf(char *, size_t, const char *, va_list);
++extern unsigned int panic_stop_count;
++
++void
++elden_usb_panic_note(unsigned kind, const char *fmt, va_list *args, unsigned long caller, uint64_t opts)
+ {
++	if (!capture) {
++		return;
++	}
++	uint32_t i = __atomic_fetch_add(&note_n, 1, __ATOMIC_RELAXED);
++	if (i >= ELDEN_NOTES) {
++		return;
++	}
++	struct elden_note *n = &notes[i];
++	uint64_t m;
++	__asm__ volatile ("mrs %0, mpidr_el1" : "=r"(m));
++	n->kind = kind;
++	n->mpidr = m;
++	n->caller = caller;
++	n->opts = opts;
++	n->when = ticks();
++	n->dbgcpu = __atomic_load_n(&debugger_cpu, __ATOMIC_RELAXED);
++	n->text[0] = 0;
++	if (fmt) {
++		if (args) {
++			va_list c;
++			va_copy(c, *args);
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wformat-nonliteral"
++#pragma clang diagnostic ignored "-Wformat"
++			vsnprintf(n->text, sizeof(n->text), fmt, c);
++#pragma clang diagnostic pop
++			va_end(c);
++		} else {
++			strlcpy(n->text, fmt, sizeof(n->text));
++		}
++	}
++	__atomic_store_n(&n->valid, 1, __ATOMIC_RELEASE);
++}
++
++/* Queue n bytes to the host, bounded to 10 s. Panic context: the caller owns the device. */
++static void
++panic_out(const char *p, size_t n)
++{
++	uint64_t stop = ticks() + 10 * freq;
++	while (n && dwc3_ready(dev()) && ticks() < stop) {
++		size_t room = DWC3_TX_BYTES - dwc3_queued(dev()), k = n < room ? n : room;
++		k = dwc3_queue(dev(), p, k);
++		p += k;
++		n -= k;
++		(void)dwc3_poll(dev(), 16);
++		pet_due();
++		spin_us(200);
++	}
++}
++
++static char pline[320];
++#define PLINE(...) do { int l_ = snprintf(pline, sizeof(pline), __VA_ARGS__); \
++	panic_out(pline, l_ > 0 ? ((size_t)l_ < sizeof(pline) ? (size_t)l_ : sizeof(pline) - 1) : 0); } while (0)
++
++/*
++ * site: 1 panic_spin_forever(), 2 kdp_machine_reboot_type(). ra: return address of that caller.
++ * Called from panic_spin_forever() and kdp_machine_reboot_type().
++ */
++void
++elden_usb_panic(unsigned site, unsigned long ra)
++{
+ 	static const char begin[] = "\r\nELDEN PANIC BEGIN\r\n", end[] = "\r\nELDEN PANIC END\r\n";
+-	if (!capture || !(panic_armed || deadline) || __atomic_exchange_n(&panic_once, 1, __ATOMIC_ACQ_REL)) {
++	if (!capture || !(panic_armed || deadline)) {
+ 		return;
+ 	}
++	uint64_t mpidr;
++	__asm__ volatile ("mrs %0, mpidr_el1" : "=r"(mpidr));
++	int me = ml_get_cpu_number((uint32_t)mpidr);
++	int owner = __atomic_load_n(&debugger_cpu, __ATOMIC_RELAXED);
++	if (site == 1 && owner != -1 && owner != me && !panic_once) {
++		/*
++		 * This CPU lost the debugger lock (handle_debugger_trap() returned, panic_trap_to_debugger() fell into
++		 * panic_stop() = panic_spin_forever()). The owner is still halting the other cores and has not written the
++		 * panic log. Resetting now would dump an empty debug_buf and kill the owner (root-51). Let the owner
++		 * report; take over only if it stays silent for 8 s.
++		 */
++		(void)ml_set_interrupts_enabled(FALSE);
++		uint64_t until = ticks() + 8 * freq;
++		while (!panic_once && ticks() < until) {
++			pet_due();
++			spin_us(1000);
++		}
++	}
++	uint32_t was = __atomic_exchange_n(&panic_once, 1, __ATOMIC_ACQ_REL);
++	if (was) {
++		return;
++	}
+ 	(void)ml_set_interrupts_enabled(FALSE);
+ 	in_reset = 1;
+ 	for (unsigned i = 0; i < 1000 && !trylock(&dev_lock); i++) {
+@@ -552,20 +658,29 @@
+ 	if (active && dwc3_ready(dev())) {
+ 		drain(5000000);
+ 		(void)dwc3_queue(dev(), begin, sizeof(begin) - 1);
+-		if (debug_buf_base && debug_buf_ptr > debug_buf_base) {
+-			const char *p = debug_buf_base, *e = debug_buf_ptr;
++		const char *p = debug_buf_base, *e = debug_buf_ptr;
++		PLINE("ELDEN PANIC INFO site=%u ra=0x%llx mpidr=0x%llx cpu=%d debugger_cpu=%d notes=%u stop_count=%u entry_count=%u\r\n",
++		    site, (unsigned long long)ra, (unsigned long long)mpidr, me, owner, __atomic_load_n(&note_n, __ATOMIC_RELAXED),
++		    __atomic_load_n(&panic_stop_count, __ATOMIC_RELAXED), kernel_debugger_entry_count);
++		PLINE("ELDEN PANIC DEBUGBUF base=0x%llx ptr=0x%llx size=%u len=%lld%s\r\n", (unsigned long long)(uintptr_t)debug_buf_base,
++		    (unsigned long long)(uintptr_t)debug_buf_ptr, debug_buf_size, (long long)(e - p),
++		    (debug_buf_base && e > p) ? "" : " EMPTY");
++		uint32_t cnt = __atomic_load_n(&note_n, __ATOMIC_RELAXED);
++		for (uint32_t i = 0; i < cnt && i < ELDEN_NOTES; i++) {
++			struct elden_note *n = &notes[i];
++			if (!__atomic_load_n(&n->valid, __ATOMIC_ACQUIRE)) {
++				PLINE("ELDEN PANIC NOTE %u incomplete\r\n", i);
++				continue;
++			}
++			PLINE("ELDEN PANIC NOTE %u kind=%u mpidr=0x%llx cpu=%d t=+%llu caller=0x%llx opts=0x%llx dbgcpu=%d: %s\r\n", i, n->kind,
++			    (unsigned long long)n->mpidr, ml_get_cpu_number((uint32_t)n->mpidr), (unsigned long long)(n->when - notes[0].when),
++			    (unsigned long long)n->caller, (unsigned long long)n->opts, n->dbgcpu, n->text);
++		}
++		if (debug_buf_base && e > p) {
+ 			if (e - p > 32768) {
+ 				p = e - 32768;
+ 			}
+-			uint64_t stop = ticks() + 10 * freq;
+-			while (p < e && dwc3_ready(dev()) && ticks() < stop) {
+-				size_t room = DWC3_TX_BYTES - dwc3_queued(dev()), n = (size_t)(e - p);
+-				n = dwc3_queue(dev(), p, n < room ? n : room);
+-				p += n;
+-				(void)dwc3_poll(dev(), 16);
+-				pet_due();
+-				spin_us(200);
+-			}
++			panic_out(p, (size_t)(e - p));
+ 		}
+ 		(void)dwc3_queue(dev(), end, sizeof(end) - 1);
+ 		drain(3000000);

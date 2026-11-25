@@ -1,0 +1,351 @@
+diff --git a/bsd/kern/EldenSystemGpuStart.inc b/bsd/kern/EldenSystemGpuStart.inc
+index 3b50a7b..3d76e3b 100644
+--- a/bsd/kern/EldenSystemGpuStart.inc
++++ b/bsd/kern/EldenSystemGpuStart.inc
+@@ -1,4 +1,3 @@
+-#if DEVELOPMENT || DEBUG
+ static const char elden_gpu_system_root[] = "/private/var/ngpu/elden24b156-b56a405e042b";
+ static const uint8_t elden_gpu_system_sha256[] = { 0xb5, 0x6a, 0x40, 0x5e, 0x04, 0x2b, 0x51, 0x31, 0x3f, 0x60, 0xaf, 0x5e, 0x97, 0x0e, 0x84, 0xf0, 0xfd, 0x0e, 0x97, 0x75, 0xaa, 0x08, 0x2c, 0x86, 0xd4, 0xec, 0xd2, 0xea, 0x2a, 0xef, 0x87, 0xba };
+ const char *elden_gpu_system_root_get(void);
+@@ -545,4 +544,3 @@ elden_gpu_system_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+ 	elden_home_gesture_policy(p, scratch);
+ 	elden_canvas_scale_policy(p, scratch);
+ }
+-#endif
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 1db35a9..7de2c68 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -484,7 +484,6 @@ bsd_rooted_ramdisk(void)
+  * of the tro_ucred field so that the uthread structure can be
+  * used like any other.
+  */
+-#if DEVELOPMENT || DEBUG
+ extern kern_return_t OSKextLoadKextWithIdentifier(const char *identifier);
+ volatile int native_apfs_load_status = -1;
+ volatile uint32_t native_apfs_registered = 0;
+@@ -560,14 +559,15 @@ native_mobile_graphics_load_probe(void)
+ 		native_legacy_display_probe();
+ 	}
+ #endif
++#if DEVELOPMENT || DEBUG
+ 	int client_probe = 0;
+ 	if (native_mobile_graphics_load_status == 0 &&
+ 	    PE_parse_boot_argn("offline-mobile-graphics-client", &client_probe, sizeof(client_probe)) && client_probe) {
+ 		extern void native_mobile_graphics_client_probe(void);
+ 		native_mobile_graphics_client_probe();
+ 	}
+-}
+ #endif
++}
+ 
+ #if DEVELOPMENT || DEBUG
+ static void elden_ps_start(void);
+@@ -813,10 +813,10 @@ bsd_init(void)
+ 	if (&native_source_storage_start) {
+ 		native_source_storage_start();
+ 	}
+-#if DEVELOPMENT || DEBUG
+ 	native_apfs_load_probe();
+ 	native_mobile_graphics_load_probe();
+ 	native_iogpu_load_probe();
++#if DEVELOPMENT || DEBUG
+ #if defined(XNU_ADRENO_FIRMWARE_PROBE) && XNU_ADRENO_FIRMWARE_PROBE
+ 	extern void native_adreno_firmware_probe(void);
+ 	native_adreno_firmware_probe();
+@@ -1656,7 +1656,7 @@ bsd_autoconf(void)
+ 	}
+ 
+ 	kern_return_t result = IOKitBSDInit();
+-#if (DEVELOPMENT || DEBUG) && defined(XNU_NATIVE_LEGACY_DISPLAY) && XNU_NATIVE_LEGACY_DISPLAY
++#if defined(XNU_NATIVE_LEGACY_DISPLAY) && XNU_NATIVE_LEGACY_DISPLAY
+ 	/* The original IOSurface personality requires the genuine IOBSD resource.
+ 	 * The default-off framebuffer instrument may start only after publication.
+ 	 */
+diff --git a/bsd/kern/kern_cs.c b/bsd/kern/kern_cs.c
+index 4dfddba..e1d7c93 100644
+--- a/bsd/kern/kern_cs.c
++++ b/bsd/kern/kern_cs.c
+@@ -988,6 +988,7 @@ csproc_clear_platform_binary(struct proc *p)
+ 
+ 	task_set_platform_binary(proc_task(p), FALSE);
+ }
++#endif
+ 
+ void
+ csvnode_clear_platform_binary(struct vnode *vp, off_t offset)
+@@ -1006,7 +1007,6 @@ csvnode_clear_platform_binary(struct vnode *vp, off_t offset)
+ 	zalloc_ro_update_field(ZONE_ID_CS_BLOB, csblob, csb_platform_flags,
+ 	    &platform_flags);
+ }
+-#endif
+ 
+ void
+ csproc_disable_enforcement(struct proc* __unused p)
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index b09c42a..083bfdd 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2113,9 +2113,7 @@ grade:
+ 			    appsync_should_clear_platform(as_path)) {
+ 				load_result.platform_binary = FALSE;
+ 				load_result.csflags &= ~(CS_PLATFORM_BINARY | CS_PLATFORM_PATH);
+-#if DEVELOPMENT || DEBUG
+ 				csvnode_clear_platform_binary(imgp->ip_vp, imgp->ip_arch_offset);
+-#endif
+ 			}
+ 			zfree(ZV_NAMEI, as_path);
+ 		}
+@@ -7062,9 +7060,7 @@ exec_add_entropy_key(struct image_params *imgp,
+ /*
+  * Build up the contents of the apple[] string vector
+  */
+-#if (DEVELOPMENT || DEBUG)
+ extern uint64_t dyld_flags;
+-#endif
+ 
+ #if __has_feature(ptrauth_calls)
+ static inline bool
+@@ -7239,7 +7235,6 @@ exec_add_apple_strings(struct image_params *imgp,
+ 		}
+ 		imgp->ip_applec++;
+ 	}
+-#if (DEVELOPMENT || DEBUG)
+ 	if (dyld_flags) {
+ 		char dyld_flags_string[strlen(DYLD_FLAGS_KEY) + HEX_STR_LEN + 1];
+ 		snprintf(dyld_flags_string, sizeof(dyld_flags_string), DYLD_FLAGS_KEY "0x%llx", dyld_flags);
+@@ -7249,7 +7244,6 @@ exec_add_apple_strings(struct image_params *imgp,
+ 		}
+ 		imgp->ip_applec++;
+ 	}
+-#endif
+ 	if (imgp->ip_subsystem_root_path) {
+ 		size_t buffer_len = MAXPATHLEN + strlen(SUBSYSTEM_ROOT_PATH_KEY);
+ 		char subsystem_root_path_string[buffer_len];
+@@ -7966,9 +7960,6 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
+  *		initproc might be different.
+  */
+ #if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
+-#if !DEVELOPMENT && !DEBUG
+-#error The offline owner cache mount is a development instrument
+-#endif
+ extern int native_verified_block_volume_device(const char *, dev_t *, char *, size_t);
+ #if defined(XNU_OWNER_BOOT_MANIFEST) && XNU_OWNER_BOOT_MANIFEST
+ extern int native_owner_publish_boot_manifest(dev_t, const char *, dev_t, const char *);
+@@ -9610,12 +9601,9 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ 	}
+ #endif
+ 	if (!error) {
+-#if DEVELOPMENT || DEBUG
+ 		if (elden_gpu_system_selected()) {
+ 			elden_gpu_system_prepare(p, scratch, data_mount);
+-		} else
+-#endif
+-		{
++		} else {
+ 			native_gpu_addon_prepare(p, scratch);
+ 		}
+ 	}
+@@ -9847,12 +9835,12 @@ load_init_program(proc_t p)
+ 	}
+ #endif
+ 
+-#if DEBUG || DEVELOPMENT
+ 	if (elden_gpu_system_ready) {
+ 		extern void elden_a830_metal_start(void);
+ 		printf("ELDEN-GPU-SYSTEM: starting A830 before stock launchd\n");
+ 		elden_a830_metal_start();
+ 	}
++#if DEBUG || DEVELOPMENT
+ 	/* Check for boot-arg suffix first */
+ 	char launchd_suffix[64];
+ 	if (PE_parse_boot_argn("launchdsuffix", launchd_suffix, sizeof(launchd_suffix))) {
+diff --git a/bsd/kern/kern_trustcache.c b/bsd/kern/kern_trustcache.c
+index 728ad8b..15c9640 100644
+--- a/bsd/kern/kern_trustcache.c
++++ b/bsd/kern/kern_trustcache.c
+@@ -401,6 +401,8 @@ trust_cache_runtime_init(void)
+ #if PMAP_CS_INCLUDE_INTERNAL_CODE
+ 	allow_engineering_caches = true;
+ #endif
++	/* Elden: allow engineering trust caches on RELEASE for AppSync user apps. */
++	allow_engineering_caches = true;
+ 
+ 	/*
+ 	 * Allow engineering trust caches when the system is booting using a development
+diff --git a/bsd/sys/codesign.h b/bsd/sys/codesign.h
+index 0918226..3dfae7d 100644
+--- a/bsd/sys/codesign.h
++++ b/bsd/sys/codesign.h
+@@ -126,8 +126,8 @@ uint8_t         csblob_get_hashtype(struct cs_blob const *);
+ unsigned int    csblob_get_signer_type(struct cs_blob *);
+ #if DEVELOPMENT || DEBUG
+ void            csproc_clear_platform_binary(struct proc *);
+-void            csvnode_clear_platform_binary(struct vnode *, off_t);
+ #endif
++void            csvnode_clear_platform_binary(struct vnode *, off_t);
+ 
+ #define XNU_CSBLOB_HAS_VALIDATION_CATEGORY 1
+ int             csblob_set_validation_category(struct cs_blob *, unsigned int);
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 6cc203e..3d903f9 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -1490,9 +1490,6 @@ static void shared_region_map_and_slide_cleanup(
+ 	struct vm_shared_region  *shared_region);
+ 
+ #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER && !CONFIG_CSR
+-#if !DEVELOPMENT && !DEBUG
+-#error The independent owner cache carrier is a development instrument
+-#endif
+ extern int native_verified_block_root_authorized(dev_t);
+ extern int native_verified_block_volume_device(const char *, dev_t *, char *, size_t);
+ unsigned long native_owner_cache_carrier_accepts = 0;
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index fa3d43f..3d3fd6d 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -29,7 +29,7 @@
+ #  BSD_DEV =        [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEV ]
+ #  BSD_DEBUG =      [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEBUG ]
+ #  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs]
+-#  FILESYS_RELEASE= [ FILESYS_BASE ]
++#  FILESYS_RELEASE= [ FILESYS_BASE config_union_mounts ]
+ #  FILESYS_DEV =    [ FILESYS_BASE fdesc config_union_mounts ]
+ #  FILESYS_DEBUG =  [ FILESYS_BASE fdesc config_union_mounts ]
+ #  SKYWALK_BASE =   [ skywalk config_nexus_user_pipe config_nexus_kernel_pipe config_nexus_flowswitch config_nexus_netif ]
+diff --git a/config/Private.arm64.exports b/config/Private.arm64.exports
+index 38d9b8b..2eb942b 100644
+--- a/config/Private.arm64.exports
++++ b/config/Private.arm64.exports
+@@ -91,82 +91,17 @@ _mach_bridge_recv_timestamps
+ _mach_bridge_init_timestamp
+ _mach_bridge_set_params
+ _vfs_resolver_result
+-_pmap_iommu_init
+-_pmap_iommu_iovmalloc
+-_pmap_iommu_map
+-_pmap_iommu_unmap
+-_pmap_iommu_iovmfree
+-_pmap_iommu_ioctl
+-_pmap_iommu_alloc_contiguous_pages
+-_pmap_acquire_iommu_scratch_area
+-_pmap_alloc_iommu_page
+-_pmap_free_iommu_page
+-_pmap_create_aligned_buffer
+-_pmap_destroy_aligned_buffer
+-_pmap_ref_iommu_table
+-_pmap_register_iommu_mapping
+-_pmap_release_iommu_scratch_area
+-_pmap_unregister_iommu_mapping
+ _pmap_cache_attributes
+-_nvme_ppl_get_desc
+-_sart_get_desc
+-_t8020dart_get_desc
+-_t8020dart_vo_tte
+-_t6000dart_get_desc
+-_t6000dart_vo_tte
+-_t8110dart_get_desc
+-_t8110dart_max_translation_levels
+-_t8110dart_vo_tte
+-_t8110dart_vo_tt_index
+-_sptm_gen3dart_init
+-_sptm_gen3dart_map_table
+-_sptm_gen3dart_unmap_table
+-_sptm_gen3dart_map
+-_sptm_gen3dart_unmap
+-_sptm_gen3dart_powerdown
+-_sptm_gen3dart_powerup
+-_sptm_gen3dart_disable_translation
+-_sptm_gen3dart_enable_translation
+-_sptm_gen3dart_clear_err
+-_sptm_gen3dart_clear_perf_interrupts
+-_sptm_gen3dart_clear_all_interrupts
+-_sptm_gen3dart_disable_all_interrupts
+-_sptm_gen3dart_clear_exception
+-_sptm_gen3dart_query_tlb
+-_sptm_gen3dart_set_smmu_window
+-_sptm_gen3dart_read_smmu_stt_index
+-_sptm_gen3dart_clamp_tlimits
+-_sptm_gen3dart_test_translation
+ _ml_amcc_error_inject_register
+ _ml_dcs_error_inject_register
+ _ml_mem_fault_report_enable_register
+ _ml_mcache_flush_callback_register
+-_uat_get_desc
+ _set_invalidate_hmac_function
+ _PE_panic_debugging_enabled
+ _register_additional_panic_data_buffer
+ _apply_func_phys
+ _Switch_context
+ _gT1Sz
+-__ZN26IOUnifiedAddressTranslator10gMetaClassE
+-__ZN26IOUnifiedAddressTranslator10superClassE
+-__ZN26IOUnifiedAddressTranslator17getPageTableEntryEy
+-__ZN26IOUnifiedAddressTranslator18setClientContextIDEjb
+-__ZN26IOUnifiedAddressTranslator21removeClientContextIDEv
+-__ZN26IOUnifiedAddressTranslator19isPageFaultExpectedEyj
+-__ZN26IOUnifiedAddressTranslator7getModeEv
+-__ZN26IOUnifiedAddressTranslator29getFirmwareAddressSpaceHandleEv
+-__ZN26IOUnifiedAddressTranslator22registerTaskForServiceEP4taskP9IOService
+-__ZN26IOUnifiedAddressTranslator23createMappingInApertureEjP18IOMemoryDescriptorjym
+-__ZN26IOUnifiedAddressTranslator23getTotalPageTableMemoryEv
+-__ZN26IOUnifiedAddressTranslator3mapEP11IOMemoryMapj
+-__ZN26IOUnifiedAddressTranslator5doMapEP18IOMemoryDescriptoryyj
+-__ZN26IOUnifiedAddressTranslator5unmapEP11IOMemoryMap
+-__ZN26IOUnifiedAddressTranslator7doUnmapEP18IOMemoryDescriptoryy
+-__ZN26IOUnifiedAddressTranslator8taskDiedEv
+-__ZN26IOUnifiedAddressTranslator12commitUnmapsEv
+-__ZN26IOUnifiedAddressTranslator14prepareFWUnmapEyy
+-__ZTV26IOUnifiedAddressTranslator
+ __ZN24IOBufferMemoryDescriptor18initWithGuardPagesEP4taskjy
+ __ZN24IOBufferMemoryDescriptor20inTaskWithGuardPagesEP4taskjy
+ __ZN27IOGuardPageMemoryDescriptor12initWithSizeEm
+diff --git a/config/Private.exports b/config/Private.exports
+index d707063..b9e0761 100644
+--- a/config/Private.exports
++++ b/config/Private.exports
+@@ -921,11 +921,9 @@ _pmap_ce_free_acceleration_buffer
+ _pmap_claim_reserved_ppl_page
+ _pmap_free_reserved_ppl_page
+ _pmap_in_ppl
+-_pmap_has_iofilter_protected_write
+ _pmap_iofilter_protected_write
+ _pmap_lookup_in_static_trust_cache
+ _pmap_lookup_in_loaded_trust_caches
+-_pmap_cs_configuration
+ _port_name_to_task:_port_name_to_task_external
+ _port_name_to_thread
+ _post_sys_powersource
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 2b49e3c..3dfa404 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -573,9 +573,6 @@ IOGetBootManifestHash(char *hash_data, size_t *hash_data_size)
+ }
+ 
+ #if defined(XNU_OWNER_BOOT_MANIFEST) && XNU_OWNER_BOOT_MANIFEST
+-#if !DEVELOPMENT && !DEBUG
+-#error Owner image-set metadata is an offline development instrument
+-#endif
+ #include <libkern/crypto/sha2.h>
+ extern "C" int native_verified_block_manifest_sha384(dev_t, const char *, uint8_t[48]);
+ extern "C" int native_owner_publish_boot_manifest(dev_t, const char *, dev_t, const char *);
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 1111111..2222222 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1629,11 +1629,12 @@ arm_vm_prot_init(boot_args * args)
+ 					segEXTRADATA = trustCacheRegion;
+ 					segSizeEXTRADATA = trustCacheRange->length;
+ 				}
+ 			}
+-#if !(DEVELOPMENT || DEBUG)
++#if 0
++			/* Elden: DarwinBoot places TrustCache after the kernel (trustCacheRegion > segLOWEST). */
+ 			else {
+ 				panic("TrustCache region is in an unexpected place: %#lx > %#lx", trustCacheRegion, segLOWEST);
+ 			}
+ #endif
+ 			segTRUSTCACHE = trustCacheRegion;
+ 			segSizeTRUSTCACHE = trustCacheRange->length;

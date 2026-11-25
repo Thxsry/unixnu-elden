@@ -1,0 +1,94 @@
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -34,6 +34,7 @@
+ #include <kern/misc_protos.h>
+ #include <kern/cpu_number.h>
+ #include <kern/processor.h>
++#include <kern/kalloc.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <vm/pmap.h>
+@@ -451,6 +452,64 @@
+ static char elden_color_args[96];
+ static unsigned elden_display_report_request;
+ static bool elden_display_report_busy;
++
++/* Measurement only (no PMU, no SCMI/CPUCP, no register writes): each CPU's effective clock from a chain of dependent adds
++ * (one per cycle) timed by the architectural counter, then a 32 MiB memcpy on the reporting CPU. Under the hypervisor this is
++ * the speed the guest really gets. */
++static void
++elden_cpuperf_report(void)
++{
++	const int max = ml_get_max_cpu_number();
++	for (int cpu = 0; cpu <= max; cpu++) {
++		processor_t processor = cpu_to_processor(cpu);
++		if (processor == PROCESSOR_NULL) {
++			continue;
++		}
++		thread_bind(processor);
++		thread_block(THREAD_CONTINUE_NULL);
++		uint64_t best = UINT64_MAX, worst = 0;
++		for (int rep = 0; rep < 5; rep++) {
++			uint64_t x = 0, t0 = mach_absolute_time();
++			for (int i = 0; i < 200000; i++) {
++				__asm__ volatile (".rept 250\n\tadd %0, %0, #1\n\t.endr" : "+r"(x));
++			}
++			uint64_t dt = mach_absolute_time() - t0;
++			best = dt < best ? dt : best;
++			worst = dt > worst ? dt : worst;
++		}
++		uint64_t ns_best = 0, ns_worst = 0;
++		absolutetime_to_nanoseconds(best, &ns_best);
++		absolutetime_to_nanoseconds(worst, &ns_worst);
++		printf("ELDEN-CPUPERF: cpu=%d ran-on=%d mhz=%llu slowest-mhz=%llu\n", cpu, cpu_number(),
++		    ns_best ? 50000000000ull / ns_best : 0, ns_worst ? 50000000000ull / ns_worst : 0);
++	}
++	thread_bind(PROCESSOR_NULL);
++	thread_block(THREAD_CONTINUE_NULL);
++	const size_t size = 32u << 20;
++	void *from = kalloc_data(size, Z_WAITOK), *to = kalloc_data(size, Z_WAITOK);
++	if (from && to) {
++		memset(from, 1, size);
++		memset(to, 2, size);
++		uint64_t best = UINT64_MAX;
++		for (int rep = 0; rep < 4; rep++) {
++			uint64_t t0 = mach_absolute_time();
++			memcpy(to, from, size);
++			uint64_t dt = mach_absolute_time() - t0;
++			best = dt < best ? dt : best;
++		}
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(best, &ns);
++		printf("ELDEN-CPUPERF: memcpy 32MiB on cpu=%d best-us=%llu copy-mb-s=%llu\n", cpu_number(), ns / 1000,
++		    ns ? (uint64_t)size * 1000ull / ns : 0);
++	}
++	if (from) {
++		kfree_data(from, size);
++	}
++	if (to) {
++		kfree_data(to, size);
++	}
++	printf("ELDEN-CPUPERF: end\n");
++}
+ 
+ static void
+ elden_display_report_worker(void *arg, wait_result_t result __unused)
+@@ -469,6 +528,8 @@
+ 		printf("ELDEN-BACKBUFFER: end\n");
+ 	} else if ((uintptr_t)arg == 6) {
+ 		elden_panel_latch_report();
++	} else if ((uintptr_t)arg == 9) {
++		elden_cpuperf_report();
+ 	} else if ((uintptr_t)arg == 8) {
+ 		char out[320];
+ 		if (elden_display_color_command) {
+@@ -541,6 +602,9 @@
+ 		strlcpy(elden_color_args, cmd[5] ? cmd + 6 : "", sizeof(elden_color_args));
+ 		elden_display_report_request = 8;
+ 		(void)dwc3_queue(dev(), "\r\nELDEN COLOR queued\r\n", 22);
++	} else if (!cmd_overflow && !strcmp(cmd, "cpuperf")) {
++		elden_display_report_request = 9;
++		(void)dwc3_queue(dev(), "\r\nELDEN CPUPERF queued\r\n", 24);
+ 	} else if (!cmd_overflow && !strcmp(cmd, "reboot-sync")) {
+ 		const char reply[] = "\r\nELDEN ACK reboot-sync\r\n";
+ 		(void)dwc3_queue(dev(), reply, sizeof(reply) - 1);

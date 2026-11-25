@@ -1,0 +1,1370 @@
+diff --git a/crates/metal2vulkan-runtime/src/tests/compute.rs b/crates/metal2vulkan-runtime/src/tests/compute.rs
+index 0808174..87c7f6c 100644
+--- a/crates/metal2vulkan-runtime/src/tests/compute.rs
++++ b/crates/metal2vulkan-runtime/src/tests/compute.rs
+@@ -165,3 +165,353 @@ fn indirect_dispatch_arguments_reach_past_the_buffer_s_length() {
+         refusal(u64::MAX - 3, 12, 16)
+     );
+ }
++
++/// End-to-end GPU test of `set_imageblock_size(32, 32)` paired with cooperative
++/// `write_imageblock_slice_to_texture_2d` (multi-predecessor barriers, uniform mixed-barrier
++/// predecessors with `gid` origin substitution, and `undef`-lane vector construction): verifies
++/// ALL `32x32 = 1024` texels per threadgroup (across `2x2` threadgroups = 4096 texels) are
++/// written accurately on the GPU, not just cell `(0, 0)` as happens when `setImageblockWidth:height:`
++/// is not wired.
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++#[test]
++fn set_imageblock_size_32x32_cooperative_slice_writes_all_1024_texels_per_group() {
++    use super::blit_holds::{Scratch, WAIT};
++    use crate::{
++        BlitOption, CommandBufferStatus, Device, DeviceKind, DeviceOptions, Origin,
++        PipelineOptions, ResourceOptions, ShaderCacheOptions, Size, TextureDescriptor,
++    };
++    use metal2vulkan::metal::{PixelFormat, TextureUsage};
++    use metal2vulkan::pipeline::{ComputePipelineDescriptor, StageSource};
++
++    // Kernel 1: 16x16 threads per threadgroup, each populating a 2x2 quad of a 32x32 explicit
++    // imageblock across two barriered predecessor paths merging into a pure guard block, then
++    // cooperatively writing all 32x32 = 1024 cells to the output texture at `tgPos * 32`.
++    let ir_32x32 = r#"%"struct.metal::_imageblock_base" = type { ptr addrspace(4) }
++
++define void @coop_32x32(%"struct.metal::_imageblock_base" %block, ptr addrspace(1) %out, <2 x i16> %lid, <2 x i16> %tgp, ptr addrspace(2) %mode) {
++entry:
++  %lx = extractelement <2 x i16> %lid, i64 0
++  %ly = extractelement <2 x i16> %lid, i64 1
++  %bx = shl i16 %lx, 1
++  %by = shl i16 %ly, 1
++  %bx1 = add i16 %bx, 1
++  %by1 = add i16 %by, 1
++  %tpx = extractelement <2 x i16> %tgp, i64 0
++  %tpy = extractelement <2 x i16> %tgp, i64 1
++  %gx0 = add i16 %bx, 0
++  %ox = shl i16 %tpx, 5
++  %oy = shl i16 %tpy, 5
++  %tpxf = uitofp i16 %tpx to float
++  %tpyf = uitofp i16 %tpy to float
++  %m = load i32, ptr addrspace(2) %mode, align 4
++  %is_a = icmp eq i32 %m, 0
++  br i1 %is_a, label %path_a, label %path_b
++
++path_a:
++  ; cell (bx, by)
++  %c00_0 = insertelement <2 x i16> undef, i16 %bx, i64 0
++  %c00 = insertelement <2 x i16> %c00_0, i16 %by, i64 1
++  %p00 = call ptr addrspace(4) @air.imageblock_data(<2 x i16> %c00, i32 0, i16 0)
++  %x00 = add i16 %ox, %gx0
++  %y00 = add i16 %oy, %by
++  %x00f = uitofp i16 %x00 to float
++  %y00f = uitofp i16 %y00 to float
++  %v00_0 = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 0.0>, float %x00f, i64 0
++  %v00_1 = insertelement <4 x float> %v00_0, float %y00f, i64 1
++  %v00_2 = insertelement <4 x float> %v00_1, float %tpxf, i64 2
++  %v00 = insertelement <4 x float> %v00_2, float %tpyf, i64 3
++  store <4 x float> %v00, ptr addrspace(4) %p00, align 16
++  ; cell (bx+1, by)
++  %c10_0 = insertelement <2 x i16> undef, i16 %bx1, i64 0
++  %c10 = insertelement <2 x i16> %c10_0, i16 %by, i64 1
++  %p10 = call ptr addrspace(4) @air.imageblock_data(<2 x i16> %c10, i32 0, i16 0)
++  %x10 = add i16 %ox, %bx1
++  %x10f = uitofp i16 %x10 to float
++  %v10_0 = insertelement <4 x float> %v00, float %x10f, i64 0
++  store <4 x float> %v10_0, ptr addrspace(4) %p10, align 16
++  ; cell (bx, by+1)
++  %c01_0 = insertelement <2 x i16> undef, i16 %bx, i64 0
++  %c01 = insertelement <2 x i16> %c01_0, i16 %by1, i64 1
++  %p01 = call ptr addrspace(4) @air.imageblock_data(<2 x i16> %c01, i32 0, i16 0)
++  %y01 = add i16 %oy, %by1
++  %y01f = uitofp i16 %y01 to float
++  %v01_1 = insertelement <4 x float> %v00, float %y01f, i64 1
++  store <4 x float> %v01_1, ptr addrspace(4) %p01, align 16
++  ; cell (bx+1, by+1)
++  %c11_0 = insertelement <2 x i16> undef, i16 %bx1, i64 0
++  %c11 = insertelement <2 x i16> %c11_0, i16 %by1, i64 1
++  %p11 = call ptr addrspace(4) @air.imageblock_data(<2 x i16> %c11, i32 0, i16 0)
++  %v11 = insertelement <4 x float> %v01_1, float %x10f, i64 0
++  store <4 x float> %v11, ptr addrspace(4) %p11, align 16
++  call void @air.wg.barrier(i32 8, i32 1)
++  br label %guard_p
++
++path_b:
++  %pb00_0 = insertelement <2 x i16> undef, i16 %bx, i64 0
++  %pb00 = insertelement <2 x i16> %pb00_0, i16 %by, i64 1
++  %pp00 = call ptr addrspace(4) @air.imageblock_data(<2 x i16> %pb00, i32 0, i16 0)
++  store <4 x float> <float 99.0, float 99.0, float 99.0, float 99.0>, ptr addrspace(4) %pp00, align 16
++  call void @air.wg.barrier(i32 8, i32 1)
++  br label %guard_p
++
++guard_p:
++  %o = or i16 %lx, %ly
++  %g = icmp eq i16 %o, 0
++  br i1 %g, label %write, label %done
++
++write:
++  %first = call ptr addrspace(4) @air.imageblock_data(<2 x i16> zeroinitializer, i32 0, i16 0)
++  %at0 = insertelement <2 x i16> undef, i16 %ox, i64 0
++  %at = insertelement <2 x i16> %at0, i16 %oy, i64 1
++  call void @air.write_imageblock_slice_to_texture_2d.i16.v4f32(ptr addrspace(1) %out, ptr addrspace(4) %first, i1 true, <2 x i16> zeroinitializer, <2 x i16> <i16 32, i16 32>, <2 x i16> %at, i16 0, i1 false, i32 2)
++  br label %done
++
++done:
++  ret void
++}
++
++declare ptr addrspace(4) @air.imageblock_data(<2 x i16>, i32, i16)
++declare void @air.wg.barrier(i32, i32)
++declare void @air.write_imageblock_slice_to_texture_2d.i16.v4f32(ptr addrspace(1), ptr addrspace(4), i1, <2 x i16>, <2 x i16>, <2 x i16>, i16, i1, i32)
++
++!air.kernel = !{!0}
++!0 = !{ptr @coop_32x32, !1, !2}
++!1 = !{}
++!2 = !{!3, !5, !6, !7, !8}
++!3 = !{i32 0, !"air.imageblock", !"explicit", !"air.imageblock_data_size", i32 16, !"air.struct_type_info", !4, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"imageblock<Cell, layout_explicit>", !"air.arg_name", !"block"}
++!4 = !{i32 0, i32 16, i32 0, !"float4", !"colour"}
++!5 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, write>", !"air.arg_name", !"out"}
++!6 = !{i32 2, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"lid"}
++!7 = !{i32 3, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"tgp"}
++!8 = !{i32 4, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"mode"}
++"#;
++
++    // Kernel 2: 16x16 threads per threadgroup, 16x16 imageblock, uniform mixed-barrier preds
++    // (`path_fast` without barrier, `path_slow` with barrier) + `gid` passed as slice coord.
++    let ir_gid = r#"%"struct.metal::_imageblock_base" = type { ptr addrspace(4) }
++
++define void @coop_gid_16x16(%"struct.metal::_imageblock_base" %block, ptr addrspace(1) %out, <2 x i16> %gid, <2 x i16> %lid, ptr addrspace(2) %mode) {
++entry:
++  %cell = call ptr addrspace(4) @air.imageblock_data(<2 x i16> %lid, i32 0, i16 0)
++  %gx = extractelement <2 x i16> %gid, i64 0
++  %gy = extractelement <2 x i16> %gid, i64 1
++  %gxf = uitofp i16 %gx to float
++  %gyf = uitofp i16 %gy to float
++  %m = load i32, ptr addrspace(2) %mode, align 4
++  %fast = icmp eq i32 %m, 0
++  br i1 %fast, label %path_fast, label %path_slow
++
++path_fast:
++  %a0 = insertelement <4 x float> <float 0.0, float 0.0, float 10.0, float 1.0>, float %gxf, i64 0
++  %a1 = insertelement <4 x float> %a0, float %gyf, i64 1
++  store <4 x float> %a1, ptr addrspace(4) %cell, align 16
++  br label %guard_p
++
++path_slow:
++  %b0 = insertelement <4 x float> <float 0.0, float 0.0, float 20.0, float 2.0>, float %gxf, i64 0
++  %b1 = insertelement <4 x float> %b0, float %gyf, i64 1
++  store <4 x float> %b1, ptr addrspace(4) %cell, align 16
++  call void @air.wg.barrier(i32 8, i32 1)
++  br label %guard_p
++
++guard_p:
++  %lx = extractelement <2 x i16> %lid, i64 0
++  %ly = extractelement <2 x i16> %lid, i64 1
++  %o = or i16 %lx, %ly
++  %g = icmp eq i16 %o, 0
++  br i1 %g, label %write, label %done
++
++write:
++  %first = call ptr addrspace(4) @air.imageblock_data(<2 x i16> zeroinitializer, i32 0, i16 0)
++  call void @air.write_imageblock_slice_to_texture_2d.i16.v4f32(ptr addrspace(1) %out, ptr addrspace(4) %first, i1 true, <2 x i16> zeroinitializer, <2 x i16> <i16 16, i16 16>, <2 x i16> %gid, i16 0, i1 false, i32 2)
++  br label %done
++
++done:
++  ret void
++}
++
++declare ptr addrspace(4) @air.imageblock_data(<2 x i16>, i32, i16)
++declare void @air.wg.barrier(i32, i32)
++declare void @air.write_imageblock_slice_to_texture_2d.i16.v4f32(ptr addrspace(1), ptr addrspace(4), i1, <2 x i16>, <2 x i16>, <2 x i16>, i16, i1, i32)
++
++!air.kernel = !{!0}
++!0 = !{ptr @coop_gid_16x16, !1, !2}
++!1 = !{}
++!2 = !{!3, !5, !6, !7, !8}
++!3 = !{i32 0, !"air.imageblock", !"explicit", !"air.imageblock_data_size", i32 16, !"air.struct_type_info", !4, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"imageblock<Cell, layout_explicit>", !"air.arg_name", !"block"}
++!4 = !{i32 0, i32 16, i32 0, !"float4", !"colour"}
++!5 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, write>", !"air.arg_name", !"out"}
++!6 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"gid"}
++!7 = !{i32 3, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"lid"}
++!8 = !{i32 4, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"mode"}
++"#;
++
++    let scratch = Scratch::new("coop-imageblock-32x32");
++    let options = DeviceOptions {
++        kinds: match cfg!(m2v_cpu_icd) {
++            true => vec![DeviceKind::Cpu],
++            false => vec![
++                DeviceKind::Discrete,
++                DeviceKind::Integrated,
++                DeviceKind::Virtual,
++            ],
++        },
++        shader_cache: ShaderCacheOptions {
++            directory: Some(scratch.0.clone()),
++            ..ShaderCacheOptions::default()
++        },
++        ..DeviceOptions::default()
++    };
++    let device = Device::system_default_with(&options).unwrap();
++    let queue = device.new_command_queue().unwrap();
++
++    // 1) 32x32 imageblock over 2x2 threadgroups = 64x64 texture (4096 texels, 1024 per group).
++    let bc1 = metal2vulkan_devtools::llvm_assemble_text(ir_32x32).unwrap();
++    let lib1 = device.new_library_with_compile_library(
++        metal2vulkan::library::Library::from_air(&bc1).unwrap(),
++    );
++    let fn1 = lib1.new_function_with_name("coop_32x32").unwrap();
++    let desc1 = ComputePipelineDescriptor::new(StageSource::Function(fn1.function_descriptor()));
++    let state1 = device
++        .new_compute_pipeline_state(&desc1, &PipelineOptions::default())
++        .unwrap();
++    assert_eq!(
++        state1.imageblock_memory_length_for_dimensions(Size::new(32, 32, 1)),
++        32 * 32 * 16
++    );
++
++    const W1: u64 = 64;
++    const H1: u64 = 64;
++    let mut td1 = TextureDescriptor::texture_2d(PixelFormat::RGBA32Float, W1, H1, false);
++    td1.usage = TextureUsage::SHADER_WRITE;
++    td1.resource_options = ResourceOptions::private();
++    let tex1 = device.new_texture(&td1).unwrap();
++    let readback1 = device
++        .new_buffer(W1 * H1 * 16, ResourceOptions::shared())
++        .unwrap();
++    // Sentinel fill to prove every single texel is written (not accidentally zero).
++    unsafe {
++        std::ptr::write_bytes(readback1.contents().unwrap().as_ptr(), 0xCD, (W1 * H1 * 16) as usize);
++    }
++
++    let cb = queue.command_buffer().unwrap();
++    let mut enc = cb.compute_command_encoder().unwrap();
++    enc.set_compute_pipeline_state(&state1).unwrap();
++    enc.set_imageblock_size(32, 32).unwrap();
++    enc.set_texture(Some(&tex1), 0).unwrap();
++    enc.set_bytes(&0u32.to_le_bytes(), 0).unwrap();
++    enc.dispatch_threadgroups(Size::new(2, 2, 1), Size::new(16, 16, 1))
++        .unwrap();
++    enc.end_encoding().unwrap();
++
++    let mut blit = cb.blit_command_encoder().unwrap();
++    blit.copy_from_texture_to_buffer(
++        &tex1,
++        0,
++        0,
++        Origin::new(0, 0, 0),
++        Size::new(W1, H1, 1),
++        &readback1,
++        0,
++        W1 * 16,
++        W1 * H1 * 16,
++        BlitOption::None,
++    )
++    .unwrap();
++    blit.end_encoding().unwrap();
++    cb.commit().unwrap();
++    cb.wait_until_completed_for(WAIT).unwrap();
++    assert_eq!(cb.status(), CommandBufferStatus::Completed);
++
++    let got1: Vec<f32> = unsafe {
++        std::slice::from_raw_parts(
++            readback1.contents().unwrap().as_ptr() as *const f32,
++            (W1 * H1 * 4) as usize,
++        )
++    }
++    .to_vec();
++    for y in 0..H1 {
++        for x in 0..W1 {
++            let i = ((y * W1 + x) * 4) as usize;
++            let want = [x as f32, y as f32, (x / 32) as f32, (y / 32) as f32];
++            assert_eq!(
++                &got1[i..i + 4],
++                &want,
++                "coop_32x32 mismatch at ({x}, {y})"
++            );
++        }
++    }
++
++    // 2) 16x16 imageblock over 2x2 threadgroups = 32x32 texture, testing BOTH path_fast (no
++    // barrier in pred) and path_slow (barrier in pred) + `gid` origin substitution across all 4
++    // threadgroups (non-zero group origins!).
++    let bc2 = metal2vulkan_devtools::llvm_assemble_text(ir_gid).unwrap();
++    let lib2 = device.new_library_with_compile_library(
++        metal2vulkan::library::Library::from_air(&bc2).unwrap(),
++    );
++    let fn2 = lib2.new_function_with_name("coop_gid_16x16").unwrap();
++    let desc2 = ComputePipelineDescriptor::new(StageSource::Function(fn2.function_descriptor()));
++    let state2 = device
++        .new_compute_pipeline_state(&desc2, &PipelineOptions::default())
++        .unwrap();
++
++    const W2: u64 = 32;
++    const H2: u64 = 32;
++    let mut td2 = TextureDescriptor::texture_2d(PixelFormat::RGBA32Float, W2, H2, false);
++    td2.usage = TextureUsage::SHADER_WRITE;
++    td2.resource_options = ResourceOptions::private();
++    let tex2 = device.new_texture(&td2).unwrap();
++    let readback2 = device
++        .new_buffer(W2 * H2 * 16, ResourceOptions::shared())
++        .unwrap();
++
++    for (mode, z, w) in [(0u32, 10.0f32, 1.0f32), (1u32, 20.0f32, 2.0f32)] {
++        let cb = queue.command_buffer().unwrap();
++        let mut enc = cb.compute_command_encoder().unwrap();
++        enc.set_compute_pipeline_state(&state2).unwrap();
++        enc.set_imageblock_size(16, 16).unwrap();
++        enc.set_texture(Some(&tex2), 0).unwrap();
++        enc.set_bytes(&mode.to_le_bytes(), 0).unwrap();
++        enc.dispatch_threadgroups(Size::new(2, 2, 1), Size::new(16, 16, 1))
++            .unwrap();
++        enc.end_encoding().unwrap();
++
++        let mut blit = cb.blit_command_encoder().unwrap();
++        blit.copy_from_texture_to_buffer(
++            &tex2,
++            0,
++            0,
++            Origin::new(0, 0, 0),
++            Size::new(W2, H2, 1),
++            &readback2,
++            0,
++            W2 * 16,
++            W2 * H2 * 16,
++            BlitOption::None,
++        )
++        .unwrap();
++        blit.end_encoding().unwrap();
++        cb.commit().unwrap();
++        cb.wait_until_completed_for(WAIT).unwrap();
++        assert_eq!(cb.status(), CommandBufferStatus::Completed);
++
++        let got2: Vec<f32> = unsafe {
++            std::slice::from_raw_parts(
++                readback2.contents().unwrap().as_ptr() as *const f32,
++                (W2 * H2 * 4) as usize,
++            )
++        }
++        .to_vec();
++        for y in 0..H2 {
++            for x in 0..W2 {
++                let i = ((y * W2 + x) * 4) as usize;
++                let want = [x as f32, y as f32, z, w];
++                assert_eq!(
++                    &got2[i..i + 4],
++                    &want,
++                    "coop_gid_16x16 mode={mode} mismatch at ({x}, {y})"
++                );
++            }
++        }
++    }
++}
+diff --git a/crates/metal2vulkan/src/lower/dispatch.rs b/crates/metal2vulkan/src/lower/dispatch.rs
+index bf19a2b..f74e891 100644
+--- a/crates/metal2vulkan/src/lower/dispatch.rs
++++ b/crates/metal2vulkan/src/lower/dispatch.rs
+@@ -1875,6 +1875,24 @@ impl KernelDecl {
+         self.size3(fb)
+     }
+ 
++    /// The grid position of thread `(0, 0, 0)` of this threadgroup (`group_pos * nominal_size`, or
++    /// `folded * size` for folded groups): the uniform origin substituted when a cooperative
++    /// imageblock slice write passes `[[thread_position_in_grid]]` under a `tid.xy == 0` guard.
++    pub fn group_origin(
++        &self,
++        fb: &mut FunctionBuilder<'_>,
++        region: &mut RegionFn<'_>,
++    ) -> BResult<SValue> {
++        if self.folded_groups {
++            let g = self.folded(fb, region)?.0;
++            let s = self.size3(fb)?;
++            return fb.binary(BinOp::IMul, g, s);
++        }
++        let (base, l) = self.region(fb, region)?;
++        let g = self.group_pos(fb, base)?;
++        fb.binary(BinOp::IMul, g, l)
++    }
++
+     /// The value of builtin `b` as a `u32` or `uvec3` ([`KernelBuiltin::is_vector`]). `region`
+     /// produces the `DispatchRegion` push field's value; it is called only when the kernel reads
+     /// a grid builtin.
+diff --git a/crates/metal2vulkan/src/lower/texture/cooperative.rs b/crates/metal2vulkan/src/lower/texture/cooperative.rs
+index a43814a..9bb3712 100644
+--- a/crates/metal2vulkan/src/lower/texture/cooperative.rs
++++ b/crates/metal2vulkan/src/lower/texture/cooperative.rs
+@@ -50,19 +50,33 @@ use crate::air::ir::{
+     AddrSpace, BinOp, BlockId, Body, Callee, CastOp, Const, InstId, InstKind, IntPredicate, Type,
+     Value,
+ };
++use crate::air::Entry;
+ use crate::budget::Meter;
+ use crate::error::Error;
+ use crate::graph::LoopForest;
+ use crate::lower::select::SelectCx;
+ use crate::lower::simd::uniform::{Among, Uniformity};
+ 
+-/// The guard condition of slice write `call` when every invocation may share the write (module
+-/// docs), else `None`.
++/// How a cooperative imageblock slice write is lowered (`guard`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) struct Cooperative {
++    /// The guard branch condition instruction (replaced by `true` in `lower::emit`).
++    pub cond: InstId,
++    /// Emit a workgroup barrier before the cooperative slice loop when `p` is workgroup-uniform
++    /// and merges a barrier predecessor with a non-barrier predecessor (e.g. a uniform 1x1 path).
++    pub pre_barrier: bool,
++    /// When the slice's 2D plane coordinate is `[[thread_position_in_grid]]` under a guard proving
++    /// `tid.xy == (0, 0)`, its bit width (`16` or `32`) for substituting the uniform group origin.
++    pub grid_origin_bits: Option<u8>,
++}
++
++/// The cooperative lowering of slice write `call` when every invocation may share the write
++/// (module docs), else `None`.
+ pub(super) fn guard(
+     cx: &SelectCx<'_>,
+     call: InstId,
+     m: &mut Meter,
+-) -> Result<Option<InstId>, Error> {
++) -> Result<Option<Cooperative>, Error> {
+     let e = cx.entry;
+     let body = cx.body;
+     if !matches!(e.ep.stage, Stage::Kernel { .. })
+@@ -94,18 +108,25 @@ pub(super) fn guard(
+     if !at_origin_true(cx, *c, m)? || !only_branch_uses(body, cond, p, m)? {
+         return Ok(None);
+     }
+-    if !after_barrier(body, p, m)? || !merge_reads_none_of(body, merge, a, m)? {
++    let Some(pre_barrier) = after_barrier(e, body, p, m)? else {
++        return Ok(None);
++    };
++    if !merge_reads_none_of(body, merge, a, m)? {
+         return Ok(None);
+     }
+     let loops = LoopForest::compute(&e.cfg, m)?;
+     let u = Uniformity::under_barriers(e, body, Among::Workgroup, &loops, m)?;
+     let held = match u.is_uniform(p) {
+-        true => region_holds(cx, &u, a, call, m),
+-        false => Ok(false),
++        true => region_holds(cx, &u, a, call, *c, m),
++        false => Ok(None),
+     };
+     m.release(u.ledger_bytes());
+     m.release(loops.ledger_bytes());
+-    Ok(held?.then_some(cond))
++    Ok(held?.map(|grid_origin_bits| Cooperative {
++        cond,
++        pre_barrier,
++        grid_origin_bits,
++    }))
+ }
+ 
+ /// The kernel has an explicit imageblock of its own, not one aliasing a tile's.
+@@ -188,17 +209,26 @@ fn effect_free(cx: &SelectCx<'_>, kind: &InstKind) -> bool {
+     }
+ }
+ 
+-/// Whether block `p` holds a threadgroup barrier ordering threadgroup or imageblock memory after
+-/// which it computes nothing with an effect before its terminator.
+-fn after_barrier(body: &Body, p: BlockId, m: &mut Meter) -> Result<bool, Error> {
+-    let Some(k) = body.blocks.get(p) else {
+-        return Ok(false);
++/// What walking back from a block's terminator finds before its first non-pure instruction.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum BlockBarrier {
++    /// A threadgroup barrier ordering threadgroup or imageblock memory, followed only by pure ops.
++    Barrier,
++    /// Only pure instructions in the block (no barrier and no effectful op).
++    Pure,
++    /// An effectful instruction (or a barrier lacking threadgroup/imageblock memory flags).
++    Blocked,
++}
++
++fn block_barrier(body: &Body, b: BlockId, m: &mut Meter) -> Result<BlockBarrier, Error> {
++    let Some(k) = body.blocks.get(b) else {
++        return Ok(BlockBarrier::Blocked);
+     };
+     // Walk back from the terminator to the last barrier.
+     for id in k.inst_ids().rev().skip(1) {
+         m.tick(1)?;
+         let Some(inst) = body.insts.get(id) else {
+-            return Ok(false);
++            return Ok(BlockBarrier::Blocked);
+         };
+         if let InstKind::Call(call) = &inst.kind {
+             if let Callee::Air {
+@@ -211,14 +241,55 @@ fn after_barrier(body: &Body, p: BlockId, m: &mut Meter) -> Result<bool, Error>
+                 ..
+             } = &call.callee
+             {
+-                return Ok(flags.threadgroup || flags.threadgroup_imageblock);
++                return Ok(if flags.threadgroup || flags.threadgroup_imageblock {
++                    BlockBarrier::Barrier
++                } else {
++                    BlockBarrier::Blocked
++                });
+             }
+         }
+         if !pure_kind(&inst.kind) {
+-            return Ok(false);
++            return Ok(BlockBarrier::Blocked);
++        }
++    }
++    Ok(BlockBarrier::Pure)
++}
++
++/// Whether block `p`'s terminator is reached after a threadgroup barrier ordering threadgroup or
++/// imageblock memory:
++/// - `Some(false)`: `p` itself holds such a barrier (followed only by pure instructions), or `p`
++///   is pure and every predecessor of `p` holds such a barrier followed only by pure instructions;
++/// - `Some(true)`: `p` is pure and merges at least one such barrier predecessor with a non-barrier
++///   predecessor; once `p` is verified workgroup-uniform, emission inserts a workgroup barrier
++///   before the cooperative slice loop;
++/// - `None`: `p` has an effectful instruction after any barrier, or no incoming edge ends in one.
++fn after_barrier(
++    e: &Entry,
++    body: &Body,
++    p: BlockId,
++    m: &mut Meter,
++) -> Result<Option<bool>, Error> {
++    match block_barrier(body, p, m)? {
++        BlockBarrier::Barrier => Ok(Some(false)),
++        BlockBarrier::Blocked => Ok(None),
++        BlockBarrier::Pure => {
++            let mut total = 0usize;
++            let mut with_barrier = 0usize;
++            for pred in e.cfg.predecessors(p) {
++                total += 1;
++                if block_barrier(body, pred, m)? == BlockBarrier::Barrier {
++                    with_barrier += 1;
++                }
++            }
++            if total > 0 && with_barrier == total {
++                Ok(Some(false))
++            } else if with_barrier > 0 {
++                Ok(Some(true))
++            } else {
++                Ok(None)
++            }
+         }
+     }
+-    Ok(false)
+ }
+ 
+ /// Arithmetic and lane operations alone (no memory access, no call).
+@@ -266,14 +337,17 @@ fn merge_reads_none_of(
+ }
+ 
+ /// Whether block `a` computes only workgroup-uniform values without effect besides its slice
+-/// writes (`call` among them), whose operands are uniform, and its terminator.
++/// writes (`call` among them), whose operands are uniform (or `[[thread_position_in_grid]]` as a
++/// 2D slice coordinate when `cond` proves `tid.xy == 0`), and its terminator. Returns
++/// `Some(grid_origin_bits)` for `call` when the region holds, else `None`.
+ fn region_holds(
+     cx: &SelectCx<'_>,
+     u: &Uniformity,
+     a: BlockId,
+     call: InstId,
++    cond: Value,
+     m: &mut Meter,
+-) -> Result<bool, Error> {
++) -> Result<Option<Option<u8>>, Error> {
+     if cx
+         .body
+         .insts
+@@ -281,18 +355,20 @@ fn region_holds(
+         .and_then(|i| slice_write(&i.kind))
+         .is_none()
+     {
+-        return Ok(false);
++        return Ok(None);
+     }
+     let e = cx.entry;
+     let body = cx.body;
+     let Some(k) = body.blocks.get(a) else {
+-        return Ok(false);
++        return Ok(None);
+     };
++    let xy_zero = !cx.inputs.flat_grid && implies_local_xy_zero(cx, cond, DEPTH, m)?;
++    let mut call_grid_origin_bits = None;
+     let term = k.last();
+     for id in k.inst_ids() {
+         m.tick(1)?;
+         let Some(inst) = body.insts.get(id) else {
+-            return Ok(false);
++            return Ok(None);
+         };
+         if Some(id) == term {
+             continue;
+@@ -303,20 +379,237 @@ fn region_holds(
+             let role = |r| t.layout().index(r).and_then(|i| c.args.get(i)).copied();
+             let implicit = role(TexRole::Opaque(2)).is_some_and(|f| is_false(cx, f));
+             let ignored = role(TexRole::Opaque(4)).filter(|_| implicit);
+-            if !c.args.iter().all(|v| {
+-                Some(*v) == ignored || imageblock_pointer(cx, *v) || u.is_uniform_value(e, *v)
+-            }) {
+-                return Ok(false);
++            let coord_idx = t.layout().index(TexRole::Coord);
++            for (idx, v) in c.args.iter().enumerate() {
++                if Some(*v) == ignored || imageblock_pointer(cx, *v) || u.is_uniform_value(e, *v) {
++                    continue;
++                }
++                if Some(idx) == coord_idx && xy_zero {
++                    if let Some(bits) = grid_origin_bits(cx, *v) {
++                        if id == call {
++                            call_grid_origin_bits = Some(bits);
++                        }
++                        continue;
++                    }
++                }
++                return Ok(None);
+             }
+             continue;
+         }
+         let v = Value::Inst(id);
+-        if !effect_free(cx, &inst.kind) || !(imageblock_pointer(cx, v) || u.is_uniform_value(e, v))
++        if !effect_free(cx, &inst.kind)
++            || !(imageblock_pointer(cx, v)
++                || u.is_uniform_value(e, v)
++                || partial_uniform_vector(e, u, &inst.kind))
+         {
+-            return Ok(false);
++            return Ok(None);
+         }
+     }
+-    Ok(true)
++    Ok(Some(call_grid_origin_bits))
++}
++
++/// Whether `kind` is a pure vector-lane insertion of a uniform element at a uniform index (e.g.
++/// LLVM assembling a uniform `<2 x i16>` by inserting lane 0 into `undef`, then lane 1). Because
++/// no value computed in `A` escapes `A` and every slice-write operand must still be uniform, an
++/// intermediate vector with an `undef` lane that is overwritten before use is safe to run in all
++/// invocations.
++fn partial_uniform_vector(e: &Entry, u: &Uniformity, kind: &InstKind) -> bool {
++    match kind {
++        InstKind::InsertElement { elt, idx, .. } => {
++            u.is_uniform_value(e, *elt) && u.is_uniform_value(e, *idx)
++        }
++        _ => false,
++    }
++}
++
++/// If `v` is the kernel's 2D `[[thread_position_in_grid]]` parameter of 16- or 32-bit lanes,
++/// returns its lane bit width (`16` or `32`).
++fn grid_origin_bits(cx: &SelectCx<'_>, v: Value) -> Option<u8> {
++    let Value::Arg(arg) = v else {
++        return None;
++    };
++    let is_gid = cx.entry.ep.params.iter().any(|b| {
++        b.param == arg.raw()
++            && matches!(b.role, ParamRole::Builtin(Builtin::ThreadPositionInGrid))
++    });
++    if !is_gid {
++        return None;
++    }
++    match int_shape(cx, v) {
++        Some((bits @ (16 | 32), 2)) => Some(bits),
++        _ => None,
++    }
++}
++
++/// Whether `v` is a constant zero (integer `0`, `null`, or aggregate of zeros).
++fn is_zero_const(cx: &SelectCx<'_>, v: Value) -> bool {
++    let Value::Const(k) = v else {
++        return false;
++    };
++    let consts = cx.entry.module.consts();
++    match consts.get(k).map(|c| &c.value) {
++        Some(Const::Int(0) | Const::Null) => true,
++        Some(Const::Aggregate(parts)) => parts
++            .iter()
++            .all(|p| matches!(consts.get(*p).map(|c| &c.value), Some(Const::Int(0) | Const::Null))),
++        _ => false,
++    }
++}
++
++/// Constant unsigned integer value of `v`, if any.
++fn const_uint(cx: &SelectCx<'_>, v: Value) -> Option<u64> {
++    let Value::Const(k) = v else {
++        return None;
++    };
++    match cx.entry.module.consts().get(k).map(|c| &c.value) {
++        Some(Const::Int(x)) => Some(*x),
++        Some(Const::Null) => Some(0),
++        _ => None,
++    }
++}
++
++/// Bitmask of `thread_position_in_threadgroup` lanes (bit 0 = `x`, bit 1 = `y`) that are
++/// mathematically forced to `0` whenever integer value `v == 0`.
++fn zero_tid_lanes(cx: &SelectCx<'_>, v: Value, depth: u32, m: &mut Meter) -> Result<u8, Error> {
++    m.tick(1)?;
++    let Some(depth) = depth.checked_sub(1) else {
++        return Ok(0);
++    };
++    let e = cx.entry;
++    Ok(match v {
++        Value::Arg(arg) => {
++            let role = e
++                .ep
++                .params
++                .iter()
++                .find(|b| b.param == arg.raw())
++                .map(|b| &b.role);
++            match role {
++                Some(ParamRole::Builtin(Builtin::ThreadIndexInThreadgroup)) => 0b11,
++                Some(ParamRole::Builtin(Builtin::ThreadPositionInThreadgroup)) => {
++                    match int_shape(cx, v) {
++                        Some((_, 1)) => 0b01,
++                        Some((_, n)) if n >= 2 => 0b11,
++                        _ => 0,
++                    }
++                }
++                _ => 0,
++            }
++        }
++        Value::Inst(id) => {
++            let Some(inst) = cx.body.insts.get(id) else {
++                return Ok(0);
++            };
++            match &inst.kind {
++                InstKind::BinOp {
++                    op: BinOp::Or,
++                    a,
++                    b,
++                    ..
++                } => zero_tid_lanes(cx, *a, depth, m)? | zero_tid_lanes(cx, *b, depth, m)?,
++                InstKind::Cast {
++                    op: CastOp::ZExt,
++                    v: from,
++                } => zero_tid_lanes(cx, *from, depth, m)?,
++                InstKind::ExtractElement { vec, idx } => {
++                    if let (Value::Arg(arg), Some(lane @ (0 | 1))) = (*vec, const_uint(cx, *idx)) {
++                        let is_tid = e.ep.params.iter().any(|b| {
++                            b.param == arg.raw()
++                                && matches!(
++                                    b.role,
++                                    ParamRole::Builtin(Builtin::ThreadPositionInThreadgroup)
++                                )
++                        });
++                        if is_tid {
++                            1u8 << lane
++                        } else {
++                            0
++                        }
++                    } else {
++                        0
++                    }
++                }
++                _ => 0,
++            }
++        }
++        Value::Const(_) => 0,
++    })
++}
++
++/// Bitmask of `thread_position_in_threadgroup` lanes (bit 0 = `x`, bit 1 = `y`) that are
++/// mathematically forced to `0` whenever `i1` condition `c` evaluates to `true`.
++fn cond_zero_tid_lanes(cx: &SelectCx<'_>, c: Value, depth: u32, m: &mut Meter) -> Result<u8, Error> {
++    m.tick(1)?;
++    let Some(depth) = depth.checked_sub(1) else {
++        return Ok(0);
++    };
++    let Value::Inst(id) = c else {
++        return Ok(0);
++    };
++    let Some(inst) = cx.body.insts.get(id) else {
++        return Ok(0);
++    };
++    Ok(match &inst.kind {
++        InstKind::ICmp {
++            pred: IntPredicate::Eq,
++            a,
++            b,
++        } => {
++            if is_zero_const(cx, *b) {
++                zero_tid_lanes(cx, *a, depth, m)?
++            } else if is_zero_const(cx, *a) {
++                zero_tid_lanes(cx, *b, depth, m)?
++            } else {
++                0
++            }
++        }
++        InstKind::BinOp {
++            op: BinOp::And,
++            a,
++            b,
++            ..
++        } => cond_zero_tid_lanes(cx, *a, depth, m)? | cond_zero_tid_lanes(cx, *b, depth, m)?,
++        InstKind::Select { c: p, t, f, .. } if is_zero_const(cx, *f) => {
++            cond_zero_tid_lanes(cx, *p, depth, m)? | cond_zero_tid_lanes(cx, *t, depth, m)?
++        }
++        InstKind::Call(call) => match (&call.callee, &call.args[..]) {
++            (
++                Callee::Air {
++                    op: AirIntrinsic::BoolReduce(BoolReduce { all: true, .. }),
++                    ..
++                },
++                [Value::Inst(xi)],
++            ) => match cx.body.insts.get(*xi).map(|i| &i.kind) {
++                Some(InstKind::ICmp {
++                    pred: IntPredicate::Eq,
++                    a,
++                    b,
++                }) => {
++                    if is_zero_const(cx, *b) {
++                        zero_tid_lanes(cx, *a, depth, m)?
++                    } else if is_zero_const(cx, *a) {
++                        zero_tid_lanes(cx, *b, depth, m)?
++                    } else {
++                        0
++                    }
++                }
++                _ => 0,
++            },
++            _ => 0,
++        },
++        _ => 0,
++    })
++}
++
++/// Whether `cond == true` mathematically implies `tid.x == 0 && tid.y == 0` (so every invocation
++/// taking `A` in Metal has the workgroup's grid origin as its 2D `[[thread_position_in_grid]]`).
++fn implies_local_xy_zero(
++    cx: &SelectCx<'_>,
++    cond: Value,
++    depth: u32,
++    m: &mut Meter,
++) -> Result<bool, Error> {
++    Ok(cond_zero_tid_lanes(cx, cond, depth, m)? & 0b11 == 0b11)
+ }
+ 
+ /// The call of `kind` and its intrinsic when it is a slice write.
+diff --git a/crates/metal2vulkan/src/lower/texture/emit.rs b/crates/metal2vulkan/src/lower/texture/emit.rs
+index c7d416d..38bd767 100644
+--- a/crates/metal2vulkan/src/lower/texture/emit.rs
++++ b/crates/metal2vulkan/src/lower/texture/emit.rs
+@@ -3378,7 +3378,13 @@ fn slice<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, s: &Slice) -> BR
+     let within = and_kept(fb, live, within)?;
+     let kept = sparse_writes_kept(cx, fb, &s.image)?;
+     let within = and_kept(fb, within, kept)?;
+-    let origin = coordinate(cx, fb, &decl, &s.at)?;
++    let origin = match s.grid_origin_bits {
++        Some(bits) => {
++            let plane = grid_origin_plane(cx, fb, bits)?;
++            compose(cx, fb, &decl, &s.at, plane)?
++        }
++        None => coordinate(cx, fb, &decl, &s.at)?,
++    };
+     let (w, h) = imageblock::extent(fb)?;
+     let (bw, bh) = match s.size {
+         Some(v) => {
+@@ -3398,6 +3404,19 @@ fn slice<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, s: &Slice) -> BR
+     let var = fb.local_var(u, None)?;
+     let counter = fb.var_ptr(var)?;
+     fb.store(counter, first, MemAccess::default())?;
++    if s.pre_barrier {
++        let flags = crate::air::intrinsics::MemFlags {
++            threadgroup_imageblock: true,
++            texture: true,
++            ..Default::default()
++        };
++        let sem = crate::lower::sync::barrier::semantics(
++            flags,
++            MemoryOrder::AcquireRelease,
++            memory_model(cx.plan),
++        );
++        fb.control_barrier(Scope::Workgroup, Scope::Workgroup, sem)?;
++    }
+     let dims = coord_len(&decl);
+     let s = *s;
+     let mem = texel_memory(cx, fb, &s.image)?;
+@@ -3473,6 +3492,29 @@ fn slice<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, s: &Slice) -> BR
+     Ok(())
+ }
+ 
++/// The uniform 2D workgroup origin `(group_pos * nominal_size).xy` masked to `bits` (`16` or
++/// `32`), substituted for `[[thread_position_in_grid]]` on a cooperative slice write guarded by
++/// `tid.xy == 0` (`super::cooperative`).
++fn grid_origin_plane(
++    cx: &mut EmitCx<'_>,
++    fb: &mut FunctionBuilder<'_>,
++    bits: u8,
++) -> BResult<SValue> {
++    let decl: &crate::lower::emit::Declared = cx.decl;
++    let Some(k) = decl.families.dispatch.kernel.as_ref() else {
++        return Err(cx.fail("a cooperative slice write outside a kernel"));
++    };
++    let origin3 = k.group_origin(fb, &mut |fb| {
++        cx.push_field(fb, crate::pipeline::sym::PushField::DispatchRegion)
++    })?;
++    let plane = fb.vector_shuffle(origin3, origin3, &[0, 1])?;
++    if bits < 32 {
++        let mask = u32s(fb, 2, (1u32 << bits) - 1)?;
++        return fb.binary(BinOp::BitwiseAnd, plane, mask);
++    }
++    Ok(plane)
++}
++
+ /// A cooperative slice's first cell and step: the invocation's index in the threadgroup and the
+ /// threadgroup's threads.
+ fn shares(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<(SValue, SValue)> {
+diff --git a/crates/metal2vulkan/src/lower/texture/slice.rs b/crates/metal2vulkan/src/lower/texture/slice.rs
+index ecde8db..ef004bb 100644
+--- a/crates/metal2vulkan/src/lower/texture/slice.rs
++++ b/crates/metal2vulkan/src/lower/texture/slice.rs
+@@ -90,6 +90,12 @@ pub struct Slice {
+     /// Every invocation of the workgroup writes a strided share of the cells, then a workgroup
+     /// barrier (`super::cooperative`); else the writing invocation writes them all.
+     pub cooperative: bool,
++    /// Emit a workgroup barrier before the cooperative slice loop (`super::cooperative`).
++    pub pre_barrier: bool,
++    /// When a cooperative slice's 2D plane coordinate is `[[thread_position_in_grid]]` under a
++    /// `tid.xy == 0` guard, its lane width (`16` or `32`) for substituting the uniform group
++    /// origin.
++    pub grid_origin_bits: Option<u8>,
+ }
+ 
+ impl Slice {
+@@ -99,6 +105,12 @@ impl Slice {
+             + if self.guard { 48 } else { 0 }
+             + super::emit::class_write_words(self.class)
+             + if self.cooperative { 24 } else { 0 }
++            + if self.pre_barrier { 8 } else { 0 }
++            + if self.grid_origin_bits.is_some() {
++                24
++            } else {
++                0
++            }
+             + 320
+     }
+ }
+@@ -309,17 +321,18 @@ pub(super) fn select(
+     }
+     mark(cx, image, |u| u.write = true);
+     // Every invocation shares the write where its guard selects local id 0 at a uniform point.
+-    let cooperative = match super::cooperative::guard(cx, call, m)? {
+-        Some(cond) => {
+-            let v = cx
+-                .values
+-                .inst(cond)
+-                .ok_or_else(|| cx.invariant("a guard without a value"))?;
+-            cx.families.texture.cooperative.insert(v);
+-            true
+-        }
+-        None => false,
+-    };
++    let (cooperative, pre_barrier, grid_origin_bits) =
++        match super::cooperative::guard(cx, call, m)? {
++            Some(coop) => {
++                let v = cx
++                    .values
++                    .inst(coop.cond)
++                    .ok_or_else(|| cx.invariant("a guard without a value"))?;
++                cx.families.texture.cooperative.insert(v);
++                (true, coop.pre_barrier, coop.grid_origin_bits)
++            }
++            None => (false, false, None),
++        };
+     Ok(TextureStrategy::ImageblockSlice(Box::new(Slice {
+         image,
+         at,
+@@ -333,5 +346,7 @@ pub(super) fn select(
+         contained: imageblock::contained(cx),
+         class,
+         cooperative,
++        pre_barrier,
++        grid_origin_bits,
+     })))
+ }
+diff --git a/crates/metal2vulkan/src/tests/engine_imageblock.rs b/crates/metal2vulkan/src/tests/engine_imageblock.rs
+index 9022105..521560c 100644
+--- a/crates/metal2vulkan/src/tests/engine_imageblock.rs
++++ b/crates/metal2vulkan/src/tests/engine_imageblock.rs
+@@ -1160,3 +1160,389 @@ fn a_cell_holds_the_widest_access_through_its_pointer() {
+     }
+     assert!(ran > 0);
+ }
++
++
++/// QuartzCore blur/downsample shape: a uniform branch selects between two paths that each populate
++/// the imageblock and end in `@air.wg.barrier(8, 1)` before merging into a pure guard block `P`
++/// (`extractelement`/`or`/`icmp eq 0`/`br`). Every predecessor of `P` ends in a workgroup
++/// imageblock barrier, so `texture::cooperative` shares the slice write across all invocations.
++#[test]
++fn a_slice_after_multi_predecessor_barriers_is_shared() {
++    let ir = r#"%"struct.metal::_imageblock_base" = type { ptr addrspace(4) }
++
++define void @multi_pred_slice(%"struct.metal::_imageblock_base" %block, ptr addrspace(1) %out, <2 x i16> %lid, <2 x i16> %tgp, ptr addrspace(2) %mode) {
++entry:
++  %cell = call ptr addrspace(4) @air.imageblock_data(<2 x i16> %lid, i32 0, i16 0)
++  %x = extractelement <2 x i16> %lid, i64 0
++  %y = extractelement <2 x i16> %lid, i64 1
++  %xf = uitofp i16 %x to float
++  %yf = uitofp i16 %y to float
++  %m = load i32, ptr addrspace(2) %mode, align 4
++  %is_a = icmp eq i32 %m, 0
++  br i1 %is_a, label %path_a, label %path_b
++
++path_a:
++  %a0 = insertelement <4 x float> <float 0.0, float 0.0, float 7.0, float 9.0>, float %xf, i64 0
++  %a1 = insertelement <4 x float> %a0, float %yf, i64 1
++  store <4 x float> %a1, ptr addrspace(4) %cell, align 16
++  call void @air.wg.barrier(i32 8, i32 1)
++  br label %guard_p
++
++path_b:
++  %b0 = insertelement <4 x float> <float 0.0, float 0.0, float 11.0, float 13.0>, float %xf, i64 0
++  %b1 = insertelement <4 x float> %b0, float %yf, i64 1
++  store <4 x float> %b1, ptr addrspace(4) %cell, align 16
++  call void @air.wg.barrier(i32 8, i32 1)
++  br label %guard_p
++
++guard_p:
++  %gx = extractelement <2 x i16> %lid, i64 0
++  %gy = extractelement <2 x i16> %lid, i64 1
++  %o = or i16 %gx, %gy
++  %g = icmp eq i16 %o, 0
++  br i1 %g, label %write, label %done
++
++write:
++  %first = call ptr addrspace(4) @air.imageblock_data(<2 x i16> zeroinitializer, i32 0, i16 0)
++  %at = shl <2 x i16> %tgp, <i16 2, i16 2>
++  call void @air.write_imageblock_slice_to_texture_2d.i16.v4f32(ptr addrspace(1) %out, ptr addrspace(4) %first, i1 false, <2 x i16> zeroinitializer, <2 x i16> undef, <2 x i16> %at, i16 0, i1 false, i32 2)
++  br label %done
++
++done:
++  ret void
++}
++
++declare ptr addrspace(4) @air.imageblock_data(<2 x i16>, i32, i16)
++declare void @air.wg.barrier(i32, i32)
++declare void @air.write_imageblock_slice_to_texture_2d.i16.v4f32(ptr addrspace(1), ptr addrspace(4), i1, <2 x i16>, <2 x i16>, <2 x i16>, i16, i1, i32)
++
++!air.kernel = !{!0}
++!0 = !{ptr @multi_pred_slice, !1, !2}
++!1 = !{}
++!2 = !{!3, !5, !6, !7, !8}
++!3 = !{i32 0, !"air.imageblock", !"explicit", !"air.imageblock_data_size", i32 16, !"air.struct_type_info", !4, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"imageblock<Cell, layout_explicit>", !"air.arg_name", !"block"}
++!4 = !{i32 0, i32 16, i32 0, !"float4", !"colour"}
++!5 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, write>", !"air.arg_name", !"out"}
++!6 = !{i32 2, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"lid"}
++!7 = !{i32 3, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"tgp"}
++!8 = !{i32 4, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"mode"}
++"#;
++    let Some(bc) = assemble_text("multi_pred_slice", ir) else {
++        return;
++    };
++    let mut ran = 0;
++    for (stem, p) in committed_profiles().expect("profiles") {
++        let Some((plan, m)) = module(&bc, "multi_pred_slice", &stem, &p) else {
++            continue;
++        };
++        assert!(
++            !plan.families.texture.cooperative.is_empty(),
++            "{stem}: multi-pred barrier slice must lower cooperatively"
++        );
++        for (mode, z, w) in [(0u32, 7.0f32, 9.0f32), (1u32, 11.0f32, 13.0f32)] {
++            let d = Dispatch {
++                local: [4, 4],
++                block: [4, 4],
++                buffers: &[mode.to_le_bytes().to_vec()],
++                threadgroup: &[],
++            };
++            let (_, imgs) = run(&plan, &m, &d, &[poisoned(0, [4, 4], 1)]);
++            for y in 0..4u32 {
++                for x in 0..4u32 {
++                    assert_eq!(
++                        texel(&imgs[0], 0, x, y),
++                        [fl(x as f32), fl(y as f32), fl(z), fl(w)],
++                        "{stem} mode={mode} ({x}, {y})"
++                    );
++                }
++            }
++        }
++        ran += 1;
++    }
++    assert!(ran > 0);
++}
++
++/// Uniform mixed-barrier merge (`variable_blur_downsample_compute` shape) + `[[thread_position_in_grid]]`
++/// coordinate under a `(lid.x | lid.y) == 0` guard: one uniform predecessor ends in a workgroup
++/// barrier and the other does not (emitting a pre-barrier before the cooperative loop), and `gid`
++/// is replaced by the uniform workgroup origin. A weaker guard (`lid.x == 0`, not forcing
++/// `lid.y == 0`) must NOT lower cooperatively when `gid` is passed as the slice coordinate.
++#[test]
++fn a_slice_after_uniform_mixed_barrier_preds_and_gid_origin_is_shared() {
++    let make_ir = |guard: &str| {
++        format!(
++            r#"%"struct.metal::_imageblock_base" = type {{ ptr addrspace(4) }}
++
++define void @mixed_gid_slice(%"struct.metal::_imageblock_base" %block, ptr addrspace(1) %out, <2 x i16> %gid, <2 x i16> %lid, ptr addrspace(2) %mode) {{
++entry:
++  %cell = call ptr addrspace(4) @air.imageblock_data(<2 x i16> %lid, i32 0, i16 0)
++  %x = extractelement <2 x i16> %lid, i64 0
++  %y = extractelement <2 x i16> %lid, i64 1
++  %xf = uitofp i16 %x to float
++  %yf = uitofp i16 %y to float
++  %m = load i32, ptr addrspace(2) %mode, align 4
++  %fast = icmp eq i32 %m, 0
++  br i1 %fast, label %path_fast, label %path_slow
++
++path_fast:
++  %a0 = insertelement <4 x float> <float 0.0, float 0.0, float 3.0, float 5.0>, float %xf, i64 0
++  %a1 = insertelement <4 x float> %a0, float %yf, i64 1
++  store <4 x float> %a1, ptr addrspace(4) %cell, align 16
++  br label %guard_p
++
++path_slow:
++  %b0 = insertelement <4 x float> <float 0.0, float 0.0, float 15.0, float 17.0>, float %xf, i64 0
++  %b1 = insertelement <4 x float> %b0, float %yf, i64 1
++  store <4 x float> %b1, ptr addrspace(4) %cell, align 16
++  call void @air.wg.barrier(i32 8, i32 1)
++  br label %guard_p
++
++guard_p:
++{guard}  br i1 %g, label %write, label %done
++
++write:
++  %first = call ptr addrspace(4) @air.imageblock_data(<2 x i16> zeroinitializer, i32 0, i16 0)
++  call void @air.write_imageblock_slice_to_texture_2d.i16.v4f32(ptr addrspace(1) %out, ptr addrspace(4) %first, i1 false, <2 x i16> zeroinitializer, <2 x i16> undef, <2 x i16> %gid, i16 0, i1 false, i32 2)
++  br label %done
++
++done:
++  ret void
++}}
++
++declare ptr addrspace(4) @air.imageblock_data(<2 x i16>, i32, i16)
++declare void @air.wg.barrier(i32, i32)
++declare void @air.write_imageblock_slice_to_texture_2d.i16.v4f32(ptr addrspace(1), ptr addrspace(4), i1, <2 x i16>, <2 x i16>, <2 x i16>, i16, i1, i32)
++
++!air.kernel = !{{!0}}
++!0 = !{{ptr @mixed_gid_slice, !1, !2}}
++!1 = !{{}}
++!2 = !{{!3, !5, !6, !7, !8}}
++!3 = !{{i32 0, !"air.imageblock", !"explicit", !"air.imageblock_data_size", i32 16, !"air.struct_type_info", !4, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"imageblock<Cell, layout_explicit>", !"air.arg_name", !"block"}}
++!4 = !{{i32 0, i32 16, i32 0, !"float4", !"colour"}}
++!5 = !{{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, write>", !"air.arg_name", !"out"}}
++!6 = !{{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"gid"}}
++!7 = !{{i32 3, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"lid"}}
++!8 = !{{i32 4, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"mode"}}
++"#
++        )
++    };
++    let Some(bc_xy) = assemble_text(
++        "mixed_gid_xy",
++        &make_ir("  %gx = extractelement <2 x i16> %lid, i64 0\n  %gy = extractelement <2 x i16> %lid, i64 1\n  %o = or i16 %gx, %gy\n  %g = icmp eq i16 %o, 0\n"),
++    ) else {
++        return;
++    };
++    let Some(bc_x_only) = assemble_text(
++        "mixed_gid_x_only",
++        &make_ir("  %gx = extractelement <2 x i16> %lid, i64 0\n  %g = icmp eq i16 %gx, 0\n"),
++    ) else {
++        return;
++    };
++    let mut ran = 0;
++    for (stem, p) in committed_profiles().expect("profiles") {
++        let Some((plan, m)) = module(&bc_xy, "mixed_gid_slice", &stem, &p) else {
++            continue;
++        };
++        assert!(
++            !plan.families.texture.cooperative.is_empty(),
++            "{stem}: uniform mixed-pred + gid under tid.xy==0 must lower cooperatively"
++        );
++        for (mode, z, w) in [(0u32, 3.0f32, 5.0f32), (1u32, 15.0f32, 17.0f32)] {
++            let d = Dispatch {
++                local: [4, 4],
++                block: [4, 4],
++                buffers: &[mode.to_le_bytes().to_vec()],
++                threadgroup: &[],
++            };
++            let (_, imgs) = run(&plan, &m, &d, &[poisoned(0, [4, 4], 1)]);
++            for y in 0..4u32 {
++                for x in 0..4u32 {
++                    assert_eq!(
++                        texel(&imgs[0], 0, x, y),
++                        [fl(x as f32), fl(y as f32), fl(z), fl(w)],
++                        "{stem} mode={mode} ({x}, {y})"
++                    );
++                }
++            }
++        }
++        let Some((plan_x, _)) = module(&bc_x_only, "mixed_gid_slice", &stem, &p) else {
++            continue;
++        };
++        assert!(
++            plan_x.families.texture.cooperative.is_empty(),
++            "{stem}: lid.x==0 alone must NOT cooperatively rewrite gid coord"
++        );
++        ran += 1;
++    }
++    assert!(ran > 0);
++}
++
++/// Backdrop-capture shape (`backdrop_capture_compute_tile_lph/lpf`): inside the slice-write block
++/// `A`, LLVM assembles a uniform `<2 x i16>` coordinate via `insertelement <2 x i16> undef, ...`
++/// followed by a second `insertelement` overwriting lane 1. The final slice-write operand is
++/// uniform and the intermediate `insertelement` into `undef` is effect-free and non-escaping, so
++/// the slice lowers cooperatively.
++#[test]
++fn a_slice_with_undef_lane_vector_build_in_write_block_is_shared() {
++    let ir = r#"%"struct.metal::_imageblock_base" = type { ptr addrspace(4) }
++
++define void @undef_vec_slice(%"struct.metal::_imageblock_base" %block, ptr addrspace(1) %out, <2 x i16> %lid, ptr addrspace(2) %origin_xy) {
++entry:
++  %cell = call ptr addrspace(4) @air.imageblock_data(<2 x i16> %lid, i32 0, i16 0)
++  %x = extractelement <2 x i16> %lid, i64 0
++  %y = extractelement <2 x i16> %lid, i64 1
++  %xf = uitofp i16 %x to float
++  %yf = uitofp i16 %y to float
++  %c0 = insertelement <4 x float> <float 0.0, float 0.0, float 2.0, float 4.0>, float %xf, i64 0
++  %c1 = insertelement <4 x float> %c0, float %yf, i64 1
++  store <4 x float> %c1, ptr addrspace(4) %cell, align 16
++  call void @air.wg.barrier(i32 8, i32 1)
++  %o = or i16 %x, %y
++  %g = icmp eq i16 %o, 0
++  br i1 %g, label %write, label %done
++
++write:
++  %first = call ptr addrspace(4) @air.imageblock_data(<2 x i16> zeroinitializer, i32 0, i16 0)
++  %ox = load i32, ptr addrspace(2) %origin_xy, align 4
++  %ox16 = trunc i32 %ox to i16
++  %v0 = insertelement <2 x i16> undef, i16 %ox16, i64 0
++  %p1 = getelementptr inbounds i32, ptr addrspace(2) %origin_xy, i64 1
++  %oy = load i32, ptr addrspace(2) %p1, align 4
++  %oy16 = trunc i32 %oy to i16
++  %v1 = insertelement <2 x i16> %v0, i16 %oy16, i64 1
++  call void @air.write_imageblock_slice_to_texture_2d.i16.v4f32(ptr addrspace(1) %out, ptr addrspace(4) %first, i1 false, <2 x i16> zeroinitializer, <2 x i16> undef, <2 x i16> %v1, i16 0, i1 false, i32 2)
++  br label %done
++
++done:
++  ret void
++}
++
++declare ptr addrspace(4) @air.imageblock_data(<2 x i16>, i32, i16)
++declare void @air.wg.barrier(i32, i32)
++declare void @air.write_imageblock_slice_to_texture_2d.i16.v4f32(ptr addrspace(1), ptr addrspace(4), i1, <2 x i16>, <2 x i16>, <2 x i16>, i16, i1, i32)
++
++!air.kernel = !{!0}
++!0 = !{ptr @undef_vec_slice, !1, !2}
++!1 = !{}
++!2 = !{!3, !5, !6, !7}
++!3 = !{i32 0, !"air.imageblock", !"explicit", !"air.imageblock_data_size", i32 16, !"air.struct_type_info", !4, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"imageblock<Cell, layout_explicit>", !"air.arg_name", !"block"}
++!4 = !{i32 0, i32 16, i32 0, !"float4", !"colour"}
++!5 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, write>", !"air.arg_name", !"out"}
++!6 = !{i32 2, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"lid"}
++!7 = !{i32 3, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint2", !"air.arg_name", !"origin_xy"}
++"#;
++    let Some(bc) = assemble_text("undef_vec_slice", ir) else {
++        return;
++    };
++    let mut origin = Vec::new();
++    origin.extend_from_slice(&0u32.to_le_bytes());
++    origin.extend_from_slice(&0u32.to_le_bytes());
++    let mut ran = 0;
++    for (stem, p) in committed_profiles().expect("profiles") {
++        let Some((plan, m)) = module(&bc, "undef_vec_slice", &stem, &p) else {
++            continue;
++        };
++        assert!(
++            !plan.families.texture.cooperative.is_empty(),
++            "{stem}: undef-lane insertelement build of uniform coord must lower cooperatively"
++        );
++        let d = Dispatch {
++            local: [4, 4],
++            block: [4, 4],
++            buffers: &[origin.clone()],
++            threadgroup: &[],
++        };
++        let (_, imgs) = run(&plan, &m, &d, &[poisoned(0, [4, 4], 1)]);
++        for y in 0..4u32 {
++            for x in 0..4u32 {
++                assert_eq!(
++                    texel(&imgs[0], 0, x, y),
++                    [fl(x as f32), fl(y as f32), fl(2.0), fl(4.0)],
++                    "{stem} ({x}, {y})"
++                );
++            }
++        }
++        ran += 1;
++    }
++    assert!(ran > 0);
++}
++
++/// Non-uniform control flow around a guard block `P` must NEVER lower cooperatively or insert a
++/// pre-barrier (would deadlock threads that skipped `P`).
++#[test]
++fn a_non_uniform_guard_block_stays_serial() {
++    let ir = r#"%"struct.metal::_imageblock_base" = type { ptr addrspace(4) }
++
++define void @divergent_guard_slice(%"struct.metal::_imageblock_base" %block, ptr addrspace(1) %out, <2 x i16> %lid) {
++entry:
++  %cell = call ptr addrspace(4) @air.imageblock_data(<2 x i16> %lid, i32 0, i16 0)
++  %x = extractelement <2 x i16> %lid, i64 0
++  %y = extractelement <2 x i16> %lid, i64 1
++  %xf = uitofp i16 %x to float
++  %yf = uitofp i16 %y to float
++  %c0 = insertelement <4 x float> <float 0.0, float 0.0, float 1.0, float 1.0>, float %xf, i64 0
++  %c1 = insertelement <4 x float> %c0, float %yf, i64 1
++  store <4 x float> %c1, ptr addrspace(4) %cell, align 16
++  call void @air.wg.barrier(i32 8, i32 1)
++  %div = icmp ult i16 %x, 2
++  br i1 %div, label %guard_p, label %done
++
++guard_p:
++  %o = or i16 %x, %y
++  %g = icmp eq i16 %o, 0
++  br i1 %g, label %write, label %done
++
++write:
++  %first = call ptr addrspace(4) @air.imageblock_data(<2 x i16> zeroinitializer, i32 0, i16 0)
++  call void @air.write_imageblock_slice_to_texture_2d.i16.v4f32(ptr addrspace(1) %out, ptr addrspace(4) %first, i1 false, <2 x i16> zeroinitializer, <2 x i16> undef, <2 x i16> zeroinitializer, i16 0, i1 false, i32 2)
++  br label %done
++
++done:
++  ret void
++}
++
++declare ptr addrspace(4) @air.imageblock_data(<2 x i16>, i32, i16)
++declare void @air.wg.barrier(i32, i32)
++declare void @air.write_imageblock_slice_to_texture_2d.i16.v4f32(ptr addrspace(1), ptr addrspace(4), i1, <2 x i16>, <2 x i16>, <2 x i16>, i16, i1, i32)
++
++!air.kernel = !{!0}
++!0 = !{ptr @divergent_guard_slice, !1, !2}
++!1 = !{}
++!2 = !{!3, !5, !6}
++!3 = !{i32 0, !"air.imageblock", !"explicit", !"air.imageblock_data_size", i32 16, !"air.struct_type_info", !4, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"imageblock<Cell, layout_explicit>", !"air.arg_name", !"block"}
++!4 = !{i32 0, i32 16, i32 0, !"float4", !"colour"}
++!5 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, write>", !"air.arg_name", !"out"}
++!6 = !{i32 2, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"lid"}
++"#;
++    let Some(bc) = assemble_text("divergent_guard_slice", ir) else {
++        return;
++    };
++    let mut ran = 0;
++    for (stem, p) in committed_profiles().expect("profiles") {
++        let Some((plan, m)) = module(&bc, "divergent_guard_slice", &stem, &p) else {
++            continue;
++        };
++        assert!(
++            plan.families.texture.cooperative.is_empty(),
++            "{stem}: non-uniform guard_p must NOT lower cooperatively"
++        );
++        let d = Dispatch {
++            local: [4, 4],
++            block: [4, 4],
++            buffers: &[],
++            threadgroup: &[],
++        };
++        let (_, imgs) = run(&plan, &m, &d, &[poisoned(0, [4, 4], 1)]);
++        for y in 0..4u32 {
++            for x in 0..4u32 {
++                assert_eq!(
++                    texel(&imgs[0], 0, x, y),
++                    [fl(x as f32), fl(y as f32), fl(1.0), fl(1.0)],
++                    "{stem} ({x}, {y})"
++                );
++            }
++        }
++        ran += 1;
++    }
++    assert!(ran > 0);
++}

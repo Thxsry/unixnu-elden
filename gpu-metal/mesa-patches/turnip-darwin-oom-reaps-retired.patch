@@ -1,0 +1,67 @@
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index f666e8d..f4ed75e 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -808,6 +808,35 @@ darwin_cache_flush(struct tu_device *dev, struct darwin_retire_state *retire)
+    return any;
+ }
+ 
++static VkResult darwin_reap_locked(struct tu_device *dev, struct darwin_retire_state *retire);
++
++/* An allocation was refused (the process's GPU range or the kernel's memory): everything that may still hold either goes back. The
++ * cache goes, and so does the retired ring (BOs freed but not yet released: behind a fence still in flight, or held by the kernel,
++ * VK_NOT_READY), which is reaped again every 10 ms for at most 250 ms while it holds entries, as a burst of frees (a program that
++ * freed 1.7 GiB) leaves them behind the allocation that needs their range. Each pass takes retire->lock and gives it up for the
++ * sleep, so the other threads' frees and allocations are not held for the wait. What a reap put in the cache goes in the same
++ * pass. Whether any range or memory came back. */
++static bool
++darwin_relieve(struct tu_device *dev, struct darwin_retire_state *retire)
++{
++   static const unsigned steps = 25;   /* of 10 ms */
++   bool any = false;
++   for (unsigned step = 0;; ++step) {
++      pthread_mutex_lock(&retire->lock);
++      const unsigned before = retire->count;
++      bool failed = retire->failure != VK_SUCCESS;
++      if (!failed && before)
++         failed = darwin_reap_locked(dev, retire) != VK_SUCCESS;
++      any |= retire->count < before;
++      any |= darwin_cache_flush(dev, retire);
++      const unsigned left = retire->count;
++      pthread_mutex_unlock(&retire->lock);
++      if (failed || !left || step == steps)
++         return any;
++      os_time_sleep(10000);
++   }
++}
++
+ /* Called under retire->lock: once per memory-pressure notification the whole cache goes back, and otherwise every BO not reused
+  * within a second of entering it, as freedreno's own BO cache keeps a freed BO (freedreno_bo_cache.c, fd_bo_cache_cleanup: "keep things
+  * in cache for at least 1 second", at most once a second). Without the second rule the cache held every BO the render server ever freed
+@@ -1006,10 +1035,7 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+          result = darwin_allocate_iova(dev, alloc_size, client_iova, flags, &iova);
+       if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && !flushed) {
+          flushed = true;
+-         pthread_mutex_lock(&retire->lock);
+-         bool any = darwin_cache_flush(dev, retire);
+-         pthread_mutex_unlock(&retire->lock);
+-         if (any)
++         if (darwin_relieve(dev, retire))
+             continue;
+       }
+       if (result != VK_SUCCESS)
+@@ -1021,12 +1047,9 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+       if (kr != KERN_SUCCESS) {
+          if (!lazy_vma)
+             darwin_free_iova(dev, iova, alloc_size);
+-         if (!flushed) {   /* memory may be held by cached BOs */
++         if (!flushed) {   /* memory may be held by cached or retired BOs */
+             flushed = true;
+-            pthread_mutex_lock(&retire->lock);
+-            bool any = darwin_cache_flush(dev, retire);
+-            pthread_mutex_unlock(&retire->lock);
+-            if (any)
++            if (darwin_relieve(dev, retire))
+                continue;
+          }
+          return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "BoAlloc failed: 0x%x", kr);

@@ -1,0 +1,332 @@
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -106,6 +106,8 @@
+ #include <kern/thread.h>
+ #include <kern/task.h>
+ #include <kern/ast.h>
++#include <kern/recount.h>
++#include <kern/kalloc.h>
+ #include <kern/zalloc.h>
+ #include <kern/ux_handler.h>            /* for ux_handler_setup() */
+ #include <kern/sched_hygiene.h>
+@@ -1421,6 +1423,114 @@
+ 	}
+ }
+ 
++/* On-demand USB serial diagnostics: `top [ms]` and `bt <substr>` (heap-allocated, zero static BSS). */
++#define ELDEN_TOP_MAX_PROCS 320u
++
++struct elden_top_proc_row {
++	int pid;
++	uint64_t user_mach, sys_mach;
++	char name[32];
++};
++struct elden_top_proc_snap {
++	struct elden_top_proc_row rows[ELDEN_TOP_MAX_PROCS];
++	unsigned count;
++	int max_pid;
++};
++
++static int
++elden_top_proc_cb(proc_t p, void *arg)
++{
++	struct elden_top_proc_snap *snap = (struct elden_top_proc_snap *)arg;
++	int pid = proc_getpid(p);
++	if (pid > snap->max_pid) snap->max_pid = pid;
++	if (snap->count >= ELDEN_TOP_MAX_PROCS || (p->p_lflag & P_LEXIT)) return PROC_RETURNED;
++	task_t t = proc_task(p);
++	if (t == TASK_NULL) return PROC_RETURNED;
++	struct recount_times_mach rt = recount_task_times(t);
++	struct elden_top_proc_row *r = &snap->rows[snap->count++];
++	r->pid = pid;
++	r->user_mach = rt.rtm_user;
++	r->sys_mach = rt.rtm_system;
++	strlcpy(r->name, proc_best_name(p), sizeof(r->name));
++	return PROC_RETURNED;
++}
++
++void elden_bsd_top_report(unsigned ms);
++void
++elden_bsd_top_report(unsigned ms)
++{
++	struct elden_top_proc_snap *p0 = kalloc_data(sizeof(*p0), Z_WAITOK | Z_ZERO);
++	struct elden_top_proc_snap *p1 = kalloc_data(sizeof(*p1), Z_WAITOK | Z_ZERO);
++	if (!p0 || !p1) {
++		printf("ELDEN-TOP: alloc failed\n");
++		goto out;
++	}
++	proc_iterate(PROC_ALLPROCLIST, elden_top_proc_cb, p0, NULL, NULL);
++	static int elden_top_ev;
++	assert_wait_timeout((event_t)&elden_top_ev, THREAD_UNINT, ms, NSEC_PER_MSEC);
++	thread_block(THREAD_CONTINUE_NULL);
++	proc_iterate(PROC_ALLPROCLIST, elden_top_proc_cb, p1, NULL, NULL);
++
++	printf("ELDEN-TOP: procs=%u max_pid=%d dpid=%d\n", p1->count, p1->max_pid, p1->max_pid - p0->max_pid);
++	for (unsigned i = 0; i < p1->count; i++) {
++		uint64_t u0 = 0, s0 = 0;
++		for (unsigned j = 0; j < p0->count; j++) {
++			if (p0->rows[j].pid == p1->rows[i].pid) {
++				u0 = p0->rows[j].user_mach;
++				s0 = p0->rows[j].sys_mach;
++				break;
++			}
++		}
++		p1->rows[i].user_mach = (p1->rows[i].user_mach > u0) ? (p1->rows[i].user_mach - u0) : 0;
++		p1->rows[i].sys_mach = (p1->rows[i].sys_mach > s0) ? (p1->rows[i].sys_mach - s0) : 0;
++	}
++	for (unsigned k = 0; k < 15 && k < p1->count; k++) {
++		unsigned best = k;
++		uint64_t best_t = p1->rows[k].user_mach + p1->rows[k].sys_mach;
++		for (unsigned i = k + 1; i < p1->count; i++) {
++			uint64_t t = p1->rows[i].user_mach + p1->rows[i].sys_mach;
++			if (t > best_t) { best = i; best_t = t; }
++		}
++		if (best_t == 0) break;
++		if (best != k) {
++			struct elden_top_proc_row tmp = p1->rows[k];
++			p1->rows[k] = p1->rows[best];
++			p1->rows[best] = tmp;
++		}
++		uint64_t uns = 0, sns = 0;
++		absolutetime_to_nanoseconds(p1->rows[k].user_mach, &uns);
++		absolutetime_to_nanoseconds(p1->rows[k].sys_mach, &sns);
++		uint64_t tot_ms = (uns + sns) / 1000000ull;
++		if (tot_ms == 0 && k >= 6) break;
++		printf("ELDEN-TOP: proc pid=%-5d tot=%4llu.%01llums (u=%llu s=%llu) %s\n",
++		    p1->rows[k].pid, tot_ms, ((uns + sns) / 100000ull) % 10ull,
++		    uns / 1000000ull, sns / 1000000ull, p1->rows[k].name);
++	}
++out:
++	if (p0) kfree_data(p0, sizeof(*p0));
++	if (p1) kfree_data(p1, sizeof(*p1));
++}
++
++static int
++elden_bt_cb(proc_t p, void *arg)
++{
++	const char *want = (const char *)arg;
++	const char *name = proc_best_name(p);
++	if (!(p->p_lflag & P_LEXIT) && want && want[0] && strnstr(name, want, strlen(name)) != NULL) {
++		elden_dump_task_threads(proc_task(p), proc_getpid(p), name);
++	}
++	return PROC_RETURNED;
++}
++
++void elden_bsd_bt_report(const char *substr);
++void
++elden_bsd_bt_report(const char *substr)
++{
++	printf("ELDEN-BT: begin '%s'\n", substr ? substr : "");
++	proc_iterate(PROC_ALLPROCLIST, elden_bt_cb, (void *)(uintptr_t)substr, NULL, NULL);
++	printf("ELDEN-BT: end\n");
++}
++
+ /*
+  * elden-memmap=1: report the DarwinBoot window and the free DRAM runs the loader
+  * listed outside it (/chosen/darwinboot-memory-outside, (base, size) pairs).
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2028,6 +2028,7 @@
+ }
+ 
+ /* elden-exit-trace=1: log every process exit with its wait status and reason. */
++extern volatile int elden_exit_trace_live;
+ static void
+ elden_exit_trace(proc_t p, int rv)
+ {
+@@ -2036,7 +2037,7 @@
+ 		unsigned v = 0;
+ 		elden_exit_trace_on = (PE_parse_boot_argn("elden-exit-trace", &v, sizeof(v)) && v) ? 1 : 0;
+ 	}
+-	if (!elden_exit_trace_on) {
++	if (!elden_exit_trace_on && !elden_exit_trace_live) {
+ 		return;
+ 	}
+ 	os_reason_t r = p->p_exit_reason;
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -1410,11 +1410,12 @@
+ 		}
+ 		if (uap->signum) {
++			extern volatile int elden_exit_trace_live;
+ 			static int elden_kill_trace_on = -1;
+ 			if (elden_kill_trace_on < 0) {
+ 				unsigned v = 0;
+ 				elden_kill_trace_on = (PE_parse_boot_argn("elden-exit-trace", &v, sizeof(v)) && v) ? 1 : 0;
+ 			}
+-			if (elden_kill_trace_on) {
++			if (elden_kill_trace_on || elden_exit_trace_live) {
+ 				printf("ELDEN_KILL %d %s -> %d %s sig=%d\n", proc_getpid(cp), proc_best_name(cp),
+ 				    proc_getpid(p), proc_best_name(p), uap->signum);
+ 			}
+@@ -2065,12 +2066,13 @@
+ static void
+ elden_psignal_trace(proc_t p, thread_t thread, int flavor, int signum, os_reason_t reason)
+ {
++	extern volatile int elden_exit_trace_live;
+ 	static int on = -1;
+ 	if (on < 0) {
+ 		unsigned v = 0;
+ 		on = (PE_parse_boot_argn("elden-exit-trace", &v, sizeof(v)) && v) ? 1 : 0;
+ 	}
+-	if (!on || (signum != SIGKILL && signum != SIGTERM && signum != SIGABRT)) {
++	if ((!on && !elden_exit_trace_live) || (signum != SIGKILL && signum != SIGTERM && signum != SIGABRT)) {
+ 		return;
+ 	}
+ 	proc_t target = p;
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -36,6 +36,8 @@
+ #include <kern/cpu_number.h>
+ #include <kern/processor.h>
+ #include <kern/kalloc.h>
++#include <kern/task.h>
++#include <kern/recount.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <vm/pmap.h>
+@@ -1220,6 +1222,113 @@
+ 	printf("ELDEN-SCMI: end\n");
+ }
+ 
++volatile int elden_exit_trace_live;
++static char elden_top_args[32];
++static char elden_bt_args[48];
++extern void elden_bsd_top_report(unsigned ms);
++extern void elden_bsd_bt_report(const char *substr);
++
++#define ELDEN_TOP_MAX_KTH 256u
++struct elden_top_kth_row {
++	uint64_t tid, sys_mach;
++	char name[32];
++};
++
++static unsigned
++elden_top_kth_snap(struct elden_top_kth_row *rows, unsigned max_rows)
++{
++	unsigned n = 0;
++	thread_t th;
++	task_lock(kernel_task);
++	queue_iterate(&kernel_task->threads, th, thread_t, task_threads) {
++		if (n >= max_rows) break;
++		char tname[64] = {0};
++		thread_get_thread_name(th, tname);
++		if (strncmp(tname, "idle #", 6) == 0) continue;
++		struct recount_times_mach rt = recount_thread_times(th);
++		rows[n].tid = thread_tid(th);
++		rows[n].sys_mach = rt.rtm_user + rt.rtm_system;
++		strlcpy(rows[n].name, tname[0] ? tname : "kthread", sizeof(rows[n].name));
++		n++;
++	}
++	task_unlock(kernel_task);
++	return n;
++}
++
++static void
++elden_top_command(void)
++{
++	unsigned ms = 2000;
++	const char *p = elden_top_args;
++	while (*p == ' ') p++;
++	if (*p >= '0' && *p <= '9') {
++		unsigned v = 0;
++		while (*p >= '0' && *p <= '9') { v = v * 10u + (unsigned)(*p++ - '0'); }
++		if (v >= 200 && v <= 10000) ms = v;
++	}
++	uint64_t act0[8] = {0}, idle0[8] = {0};
++	for (unsigned c = 0; c < 8; c++) {
++		if (processor_array[c]) {
++			struct recount_usage u = {0};
++			recount_processor_usage(&processor_array[c]->pr_recount, &u, &idle0[c]);
++			act0[c] = recount_usage_time_mach(&u);
++		}
++	}
++	struct elden_top_kth_row *k0 = kalloc_data(sizeof(*k0) * ELDEN_TOP_MAX_KTH, Z_WAITOK | Z_ZERO);
++	struct elden_top_kth_row *k1 = kalloc_data(sizeof(*k1) * ELDEN_TOP_MAX_KTH, Z_WAITOK | Z_ZERO);
++	unsigned nk0 = k0 ? elden_top_kth_snap(k0, ELDEN_TOP_MAX_KTH) : 0;
++	const uint32_t sets0 = elden_cpugov.sets;
++	elden_bsd_top_report(ms);
++	unsigned nk1 = k1 ? elden_top_kth_snap(k1, ELDEN_TOP_MAX_KTH) : 0;
++	if (k0 && k1) {
++		for (unsigned i = 0; i < nk1; i++) {
++			uint64_t s0 = 0;
++			for (unsigned j = 0; j < nk0; j++) {
++				if (k0[j].tid == k1[i].tid) { s0 = k0[j].sys_mach; break; }
++			}
++			k1[i].sys_mach = (k1[i].sys_mach > s0) ? (k1[i].sys_mach - s0) : 0;
++		}
++		for (unsigned k = 0; k < 8 && k < nk1; k++) {
++			unsigned best = k;
++			for (unsigned i = k + 1; i < nk1; i++) {
++				if (k1[i].sys_mach > k1[best].sys_mach) best = i;
++			}
++			if (k1[best].sys_mach == 0) break;
++			if (best != k) {
++				struct elden_top_kth_row tmp = k1[k];
++				k1[k] = k1[best];
++				k1[best] = tmp;
++			}
++			uint64_t ns = 0;
++			absolutetime_to_nanoseconds(k1[k].sys_mach, &ns);
++			if (ns < 200000ull && k >= 4) break;
++			printf("ELDEN-TOP: kth  tid=%-5llu cpu=%4llu.%01llums %s\n",
++			    (unsigned long long)k1[k].tid, ns / 1000000ull, (ns / 100000ull) % 10ull, k1[k].name);
++		}
++	}
++	if (k0) kfree_data(k0, sizeof(*k0) * ELDEN_TOP_MAX_KTH);
++	if (k1) kfree_data(k1, sizeof(*k1) * ELDEN_TOP_MAX_KTH);
++	unsigned pct[8] = {0};
++	for (unsigned c = 0; c < 8; c++) {
++		if (processor_array[c]) {
++			struct recount_usage u = {0};
++			uint64_t idle1 = 0;
++			recount_processor_usage(&processor_array[c]->pr_recount, &u, &idle1);
++			uint64_t da = recount_usage_time_mach(&u) - act0[c];
++			uint64_t di = idle1 - idle0[c];
++			if (da + di > 0) pct[c] = (unsigned)((da * 100ull) / (da + di));
++		}
++	}
++	printf("ELDEN-TOP: ms=%u dsets=%u cpu0..7=[%u,%u,%u,%u,%u,%u|%u,%u]%% temp=(%d.%d/%d.%d/%d.%dC) opp=(%u/%u)\n",
++	    ms, elden_cpugov.sets - sets0,
++	    pct[0], pct[1], pct[2], pct[3], pct[4], pct[5], pct[6], pct[7],
++	    elden_cpugov.cpu0_deci / 10, (elden_cpugov.cpu0_deci < 0 ? -elden_cpugov.cpu0_deci : elden_cpugov.cpu0_deci) % 10,
++	    elden_cpugov.cpu1_deci / 10, (elden_cpugov.cpu1_deci < 0 ? -elden_cpugov.cpu1_deci : elden_cpugov.cpu1_deci) % 10,
++	    elden_cpugov.gpu_deci / 10, (elden_cpugov.gpu_deci < 0 ? -elden_cpugov.gpu_deci : elden_cpugov.gpu_deci) % 10,
++	    elden_cpugov.cur[0], elden_cpugov.cur[1]);
++	printf("ELDEN-TOP: end\n");
++}
++
+ static void
+ elden_display_report_worker(void *arg, wait_result_t result __unused)
+ {
+@@ -1241,6 +1340,10 @@
+ 		elden_cpuperf_report();
+ 	} else if ((uintptr_t)arg == 10) {
+ 		elden_scmi_command();
++	} else if ((uintptr_t)arg == 11) {
++		elden_top_command();
++	} else if ((uintptr_t)arg == 12) {
++		elden_bsd_bt_report(elden_bt_args);
+ 	} else if ((uintptr_t)arg == 8) {
+ 		char out[320];
+ 		if (elden_display_color_command) {
+@@ -1319,6 +1422,19 @@
+ 	} else if (!cmd_overflow && !strcmp(cmd, "cpuperf")) {
+ 		elden_display_report_request = 9;
+ 		(void)dwc3_queue(dev(), "\r\nELDEN CPUPERF queued\r\n", 24);
++	} else if (!cmd_overflow && !strncmp(cmd, "top", 3) && (cmd[3] == 0 || cmd[3] == ' ')) {
++		strlcpy(elden_top_args, cmd[3] ? cmd + 4 : "", sizeof(elden_top_args));
++		elden_display_report_request = 11;
++		(void)dwc3_queue(dev(), "\r\nELDEN TOP queued\r\n", 20);
++	} else if (!cmd_overflow && !strncmp(cmd, "bt ", 3) && cmd[3]) {
++		strlcpy(elden_bt_args, cmd + 3, sizeof(elden_bt_args));
++		elden_display_report_request = 12;
++		(void)dwc3_queue(dev(), "\r\nELDEN BT queued\r\n", 19);
++	} else if (!cmd_overflow && !strncmp(cmd, "exittrace ", 10)) {
++		int on = (cmd[10] == '1') ? 1 : 0;
++		__atomic_store_n(&elden_exit_trace_live, on, __ATOMIC_RELEASE);
++		snprintf(line, sizeof(line), "\r\nELDEN EXITTRACE %d\r\n", on);
++		(void)dwc3_queue(dev(), line, strlen(line));
+ 	} else if (!cmd_overflow && !strcmp(cmd, "reboot-sync")) {
+ 		const char reply[] = "\r\nELDEN ACK reboot-sync\r\n";
+ 		(void)dwc3_queue(dev(), reply, sizeof(reply) - 1);

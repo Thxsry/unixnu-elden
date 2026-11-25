@@ -1,0 +1,17 @@
+--- a/bsd/kern/kern_exec.c	2026-11-20 17:02:06
++++ b/bsd/kern/kern_exec.c	2026-11-20 17:02:06
+@@ -8074,6 +8074,14 @@
+ #endif
+ 	if (!cache_authorized) { error = EAUTH; goto done; }
+ #if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
++	/*
++	 * The SystemOS volume now backs "/" and holds the dyld shared cache, as the
++	 * stock system volume does. Mark it a system mount so vfs_unmountall's
++	 * non-system pass leaves it until the end of reboot: unmounting it there
++	 * made launchd's next new thread fault in _start_wqthread with SIGBUS
++	 * ("initproc exited", root-44).
++	 */
++	vfs_setmntsystem(cache_mount);
+ 	/* Check the original cache through the filesystem that launchd will see. */
+ 	const char cache_path[] = "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e";
+ 	const char cache_magic[16] = "dyld_v1  arm64e";

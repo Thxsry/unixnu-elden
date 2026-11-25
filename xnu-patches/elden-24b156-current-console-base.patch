@@ -1,0 +1,15 @@
+--- a/pexpert/arm/pe_init.c	2026-11-20 18:15:34
++++ b/pexpert/arm/pe_init.c	2026-11-20 18:15:34
+@@ -596,6 +596,12 @@
+ PE_current_console(PE_Video * info)
+ {
+ 	*info = PE_state.video;
++	/*
++	 * elden-gop-console tags v_baseAddr with bit 0 (initialize_screen's
++	 * physical-address marker). Framebuffer drivers compare this base with
++	 * physical addresses; a real framebuffer base is page aligned.
++	 */
++	info->v_baseAddr &= ~(unsigned long)3;
+ 	return 0;
+ }
+ 

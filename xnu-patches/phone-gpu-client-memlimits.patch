@@ -1,0 +1,149 @@
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -183,6 +183,116 @@
+ static bool memstat_proc_is_active_locked(proc_t);
+ 
+ static int memorystatus_highwater_enabled = 1;  /* Update the cached memlimit data. */
++
++/*
++ * UniXNU Elden / SM8750 (phone-gpu-client-memlimits.patch, adapted to XNU 12377):
++ * Metal clients carry metal2vulkan + Turnip + shader compilation in their own heap, which exceeds
++ * stock Apple-GPU jetsam limits (iconservicesagent 20/6 MB, PosterBoard 15 MB inactive, widgets 30 MB).
++ * 1) Any process with a small positive memlimit (< elden-jetsam-min MB, default 128 MB; 0 = off) is
++ *    floored to elden-jetsam-min MB so WidgetKit extensions do not die at 30 MB before Metal init.
++ * 2) Any process that opens a user client of a service publishing MetalPluginName is marked a GPU client
++ *    and its positive active/inactive memlimits are floored to pagani-jetsam MB (default 512 MB; 0 = off).
++ */
++#define P_MEMSTAT_NATIVE_GPU_CLIENT     0x40000000      /* Unused bit in XNU 12377 p_memstat_state */
++#define NATIVE_GPU_MEMLIMIT_DEFAULT_MB  512
++#define NATIVE_SMALL_MEMLIMIT_DEFAULT_MB 128
++static uint32_t native_gpu_memlimit_client_lines;
++static inline bool memstat_update_memlimit_locked(proc_t p, bool use_active);
++static int _memstat_write_memlimit_to_ledger_locked(proc_t p, bool is_active, bool drop_lock);
++
++static int32_t
++native_small_memlimit_floor_mb(void)
++{
++	static int32_t min_mb = -1;
++
++	if (min_mb < 0) {
++		uint32_t arg = NATIVE_SMALL_MEMLIMIT_DEFAULT_MB;
++
++		(void)PE_parse_boot_argn("elden-jetsam-min", &arg, sizeof(arg));
++		min_mb = arg == 0 ? 0 : (int32_t)MIN(MAX(arg, 32u), 1024u);
++	}
++	return min_mb;
++}
++
++static int32_t
++native_gpu_memlimit_floor_mb(void)
++{
++	static int32_t floor_mb = -1;
++
++	if (floor_mb < 0) {
++		uint32_t arg = 1;
++
++		(void)PE_parse_boot_argn("pagani-jetsam", &arg, sizeof(arg));
++		floor_mb = arg == 0 ? 0 : arg == 1 ? NATIVE_GPU_MEMLIMIT_DEFAULT_MB : (int32_t)MIN(MAX(arg, 64u), 4096u);
++	}
++	return floor_mb;
++}
++
++static int32_t
++native_gpu_memlimit_floored(int32_t limit_mb, int32_t floor_mb)
++{
++	return (limit_mb > 0 && limit_mb < floor_mb) ? floor_mb : limit_mb;
++}
++
++static void
++native_gpu_memlimit_floor_locked(proc_t p, int32_t *active, int32_t *inactive)
++{
++	const int32_t min_mb = native_small_memlimit_floor_mb();
++	if (min_mb > 0) {
++		*active = native_gpu_memlimit_floored(*active, min_mb);
++		*inactive = native_gpu_memlimit_floored(*inactive, min_mb);
++	}
++	if (!(p->p_memstat_state & P_MEMSTAT_NATIVE_GPU_CLIENT)) {
++		return;
++	}
++	const int32_t floor_mb = native_gpu_memlimit_floor_mb();
++	if (floor_mb == 0) {
++		return;
++	}
++	*active = native_gpu_memlimit_floored(*active, floor_mb);
++	*inactive = native_gpu_memlimit_floored(*inactive, floor_mb);
++}
++
++void native_memorystatus_gpu_client(void);
++void
++native_memorystatus_gpu_client(void)
++{
++	proc_t p = current_proc();
++	const int32_t floor_mb = native_gpu_memlimit_floor_mb();
++	int32_t old_active, old_inactive, active, inactive;
++	int err = 0;
++	char name[2 * MAXCOMLEN + 1];
++
++	if (p == PROC_NULL || floor_mb == 0) {
++		return;
++	}
++	proc_list_lock();
++	if ((p->p_memstat_state & (P_MEMSTAT_NATIVE_GPU_CLIENT | P_MEMSTAT_INTERNAL | P_MEMSTAT_TERMINATED)) || proc_list_exited(p)) {
++		proc_list_unlock();
++		return;
++	}
++	p->p_memstat_state |= P_MEMSTAT_NATIVE_GPU_CLIENT;
++	old_active = p->p_memstat_memlimit_active;
++	old_inactive = p->p_memstat_memlimit_inactive;
++	active = native_gpu_memlimit_floored(old_active, floor_mb);
++	inactive = native_gpu_memlimit_floored(old_inactive, floor_mb);
++	if (active != old_active || inactive != old_inactive) {
++		p->p_memstat_memlimit_active = active;
++		p->p_memstat_memlimit_inactive = inactive;
++		const bool use_active = memstat_proc_is_active_locked(p);
++		if (memorystatus_highwater_enabled &&
++		    memstat_update_memlimit_locked(p, use_active)) {
++			err = _memstat_write_memlimit_to_ledger_locked(p, use_active, false);
++		}
++	}
++	strlcpy(name, *p->p_name ? p->p_name : p->p_comm, sizeof(name));
++	proc_list_unlock();
++
++	if (err != 0 || os_atomic_inc_orig(&native_gpu_memlimit_client_lines, relaxed) < 32) {
++		printf("ELDEN-JETSAM: gpu client %s pid=%d active %d->%d inactive %d->%d floor=%d err=%d\n",
++		    name, proc_getpid(p), old_active, active, old_inactive, inactive, floor_mb, err);
++	}
++}
+ 
+ /*
+  * Cache this proc's active limit as its current limit before writing it to
+@@ -3276,6 +3386,8 @@
+ 		proc_best_name(p), proc_getpid(p),
+ 		active_limit, ((options & MEMLIMIT_ACTIVE_FATAL) ? "F" : "NF"),
+ 		inactive_limit, ((options & MEMLIMIT_INACTIVE_FATAL) ? "F" : "NF"));
++
++	native_gpu_memlimit_floor_locked(p, &active_limit, &inactive_limit);
+ 
+ 	p->p_memstat_memlimit_active = active_limit;
+ 	p->p_memstat_memlimit_inactive = inactive_limit;
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4417,6 +4417,8 @@
+ {
+ 	return native_sandbox_grant(service) || service->getProperty("NativeSandboxGrantAll") == kOSBooleanTrue;
+ }
++
++extern "C" void native_memorystatus_gpu_client(void) __attribute__((weak_import));
+ 
+ kern_return_t
+ is_io_service_open_extended(
+@@ -4647,6 +4649,9 @@
+ 				break;
+ 			}
+ 			client->setTerminateDefer(service, false);
++			if (native_memorystatus_gpu_client && service->getProperty("MetalPluginName")) {
++				native_memorystatus_gpu_client();
++			}
+ 		}
+ 	}while (false);
+ 

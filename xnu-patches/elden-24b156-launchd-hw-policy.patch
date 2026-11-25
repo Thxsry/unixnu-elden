@@ -1,0 +1,135 @@
+--- a/bsd/kern/EldenSystemGpuStart.inc
++++ b/bsd/kern/EldenSystemGpuStart.inc
+@@ -20,6 +20,124 @@
+ 	return PE_parse_boot_argn("elden-a830-system", &system, sizeof(system)) && system == 232;
+ }
+ 
++/*
++ * Principled board launchd override policy (writable Data only, zero SystemOS edits,
++ * AMFI/SEP intact): disable hardware-absent daemons that otherwise respawn every 0-10s
++ * forever because SM8750 lacks FairPlayIOKit/KeyDeliveryIOKit/AppleAVP/SEP and Apple AOP/AOP2.
++ * Opt-out via boot-arg elden-hw-policy=0.
++ */
++static void
++elden_launchd_hw_policy(proc_t p, user_addr_t scratch)
++{
++	unsigned enabled = 1;
++	(void)PE_parse_boot_argn("elden-hw-policy", &enabled, sizeof(enabled));
++	if (!enabled) {
++		printf("ELDEN-LAUNCHD-POLICY: disabled by boot-arg\n");
++		return;
++	}
++	static const char *const jobs[] = {
++		"com.apple.lskdd",
++		"com.apple.fairplayd.A2",
++		"com.apple.aonsensed",
++	};
++	static const char head[] =
++	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++	    "<plist version=\"1.0\">\n<dict>\n";
++	static const char tail[] = "</dict>\n</plist>\n";
++	static const char dir[] = "/private/var/db/com.apple.xpc.launchd";
++	static const char path[] = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
++	static const char marker[] = "/private/var/db/com.apple.xpc.launchd/disabled.migrated";
++	char buf[2048];
++	size_t len = 0;
++	unsigned merged = 0;
++	int error = 0, fd = -1;
++	int32_t result = 0;
++
++	/* Preserve any existing XML disabled.plist entries on persistent Data. */
++	if (!copyout(path, scratch + 0xc00, sizeof(path))) {
++		struct open_args ro = {.path = scratch + 0xc00, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
++		if (!open(p, &ro, &result)) {
++			int rfd = result;
++			size_t got = 0;
++			while (got < sizeof(buf) - 512) {
++				size_t chunk = (sizeof(buf) - 512 - got) < 0x200 ? (sizeof(buf) - 512 - got) : 0x200;
++				struct read_args rd = {.fd = rfd, .cbuf = scratch + 0xd00, .nbyte = chunk};
++				user_ssize_t nread = 0;
++				if (read(p, &rd, &nread) || nread <= 0) break;
++				if (copyin(scratch + 0xd00, buf + got, (size_t)nread)) { got = 0; break; }
++				got += (size_t)nread;
++			}
++			struct close_args cl = {.fd = rfd};
++			(void)sys_close(p, &cl, &result);
++			buf[got] = 0;
++			char *end = got ? strnstr(buf, "</dict>", got) : NULL;
++			if (end != NULL) {
++				len = (size_t)(end - buf);
++				buf[len] = 0;
++				merged = 1;
++			}
++		}
++	}
++	if (!merged) {
++		len = strlcpy(buf, head, sizeof(buf));
++	}
++	for (unsigned i = 0; i < sizeof(jobs) / sizeof(jobs[0]); ++i) {
++		char needle[64];
++		snprintf(needle, sizeof(needle), "<key>%s</key>", jobs[i]);
++		if (strnstr(buf, needle, len) == NULL) {
++			len = strlcat(buf, "\t<key>", sizeof(buf));
++			len = strlcat(buf, jobs[i], sizeof(buf));
++			len = strlcat(buf, "</key>\n\t<true/>\n", sizeof(buf));
++		}
++	}
++	len = strlcat(buf, tail, sizeof(buf));
++	if (len >= sizeof(buf)) { error = ENOSPC; goto done; }
++
++	if ((error = copyout(dir, scratch + 0xc00, sizeof(dir)))) goto done;
++	struct mkdir_args md = {.path = scratch + 0xc00, .mode = 0755};
++	error = mkdir(p, &md, &result);
++	if (error && error != EEXIST) goto done;
++
++	if ((error = copyout(path, scratch + 0xc00, sizeof(path)))) goto done;
++	struct open_args op = {.path = scratch + 0xc00, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
++	if ((error = open(p, &op, &result))) goto done;
++	fd = result;
++	for (size_t sent = 0; sent < len;) {
++		size_t piece = (len - sent < 0x200) ? (len - sent) : 0x200;
++		if ((error = copyout(buf + sent, scratch + 0xd00, piece))) goto done;
++		struct write_args wr = {.fd = fd, .cbuf = scratch + 0xd00, .nbyte = piece};
++		user_ssize_t written = 0;
++		if ((error = write(p, &wr, &written))) goto done;
++		if (written != (user_ssize_t)piece) { error = EIO; goto done; }
++		sent += piece;
++	}
++	struct fchown_args ow = {.fd = fd, .uid = 0, .gid = 0};
++	if ((error = fchown(p, &ow, &result))) goto done;
++	struct fchmod_args cm = {.fd = fd, .mode = 0644};
++	if ((error = fchmod(p, &cm, &result))) goto done;
++	struct fsync_args fs = {.fd = fd};
++	if ((error = fsync(p, &fs, &result))) goto done;
++done:
++	if (fd >= 0) {
++		struct close_args cl = {.fd = fd};
++		int e = sys_close(p, &cl, &result);
++		if (!error) error = e;
++	}
++	if (!error && !copyout(marker, scratch + 0xc00, sizeof(marker))) {
++		struct open_args mk = {.path = scratch + 0xc00, .flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, .mode = 0644};
++		int me = open(p, &mk, &result);
++		if (!me) {
++			struct close_args cl = {.fd = result};
++			(void)sys_close(p, &cl, &result);
++		} else if (me != EEXIST) {
++			error = me;
++		}
++	}
++	printf("ELDEN-LAUNCHD-POLICY: disabled=%u merged=%u bytes=%zu status=%d\n",
++	    (unsigned)(sizeof(jobs) / sizeof(jobs[0])), merged, len, error);
++}
++
+ static void
+ elden_gpu_system_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+ {
+@@ -126,6 +217,7 @@
+ 		}
+ 		printf("ELDEN-WIFI-ADDON: xpc=%d/%d bin=%d/%d gestalt=%d\n",
+ 		    xpc_stage, xpc_status, bin_stage, bin_status, native_gestalt_cache_status);
+ 	}
++	elden_launchd_hw_policy(p, scratch);
+ }
+ #endif

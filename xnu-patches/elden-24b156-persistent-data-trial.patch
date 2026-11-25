@@ -1,0 +1,179 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8948,11 +8948,15 @@
+ }
+ 
+ #if DEVELOPMENT || DEBUG
+-/* A bounded filesystem round trip on the verified temporary Data volume. */
++#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
++extern volatile uint32_t native_data_persist_state;
++extern volatile uint64_t native_data_persist_first_lba;
++#endif
++/* A bounded filesystem round trip on Data. Persistent mode keeps the synced marker for a second boot. */
+ static void
+ elden_data_rw_probe(proc_t p, user_addr_t scratch, mount_t data_mount)
+ {
+-	unsigned int enabled = 0, persist = 0;
++	unsigned int enabled = 0, persist = 0, persist_probe = 0;
+ 	if (!PE_parse_boot_argn("elden-data-rw-probe", &enabled, sizeof(enabled)) || enabled != 1) {
+ 		return;
+ 	}
+@@ -8960,7 +8964,7 @@
+ 	const void *value;
+ 	unsigned int size;
+ 	(void) PE_parse_boot_argn("data-persist", &persist, sizeof(persist));
+-	if (persist || SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+ 	    SecureDTGetProperty(chosen, "ephemeral-storage", &value, &size) != kSuccess ||
+ 	    size != sizeof(uint32_t) || *(const uint32_t *)value != 1 ||
+ 	    SecureDTLookupEntry(NULL, "/chosen/memory-map", &memory_map) != kSuccess ||
+@@ -8969,7 +8973,23 @@
+ 		return;
+ 	}
+ 
+-	const char path[] = "/private/var/.elden-apfs-rw-check";
++	(void)PE_parse_boot_argn("elden-persist-probe", &persist_probe, sizeof(persist_probe));
++	if (persist || persist_probe) {
++		bool qualified = false;
++#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
++		qualified = persist == 2 && (persist_probe == 1 || persist_probe == 2) &&
++		    native_data_persist_first_lba == UINT64_C(10017666) &&
++		    native_owner_data_seed_size == UINT64_C(978178801664) &&
++		    native_data_persist_state == (persist_probe == 1 ? 3 : 2);
++#endif
++		if (!qualified) {
++			printf("ELDEN_DATA_RW: status=%d persistent_window_unverified\n", EPERM);
++			return;
++		}
++	}
++
++	const char *path = persist_probe ? "/private/var/.elden-persist-911g-check" :
++	    "/private/var/.elden-apfs-rw-check";
+ 	const int length = 8192;
+ 	char *buffer = kalloc_data(length, Z_WAITOK);
+ 	if (buffer == NULL) {
+@@ -8977,12 +8997,13 @@
+ 		return;
+ 	}
+ 	struct unlink_args request = {.path = scratch + 0x600};
+-	int error = copyout(path, request.path, sizeof(path));
+-	int written = 0, read = 0, sync_error = -1, cleanup = -1, residual;
++	int error = copyout(path, request.path, strlen(path) + 1);
++	int written = 0, read = 0, sync_error = -1, cleanup = -1, residual, close_error;
+ 	bool created = false;
+ 	vnode_t file = NULLVP;
+ 	vfs_context_t ctx = vfs_context_current();
+ 	if (error) goto done;
++	if (persist_probe == 2) goto read_check;
+ 	error = vnode_open(path, O_CREAT | O_EXCL | FWRITE | O_NOFOLLOW, 0600, 0, &file, ctx);
+ 	if (error) goto done;
+ 	created = true;
+@@ -9002,10 +9023,11 @@
+ 			error = sync_error;
+ 		}
+ 	}
+-	int close_error = vnode_close(file, FWRITE, ctx);
++	close_error = vnode_close(file, FWRITE, ctx);
+ 	if (!error) error = close_error;
+ 	if (error) goto done;
+ 
++read_check:
+ 	error = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &file, ctx);
+ 	if (error) goto done;
+ 	if (vnode_mount(file) != data_mount) {
+@@ -9024,14 +9046,14 @@
+ 	close_error = vnode_close(file, FREAD, ctx);
+ 	if (!error) error = close_error;
+ done:
+-	if (created) {
++	if (created && (!persist_probe || error)) {
+ 		int32_t result = 0;
+ 		cleanup = unlink(p, &request, &result);
+ 		if (!error) error = cleanup;
+ 	}
+ 	kfree_data(buffer, length);
+-	printf("ELDEN_DATA_RW: status=%d written=%d read=%d sync=%d cleanup=%d\n",
+-	    error, written, read, sync_error, cleanup);
++	printf("ELDEN_DATA_RW: status=%d written=%d read=%d sync=%d cleanup=%d persist_probe=%u logical_bytes=%llu\n",
++	    error, written, read, sync_error, cleanup, persist_probe, native_owner_data_seed_size);
+ }
+ #endif
+ 
+@@ -9097,7 +9119,14 @@
+ 	if (!error) elden_data_rw_probe(p, scratch, data_mount);
+ #endif
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
+-	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
++	if (!error) {
++		native_staged_apps_prepare(p, scratch, data_mount);
++		if (native_staged_apps_stage) {
++			printf("ELDEN_STAGED_APPS stage=%d entries=%d dirs=%d MiB=%d failed=%d last_error=%d\n",
++			    native_staged_apps_stage, native_staged_apps_files, native_staged_apps_dirs,
++			    native_staged_apps_mib, native_staged_apps_failed, native_staged_apps_error);
++		}
++	}
+ done:
+ 	if (data_root) vnode_put(data_root);
+ 	native_owner_data_status = error;
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -37,6 +37,7 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <vm/pmap.h>
++#include <sys/reboot.h>
+ #include "Dwc3.h"
+ 
+ /* soc/sm8750/include/EldenUsbResources.h (elden-upstream-board). */
+@@ -77,7 +78,7 @@
+ static uint8_t dma_buf[DWC3_DMA_BYTES] __attribute__((aligned(4096)));
+ static char cmd[64];
+ static unsigned cmd_len;
+-static bool cmd_overflow;
++static bool cmd_overflow, sync_reboot_requested;
+ /* Installed only by an explicitly enabled input-test driver. The callback must not sleep. */
+ int (*elden_usb_input_hook)(const char *);
+ static uint32_t trace_ev, trace_a, trace_b;
+@@ -450,6 +451,10 @@
+ 		const char *reply = !cmd_overflow && submit && submit(cmd + 4) ?
+ 		    "\r\nELDEN INPUT queued\r\n" : "\r\nELDEN INPUT rejected\r\n";
+ 		(void)dwc3_queue(dev(), reply, strlen(reply));
++	} else if (!cmd_overflow && !strcmp(cmd, "reboot-sync")) {
++		const char reply[] = "\r\nELDEN ACK reboot-sync\r\n";
++		(void)dwc3_queue(dev(), reply, sizeof(reply) - 1);
++		sync_reboot_requested = true;
+ 	} else if (!strcmp(cmd, "reboot-fastboot") || !strcmp(cmd, "reboot")) {
+ 		int fb = !strcmp(cmd, "reboot-fastboot");
+ 		(void)dwc3_queue(dev(), fb ? "\r\nELDEN ACK reboot-fastboot\r\n" : "\r\nELDEN ACK reboot\r\n", fb ? 29 : 20);
+@@ -465,6 +470,15 @@
+ 	}
+ 	cmd_len = 0;
+ 	cmd_overflow = false;
++}
++
++static void
++sync_reboot_worker(void *arg, wait_result_t result)
++{
++	(void)arg; (void)result;
++	printf("ELDEN_USB: orderly reboot requested\n");
++	int error = reboot_kernel(RB_AUTOBOOT, NULL);
++	printf("ELDEN_USB: orderly reboot returned %d\n", error);
+ }
+ 
+ static void __attribute__((noreturn))
+@@ -490,6 +504,15 @@
+ 				}
+ 			}
+ 			unlock(&dev_lock);
++		}
++		if (sync_reboot_requested) {
++			sync_reboot_requested = false;
++			thread_t thread = THREAD_NULL;
++			if (kernel_thread_start(sync_reboot_worker, NULL, &thread) == KERN_SUCCESS) {
++				thread_deallocate(thread);
++			} else {
++				printf("ELDEN_USB: could not start orderly reboot\n");
++			}
+ 		}
+ 		tick();
+ 		assert_wait_timeout((event_t)(uintptr_t)&thread_running, THREAD_UNINT, 1, NSEC_PER_MSEC);

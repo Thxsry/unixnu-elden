@@ -1,0 +1,64 @@
+--- a/bsd/kern/bsd_init.c	2026-11-20 14:38:24
++++ b/bsd/kern/bsd_init.c	2026-11-20 14:38:24
+@@ -567,6 +567,9 @@
+ }
+ #endif
+ 
++#if DEVELOPMENT || DEBUG
++static void elden_ps_start(void);
++#endif
+ void
+ bsd_init(void)
+ {
+@@ -1308,9 +1311,51 @@
+ 
+ 	bsd_init_kprintf("bsd_do_post - done");
+ 
++#if DEVELOPMENT || DEBUG
++	elden_ps_start();
++#endif
+ 	load_init_program(p);
+ 	lock_trace = 1;
+ }
++
++#if DEVELOPMENT || DEBUG
++/*
++ * Elden: with elden-ps=N, print the process table N, 2N and 3N seconds after
++ * launchd starts, so a run without userland logging shows which daemons live.
++ */
++static int
++elden_ps_callout(proc_t p, __unused void *arg)
++{
++	printf("ELDEN_PS %d %d %s%s\n", proc_getpid(p), proc_ppid(p), proc_best_name(p),
++	    (p->p_lflag & P_LEXIT) ? " exiting" : "");
++	return PROC_RETURNED;
++}
++
++static void
++elden_ps_thread(void *param, __unused wait_result_t wr)
++{
++	const uint32_t secs = (uint32_t)(uintptr_t)param;
++	static int elden_ps_event;
++	for (int round = 1; round <= 3; round++) {
++		assert_wait_timeout((event_t)&elden_ps_event, THREAD_UNINT, secs, NSEC_PER_SEC);
++		thread_block(THREAD_CONTINUE_NULL);
++		printf("ELDEN_PS begin round %d\n", round);
++		proc_iterate(PROC_ALLPROCLIST, elden_ps_callout, NULL, NULL, NULL);
++		printf("ELDEN_PS end round %d\n", round);
++	}
++}
++
++static void
++elden_ps_start(void)
++{
++	uint32_t secs = 0;
++	thread_t thread = THREAD_NULL;
++	if (PE_parse_boot_argn("elden-ps", &secs, sizeof(secs)) && secs &&
++	    kernel_thread_start(elden_ps_thread, (void *)(uintptr_t)secs, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif
+ 
+ kern_return_t
+ bsd_autoconf(void)

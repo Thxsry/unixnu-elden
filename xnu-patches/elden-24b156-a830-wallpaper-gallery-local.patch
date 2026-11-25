@@ -1,0 +1,41 @@
+diff --git a/bsd/kern/EldenSystemGpuStart.inc b/bsd/kern/EldenSystemGpuStart.inc
+--- a/bsd/kern/EldenSystemGpuStart.inc
++++ b/bsd/kern/EldenSystemGpuStart.inc
+@@ -1,6 +1,6 @@
+ #if DEVELOPMENT || DEBUG
+-static const char elden_gpu_system_root[] = "/private/var/ngpu/elden24b156-5d924b8a50c3";
+-static const uint8_t elden_gpu_system_sha256[] = { 0x5d, 0x92, 0x4b, 0x8a, 0x50, 0xc3, 0x81, 0xab, 0xbb, 0x3, 0xfc, 0xd, 0x18, 0x14, 0x33, 0x75, 0xef, 0xb4, 0x36, 0xcd, 0xcf, 0x87, 0xa5, 0x3d, 0x2c, 0x43, 0xf2, 0x31, 0x30, 0xca, 0x89, 0x38 };
++static const char elden_gpu_system_root[] = "/private/var/ngpu/elden24b156-5ea6bad22eb7";
++static const uint8_t elden_gpu_system_sha256[] = { 0x5e, 0xa6, 0xba, 0xd2, 0x2e, 0xb7, 0x3c, 0x5, 0xc9, 0xcd, 0xa9, 0x47, 0x4a, 0x17, 0xd3, 0xfc, 0xd, 0x6d, 0x11, 0x8e, 0x31, 0x92, 0xd1, 0x7f, 0x1c, 0x11, 0xed, 0x93, 0x3d, 0xc, 0x4e, 0x5a };
+ static bool elden_gpu_system_ready;
+ static mount_t elden_wallpaper_mount;
+ 
+@@ -32,7 +32,7 @@
+ 	}
+ 	const uint8_t *addon = NULL;
+ 	uint64_t size = 0;
+-	if (!native_ram_block_gpu_addon || !native_ram_block_gpu_addon(&addon, &size) || size != 24598648) {
++	if (!native_ram_block_gpu_addon || !native_ram_block_gpu_addon(&addon, &size) || size != 24606776) {
+ 		printf("ELDEN-GPU-SYSTEM: missing pinned addon\n");
+ 		return;
+ 	}
+@@ -58,7 +58,7 @@
+ 	    native_gpu_addon_written + native_gpu_addon_same != 27) {
+ 		return;
+ 	}
+-	static const char extensions_source[] = "/private/var/ngpu/elden24b156-5d924b8a50c3/addons";
++	static const char extensions_source[] = "/private/var/ngpu/elden24b156-5ea6bad22eb7/addons";
+ 	static const char extensions[] = "/System/Library/Extensions";
+ 	static const char own_plugin[] = "/System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist";
+ 	native_gpu_addon_mount(p, scratch, 0x400, extensions_source, sizeof(extensions_source), extensions,
+@@ -74,8 +74,8 @@
+ 	    native_gpu_addon_status, elden_gpu_system_ready ? 1u : 0u);
+ 	if (!elden_gpu_system_ready) return;
+ 
+-	static const char background_source[] = "/private/var/ngpu/elden24b156-5d924b8a50c3/wallpaper";
+-	static const char floating_source[] = "/private/var/ngpu/elden24b156-5d924b8a50c3/wallpaper-floating";
++	static const char background_source[] = "/private/var/ngpu/elden24b156-5ea6bad22eb7/wallpaper";
++	static const char floating_source[] = "/private/var/ngpu/elden24b156-5ea6bad22eb7/wallpaper-floating";
+ #define ELDEN_DEFAULT_POSTER "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/"
+ #define ELDEN_POSTER_BACKGROUND ELDEN_DEFAULT_POSTER "7570.iPadOS_17_Background-1032w-1376h@2x~ipad.ca"
+ #define ELDEN_POSTER_FLOATING ELDEN_DEFAULT_POSTER "7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca"

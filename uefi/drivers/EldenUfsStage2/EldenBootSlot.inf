@@ -1,0 +1,34 @@
+[Defines]
+  INF_VERSION = 0x0001001B
+  BASE_NAME = EldenBootSlot
+  FILE_GUID = 17c6a2aa-68bb-4994-a30d-3b4bc5748591
+  MODULE_TYPE = UEFI_APPLICATION
+  VERSION_STRING = 0.1
+  ENTRY_POINT = UefiMain
+[Sources]
+  EldenBootSlot.c
+  EldenUfsHardware.c
+  EldenUfsHardware.h
+  EfiCompat.h
+  Generated/EldenSlotSwitch.c
+  Generated/EldenUfsSession.c
+  Generated/storage_ufs.c
+  Generated/storage_block.c
+  Generated/EldenFdtHandoff.c
+[Packages]
+  MdePkg/MdePkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+[LibraryClasses]
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  UefiLib
+  BaseLib
+  BaseMemoryLib
+  MemoryAllocationLib
+  PrintLib
+[Protocols]
+  gEfiLoadedImageProtocolGuid
+  gEfiBlockIoProtocolGuid
+[Guids]
+  gFdtTableGuid

@@ -1,0 +1,56 @@
+--- a/bsd/kern/kern_sig.c	2026-11-20 15:18:41
++++ b/bsd/kern/kern_sig.c	2026-11-20 15:18:41
+@@ -90,6 +90,7 @@
+ #include <sys/kdebug.h>
+ #include <sys/reason.h>
+ #include <pexpert/pexpert.h>
++#include <kern/backtrace.h>
+ 
+ #include <sys/mount.h>
+ #include <sys/sysproto.h>
+@@ -2057,7 +2058,36 @@
+  *
+  * Other ignored signals are discarded immediately.
+  */
++/* elden-exit-trace=1: report fatal signals from every path with the kernel caller chain. */
+ static void
++elden_psignal_trace(proc_t p, thread_t thread, int flavor, int signum, os_reason_t reason)
++{
++	static int on = -1;
++	if (on < 0) {
++		unsigned v = 0;
++		on = (PE_parse_boot_argn("elden-exit-trace", &v, sizeof(v)) && v) ? 1 : 0;
++	}
++	if (!on || (signum != SIGKILL && signum != SIGTERM && signum != SIGABRT)) {
++		return;
++	}
++	proc_t target = p;
++	if (target == PROC_NULL && thread != THREAD_NULL) {
++		target = (proc_t)get_bsdtask_info(get_threadtask(thread));
++	}
++	proc_t self = current_proc();
++	uintptr_t bt[6] = {0};
++	unsigned int n = backtrace(bt, 6, NULL, NULL);
++	printf("ELDEN_PSIG %d %s -> %d %s sig=%d flavor=0x%x ns=%u code=0x%llx bt",
++	    self ? proc_getpid(self) : -1, self ? proc_best_name(self) : "?",
++	    target ? proc_getpid(target) : -1, target ? proc_best_name(target) : "?",
++	    signum, flavor, reason ? reason->osr_namespace : 0, reason ? reason->osr_code : 0ULL);
++	for (unsigned int i = 1; i < n; i++) {
++		printf(" %lx", (unsigned long)VM_KERNEL_UNSLIDE(bt[i]));
++	}
++	printf("\n");
++}
++
++static void
+ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum, os_reason_t signal_reason)
+ {
+ 	int prop;
+@@ -2102,6 +2132,8 @@
+ 			    launchd_exit_reason_desc ? launchd_exit_reason_desc : "none");
+ 		}
+ 	}
++
++	elden_psignal_trace(p, thread, flavor, signum, signal_reason);
+ 
+ 	/*
+ 	 *	We will need the task pointer later.  Grab it now to

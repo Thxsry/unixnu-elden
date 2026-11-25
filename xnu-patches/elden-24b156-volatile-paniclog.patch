@@ -1,0 +1,21 @@
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -561,6 +561,18 @@
+ 		/* UEFI supplied boot_args.Video, not Apple's fixed panic-log area.
+ 		 * Bit 0 is initialize_screen's physical-address marker. */
+ 		extern void PE_elden_enable_gop_kprintf(void);
++#if DEVELOPMENT || DEBUG
++		unsigned int use_ram_paniclog = 0;
++		static uint8_t ram_paniclog[128 * 1024] __attribute__((aligned(4096)));
++		if (gPanicBase == 0 &&
++		    PE_parse_boot_argn("elden-volatile-paniclog", &use_ram_paniclog, sizeof(use_ram_paniclog)) &&
++		    use_ram_paniclog == 1) {
++			gPanicBase = (vm_offset_t)ram_paniclog;
++			gPanicSize = sizeof(ram_paniclog);
++			panic_text_len = gPanicSize - sizeof(struct embedded_panic_header);
++			panic_info = (struct embedded_panic_header *)gPanicBase;
++		}
++#endif
+ 		PE_state.video.v_baseAddr |= 1;
+ 		PE_initialize_console(&PE_state.video, kPETextMode);
+ 		PE_elden_enable_gop_kprintf();

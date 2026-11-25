@@ -1,0 +1,26 @@
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -4078,10 +4078,22 @@
+ 	int thr_id = 0;
+ 	int active_thr = atomic_load(&active_jetsam_threads);
+ 
++	/*
++	 * Elden: a page-shortage wake can come from vm_page_grab_slow inside
++	 * memorystatus_init, before jetsam_threads is allocated and before any
++	 * jetsam thread exists (vermeer, same 12377 kernel, hit this as a data
++	 * abort at far 0x8 right after the root mount). Waking a jetsam thread
++	 * that does not exist yet is a no-op.
++	 */
++	if (jetsam_threads == NULL) {
++		return;
++	}
+ 	/* Wakeup all the jetsam threads */
+ 	for (thr_id = 0; thr_id < active_thr; thr_id++) {
+ 		jetsam_state_t jetsam_thread = &jetsam_threads[thr_id];
+-		sched_cond_signal(&(jetsam_thread->jt_wakeup_cond), jetsam_thread->thread);
++		if (jetsam_thread->thread != THREAD_NULL) {
++			sched_cond_signal(&(jetsam_thread->jt_wakeup_cond), jetsam_thread->thread);
++		}
+ 	}
+ }
+ 

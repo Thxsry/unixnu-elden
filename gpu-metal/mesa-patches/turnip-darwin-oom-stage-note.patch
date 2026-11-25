@@ -1,0 +1,87 @@
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 374f12e..7593c46 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -947,6 +947,53 @@ darwin_collect_retired(struct tu_device *dev, bool opportunistic)
+    return result;
+ }
+ 
++/* Which stage of a BO's making refused it, for the program's error text: the process's GPU range (darwin_va_alloc), the kernel's BoAlloc,
++ * or its BoMap, with the status the kernel answered, and what held memory then: the range's bytes handed out, its largest free hole
++ * and its holes, the BOs retired and not yet released, and the BO cache. Kept per thread, as the refusal is read by the thread that
++ * met it (tu_darwin_last_refusal), and the first lines of the process also go to stderr under the prefix "NativeAdreno TU OOM: ". */
++static __thread char darwin_last_refusal[384];
++static __thread uint64_t darwin_last_refusal_ns;
++
++extern "C" __attribute__((visibility("default"))) size_t tu_darwin_last_refusal(char *out, size_t size);
++extern "C" size_t
++tu_darwin_last_refusal(char *out, size_t size)
++{
++   if (!darwin_last_refusal_ns || !size)
++      return 0;
++   const unsigned long long ago = (unsigned long long)((os_time_get_nano() - darwin_last_refusal_ns) / 1000000);
++   const int n = snprintf(out, size, "%llums ago: %s", ago, darwin_last_refusal);
++   return n > 0 ? (size_t)n : 0;
++}
++
++static void
++darwin_note_refusal(struct tu_device *dev, const char *stage, uint64_t bytes, uint64_t status)
++{
++   struct darwin_va *va = &darwin_process_va;
++   pthread_mutex_lock(&darwin_process_va_lock);
++   const uint64_t used = va->used, holes = va->holes;
++   struct rb_node *last = rb_tree_last(&va->size);
++   const uint64_t largest = last ? rb_node_data(struct darwin_va_hole, last, by_size)->size : 0;
++   pthread_mutex_unlock(&darwin_process_va_lock);
++   unsigned retired = 0, cached = 0;
++   uint64_t cache_bytes = 0;
++   struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
++   if (retire) {
++      pthread_mutex_lock(&retire->lock);
++      retired = retire->count;
++      cached = retire->cache_count;
++      cache_bytes = retire->cache_bytes;
++      pthread_mutex_unlock(&retire->lock);
++   }
++   snprintf(darwin_last_refusal, sizeof(darwin_last_refusal),
++            "%s refused %llu bytes (status 0x%llx): GPU range used %lluK, largest hole %lluK of %llu, %u BOs retired, %u cached (%lluK)",
++            stage, (unsigned long long)bytes, (unsigned long long)status, (unsigned long long)(used >> 10),
++            (unsigned long long)(largest >> 10), (unsigned long long)holes, retired, cached, (unsigned long long)(cache_bytes >> 10));
++   darwin_last_refusal_ns = os_time_get_nano();
++   static unsigned lines;
++   if (p_atomic_inc_return(&lines) <= 64)
++      fprintf(stderr, "NativeAdreno TU OOM: %s\n", darwin_last_refusal);
++}
++
+ static VkResult
+ darwin_map_failure(struct tu_device *dev, uint64_t handle, uint64_t iova,
+                    uint64_t size, kern_return_t map_error, bool own_iova = true)
+@@ -956,6 +1003,7 @@ darwin_map_failure(struct tu_device *dev, uint64_t handle, uint64_t iova,
+    if (cleanup == KERN_SUCCESS) {
+       if (own_iova)   /* a lazy BO's range is its sparse VMA's, which frees it */
+          darwin_free_iova(dev, iova, size);
++      darwin_note_refusal(dev, "BoMap", size, map_error);
+       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "BoMap failed: 0x%x", map_error);
+    }
+    /* A failed map may have modified tables. Unknown cleanup never authorizes
+@@ -1038,8 +1086,11 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+          if (darwin_relieve(dev, retire))
+             continue;
+       }
+-      if (result != VK_SUCCESS)
++      if (result != VK_SUCCESS) {
++         if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY)
++            darwin_note_refusal(dev, "GPU range (darwin_va_alloc)", alloc_size, 0);
+          return result;
++      }
+ 
+       NativeAdrenoAbiBoAlloc alloc = {.bytes = alloc_size, .align_log2 = 12, .contiguous = 0};
+       NativeAdrenoAbiBoAllocReply reply = {};
+@@ -1052,6 +1103,7 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+             if (darwin_relieve(dev, retire))
+                continue;
+          }
++         darwin_note_refusal(dev, "BoAlloc", alloc_size, (uint64_t)kr);
+          return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "BoAlloc failed: 0x%x", kr);
+       }
+ 

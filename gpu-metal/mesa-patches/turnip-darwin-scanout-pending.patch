@@ -1,0 +1,43 @@
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -25,6 +25,8 @@
+ #include "util/timespec.h"
+ #include "util/u_debug.h"
+ #include "util/u_vector.h"
++#include "vk_semaphore.h"
++#include "vk_sync_timeline.h"
+ #include "vk_util.h"
+ 
+ #include "tu_cmd_buffer.h"
+@@ -255,7 +257,30 @@
+ /* What the process's own Metal queues ask for (the frontend's setGPUPriority: and setBackgroundGPUPriority:), given to the driver as they
+  * come: the runtime sent the board's default at device open, before the process could ask. 0xffffffff keeps that value. False before the
+  * device is open or when the driver refuses it (a foreground priority of 3, the disabled level, is not a queue's foreground).
++ */
++/* A private probe for the ordered scanout presenter. The runtime passes its
++ * own queue timeline and a value assigned to that command's final batch.
++ * Mesa installs this timeline point only after Darwin driver_submit succeeds.
+  */
++extern "C" __attribute__((visibility("default"))) bool
++tu_darwin_scanout_submission_pending(uint64_t raw_device, uint64_t raw_semaphore,
++                                    uint64_t value);
++bool
++tu_darwin_scanout_submission_pending(uint64_t raw_device, uint64_t raw_semaphore,
++                                    uint64_t value)
++{
++   VK_FROM_HANDLE(vk_device, device, (VkDevice)(uintptr_t)raw_device);
++   VK_FROM_HANDLE(vk_semaphore, semaphore, (VkSemaphore)(uintptr_t)raw_semaphore);
++   if (!device || !semaphore || !value || semaphore->base.device != device ||
++       vk_device_is_lost_no_report(device))
++      return false;
++
++   struct vk_sync *sync = vk_semaphore_get_active_sync(semaphore);
++   return vk_sync_type_is_vk_sync_timeline(sync->type) &&
++          vk_sync_wait(device, sync, value, VK_SYNC_WAIT_PENDING, 0) == VK_SUCCESS &&
++          !vk_device_is_lost_no_report(device);
++}
++
+ extern "C" __attribute__((visibility("default"))) bool tu_darwin_set_priority(uint32_t foreground, uint32_t background);
+ extern "C" __attribute__((visibility("default"))) bool
+ tu_darwin_set_priority(uint32_t foreground, uint32_t background)

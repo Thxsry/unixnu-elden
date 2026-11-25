@@ -1,0 +1,86 @@
+--- a/bsd/vm/vm_compressor_backing_file.c
++++ b/bsd/vm/vm_compressor_backing_file.c
+@@ -49,6 +49,11 @@
+ 	int error = 0;
+ 	vfs_context_t   ctx = vfs_context_kernel();
+ 
++	if (rootvnode == NULLVP) {
++		*vp = NULL;
++		return;
++	}
++
+ 	error = vnode_open(
+ 		path,
+ 		(O_CREAT | O_TRUNC | O_NOFOLLOW_ANY | FREAD | FWRITE),
+--- a/osfmk/vm/vm_compressor_backing_store.c
++++ b/osfmk/vm/vm_compressor_backing_store.c
+@@ -803,9 +803,27 @@
+ 
+ TUNABLE(uint64_t, vm_swapfile_creation_delay_ns, "vm_swapfile_creation_delay_ns", 15 * NSEC_PER_SEC);
+ 
++static bool vm_swap_data_ready = false;
++
++void vm_swap_mark_data_ready(void);
++void
++vm_swap_mark_data_ready(void)
++{
++	lck_mtx_lock(&vm_swap_data_lock);
++	vm_swap_data_ready = true;
++	vm_swapfile_last_failed_to_create_ts = 0;
++	if (vm_swap_enabled) {
++		thread_wakeup((event_t)&vm_swapfile_create_needed);
++	}
++	lck_mtx_unlock(&vm_swap_data_lock);
++}
++
+ static inline bool
+ vm_swapfile_should_create(uint64_t now)
+ {
++	if (!vm_swap_data_ready) {
++		return false;
++	}
+ 	uint64_t delta_failed_creation_ns;
+ 	absolutetime_to_nanoseconds(now - vm_swapfile_last_failed_to_create_ts, &delta_failed_creation_ns);
+ 
+@@ -2556,7 +2572,11 @@
+ 
+ 		struct vnode *temp_vp = NULL;
+ 
+-		vm_swapfile_open(swapfilename, &temp_vp);
++		if (vm_swap_data_ready) {
++			vm_swapfile_open(swapfilename, &temp_vp);
++		} else {
++			temp_vp = NULL;
++		}
+ 
+ 		if (temp_vp) {
+ 			if (vm_swap_vol_get_budget(temp_vp, freeze_daily_budget) == 0) {
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9481,7 +9481,26 @@
+ 	if (!error) native_owner_data_stage = 4;
+ #if DEVELOPMENT || DEBUG
+ 	if (!error) elden_data_rw_probe(p, scratch, data_mount);
+ #endif
++	if (!error) {
++		extern void vm_swap_mark_data_ready(void);
++		vfs_context_t vm_ctx = vfs_context_current();
++		vnode_t vm_dir = NULLVP;
++		int vm_err = vnode_lookup("/private/var/vm", VNODE_LOOKUP_NOFOLLOW_ANY, &vm_dir, vm_ctx);
++		if (vm_err == ENOENT) {
++			struct mkdir_args vm_req = {.path = scratch + 0xd00, .mode = 0755};
++			int32_t vm_res = 0;
++			vm_err = copyout("/private/var/vm", vm_req.path, sizeof("/private/var/vm"));
++			if (!vm_err) vm_err = mkdir(p, &vm_req, &vm_res);
++			if (!vm_err) vm_err = vnode_lookup("/private/var/vm", VNODE_LOOKUP_NOFOLLOW_ANY, &vm_dir, vm_ctx);
++		}
++		bool vm_ok = (vm_err == 0 && vm_dir != NULLVP && vnode_isdir(vm_dir) && vnode_mount(vm_dir) == data_mount);
++		if (vm_dir != NULLVP) vnode_put(vm_dir);
++		if (vm_ok) {
++			vm_swap_mark_data_ready();
++		}
++		printf("ELDEN_SWAP_READY: dir_ok=%d err=%d\n", vm_ok ? 1 : 0, vm_err);
++	}
+ #if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+ 	unsigned tz = 0;
+ 	if (!error && PE_parse_boot_argn("elden-tz-shanghai", &tz, sizeof(tz)) && tz == 1) {

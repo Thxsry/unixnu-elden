@@ -1,0 +1,39 @@
+--- a/osfmk/mach/shared_region.h
++++ b/osfmk/mach/shared_region.h
+@@ -88,7 +88,8 @@
+ /* ARM64_TODO: move to higher memory */
+ #endif
+ #define SHARED_REGION_BASE_ARM64                0x180000000ULL
+-#define SHARED_REGION_SIZE_ARM64                0x180000000ULL
++/* Elden 24B156 requires 0x1afc5c000 bytes including the stock cache slide. */
++#define SHARED_REGION_SIZE_ARM64                0x1c0000000ULL
+ #define SHARED_REGION_NESTING_BASE_ARM64        SHARED_REGION_BASE_ARM64
+ #define SHARED_REGION_NESTING_SIZE_ARM64        SHARED_REGION_SIZE_ARM64
+ #define SHARED_REGION_NESTING_MIN_ARM64         ?
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -74,6 +74,7 @@
+ #include <sys/random.h>
+ #include <sys/errno.h>
+ #include <sys/code_signing.h>
++#include <pexpert/pexpert.h>
+ 
+ #if defined(__arm64__)
+ #include <arm/cpu_data_internal.h>
+@@ -873,6 +874,16 @@
+ 
+ 	/* make the shared region point at the memory entry */
+ 	shared_region->sr_mem_entry = mem_entry_port;
++#if DEVELOPMENT || DEBUG
++	unsigned int elden_trace = 0;
++	if (cputype == CPU_TYPE_ARM64 && is_64bit &&
++	    PE_parse_boot_argn("elden-shared-region-trace", &elden_trace, sizeof(elden_trace)) &&
++	    elden_trace == 1) {
++		printf("ELDEN_SHARED_REGION: base=%#llx size=%#llx page_shift=%u signed_map=%u\n",
++		    (unsigned long long)base_address, (unsigned long long)size,
++		    (unsigned int)vm_map_page_shift(sub_map), (unsigned int)vm_map_cs_enforcement(sub_map));
++	}
++#endif
+ 
+ 	/* fill in the shared region's environment and settings */
+ 	shared_region->sr_config_map = config_map;

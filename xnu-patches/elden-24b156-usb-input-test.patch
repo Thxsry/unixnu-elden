@@ -1,0 +1,41 @@
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -77,6 +77,9 @@
+ static uint8_t dma_buf[DWC3_DMA_BYTES] __attribute__((aligned(4096)));
+ static char cmd[64];
+ static unsigned cmd_len;
++static bool cmd_overflow;
++/* Installed only by an explicitly enabled input-test driver. The callback must not sleep. */
++int (*elden_usb_input_hook)(const char *);
+ static uint32_t trace_ev, trace_a, trace_b;
+ static const char *hw_err;
+ 
+@@ -442,6 +445,11 @@
+ 		snprintf(line, sizeof(line), "\r\nELDEN STATUS v1 early=1 ring=%llu lost=%llu deadline=%u keepalive=%u fastboot=enabled\r\n",
+ 		    ring_end, ring_lost, deadline != 0, keepalive);
+ 		(void)dwc3_queue(dev(), line, strlen(line));
++	} else if (!strncmp(cmd, "hid ", 4)) {
++		int (*submit)(const char *) = __atomic_load_n(&elden_usb_input_hook, __ATOMIC_ACQUIRE);
++		const char *reply = !cmd_overflow && submit && submit(cmd + 4) ?
++		    "\r\nELDEN INPUT queued\r\n" : "\r\nELDEN INPUT rejected\r\n";
++		(void)dwc3_queue(dev(), reply, strlen(reply));
+ 	} else if (!strcmp(cmd, "reboot-fastboot") || !strcmp(cmd, "reboot")) {
+ 		int fb = !strcmp(cmd, "reboot-fastboot");
+ 		(void)dwc3_queue(dev(), fb ? "\r\nELDEN ACK reboot-fastboot\r\n" : "\r\nELDEN ACK reboot\r\n", fb ? 29 : 20);
+@@ -456,6 +464,7 @@
+ 		(void)dwc3_queue(dev(), "\r\nELDEN COMMANDS ping status reboot reboot-fastboot\r\n", 53);
+ 	}
+ 	cmd_len = 0;
++	cmd_overflow = false;
+ }
+ 
+ static void __attribute__((noreturn))
+@@ -476,6 +485,8 @@
+ 					command();
+ 				} else if (rx[i] >= 32 && rx[i] < 127 && cmd_len < sizeof(cmd) - 1) {
+ 					cmd[cmd_len++] = (char)rx[i];
++				} else {
++					cmd_overflow = true;
+ 				}
+ 			}
+ 			unlock(&dev_lock);

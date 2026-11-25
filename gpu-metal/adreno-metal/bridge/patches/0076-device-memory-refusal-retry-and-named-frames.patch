@@ -1,0 +1,135 @@
+--- a/crates/metal2vulkan-runtime/src/creation.rs
++++ b/crates/metal2vulkan-runtime/src/creation.rs
+@@ -155,8 +155,7 @@
+     #[cfg(not(target_vendor = "apple"))]
+     let depth = 0usize;
+     let frames: Vec<String> = (raw.iter().take(depth).skip(2))
+-        // The pointer authentication bits of a return address (arm64e) are not part of it.
+-        .map(|address| format!("{:x}", (*address as usize) & ((1usize << 47) - 1)))
++        .map(|&address| frame_name(address))
+         .collect();
+     let line = format!("{what} [stack {}]", frames.join(" "));
+     REFUSALS.with(|kept| {
+@@ -168,6 +167,36 @@
+     });
+ }
+ 
++/// The name of the code at return address `address`: `image+0xoffset` and the symbol where the
++/// dynamic loader has one (`dladdr`), so a refusal's stack reads without the images' load
++/// addresses; the address alone elsewhere. The pointer authentication bits of a return address
++/// (arm64e) are not part of it, and the call is the instruction before it.
++#[cfg(target_vendor = "apple")]
++fn frame_name(address: *mut libc::c_void) -> String {
++    let stripped = (address as usize) & ((1usize << 47) - 1);
++    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
++    // SAFETY: `info` is a plain struct `dladdr` fills; the address is only looked up.
++    let found = unsafe { libc::dladdr((stripped - 1) as *const libc::c_void, &mut info) };
++    if found == 0 || info.dli_fname.is_null() {
++        return format!("{stripped:x}");
++    }
++    // SAFETY: `dladdr` names NUL-terminated strings of the loader, live while the image is.
++    let image = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }.to_string_lossy();
++    let image = image.rsplit('/').next().unwrap_or_default().to_owned();
++    let offset = stripped - info.dli_fbase as usize;
++    let symbol = match info.dli_sname.is_null() {
++        true => String::new(),
++        // SAFETY: as above.
++        false => format!(" {}", unsafe { std::ffi::CStr::from_ptr(info.dli_sname) }.to_string_lossy()),
++    };
++    format!("{image}+0x{offset:x}{symbol} ({stripped:x})")
++}
++
++#[cfg(not(target_vendor = "apple"))]
++fn frame_name(address: *mut libc::c_void) -> String {
++    format!("{:x}", address as usize)
++}
++
+ /// The refusals for memory the calling thread met last, newest last, one per line, as
+ /// [`refused`] noted them: the allocation that failed behind an `OutOfMemory`. Empty where none.
+ pub fn last_out_of_memory() -> String {
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -6190,6 +6190,12 @@
+         made = make();
+     }
+     made
++}
++
++/// [`reclaim_idle`] for a caller outside this module whose own Vulkan call was refused for device
++/// memory (`DeviceShared::relieved`): whether anything went.
++pub(super) fn relieve(memory: &Mutex<Memory>, device: &ash::Device) -> bool {
++    reclaim_idle(memory, device)
+ }
+ 
+ /// Let go of everything the device keeps idle, in every memory type: the parked images and
+--- a/crates/metal2vulkan-runtime/src/device/mod.rs
++++ b/crates/metal2vulkan-runtime/src/device/mod.rs
+@@ -1162,6 +1162,40 @@
+     /// word first ([`DeviceWord::restored`]). Counted by the place that asked, for the crate's
+     /// device tests (`Spares::churn`).
+     #[cfg_attr(test, track_caller)]
++    /// `call`, a Vulkan call of the device's that takes device memory of the driver's own (a
++    /// descriptor pool's buffer object), and where it answers `VK_ERROR_OUT_OF_DEVICE_MEMORY`,
++    /// again after the device let go of what it keeps idle (`memory::relieve`: its parked objects,
++    /// kept blocks and posted frees) and then after waits of 25, 50, 100 and 200 ms at most: the
++    /// kernel's address space for the process's buffer objects comes back as the driver's frees
++    /// run, which a burst of frees (a test that freed 1.7 GiB) leaves behind the call that needs
++    /// it (the guest's `darwin_allocate_iova`). Bounded: 375 ms past the first try. The caller
++    /// holds none of the memory's, a recycler's or the spare command pools' locks, which the
++    /// relief and the free thread it waits for take.
++    pub(crate) fn relieved<T>(
++        &self,
++        mut call: impl FnMut() -> Result<T, vk::Result>,
++    ) -> Result<T, vk::Result> {
++        const REFUSED: vk::Result = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
++        let mut answer = call();
++        if answer.as_ref().err() != Some(&REFUSED) {
++            return answer;
++        }
++        let first = crate::memory::relieve(&self.memory, self.vk());
++        for wait in [0u64, 25, 50, 100, 200] {
++            if wait > 0 {
++                std::thread::sleep(Duration::from_millis(wait));
++            }
++            answer = call();
++            if answer.as_ref().err() != Some(&REFUSED) {
++                return answer;
++            }
++        }
++        crate::creation::refused(format!(
++            "still refused after the device let go of its idle memory ({first}) and 375 ms of waits"
++        ));
++        answer
++    }
++
+     pub(super) fn allocate_command_buffers(
+         &self,
+         info: &vk::CommandBufferAllocateInfo<'_>,
+--- a/crates/metal2vulkan-runtime/src/descriptor_arena.rs
++++ b/crates/metal2vulkan-runtime/src/descriptor_arena.rs
+@@ -243,8 +243,9 @@
+                             .max_sets(sets)
+                             .pool_sizes(&sizes);
+                         // SAFETY: `info` is live for the call.
+-                        let raw_pool =
+-                            unsafe { raw.create_descriptor_pool(&info, None) }.map_err(vulkan)?;
++                        let raw_pool = shared
++                            .relieved(|| unsafe { raw.create_descriptor_pool(&info, None) })
++                            .map_err(vulkan)?;
+                         shared.counts.arena_pool_made();
+                         DescriptorPool {
+                             raw: raw_pool,
+@@ -266,8 +267,11 @@
+         let mut set = vk::DescriptorSet::null();
+         // SAFETY: the pool has room for the set (counted); its sets go with it. `info` names one
+         // layout, so the driver writes one set.
+-        unsafe { (raw.fp_v1_0().allocate_descriptor_sets)(raw.handle(), &info, &mut set) }
+-            .result()
++        device
++            .shared()
++            .relieved(|| unsafe {
++                (raw.fp_v1_0().allocate_descriptor_sets)(raw.handle(), &info, &mut set).result()
++            })
+             .map_err(vulkan)?;
+         self.book.take(at, needs);
+         Ok(set)
