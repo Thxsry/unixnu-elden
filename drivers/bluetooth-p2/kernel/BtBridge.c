@@ -1,0 +1,524 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* WCN7861 H4 Stream Bridge for 24B156 Phase 2.
+ * Compact string footprint (<= 160 B __cstring), zero static mutable state. */
+#include "BtBridge.h"
+#include "BtTlv.h"
+#include "BtUtil.h"
+
+enum {
+    NoteConnect = 0,
+    NoteRefused,
+    NoteGone,
+    NoteVsc,
+    NoteReady,
+    NoteUp,
+    NoteRefusedCmd,
+    NoteInitSlow,
+    NoteGuard,
+};
+
+enum {
+    kRingMask = PbBridgeRingBytes - 1,
+    kOpReadSupportedCmds = 0x1002u,
+};
+
+static void lock(PbBridge *b) { b->io->lock(b->io->ctx, 1); }
+static void unlock(PbBridge *b) { b->io->lock(b->io->ctx, 0); }
+static uint64_t now_ms(PbBridge *b) { return b->io->now_ms(b->io->ctx); }
+
+static uint32_t ring_used(const PbRing *r) { return r->tail - r->head; }
+static uint32_t ring_free(const PbRing *r) { return PbBridgeRingBytes - ring_used(r); }
+static void ring_clear(PbRing *r) { r->head = r->tail; }
+
+static void ring_in(PbRing *r, const uint8_t *data, uint32_t bytes)
+{
+    for (uint32_t i = 0; i < bytes; ++i) r->data[r->tail++ & kRingMask] = data[i];
+}
+
+static int ring_put(PbRing *r, const uint8_t *data, uint32_t bytes)
+{
+    if (bytes == 0 || bytes > PbH4FrameMax || ring_free(r) < bytes + 2u) return 0;
+    const uint8_t sz[2] = { (uint8_t)bytes, (uint8_t)(bytes >> 8) };
+    ring_in(r, sz, 2u);
+    ring_in(r, data, bytes);
+    return 1;
+}
+
+static uint32_t ring_peek(const PbRing *r, uint8_t *out)
+{
+    if (!ring_used(r)) return 0;
+    const uint32_t bytes = (uint32_t)r->data[r->head & kRingMask] |
+                           ((uint32_t)r->data[(r->head + 1u) & kRingMask] << 8);
+    for (uint32_t i = 0; i < bytes; ++i) out[i] = r->data[(r->head + 2u + i) & kRingMask];
+    return bytes;
+}
+
+static void ring_drop(PbRing *r, uint32_t bytes) { r->head += bytes + 2u; }
+
+static void note(PbBridge *b, uint32_t kind, uint32_t a, uint32_t c)
+{
+    if (b->note_tail - b->note_head == PbBridgeNotes) {
+        b->notes_lost++;
+        return;
+    }
+    PbBridgeNote *n = &b->notes[b->note_tail++ % PbBridgeNotes];
+    n->kind = kind;
+    n->a = a;
+    n->b = c;
+}
+
+static void say(PbBridge *b, const PbBridgeNote *n)
+{
+    if (!b->io->log) return;
+    static const char kTags[] = "crgvurxig"; /* compact tag per note kind */
+    char line[128];
+    PbText t;
+    pb_text_start(&t, line, sizeof(line));
+    pb_text_str(&t, "BTB:");
+    pb_text_char(&t, n->kind < 9u ? kTags[n->kind] : '?');
+    if (n->kind == NoteVsc || n->kind == NoteRefusedCmd) {
+        pb_text_kx(&t, "op", n->a);
+        pb_text_kx(&t, "v", n->b);
+    } else {
+        pb_text_kd(&t, "a", n->a);
+        pb_text_kd(&t, "b", n->b);
+    }
+    if (n->kind == NoteGuard) {
+        for (unsigned i = PbBridgeRecent; i > 0; --i) {
+            if (b->recent_count < i) continue;
+            pb_text_char(&t, ' ');
+            pb_text_hex(&t, b->recent[(b->recent_count - i) % PbBridgeRecent]);
+        }
+    }
+    b->io->log(b->io->ctx, line);
+}
+
+static void report(PbBridge *b)
+{
+    for (;;) {
+        lock(b);
+        if (b->note_head == b->note_tail) {
+            unlock(b);
+            return;
+        }
+        const PbBridgeNote n = b->notes[b->note_head++ % PbBridgeNotes];
+        unlock(b);
+        say(b, &n);
+    }
+}
+
+static void trip(PbBridge *b, unsigned why)
+{
+    if (b->guard) return;
+    b->guard = (uint8_t)why;
+    b->link = PbLinkDead;
+    b->kill_pid = (why != PbGuardDown && b->client) ? b->pid : 0;
+    ring_clear(&b->to_uart);
+    note(b, NoteGuard, why, b->pending);
+    if (b->io->wake_room) b->io->wake_room(b->io->ctx);
+    if (b->io->kick) b->io->kick(b->io->ctx);
+}
+
+static void flush_client(PbBridge *b)
+{
+    while (ring_used(&b->to_client)) {
+        if (!b->client) {
+            ring_clear(&b->to_client);
+            return;
+        }
+        const uint32_t bytes = ring_peek(&b->to_client, b->scratch);
+        const int rc = b->io->client_put(b->io->ctx, b->unit, b->scratch, bytes);
+        if (rc > 0) {
+            b->put_full++;
+            return;
+        }
+        ring_drop(&b->to_client, bytes);
+        if (rc < 0) b->put_lost++;
+        else b->frames_up++;
+    }
+}
+
+static int room_for(PbBridge *b, PbRing *r, uint32_t bytes)
+{
+    const uint64_t until = now_ms(b) + PbBridgeRoomMs;
+    while (ring_free(r) < bytes + 2u) {
+        if (!b->client || b->link == PbLinkDead || now_ms(b) >= until) return 0;
+        b->io->wait_room(b->io->ctx, PbBridgeWaitStepMs);
+        if (r == &b->to_client) flush_client(b);
+    }
+    return 1;
+}
+
+static void answer(PbBridge *b, const uint8_t *reply, uint32_t bytes)
+{
+    if (room_for(b, &b->to_client, bytes) && ring_put(&b->to_client, reply, bytes))
+        flush_client(b);
+    else
+        b->tx_dropped++;
+}
+
+static void remember_vsc(PbBridge *b, uint16_t opcode)
+{
+    b->vsc_answered++;
+    for (uint32_t i = 0; i < b->vsc_kinds; ++i)
+        if (b->vsc[i] == opcode) return;
+    if (b->vsc_kinds < PbBridgeVscMax) b->vsc[b->vsc_kinds++] = opcode;
+    note(b, NoteVsc, opcode, b->vsc_kinds);
+}
+
+static void stack_ready(PbBridge *b, uint64_t now)
+{
+    if (!b->client) return;
+    b->ready = 1u;
+    b->failed_starts = 0;
+    if (!b->ready_noted) {
+        b->ready_noted = 1u;
+        note(b, NoteReady, (uint32_t)(now - b->connected_at), 0u);
+    }
+}
+
+static int is_explicit_qca_vsc(uint16_t op)
+{
+    return op == PbOpEdl || op == PbOpAddOn || op == PbOpLog;
+}
+
+static void from_client_packet(PbBridge *b)
+{
+    const uint8_t *p = b->from_client.buf;
+    const uint32_t bytes = b->from_client.have;
+    uint8_t reply[16];
+    uint32_t reply_bytes = 0;
+    uint16_t vendor = 0;
+
+    if (p[0] == PbH4Cmd) {
+        const uint16_t op = (uint16_t)(p[1] | ((uint16_t)p[2] << 8));
+        b->recent[b->recent_count++ % PbBridgeRecent] = op;
+        if (b->pass_qca_vsc && is_explicit_qca_vsc(op)) {
+            if (b->link == PbLinkDead) {
+                b->tx_dropped++;
+            } else if (room_for(b, &b->to_uart, bytes) && ring_put(&b->to_uart, p, bytes)) {
+                b->io->kick(b->io->ctx);
+            } else {
+                b->tx_dropped++;
+            }
+            return;
+        }
+    }
+
+    const int verdict = pb_h4_filter_tx(p, bytes, reply, &reply_bytes, &vendor);
+    if (verdict == PbFilterAnswered) {
+        remember_vsc(b, vendor);
+        answer(b, reply, reply_bytes);
+    } else if (verdict != PbFilterPass || b->link == PbLinkDead) {
+        b->tx_dropped++;
+    } else if (room_for(b, &b->to_uart, bytes) && ring_put(&b->to_uart, p, bytes)) {
+        b->io->kick(b->io->ctx);
+    } else {
+        b->tx_dropped++;
+    }
+}
+
+static void after_write(PbBridge *b, uint64_t now)
+{
+    b->packets_out++;
+    const uint8_t *p = b->out;
+    if (p[0] != PbH4Cmd) return;
+    const uint16_t opcode = (uint16_t)(p[1] | ((uint16_t)p[2] << 8));
+    if (opcode == PbOpHostCompleted) return;
+    if (!b->pending) b->pending_at = now;
+    b->pending++;
+    b->pending_opcode = opcode;
+}
+
+static int command_answered(PbBridge *b, const uint8_t *f, uint32_t bytes, uint64_t now)
+{
+    uint16_t opcode = 0;
+    uint8_t status = 0;
+    if (f[0] != PbH4Evt) return 0;
+    if (f[1] == PbEvtCommandComplete) {
+        if (bytes < 6u) { trip(b, PbGuardCommand); return 1; }
+        opcode = (uint16_t)(f[4] | ((uint16_t)f[5] << 8));
+        if (bytes >= 7u) status = f[6];
+        else if (opcode == PbOpErroneousData || opcode == PbOpReset) {
+            trip(b, PbGuardCommand);
+            return 1;
+        }
+    } else if (f[1] == PbEvtCommandStatus) {
+        if (bytes < 7u) { trip(b, PbGuardCommand); return 1; }
+        opcode = (uint16_t)(f[5] | ((uint16_t)f[6] << 8));
+        status = f[3];
+    } else {
+        return 0;
+    }
+
+    if (!opcode) return 0; /* Opcode 0 = credit-only notification */
+
+    if (status && b->refused_logged < PbBridgeLogRefusals) {
+        b->refused_logged++;
+        note(b, NoteRefusedCmd, opcode, status);
+    }
+
+    if (!b->pending || b->pending_opcode != opcode) return 1; /* stale reply */
+    b->pending_at = now;
+
+    if (opcode == PbOpReset) {
+        b->pending = 0;
+        if (b->own_reset) {
+            b->own_reset = 0;
+            return 1;
+        }
+        if (!status && f[1] == PbEvtCommandComplete) b->saw_reset = 1u;
+    } else {
+        if (!status && f[1] == PbEvtCommandComplete) {
+            /* Non-fatal 24B156 init readiness: 0x0c5b may be skipped when SUPPORT[18]&0x08==0,
+             * so mark ready once standard post-reset queries (0x1002/0x1009) or 0x0c5b succeed. */
+            if (opcode == PbOpErroneousData ||
+                (b->saw_reset && (opcode == PbOpBdAddr || opcode == kOpReadSupportedCmds))) {
+                stack_ready(b, now);
+            }
+        }
+        if (b->pending) b->pending--;
+    }
+    return 0;
+}
+
+static void on_frame(PbBridge *b, const uint8_t *f, uint32_t bytes, uint64_t now)
+{
+    b->frames_in++;
+    if (pb_frame_crashed(f, bytes)) {
+        trip(b, PbGuardCrash);
+        return;
+    }
+    const int own = command_answered(b, f, bytes, now);
+    const int verdict = pb_h4_filter_rx(f, bytes);
+    if (verdict == PbFilterDrop) {
+        b->frames_dropped++;
+    } else if (verdict != PbFilterPass) {
+        b->frames_bad++;
+    } else if (!b->client || own) {
+        b->frames_no_client++;
+    } else if (!ring_put(&b->to_client, f, bytes)) {
+        b->up_full++;
+    }
+}
+
+static void feed(PbBridge *b, const uint8_t *data, uint32_t bytes, uint64_t now)
+{
+    for (uint32_t i = 0; i < bytes && b->link == PbLinkUp; ++i) {
+        const int r = pb_h4_rx_byte(&b->rx, data[i]);
+        if (r == PbH4Ibs) {
+            if (pb_ibs_rx(&b->ibs, b->rx.buf[0], now) & PbIbsSendAck) b->ack_due = 1u;
+        } else if (r == PbH4Frame) {
+            on_frame(b, b->rx.buf, b->rx.have, now);
+        }
+    }
+    flush_client(b);
+}
+
+static void check_guards(PbBridge *b, uint64_t now)
+{
+    if (b->pending && now >= b->pending_at + PbBridgeCommandMs) trip(b, PbGuardCommand);
+    const uint64_t from = b->connected_at > b->up_at ? b->connected_at : b->up_at;
+    /* Advisory-only init check: NEVER false-trip PbGuardInit on 24B156 when 0x0c5b is skipped. */
+    if (b->client && !b->ready && !b->init_slow_noted && now >= from + PbBridgeInitMs) {
+        b->init_slow_noted = 1u;
+        note(b, NoteInitSlow, (uint32_t)(now - from), b->packets_out);
+    }
+    if (b->failed_starts >= PbBridgeFailedStarts) trip(b, PbGuardStarts);
+}
+
+void pb_bridge_init(PbBridge *b, const PbBridgeIo *io, const uint8_t address[6])
+{
+    pb_zero(b, sizeof(*b));
+    b->io = io;
+    b->link = PbLinkStarting;
+    if (address) pb_copy(b->address, address, 6u);
+    pb_h4_rx_reset(&b->rx);
+    pb_h4_tx_reset(&b->from_client);
+    pb_ibs_init(&b->ibs, PbIbsTriesHal, 0);
+}
+
+int pb_bridge_connect(PbBridge *b, uint32_t unit, int pid)
+{
+    int rc = PbBridgeOk;
+    lock(b);
+    if (b->link == PbLinkDead) {
+        b->refused++;
+        note(b, NoteRefused, (uint32_t)pid, 0u);
+        rc = PbBridgeRefused;
+    } else if (b->client || b->pending || b->own_reset || ring_used(&b->to_uart)) {
+        rc = PbBridgeBusy;
+    } else {
+        b->client = 1u;
+        b->unit = unit;
+        b->pid = pid;
+        b->ready = b->ready_noted = b->init_slow_noted = b->saw_reset = 0u;
+        b->connected_at = now_ms(b);
+        b->connections++;
+        pb_h4_tx_reset(&b->from_client);
+        ring_clear(&b->to_client);
+        if (b->logged_connections < PbBridgeLogConnections) {
+            b->logged_connections++;
+            note(b, NoteConnect, (uint32_t)pid, unit);
+        }
+    }
+    unlock(b);
+    report(b);
+    return rc;
+}
+
+void pb_bridge_disconnect(PbBridge *b, uint32_t unit)
+{
+    static const uint8_t kReset[4] = { PbH4Cmd, (uint8_t)PbOpReset, (uint8_t)(PbOpReset >> 8), 0 };
+    lock(b);
+    if (!b->client || b->unit != unit) {
+        unlock(b);
+        return;
+    }
+    b->client = 0u;
+    ring_clear(&b->to_client);
+    ring_clear(&b->to_uart);
+    if (b->link == PbLinkUp) {
+        if (!b->ready) b->failed_starts++;
+        b->own_reset = (uint8_t)ring_put(&b->to_uart, kReset, sizeof(kReset));
+        b->io->kick(b->io->ctx);
+    }
+    if (b->logged_connections < PbBridgeLogConnections)
+        note(b, NoteGone, b->ready, b->failed_starts);
+    b->io->wake_room(b->io->ctx);
+    unlock(b);
+    report(b);
+}
+
+void pb_bridge_write(PbBridge *b, uint32_t unit, const uint8_t *data, uint32_t bytes)
+{
+    lock(b);
+    for (uint32_t i = 0; i < bytes && b->client && b->unit == unit; ++i) {
+        if (pb_h4_tx_byte(&b->from_client, data[i]) == PbH4Frame)
+            from_client_packet(b);
+    }
+    unlock(b);
+    report(b);
+}
+
+void pb_bridge_up(PbBridge *b, const PbH4Rx *rx, const uint8_t *rest, uint32_t rest_bytes)
+{
+    lock(b);
+    if (b->link == PbLinkStarting) {
+        const uint64_t now = now_ms(b);
+        if (rx) b->rx = *rx;
+        b->link = PbLinkUp;
+        b->up_at = b->active_at = now;
+        note(b, NoteUp, ring_used(&b->to_uart), b->client);
+        if (rest && rest_bytes) feed(b, rest, rest_bytes, now);
+        b->io->kick(b->io->ctx);
+    }
+    unlock(b);
+    report(b);
+}
+
+void pb_bridge_down(PbBridge *b)
+{
+    lock(b);
+    trip(b, PbGuardDown);
+    unlock(b);
+    report(b);
+}
+
+void pb_bridge_fail(PbBridge *b)
+{
+    lock(b);
+    trip(b, PbGuardBringup);
+    unlock(b);
+    report(b);
+}
+
+void pb_bridge_mark_ready(PbBridge *b)
+{
+    lock(b);
+    if (b->client && b->link == PbLinkUp) stack_ready(b, now_ms(b));
+    unlock(b);
+    report(b);
+}
+
+int pb_bridge_step(PbBridge *b)
+{
+    const PbBridgeIo *io = b->io;
+    int moved = 0;
+    lock(b);
+    if (b->link != PbLinkUp) {
+        const int stop = (b->link == PbLinkDead);
+        unlock(b);
+        return stop ? PbBridgeStop : PbBridgeIdlePollMs;
+    }
+    uint32_t bytes = ring_peek(&b->to_uart, b->out);
+    if (bytes && b->out[0] == PbH4Cmd && b->pending &&
+        (uint16_t)(b->out[1] | ((uint16_t)b->out[2] << 8)) != PbOpHostCompleted) {
+        bytes = 0;
+    }
+    if (bytes) {
+        ring_drop(&b->to_uart, bytes);
+        io->wake_room(io->ctx);
+    }
+    unlock(b);
+
+    if (bytes) {
+        const int rc = io->uart_write(io->ctx, b->out, bytes, PbBridgeWriteMs);
+        const uint64_t now = now_ms(b);
+        lock(b);
+        if (rc) trip(b, PbGuardWrite);
+        else after_write(b, now);
+        unlock(b);
+        moved = 1;
+    }
+
+    for (unsigned round = 0; round < PbBridgeReadRounds; ++round) {
+        lock(b);
+        const int stopped = (b->link != PbLinkUp);
+        const int room = (ring_free(&b->to_client) >= PbBridgeReadRoom);
+        if (!stopped && !room) {
+            b->rx_paused++;
+            flush_client(b);
+        }
+        unlock(b);
+        if (stopped || !room) break;
+        const uint32_t got = io->uart_read(io->ctx, b->in, (uint32_t)sizeof(b->in));
+        if (got > (uint32_t)sizeof(b->in)) {
+            lock(b);
+            trip(b, PbGuardWrite);
+            unlock(b);
+            break;
+        }
+        if (!got) break;
+        const uint64_t now = now_ms(b);
+        lock(b);
+        feed(b, b->in, got, now);
+        const int ack = b->ack_due;
+        b->ack_due = 0;
+        unlock(b);
+        moved = 1;
+        if (ack) {
+            const uint8_t byte = PbIbsWakeAck;
+            const int rc = io->uart_write(io->ctx, &byte, 1u, PbBridgeWriteMs);
+            if (rc) {
+                lock(b);
+                trip(b, PbGuardWrite);
+                unlock(b);
+            }
+        }
+    }
+
+    const uint64_t now = now_ms(b);
+    int sleep_ms;
+    lock(b);
+    if (moved) b->active_at = now;
+    flush_client(b);
+    if (b->link == PbLinkUp) check_guards(b, now);
+    if (b->link != PbLinkUp) sleep_ms = PbBridgeStop;
+    else if (ring_used(&b->to_uart)) sleep_ms = b->pending ? PbBridgeBusyPollMs : 0;
+    else if (b->pending || now < b->active_at + PbBridgeActiveMs) sleep_ms = PbBridgeBusyPollMs;
+    else sleep_ms = b->client ? PbBridgeIdlePollMs : PbBridgeNoClientPollMs;
+    unlock(b);
+    report(b);
+    return sleep_ms;
+}

@@ -16,6 +16,7 @@
 #include "Wcn7861Startup.h"
 #include "Wcn7861Hci.h"
 #include "BtTlv.h"
+#include "EldenBtHost24B156.h"
 
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
@@ -23,6 +24,7 @@
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/errno.h>
 
 extern "C" {
 extern volatile int native_owner_data_status;
@@ -154,6 +156,10 @@ void runBtPhase1(unsigned mode)
         return;
     }
     st->mode = mode;
+    if (mode == 4u && elden_bt_p2_begin() != 0) {
+        IOFreeData(st, sizeof(*st));
+        return;
+    }
 
     const EldenBtUfsIo ufsIo = { nullptr, ufsFindCb, ufsReadCb, fwAllocCb, fwFreeCb };
     elden_bt_ufs_init(&st->loader, &ufsIo);
@@ -206,6 +212,7 @@ void runBtPhase1(unsigned mode)
                st->report.blob_rc[3], st->report.blob_rc[4]);
         releaseBlobs(st);
         elden_bt_fw_bind(nullptr);
+        if (mode == 4u) elden_bt_p2_fail(rc ? rc : -EIO);
         IOFreeData(st, sizeof(*st));
         return;
     }
@@ -221,6 +228,7 @@ void runBtPhase1(unsigned mode)
         printf("ELDEN-BT: preflight fail rc=%d\n", rc);
         releaseBlobs(st);
         elden_bt_fw_bind(nullptr);
+        if (mode == 4u) elden_bt_p2_fail(rc ? rc : -EINVAL);
         IOFreeData(st, sizeof(*st));
         return;
     }
@@ -277,7 +285,20 @@ void runBtPhase1(unsigned mode)
     releaseBlobs(st);
     elden_bt_fw_bind(nullptr);
 
-    if (!rc && st->hci.ready && mode >= 3u) {
+    if (!rc && st->hci.ready && mode == 4u) {
+        const uint16_t mfg = (uint16_t)st->hci.local_version[4] | ((uint16_t)st->hci.local_version[5] << 8);
+        const uint8_t *rest = st->startup.receive + st->startup.position;
+        const size_t restLen = st->startup.received > st->startup.position
+                                   ? (st->startup.received - st->startup.position)
+                                   : 0u;
+        rc = elden_bt_p2_publish(&uartIo, st->epoch, mfg, st->hci.reported_patch,
+                                 st->hci.local_address, &st->startup.h4, rest, restLen);
+        if (!rc) {
+            elden_bt_p2_run();
+        }
+    } else if (mode == 4u) {
+        elden_bt_p2_fail(rc ? rc : -EIO);
+    } else if (!rc && st->hci.ready && mode == 3u) {
         printf("ELDEN-BT: parked ready epoch=%llu\n", (unsigned long long)st->epoch);
         return;
     }
@@ -302,7 +323,7 @@ void btWorker(void *arg, wait_result_t)
 extern "C" void elden_bt_probe(void)
 {
     unsigned mode = readConfigU32("elden-bt", 0u);
-    if (mode == 0u || mode > 3u) return; /* 100% inert by default */
+    if (mode == 0u || mode > 4u) return; /* 100% inert by default */
     if (__atomic_exchange_n(&gBtStarted, 1u, __ATOMIC_ACQ_REL) != 0u) return;
     thread_t thr = THREAD_NULL;
     kern_return_t kr = kernel_thread_start(btWorker, (void *)(uintptr_t)mode, &thr);

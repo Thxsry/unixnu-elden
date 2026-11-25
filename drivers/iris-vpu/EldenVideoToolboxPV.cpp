@@ -25,6 +25,8 @@
 #include <string.h>
 
 #include "EldenIris24B156/EldenIrisDecode.h"
+#include "EldenIris24B156/EldenIrisEncHfi.h"
+#include "EldenIris24B156/EldenIrisEncode.h"
 #include "EldenIris24B156/EldenIrisHfi.h"
 
 extern "C" {
@@ -44,12 +46,15 @@ constexpr uint32_t kH2GQueueBytes = 0x40000U; /* 256 KiB ring; each entry <= 0x4
 constexpr uint32_t kH2GMaxEntryBytes = 0x4000U;
 constexpr uint32_t kMaxFragBytes = 8u * 1024u * 1024u;
 constexpr uint32_t kMaxSessionsPerClient = 8u;
+constexpr uint32_t kMaxEncSessionsPerClient = 4u;
 constexpr uint32_t kMaxPendingWaiters = 16u;
 
 constexpr int32_t kVTPropertyNotSupportedErr = -12900;
 constexpr int32_t kVTCouldNotFindVideoDecoderErr = -12906;
+constexpr int32_t kVTCouldNotFindVideoEncoderErr = -12908;
 constexpr int32_t kVTParameterErr = -12902;
 constexpr int32_t kVTVideoDecoderBadDataErr = -12909;
+constexpr int32_t kVTVideoEncoderMalfunctionErr = -12911;
 
 /* 'vtpv' FourCCs */
 constexpr uint32_t kBoxVtpv = 0x76747076u; /* 'vtpv' */
@@ -80,6 +85,19 @@ constexpr uint32_t kMsgDpba = 0x44706261u; /* 'Dpba' */
 constexpr uint32_t kMsgDbuf = 0x44627566u; /* 'Dbuf' */
 constexpr uint32_t kMsgDemt = 0x44656d74u; /* 'Demt' */
 constexpr uint32_t kMsgDfub = 0x44667562u; /* 'Dfub' */
+constexpr uint32_t kMsgAddEnc = 0x2b656e63u; /* '+enc' */
+constexpr uint32_t kMsgRemEnc = 0x2d656e63u; /* '-enc' */
+constexpr uint32_t kMsgEsup = 0x65737570u; /* 'esup' */
+constexpr uint32_t kMsgEcop = 0x65636f70u; /* 'ecop' */
+constexpr uint32_t kMsgEset = 0x65736574u; /* 'eset' */
+constexpr uint32_t kMsgEmul = 0x656d756cu; /* 'emul' */
+constexpr uint32_t kMsgEsav = 0x65736176u; /* 'esav' */
+constexpr uint32_t kMsgEsta = 0x65737461u; /* 'esta' */
+constexpr uint32_t kMsgEpfr = 0x65706672u; /* 'epfr' */
+constexpr uint32_t kMsgEfrm = 0x6566726du; /* 'efrm' */
+constexpr uint32_t kMsgEcfr = 0x65636672u; /* 'ecfr' */
+constexpr uint32_t kMsgEinv = 0x65696e76u; /* 'einv' */
+constexpr uint32_t kMsgEpba = 0x45706261u; /* 'Epba' */
 
 /* Parameter keys */
 constexpr uint32_t kKeyVer = 0x2c766572u; /* ',ver' */
@@ -103,6 +121,10 @@ constexpr uint32_t kKeySbf = 0x2c736266u; /* ',sbf' */
 constexpr uint32_t kKeyInf = 0x2c696e66u; /* ',inf' */
 constexpr uint32_t kKeyUui = 0x2c757569u; /* ',uui' */
 constexpr uint32_t kKeyUiP = 0x2c75692bu; /* ',ui+' */
+constexpr uint32_t kKeyVdi = 0x2c766469u; /* ',vdi' */
+constexpr uint32_t kKeyPts = 0x2c707473u; /* ',pts' */
+constexpr uint32_t kKeyDur = 0x2c647572u; /* ',dur' */
+constexpr uint32_t kKeyFpr = 0x2c667072u; /* ',fpr' */
 
 /* Parameter types */
 constexpr uint32_t kTypU32 = 0x3d753332u; /* '=u32' */
@@ -111,6 +133,8 @@ constexpr uint32_t kTypS64 = 0x3d733634u; /* '=s64' */
 constexpr uint32_t kTypUui = 0x3d757569u; /* '=uui' */
 constexpr uint32_t kTypUiP = 0x3d75692bu; /* '=ui+' */
 constexpr uint32_t kTypPls = 0x3d706c73u; /* '=pls' */
+constexpr uint32_t kTypWxh = 0x3d777868u; /* '=wxh' */
+constexpr uint32_t kTypTim = 0x3d74696du; /* '=tim' */
 
 /* 'vtpv' header flags */
 constexpr uint32_t kFlagG2HExpectsReply = 0x01u;
@@ -229,6 +253,299 @@ static bool getParaS64(const uint8_t *msg, size_t len, uint32_t key, uint64_t *o
     if (!findPara(msg, len, key, &p, &n) || n < 8u) return false;
     *out = rdBe64(p);
     return true;
+}
+
+static uint32_t rdLe32(const uint8_t *p)
+{
+    uint32_t v = 0;
+    memcpy(&v, p, 4);
+    return OSSwapLittleToHostInt32(v);
+}
+
+static uint64_t rdLe64(const uint8_t *p)
+{
+    uint64_t v = 0;
+    memcpy(&v, p, 8);
+    return OSSwapLittleToHostInt64(v);
+}
+
+static bool getParaWxh(const uint8_t *msg, size_t len, uint32_t key, uint32_t *outW, uint32_t *outH)
+{
+    const uint8_t *p = nullptr;
+    size_t n = 0;
+    uint32_t typ = 0u;
+    if (!findPara(msg, len, key, &p, &n, &typ) || n < 8u || (typ != 0u && typ != kTypWxh)) return false;
+    if (outW) *outW = rdBe32(p + 0u);
+    if (outH) *outH = rdBe32(p + 4u);
+    return true;
+}
+
+static bool getParaCmTime(const uint8_t *msg, size_t len, uint32_t key, EldenIrisCmTime *out)
+{
+    const uint8_t *p = nullptr;
+    size_t n = 0;
+    uint32_t typ = 0u;
+    if (!findPara(msg, len, key, &p, &n, &typ) || n < 24u || !out || (typ != 0u && typ != kTypTim)) return false;
+    const uint32_t beFlags = rdBe32(p + 12u);
+    const uint32_t leFlags = rdLe32(p + 12u);
+    if ((beFlags & ~0x1fu) != 0u && leFlags != 0u && (leFlags & ~0x1fu) == 0u) {
+        out->value     = static_cast<int64_t>(rdLe64(p + 0u));
+        out->timescale = static_cast<int32_t>(rdLe32(p + 8u));
+        out->flags     = leFlags;
+        out->epoch     = static_cast<int64_t>(rdLe64(p + 16u));
+    } else {
+        out->value     = static_cast<int64_t>(rdBe64(p + 0u));
+        out->timescale = static_cast<int32_t>(rdBe32(p + 8u));
+        out->flags     = beFlags;
+        out->epoch     = static_cast<int64_t>(rdBe64(p + 16u));
+    }
+    return true;
+}
+
+/* Pure-integer IEEE-754 float/double -> int64 conversion (zero FP/SIMD under -mgeneral-regs-only). */
+static bool ieee754F32ToI64(uint32_t bits, int64_t *out)
+{
+    const bool neg = (bits >> 31) != 0u;
+    const int exp = static_cast<int>((bits >> 23) & 0xffu) - 127;
+    if (exp < 0) { *out = 0; return true; }
+    if (exp > 62) return false;
+    const uint64_t mant = (1ULL << 23) | (bits & 0x7fffffu);
+    const uint64_t mag = (exp >= 23) ? (mant << (exp - 23)) : (mant >> (23 - exp));
+    *out = neg ? static_cast<int64_t>(0ULL - mag) : static_cast<int64_t>(mag);
+    return true;
+}
+
+static bool ieee754F64ToI64(uint64_t bits, int64_t *out)
+{
+    const bool neg = (bits >> 63) != 0u;
+    const int exp = static_cast<int>((bits >> 52) & 0x7ffu) - 1023;
+    if (exp < 0) { *out = 0; return true; }
+    if (exp > 62) return false;
+    const uint64_t mant = (1ULL << 52) | (bits & ((1ULL << 52) - 1ULL));
+    const uint64_t mag = (exp >= 52) ? (mant << (exp - 52)) : (mant >> (52 - exp));
+    *out = neg ? static_cast<int64_t>(0ULL - mag) : static_cast<int64_t>(mag);
+    return true;
+}
+
+static bool parseDecI64(const char *s, size_t len, int64_t *out)
+{
+    size_t i = 0u;
+    while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
+    bool neg = false;
+    if (i < len && s[i] == '-') { neg = true; ++i; }
+    else if (i < len && s[i] == '+') { ++i; }
+    if (i >= len || s[i] < '0' || s[i] > '9') return false;
+    uint64_t acc = 0u;
+    while (i < len && s[i] >= '0' && s[i] <= '9') {
+        if (acc <= (UINT64_MAX - 9u) / 10u)
+            acc = acc * 10u + static_cast<uint64_t>(s[i] - '0');
+        ++i;
+    }
+    *out = neg ? static_cast<int64_t>(0ULL - acc) : static_cast<int64_t>(acc);
+    return true;
+}
+
+/* Lightweight bplist00 inspector (zero heap, zero __DATA, zero FP/SIMD). */
+struct BplistView {
+    const uint8_t *buf = nullptr;
+    size_t len = 0u;
+    uint8_t offSize = 0u;
+    uint8_t refSize = 0u;
+    uint64_t numObj = 0u;
+    uint64_t topObj = 0u;
+    uint64_t offTbl = 0u;
+
+    bool init(const uint8_t *b, size_t l) {
+        if (!b || l < 40u || memcmp(b, "bplist00", 8) != 0) return false;
+        const uint8_t *tail = b + l - 32u;
+        offSize = tail[6];
+        refSize = tail[7];
+        numObj = rdBe64(tail + 8u);
+        topObj = rdBe64(tail + 16u);
+        offTbl = rdBe64(tail + 24u);
+        if (offSize == 0u || offSize > 8u || refSize == 0u || refSize > 8u) return false;
+        if (numObj == 0u || topObj >= numObj || offTbl >= l - 32u) return false;
+        if (numObj > (l - 32u - offTbl) / offSize) return false;
+        buf = b;
+        len = l;
+        return true;
+    }
+
+    uint64_t readUIntBE(uint64_t pos, uint8_t width) const {
+        uint64_t v = 0u;
+        for (uint8_t i = 0u; i < width; ++i) v = (v << 8) | buf[pos + i];
+        return v;
+    }
+
+    bool objOff(uint64_t idx, uint64_t *outOff) const {
+        if (idx >= numObj) return false;
+        const uint64_t off = readUIntBE(offTbl + idx * offSize, offSize);
+        if (off >= offTbl) return false;
+        *outOff = off;
+        return true;
+    }
+
+    bool readCount(uint64_t pos, uint8_t marker, uint64_t *outCnt, uint64_t *outNext) const {
+        uint64_t cnt = marker & 0x0fu;
+        pos += 1u;
+        if (cnt == 0x0fu) {
+            if (pos >= offTbl) return false;
+            const uint8_t lm = buf[pos++];
+            if ((lm & 0xf0u) != 0x10u) return false;
+            const uint32_t ib = 1u << (lm & 0x0fu);
+            if (ib > 8u || pos + ib > offTbl) return false;
+            cnt = readUIntBE(pos, static_cast<uint8_t>(ib));
+            pos += ib;
+        }
+        *outCnt = cnt;
+        *outNext = pos;
+        return true;
+    }
+
+    bool getString(uint64_t idx, char *out, size_t cap) const {
+        uint64_t off = 0u;
+        if (!out || cap < 2u || !objOff(idx, &off)) return false;
+        const uint8_t m = buf[off];
+        const uint8_t kind = m & 0xf0u;
+        if (kind != 0x50u && kind != 0x60u) return false;
+        uint64_t cnt = 0u, pos = 0u;
+        if (!readCount(off, m, &cnt, &pos)) return false;
+        const uint32_t stride = (kind == 0x60u) ? 2u : 1u;
+        if (cnt > (offTbl - pos) / stride) return false;
+        size_t dst = 0u;
+        for (uint64_t i = 0u; i < cnt && dst + 1u < cap; ++i)
+            out[dst++] = static_cast<char>((stride == 2u) ? buf[pos + i * 2u + 1u] : buf[pos + i]);
+        out[dst] = '\0';
+        return dst > 0u;
+    }
+
+    bool getInt64(uint64_t idx, int64_t *out) const {
+        uint64_t off = 0u;
+        if (!out || !objOff(idx, &off)) return false;
+        const uint8_t m = buf[off];
+        if (m == 0x08u) { *out = 0; return true; }
+        if (m == 0x09u) { *out = 1; return true; }
+        if ((m & 0xf0u) == 0x10u) {
+            const uint32_t nb = 1u << (m & 0x0fu);
+            if (nb > 8u || off + 1u + nb > offTbl) return false;
+            const uint64_t u = readUIntBE(off + 1u, static_cast<uint8_t>(nb));
+            *out = static_cast<int64_t>(u);
+            return true;
+        }
+        if (m == 0x22u && off + 5u <= offTbl)
+            return ieee754F32ToI64(static_cast<uint32_t>(readUIntBE(off + 1u, 4u)), out);
+        if (m == 0x23u && off + 9u <= offTbl)
+            return ieee754F64ToI64(readUIntBE(off + 1u, 8u), out);
+        return false;
+    }
+
+    bool getBool(uint64_t idx, bool *out) const {
+        int64_t v = 0;
+        if (!out || !getInt64(idx, &v)) return false;
+        *out = (v != 0);
+        return true;
+    }
+
+    bool getPairI64(uint64_t idx, int64_t *v0, int64_t *v1) const {
+        uint64_t off = 0u;
+        if (!objOff(idx, &off)) return false;
+        const uint8_t m = buf[off];
+        if ((m & 0xf0u) != 0xa0u) return false;
+        uint64_t cnt = 0u, pos = 0u;
+        if (!readCount(off, m, &cnt, &pos) || cnt < 2u) return false;
+        if (cnt > (offTbl - pos) / refSize) return false;
+        const uint64_t r0 = readUIntBE(pos, refSize);
+        const uint64_t r1 = readUIntBE(pos + refSize, refSize);
+        return getInt64(r0, v0) && getInt64(r1, v1);
+    }
+};
+
+static bool extractPlistInt64(const uint8_t *buf, size_t len, int64_t *out)
+{
+    if (!buf || !len || !out) return false;
+    BplistView bp;
+    if (bp.init(buf, len))
+        return bp.getInt64(bp.topObj, out);
+    const char *s = reinterpret_cast<const char *>(buf);
+    for (size_t i = 0u; i + 9u < len; ++i) {
+        if (memcmp(s + i, "<integer>", 9) == 0)
+            return parseDecI64(s + i + 9u, len - (i + 9u), out);
+        if (i + 6u < len && memcmp(s + i, "<real>", 6) == 0)
+            return parseDecI64(s + i + 6u, len - (i + 6u), out);
+    }
+    return false;
+}
+
+static bool extractPlistBool(const uint8_t *buf, size_t len, bool *out)
+{
+    if (!buf || !len || !out) return false;
+    BplistView bp;
+    if (bp.init(buf, len))
+        return bp.getBool(bp.topObj, out);
+    const char *s = reinterpret_cast<const char *>(buf);
+    for (size_t i = 0u; i + 7u <= len; ++i) {
+        if (memcmp(s + i, "<true/>", 7) == 0) { *out = true; return true; }
+        if (i + 8u <= len && memcmp(s + i, "<false/>", 8) == 0) { *out = false; return true; }
+    }
+    int64_t iv = 0;
+    if (extractPlistInt64(buf, len, &iv)) { *out = (iv != 0); return true; }
+    return false;
+}
+
+static bool extractPlistPairI64(const uint8_t *buf, size_t len, int64_t *v0, int64_t *v1)
+{
+    if (!buf || !len || !v0 || !v1) return false;
+    BplistView bp;
+    if (bp.init(buf, len))
+        return bp.getPairI64(bp.topObj, v0, v1);
+    const char *s = reinterpret_cast<const char *>(buf);
+    int found = 0;
+    for (size_t i = 0u; i + 6u < len && found < 2; ++i) {
+        int64_t v = 0;
+        if (i + 9u < len && memcmp(s + i, "<integer>", 9) == 0 && parseDecI64(s + i + 9u, len - (i + 9u), &v)) {
+            if (found == 0) *v0 = v; else *v1 = v;
+            found++;
+            i += 8u;
+        } else if (memcmp(s + i, "<real>", 6) == 0 && parseDecI64(s + i + 6u, len - (i + 6u), &v)) {
+            if (found == 0) *v0 = v; else *v1 = v;
+            found++;
+            i += 5u;
+        }
+    }
+    return found == 2;
+}
+
+static bool extractPlistDictBool(const uint8_t *buf, size_t len, const char *wantKey, bool *out)
+{
+    if (!buf || !len || !wantKey || !out) return false;
+    BplistView bp;
+    if (bp.init(buf, len)) {
+        uint64_t off = 0u;
+        if (!bp.objOff(bp.topObj, &off)) return false;
+        const uint8_t m = bp.buf[off];
+        if ((m & 0xf0u) != 0xd0u) return false;
+        uint64_t cnt = 0u, pos = 0u;
+        if (!bp.readCount(off, m, &cnt, &pos)) return false;
+        if (cnt > (bp.offTbl - pos) / (2u * bp.refSize)) return false;
+        char kbuf[64];
+        for (uint64_t i = 0u; i < cnt; ++i) {
+            const uint64_t kref = bp.readUIntBE(pos + i * bp.refSize, bp.refSize);
+            const uint64_t vref = bp.readUIntBE(pos + (cnt + i) * bp.refSize, bp.refSize);
+            if (bp.getString(kref, kbuf, sizeof(kbuf)) && strcmp(kbuf, wantKey) == 0)
+                return bp.getBool(vref, out);
+        }
+        return false;
+    }
+    const char *s = reinterpret_cast<const char *>(buf);
+    const size_t klen = strlen(wantKey);
+    for (size_t i = 0u; i + 11u + klen < len; ++i) {
+        if (memcmp(s + i, "<key>", 5) == 0 &&
+            memcmp(s + i + 5u, wantKey, klen) == 0 &&
+            memcmp(s + i + 5u + klen, "</key>", 6) == 0) {
+            return extractPlistBool(buf + i + 11u + klen, len - (i + 11u + klen), out);
+        }
+    }
+    return false;
 }
 
 /* Minimal read-only bplist00 / XML CFString extractor for ',key' in 'dcop'/'dset'. */
@@ -527,6 +844,175 @@ struct VtpvSession {
     uint32_t outstandingCount = 0u;
 };
 
+struct VtpvEncSession {
+    bool inUse = false;
+    bool closing = false;
+    bool started = false;
+    bool sentFdsc = false;
+    uint8_t guestUUID[16] = {};
+    uint32_t codecFourcc = 0u;
+    EldenIrisEncConfig cfg = {};
+    EldenIrisEncSession *iris = nullptr;
+    uint64_t encodedCount = 0u;
+    uint8_t lastConfig[512] = {};
+    uint32_t lastConfigLen = 0u;
+};
+
+static bool strContains(const char *hay, const char *needle)
+{
+    if (!hay || !needle || !needle[0]) return false;
+    const size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; ++p) {
+        if (strncmp(p, needle, nlen) == 0) return true;
+    }
+    return false;
+}
+
+static int32_t applyEncPropParsed(VtpvEncSession *es, const char *key,
+                                  bool hasInt, int64_t intVal,
+                                  bool hasBool, bool boolVal,
+                                  const char *strVal,
+                                  bool hasPair, int64_t p0, int64_t p1,
+                                  uint32_t *outDynParam, uint64_t *outDynVal)
+{
+    if (!es || !key || !key[0]) return kVTPropertyNotSupportedErr;
+    if (outDynParam) *outDynParam = 0u;
+    if (outDynVal) *outDynVal = 0u;
+
+    if (strcmp(key, "AverageBitRate") == 0) {
+        if (hasInt && intVal > 0) {
+            es->cfg.bitrate = static_cast<uint32_t>(intVal);
+            if (outDynParam) *outDynParam = ELDEN_IRIS_ENC_PARAM_BITRATE;
+            if (outDynVal) *outDynVal = es->cfg.bitrate;
+        }
+        return 0;
+    }
+    if (strcmp(key, "ExpectedFrameRate") == 0) {
+        if (hasInt && intVal > 0) {
+            es->cfg.fpsNum = static_cast<uint32_t>(intVal);
+            es->cfg.fpsDen = 1u;
+            if (outDynParam) *outDynParam = ELDEN_IRIS_ENC_PARAM_FRAME_RATE_Q16;
+            if (outDynVal) *outDynVal = elden_iris_enc_fps_q16(es->cfg.fpsNum, 1u);
+        }
+        return 0;
+    }
+    if (strcmp(key, "MaxKeyFrameInterval") == 0) {
+        if (hasInt && intVal > 0) {
+            es->cfg.gopFrames = static_cast<uint32_t>(intVal);
+            if (outDynParam) *outDynParam = ELDEN_IRIS_ENC_PARAM_GOP_FRAMES;
+            if (outDynVal) *outDynVal = es->cfg.gopFrames;
+        }
+        return 0;
+    }
+    if (strcmp(key, "MaxKeyFrameIntervalDuration") == 0) {
+        if (hasInt && intVal > 0) {
+            const uint32_t fps = es->cfg.fpsNum ? es->cfg.fpsNum : 30u;
+            es->cfg.gopFrames = static_cast<uint32_t>(intVal) * fps;
+            if (outDynParam) *outDynParam = ELDEN_IRIS_ENC_PARAM_GOP_FRAMES;
+            if (outDynVal) *outDynVal = es->cfg.gopFrames;
+        }
+        return 0;
+    }
+    if (strcmp(key, "ConstantBitRate") == 0) {
+        if (hasBool)
+            es->cfg.rcMode = boolVal ? ELDEN_IRIS_ENC_RC_CBR_CFR : ELDEN_IRIS_ENC_RC_VBR_CFR;
+        return 0;
+    }
+    if (strcmp(key, "RealTime") == 0) {
+        if (hasBool) es->cfg.realTime = boolVal ? 1u : 0u;
+        return 0;
+    }
+    if (strcmp(key, "AllowFrameReordering") == 0) {
+        return 0; /* Low-latency 0-B-frame pipeline; accepted cleanly */
+    }
+    if (strcmp(key, "DataRateLimits") == 0) {
+        if (hasPair && p0 > 0 && p1 > 0) {
+            const uint64_t bps = (static_cast<uint64_t>(p0) * 8ULL) / static_cast<uint64_t>(p1);
+            es->cfg.peakBitrate = static_cast<uint32_t>(bps > 220000000ULL ? 220000000ULL : bps);
+            if (outDynParam) *outDynParam = ELDEN_IRIS_ENC_PARAM_PEAK_BITRATE;
+            if (outDynVal) *outDynVal = es->cfg.peakBitrate;
+        }
+        return 0;
+    }
+    if (strcmp(key, "ProfileLevel") == 0) {
+        if (strVal && strVal[0]) {
+            if (es->cfg.codec == ELDEN_IRIS_ENC_CODEC_H264) {
+                if (strContains(strVal, "ConstrainedBaseline")) es->cfg.profile = ELDEN_IRIS_ENC_H264_PROF_CONSTRAINED_BL;
+                else if (strContains(strVal, "Baseline")) es->cfg.profile = ELDEN_IRIS_ENC_H264_PROF_BASELINE;
+                else if (strContains(strVal, "ConstrainedHigh")) es->cfg.profile = ELDEN_IRIS_ENC_H264_PROF_CONSTRAINED_HI;
+                else if (strContains(strVal, "Main")) es->cfg.profile = ELDEN_IRIS_ENC_H264_PROF_MAIN;
+                else if (strContains(strVal, "High")) es->cfg.profile = ELDEN_IRIS_ENC_H264_PROF_HIGH;
+
+                if (strContains(strVal, "3_0")) es->cfg.level = 8u;
+                else if (strContains(strVal, "3_1")) es->cfg.level = 9u;
+                else if (strContains(strVal, "3_2")) es->cfg.level = 10u;
+                else if (strContains(strVal, "4_0")) es->cfg.level = 11u;
+                else if (strContains(strVal, "4_1")) es->cfg.level = 12u;
+                else if (strContains(strVal, "4_2")) es->cfg.level = 13u;
+                else if (strContains(strVal, "5_0")) es->cfg.level = 14u;
+                else if (strContains(strVal, "5_1")) es->cfg.level = 15u;
+                else if (strContains(strVal, "5_2")) es->cfg.level = 16u;
+                else es->cfg.level = 0u;
+            } else {
+                es->cfg.profile = ELDEN_IRIS_ENC_HEVC_PROF_MAIN;
+                es->cfg.level = 0u;
+            }
+        }
+        return 0;
+    }
+    if (strcmp(key, "ColorPrimaries") == 0) {
+        if (strVal && strVal[0]) {
+            if (strContains(strVal, "709")) es->cfg.colorPrimaries = 1u;
+            else if (strContains(strVal, "2020")) es->cfg.colorPrimaries = 9u;
+            else if (strContains(strVal, "P3")) es->cfg.colorPrimaries = 12u;
+            else if (strContains(strVal, "SMPTE_C")) es->cfg.colorPrimaries = 6u;
+        }
+        return 0;
+    }
+    if (strcmp(key, "TransferFunction") == 0) {
+        if (strVal && strVal[0]) {
+            if (strContains(strVal, "709")) es->cfg.transferFn = 1u;
+            else if (strContains(strVal, "sRGB")) es->cfg.transferFn = 13u;
+            else if (strContains(strVal, "2020")) es->cfg.transferFn = 14u;
+            else if (strContains(strVal, "240")) es->cfg.transferFn = 7u;
+        }
+        return 0;
+    }
+    if (strcmp(key, "YCbCrMatrix") == 0) {
+        if (strVal && strVal[0]) {
+            if (strContains(strVal, "709")) es->cfg.ycbcrMatrix = 1u;
+            else if (strContains(strVal, "601")) es->cfg.ycbcrMatrix = 6u;
+            else if (strContains(strVal, "2020")) es->cfg.ycbcrMatrix = 9u;
+        }
+        return 0;
+    }
+    /* Packed accepted hint keys (zero pointer array -> zero __DATA!). */
+    static const char kHintKeys[] =
+        "H264EntropyMode\0Quality\0Priority\0MaximizePowerEfficiency\0AllowOpenGOP\0"
+        "BaseLayerFrameRate\0MultiPassStorage\0SourceFrameCount\0CleanAperture\0"
+        "PixelAspectRatio\0FieldCount\0EnableHardwareAcceleratedVideoEncoder\0"
+        "RequireHardwareAcceleratedVideoEncoder\0MoreFramesBeforeStart\0MoreFramesAfterEnd\0";
+    for (const char *p = kHintKeys; *p; p += strlen(p) + 1u) {
+        if (strcmp(key, p) == 0) return 0;
+    }
+    return kVTPropertyNotSupportedErr;
+}
+
+static int32_t applyEncPropPlist(VtpvEncSession *es, const char *key,
+                                 const uint8_t *valBuf, size_t valLen,
+                                 uint32_t *outDynParam, uint64_t *outDynVal)
+{
+    int64_t iv = 0, p0 = 0, p1 = 0;
+    bool bv = false;
+    char sv[96] = {};
+    const bool hasInt  = valBuf && extractPlistInt64(valBuf, valLen, &iv);
+    const bool hasBool = valBuf && extractPlistBool(valBuf, valLen, &bv);
+    const bool hasPair = valBuf && extractPlistPairI64(valBuf, valLen, &p0, &p1);
+    if (valBuf) (void)extractPlistString(valBuf, valLen, sv, sizeof(sv));
+    return applyEncPropParsed(es, key, hasInt, iv, hasBool, bv, sv,
+                              hasPair, p0, p1, outDynParam, outDynVal);
+}
+
 } // namespace
 
 class AppleVideoToolboxParavirtualizationDriver : public IOService {
@@ -571,6 +1057,7 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
 
     VtpvReplyWaiter mWaiters[kMaxPendingWaiters];
     VtpvSession mSessions[kMaxSessionsPerClient];
+    VtpvEncSession *mEncSessions = nullptr;
 
     void releaseResourcesLocked();
     void teardownAllSessions();
@@ -580,11 +1067,19 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
                      int32_t *outErr, uint8_t outUuid[16], uint32_t *outSurfId,
                      const VtpvSession *abortSess = nullptr,
                      uint64_t *outRttUs = nullptr, uint32_t *outWhy = nullptr);
+    bool sendH2GEemt(const uint8_t guestUUID[16], uint64_t frameId,
+                     int32_t err, uint32_t encodeInfoFlags,
+                     const uint8_t *releaseUuid,
+                     const uint8_t *sbuf, uint32_t sbufLen);
     void abortSessionWaits(VtpvSession *sess);
     void completeWaiter(uint64_t replyId, int32_t err, const uint8_t *uui, uint32_t surfId);
 
     VtpvSession *findSessionLocked(const uint8_t uuid[16]);
+    VtpvEncSession *findEncSessionLocked(const uint8_t uuid[16]);
+    VtpvEncSession *allocEncSessionLocked(const uint8_t uuid[16]);
     void closeAndFreeSession(VtpvSession *sess);
+    void closeAndFreeEncSession(VtpvEncSession *es);
+    bool ensureEncIrisOpen(VtpvEncSession *es);
     void answerDfrm(VtpvSession *sess, uint64_t replyId, int32_t err, bool async);
     void answerSyncFrame(VtpvSession *sess, uint64_t frameId, int32_t err);
     void releaseAsyncReplies(VtpvSession *sess, int32_t err, bool all);
@@ -812,6 +1307,12 @@ void AppleVideoToolboxParavirtualizationUserClient::teardownAllSessions()
             IOLockUnlock(mSessLock);
             if (active) closeAndFreeSession(&mSessions[i]);
         }
+        for (uint32_t i = 0; i < kMaxEncSessionsPerClient; ++i) {
+            IOLockLock(mSessLock);
+            VtpvEncSession *es = (mEncSessions && mEncSessions[i].inUse) ? &mEncSessions[i] : nullptr;
+            IOLockUnlock(mSessLock);
+            if (es) closeAndFreeEncSession(es);
+        }
     }
 }
 
@@ -843,6 +1344,10 @@ void AppleVideoToolboxParavirtualizationUserClient::free()
 {
     teardownAllSessions();
     releaseResourcesLocked();
+    if (mEncSessions) {
+        IOFreeData(mEncSessions, sizeof(VtpvEncSession) * kMaxEncSessionsPerClient);
+        mEncSessions = nullptr;
+    }
     if (mSessLock) { IOLockFree(mSessLock); mSessLock = nullptr; }
     if (mWaitLock) { IOLockFree(mWaitLock); mWaitLock = nullptr; }
     if (mLock) { IOLockFree(mLock); mLock = nullptr; }
@@ -924,20 +1429,31 @@ bool AppleVideoToolboxParavirtualizationUserClient::sendH2GSync(
     memset(w.uuid, 0, sizeof(w.uuid));
     IOLockUnlock(mWaitLock);
 
-    uint8_t pkt[512];
-    if (0x30u + paraLen > sizeof(pkt)) {
-        IOLockLock(mWaitLock); w.inUse = false; IOLockUnlock(mWaitLock);
-        if (outWhy) *outWhy = kSyncTooLarge;
-        return false;
+    uint8_t stackPkt[512];
+    uint8_t *heapPkt = nullptr;
+    const size_t totalLen = 0x30u + paraLen;
+    uint8_t *pkt = stackPkt;
+    size_t pktCap = sizeof(stackPkt);
+    if (totalLen > sizeof(stackPkt)) {
+        heapPkt = static_cast<uint8_t *>(IOMallocData(totalLen));
+        if (!heapPkt) {
+            IOLockLock(mWaitLock); w.inUse = false; IOLockUnlock(mWaitLock);
+            if (outWhy) *outWhy = kSyncTooLarge;
+            return false;
+        }
+        pkt = heapPkt;
+        pktCap = totalLen;
     }
-    VtpvWriter wr = { pkt, sizeof(pkt), 0u };
+    VtpvWriter wr = { pkt, pktCap, 0u };
     wr.begin(msgType, kFlagH2GExpectsReply, uuid, rid);
     if (paraLen && paraBuf) {
         memcpy(pkt + 0x30u, paraBuf, paraLen);
         wr.pos += paraLen;
     }
 
-    if (!enqueueH2G(pkt, (uint32_t)wr.pos)) {
+    const bool enqOk = enqueueH2G(pkt, (uint32_t)wr.pos);
+    if (heapPkt) IOFreeData(heapPkt, totalLen);
+    if (!enqOk) {
         IOLockLock(mWaitLock); w.inUse = false; IOLockUnlock(mWaitLock);
         if (outWhy) *outWhy = __atomic_load_n(&mClosing, __ATOMIC_ACQUIRE) ? kSyncClosing : kSyncEnqueue;
         return false;
@@ -1008,6 +1524,153 @@ VtpvSession *AppleVideoToolboxParavirtualizationUserClient::findSessionLocked(co
             return &mSessions[i];
     }
     return nullptr;
+}
+
+VtpvEncSession *AppleVideoToolboxParavirtualizationUserClient::findEncSessionLocked(const uint8_t uuid[16])
+{
+    if (!mEncSessions) return nullptr;
+    for (uint32_t i = 0u; i < kMaxEncSessionsPerClient; ++i) {
+        if (mEncSessions[i].inUse && !mEncSessions[i].closing &&
+            memcmp(mEncSessions[i].guestUUID, uuid, 16u) == 0)
+            return &mEncSessions[i];
+    }
+    return nullptr;
+}
+
+VtpvEncSession *AppleVideoToolboxParavirtualizationUserClient::allocEncSessionLocked(const uint8_t uuid[16])
+{
+    if (!mEncSessions) {
+        mEncSessions = static_cast<VtpvEncSession *>(
+            IOMallocData(sizeof(VtpvEncSession) * kMaxEncSessionsPerClient));
+        if (!mEncSessions) return nullptr;
+        memset(mEncSessions, 0, sizeof(VtpvEncSession) * kMaxEncSessionsPerClient);
+    }
+    if (VtpvEncSession *ex = findEncSessionLocked(uuid))
+        return ex;
+    for (uint32_t i = 0u; i < kMaxEncSessionsPerClient; ++i) {
+        if (!mEncSessions[i].inUse) return &mEncSessions[i];
+    }
+    return nullptr;
+}
+
+void AppleVideoToolboxParavirtualizationUserClient::closeAndFreeEncSession(VtpvEncSession *es)
+{
+    if (!es || !mSessLock) return;
+    IOLockLock(mSessLock);
+    if (!es->inUse || es->closing) {
+        IOLockUnlock(mSessLock);
+        return;
+    }
+    es->closing = true;
+    EldenIrisEncSession *iris = es->iris;
+    es->iris = nullptr;
+    IOLockUnlock(mSessLock);
+
+    if (iris) elden_iris_encode_close(iris);
+
+    IOLockLock(mSessLock);
+    memset(es, 0, sizeof(*es));
+    IOLockUnlock(mSessLock);
+}
+
+bool AppleVideoToolboxParavirtualizationUserClient::ensureEncIrisOpen(VtpvEncSession *es)
+{
+    if (!es || !mSessLock) return false;
+    IOLockLock(mSessLock);
+    if (es->iris) {
+        IOLockUnlock(mSessLock);
+        return true;
+    }
+    const EldenIrisEncConfig cfg = es->cfg;
+    IOLockUnlock(mSessLock);
+
+    if (cfg.width < 64u || cfg.height < 64u) return false;
+    EldenIrisEncSession *iris = nullptr;
+    if (elden_iris_encode_open(&cfg, &iris) != 0 || !iris)
+        return false;
+
+    IOLockLock(mSessLock);
+    if (es->closing || !es->inUse || es->iris) {
+        IOLockUnlock(mSessLock);
+        elden_iris_encode_close(iris);
+        return es->iris != nullptr;
+    }
+    es->iris = iris;
+    es->started = true;
+    IOLockUnlock(mSessLock);
+    return true;
+}
+
+bool AppleVideoToolboxParavirtualizationUserClient::sendH2GEemt(
+    const uint8_t guestUUID[16], uint64_t frameId,
+    int32_t err, uint32_t encodeInfoFlags,
+    const uint8_t *releaseUuid,
+    const uint8_t *sbuf, uint32_t sbufLen)
+{
+    if (__atomic_load_n(&mClosing, __ATOMIC_ACQUIRE) || !mWaitLock) return false;
+    EldenIrisEemtChunker ch;
+    if (elden_iris_enc_eemt_init(&ch, guestUUID, frameId, err, encodeInfoFlags,
+                                 releaseUuid, sbuf, sbufLen) != 0)
+        return false;
+
+    uint8_t *pkt = static_cast<uint8_t *>(IOMallocData(ELDEN_IRIS_EEMT_MAX_ENTRY));
+    if (!pkt) return false;
+
+    bool ok = true;
+    while (!ch.done) {
+        uint8_t isFinal = 0u;
+        const uint32_t pktLen = elden_iris_enc_eemt_next(
+            &ch, 0u, pkt, ELDEN_IRIS_EEMT_MAX_ENTRY, &isFinal);
+        if (pktLen == 0u) { ok = false; break; }
+
+        if (!isFinal) {
+            if (!enqueueH2G(pkt, pktLen)) { ok = false; break; }
+            continue;
+        }
+
+        /* Final chunk carries kFlagH2GExpectsReply (0x02) and awaits guest reply (0x08). */
+        IOLockLock(mWaitLock);
+        int wIdx = -1;
+        for (uint32_t i = 0u; i < kMaxPendingWaiters; ++i) {
+            if (!mWaiters[i].inUse) { wIdx = static_cast<int>(i); break; }
+        }
+        if (wIdx < 0) {
+            IOLockUnlock(mWaitLock);
+            ok = false;
+            break;
+        }
+        const uint64_t rid = __atomic_fetch_add(&mNextReplyId, 1ULL, __ATOMIC_RELAXED);
+        VtpvReplyWaiter &w = mWaiters[wIdx];
+        w.inUse = true;
+        w.done = false;
+        w.replyId = rid;
+        w.err = kVTVideoEncoderMalfunctionErr;
+        w.surfId = 0u;
+        memset(w.uuid, 0, sizeof(w.uuid));
+        IOLockUnlock(mWaitLock);
+
+        wrBe64(pkt + 0x20u, rid);
+        if (!enqueueH2G(pkt, pktLen)) {
+            IOLockLock(mWaitLock); w.inUse = false; IOLockUnlock(mWaitLock);
+            ok = false;
+            break;
+        }
+
+        const uint64_t deadline = nowUs() + 2000000ULL;
+        IOLockLock(mWaitLock);
+        while (!w.done && !__atomic_load_n(&mClosing, __ATOMIC_ACQUIRE) && nowUs() < deadline) {
+            assert_wait_timeout((event_t)&w.ev, THREAD_UNINT, 20u, 1000u * NSEC_PER_USEC);
+            IOLockUnlock(mWaitLock);
+            thread_block(THREAD_CONTINUE_NULL);
+            IOLockLock(mWaitLock);
+        }
+        ok = w.done;
+        w.inUse = false;
+        IOLockUnlock(mWaitLock);
+    }
+
+    IOFreeData(pkt, ELDEN_IRIS_EEMT_MAX_ENTRY);
+    return ok;
 }
 
 void AppleVideoToolboxParavirtualizationUserClient::closeAndFreeSession(VtpvSession *sess)
@@ -1516,11 +2179,39 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::handleUuid(
     if (selector == 2u && mSessLock) {
         IOLockLock(mSessLock);
         VtpvSession *s = findSessionLocked(u);
+        VtpvEncSession *es = findEncSessionLocked(u);
         IOLockUnlock(mSessLock);
         if (s) closeAndFreeSession(s);
+        if (es) closeAndFreeEncSession(es);
     }
     if (mOwner) (void)mOwner->nextUuidCount();
     return kIOReturnSuccess;
+}
+
+static const char kXmlHead[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">";
+static const char kXmlTail[] = "</plist>";
+static const char kXmlEmptyArr[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><array/></plist>";
+static const char kXmlEmptyDict[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict/></plist>";
+static const char kXmlTrue[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><true/></plist>";
+static const char kXmlFalse[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><false/></plist>";
+
+static void formatNv12PbaXml(char *buf, size_t cap, uint32_t fw, uint32_t fh)
+{
+    const uint32_t extBottom = ((fh + 31u) & ~31u) - fh;
+    char extTag[64] = "";
+    if (extBottom > 0u)
+        snprintf(extTag, sizeof(extTag), "<key>ExtendedPixelsBottom</key><integer>%u</integer>", extBottom);
+    snprintf(buf, cap,
+             "%s<dict>"
+             "<key>PixelFormatType</key><array><integer>875704438</integer><integer>875704422</integer></array>"
+             "<key>Width</key><integer>%u</integer>"
+             "<key>Height</key><integer>%u</integer>"
+             "<key>BytesPerRowAlignment</key><integer>256</integer>"
+             "%s"
+             "<key>PlaneAlignment</key><integer>4096</integer>"
+             "<key>IOSurfaceProperties</key><dict/>"
+             "</dict>%s",
+             kXmlHead, fw, fh, extTag, kXmlTail);
 }
 
 void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
@@ -1543,32 +2234,23 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
 
     switch (msgType) {
     case kMsgDecs: {
-        static const char kDecsXml[] =
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
-            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">"
-            "<plist version=\"1.0\"><array>"
-            "<dict>"
-            "<key>VTCodecType</key><string>avc1</string>"
+        char decsXml[1024];
+        static const char kDecFmt[] =
+            "<dict><key>VTCodecType</key><string>%s</string>"
             "<key>VTRating</key><integer>500</integer>"
-            "<key>CMClassImplementationName</key><string>Iris VPU35 H.264 Hardware Decoder</string>"
-            "<key>CMClassImplementationID</key><string>com.elden.iris.vpu35.h264</string>"
+            "<key>CMClassImplementationName</key><string>Iris %s Dec</string>"
+            "<key>CMClassImplementationID</key><string>com.elden.iris.vpu35.%s</string>"
             "<key>IsPreferredInternalPlugin</key><true/>"
-            "<key>VTDecoderCapabilities</key><dict/>"
-            "</dict>"
-            "<dict>"
-            "<key>VTCodecType</key><string>hvc1</string>"
-            "<key>VTRating</key><integer>500</integer>"
-            "<key>CMClassImplementationName</key><string>Iris VPU35 HEVC Hardware Decoder</string>"
-            "<key>CMClassImplementationID</key><string>com.elden.iris.vpu35.hevc</string>"
-            "<key>IsPreferredInternalPlugin</key><true/>"
-            "<key>VTDecoderCapabilities</key><dict/>"
-            "</dict>"
-            "</array></plist>";
+            "<key>VTDecoderCapabilities</key><dict/></dict>";
+        int n = snprintf(decsXml, sizeof(decsXml), "%s<array>", kXmlHead);
+        n += snprintf(decsXml + n, sizeof(decsXml) - (size_t)n, kDecFmt, "avc1", "H.264", "h264");
+        n += snprintf(decsXml + n, sizeof(decsXml) - (size_t)n, kDecFmt, "hvc1", "HEVC", "hevc");
+        snprintf(decsXml + n, sizeof(decsXml) - (size_t)n, "</array>%s", kXmlTail);
         wr.begin(kMsgDecs, kFlagH2GIsReply, guestUUID, replyId);
         wr.addU32(kKeyVer, 6u);
-        wr.addPls(kKeyDec, kDecsXml);
+        wr.addPls(kKeyDec, decsXml);
         (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
-        IOLog("ELDEN-VTPV: 'decs' -> advertised avc1+hvc1 HW decoders to proc=%s\n", mProcName);
+        IOLog("ELDEN-VTPV: 'decs' -> avc1+hvc1 proc=%s\n", mProcName);
         return;
     }
 
@@ -1577,22 +2259,15 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
         (void)getParaS32(msg, msgLen, kKeyCod, &codec);
         wr.begin(kMsgDcap, kFlagH2GIsReply, guestUUID, replyId);
         wr.addU32(kKeyVer, 6u);
-        if (static_cast<uint32_t>(codec) == kCodecAvc1) {
-            static const char kAvcCap[] =
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
-                "<plist version=\"1.0\"><dict>"
-                "<key>SupportedProfiles</key><array><integer>66</integer><integer>77</integer><integer>100</integer></array>"
-                "<key>MaxLevel</key><integer>51</integer>"
-                "</dict></plist>";
-            wr.addPls(kKeyDca, kAvcCap);
-        } else if (static_cast<uint32_t>(codec) == kCodecHvc1) {
-            static const char kHevcCap[] =
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
-                "<plist version=\"1.0\"><dict>"
-                "<key>SupportedProfiles</key><array><integer>1</integer></array>"
-                "<key>MaxLevel</key><integer>153</integer>"
-                "</dict></plist>";
-            wr.addPls(kKeyDca, kHevcCap);
+        if (static_cast<uint32_t>(codec) == kCodecAvc1 || static_cast<uint32_t>(codec) == kCodecHvc1) {
+            char capXml[256];
+            const bool avc = (static_cast<uint32_t>(codec) == kCodecAvc1);
+            snprintf(capXml, sizeof(capXml),
+                     "%s<dict><key>SupportedProfiles</key><array>%s</array><key>MaxLevel</key><integer>%u</integer></dict>%s",
+                     kXmlHead,
+                     avc ? "<integer>66</integer><integer>77</integer><integer>100</integer>" : "<integer>1</integer>",
+                     avc ? 51u : 153u, kXmlTail);
+            wr.addPls(kKeyDca, capXml);
         } else {
             wr.addS32(kKeyErr, kVTCouldNotFindVideoDecoderErr);
         }
@@ -1601,19 +2276,33 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
     }
 
     case kMsgEncs: {
-        static const char kEmptyArr[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><array/></plist>";
         wr.begin(kMsgEncs, kFlagH2GIsReply, guestUUID, replyId);
         wr.addU32(kKeyVer, 6u);
-        wr.addPls(kKeyEnc, kEmptyArr);
+        if (elden_iris_encode_available()) {
+            char encsXml[1024];
+            static const char kEncFmt[] =
+                "<dict><key>VTCodecType</key><integer>%s</integer>"
+                "<key>VTRating</key><integer>500</integer>"
+                "<key>VTCodecName</key><string>%s</string>"
+                "<key>CMClassImplementationName</key><string>Iris %s Enc</string>"
+                "<key>CMClassImplementationID</key><string>com.elden.iris.vpu35.%s.enc</string></dict>";
+            int n = snprintf(encsXml, sizeof(encsXml), "%s<array>", kXmlHead);
+            n += snprintf(encsXml + n, sizeof(encsXml) - (size_t)n, kEncFmt, "1635148593", "H.264", "H.264", "h264");
+            n += snprintf(encsXml + n, sizeof(encsXml) - (size_t)n, kEncFmt, "1752589105", "HEVC", "HEVC", "hevc");
+            snprintf(encsXml + n, sizeof(encsXml) - (size_t)n, "</array>%s", kXmlTail);
+            wr.addPls(kKeyEnc, encsXml);
+            IOLog("ELDEN-VTPV: 'encs' -> avc1+hvc1 proc=%s\n", mProcName);
+        } else {
+            wr.addPls(kKeyEnc, kXmlEmptyArr);
+        }
         (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
         return;
     }
 
     case kMsgMeps: {
-        static const char kEmptyArr[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><array/></plist>";
         wr.begin(kMsgMeps, kFlagH2GIsReply, guestUUID, replyId);
         wr.addU32(kKeyVer, 6u);
-        wr.addPls(kKeyMep, kEmptyArr);
+        wr.addPls(kKeyMep, kXmlEmptyArr);
         (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
         return;
     }
@@ -1625,12 +2314,29 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
         return;
     }
 
-    case kMsgRemUui:
+    case kMsgRemUui: {
+        IOLockLock(mSessLock);
+        VtpvSession *s = findSessionLocked(guestUUID);
+        VtpvEncSession *es = findEncSessionLocked(guestUUID);
+        IOLockUnlock(mSessLock);
+        if (s) closeAndFreeSession(s);
+        if (es) closeAndFreeEncSession(es);
+        return;
+    }
+
     case kMsgRemDec: {
         IOLockLock(mSessLock);
         VtpvSession *s = findSessionLocked(guestUUID);
         IOLockUnlock(mSessLock);
         if (s) closeAndFreeSession(s);
+        return;
+    }
+
+    case kMsgRemEnc: {
+        IOLockLock(mSessLock);
+        VtpvEncSession *es = findEncSessionLocked(guestUUID);
+        IOLockUnlock(mSessLock);
+        if (es) closeAndFreeEncSession(es);
         return;
     }
 
@@ -1640,6 +2346,12 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
             bool active = mSessions[i].inUse;
             IOLockUnlock(mSessLock);
             if (active) closeAndFreeSession(&mSessions[i]);
+        }
+        for (uint32_t i = 0; i < kMaxEncSessionsPerClient; ++i) {
+            IOLockLock(mSessLock);
+            VtpvEncSession *es = (mEncSessions && mEncSessions[i].inUse) ? &mEncSessions[i] : nullptr;
+            IOLockUnlock(mSessLock);
+            if (es) closeAndFreeEncSession(es);
         }
         return;
     }
@@ -1671,11 +2383,10 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
             }
             IOLockUnlock(mSessLock);
         }
-        static const char kEmptyDict[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict/></plist>";
         wr.begin(kMsgAddDec, kFlagH2GIsReply, guestUUID, replyId);
         wr.addS32(kKeyErr, err);
         wr.addU32(kKeyVer, 6u);
-        wr.addPls(kKeyHin, kEmptyDict);
+        wr.addPls(kKeyHin, kXmlEmptyDict);
         (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
         char cstr[5]; formatFourCC(ucodec, cstr);
         IOLog("ELDEN-VTPV: '+dec' proc=%s codec='%s' err=%d\n", mProcName, cstr, err);
@@ -1683,10 +2394,9 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
     }
 
     case kMsgDsup: {
-        static const char kSupDict[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict/></plist>";
         wr.begin(kMsgDsup, kFlagH2GIsReply, guestUUID, replyId);
         wr.addS32(kKeyErr, 0);
-        wr.addPls(kKeySup, kSupDict);
+        wr.addPls(kKeySup, kXmlEmptyDict);
         (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
         return;
     }
@@ -1698,13 +2408,11 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
             (void)extractPlistString(kp, kl, keyStr, sizeof(keyStr));
         wr.begin(kMsgDcop, kFlagH2GIsReply, guestUUID, replyId);
         if (strcmp(keyStr, "UsingHardwareAcceleratedVideoDecoder") == 0) {
-            static const char kTrueXml[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><true/></plist>";
             wr.addS32(kKeyErr, 0);
-            wr.addPls(kKeyVal, kTrueXml);
+            wr.addPls(kKeyVal, kXmlTrue);
         } else if (strcmp(keyStr, "PixelBufferPoolIsShared") == 0) {
-            static const char kFalseXml[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><false/></plist>";
             wr.addS32(kKeyErr, 0);
-            wr.addPls(kKeyVal, kFalseXml);
+            wr.addPls(kKeyVal, kXmlFalse);
         } else {
             wr.addS32(kKeyErr, kVTPropertyNotSupportedErr);
         }
@@ -1741,10 +2449,9 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
     }
 
     case kMsgDsav: {
-        static const char kEmptyDict[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict/></plist>";
         wr.begin(kMsgDsav, kFlagH2GIsReply, guestUUID, replyId);
         wr.addS32(kKeyErr, 0);
-        wr.addPls(kKeyPro, kEmptyDict);
+        wr.addPls(kKeyPro, kXmlEmptyDict);
         (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
         return;
     }
@@ -1824,34 +2531,7 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
                      * p1_offset is both 4096-byte page aligned AND an exact stride multiple (zero-copy!). */
                     const uint32_t extBottom = ((fh + 31u) & ~31u) - fh;
                     char *pbaXml = reinterpret_cast<char *>(extra); /* reuse 4K heap buf */
-                    if (extBottom > 0u) {
-                        snprintf(pbaXml, 1024u,
-                                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
-                                 "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">"
-                                 "<plist version=\"1.0\"><dict>"
-                                 "<key>PixelFormatType</key><array><integer>875704438</integer><integer>875704422</integer></array>"
-                                 "<key>Width</key><integer>%u</integer>"
-                                 "<key>Height</key><integer>%u</integer>"
-                                 "<key>BytesPerRowAlignment</key><integer>256</integer>"
-                                 "<key>ExtendedPixelsBottom</key><integer>%u</integer>"
-                                 "<key>PlaneAlignment</key><integer>4096</integer>"
-                                 "<key>IOSurfaceProperties</key><dict/>"
-                                 "</dict></plist>",
-                                 fw, fh, extBottom);
-                    } else {
-                        snprintf(pbaXml, 1024u,
-                                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
-                                 "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">"
-                                 "<plist version=\"1.0\"><dict>"
-                                 "<key>PixelFormatType</key><array><integer>875704438</integer><integer>875704422</integer></array>"
-                                 "<key>Width</key><integer>%u</integer>"
-                                 "<key>Height</key><integer>%u</integer>"
-                                 "<key>BytesPerRowAlignment</key><integer>256</integer>"
-                                 "<key>PlaneAlignment</key><integer>4096</integer>"
-                                 "<key>IOSurfaceProperties</key><dict/>"
-                                 "</dict></plist>",
-                                 fw, fh);
-                    }
+                    formatNv12PbaXml(pbaXml, 1024u, fw, fh);
                     VtpvWriter pwr = { extra + 1024u, 2048u, 0u };
                     pwr.begin(kMsgDpba, 0u, guestUUID, 0u);
                     pwr.addPls(kKeyPba, pbaXml);
@@ -2040,6 +2720,434 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
         IOLockUnlock(mSessLock);
         if (s) closeAndFreeSession(s);
         wr.begin(kMsgDinv, kFlagH2GIsReply, guestUUID, replyId);
+        wr.addS32(kKeyErr, 0);
+        (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
+        return;
+    }
+
+    /* ---------- Hardware Video Encoder Protocol ('+enc'..'einv') ---------- */
+    case kMsgAddEnc: {
+        int32_t codec = 0;
+        (void)getParaS32(msg, msgLen, kKeyCod, &codec);
+        const uint32_t ucodec = static_cast<uint32_t>(codec);
+        int32_t err = 0;
+        if (!elden_iris_encode_available() || (ucodec != kCodecAvc1 && ucodec != kCodecHvc1)) {
+            err = kVTCouldNotFindVideoEncoderErr;
+        } else {
+            IOLockLock(mSessLock);
+            VtpvEncSession *es = allocEncSessionLocked(guestUUID);
+            if (es) {
+                memset(es, 0, sizeof(*es));
+                es->inUse = true;
+                memcpy(es->guestUUID, guestUUID, 16u);
+                es->codecFourcc = ucodec;
+                es->cfg.codec = (ucodec == kCodecHvc1)
+                    ? ELDEN_IRIS_ENC_CODEC_HEVC : ELDEN_IRIS_ENC_CODEC_H264;
+                es->cfg.fpsNum = 30u;
+                es->cfg.fpsDen = 1u;
+                es->cfg.bitrate = 4000000u;
+                es->cfg.gopFrames = 60u;
+                es->cfg.profile = (ucodec == kCodecHvc1)
+                    ? ELDEN_IRIS_ENC_HEVC_PROF_MAIN : ELDEN_IRIS_ENC_H264_PROF_HIGH;
+                es->cfg.rcMode = ELDEN_IRIS_ENC_RC_VBR_CFR;
+                es->cfg.colorPrimaries = 2u;
+                es->cfg.transferFn = 2u;
+                es->cfg.ycbcrMatrix = 2u;
+            } else {
+                err = kVTCouldNotFindVideoEncoderErr;
+            }
+            IOLockUnlock(mSessLock);
+        }
+        wr.begin(kMsgAddEnc, kFlagH2GIsReply, guestUUID, replyId);
+        wr.addS32(kKeyErr, err);
+        wr.addU32(kKeyVer, 6u);
+        wr.addPls(kKeyHin, kXmlEmptyDict);
+        (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
+        char cstr[5]; formatFourCC(ucodec, cstr);
+        IOLog("ELDEN-VTPV: '+enc' proc=%s codec='%s' err=%d\n", mProcName, cstr, err);
+        return;
+    }
+
+    case kMsgEsup: {
+        char supXml[768];
+        static const char *const kKeys[] = {
+            "AverageBitRate", "ExpectedFrameRate", "MaxKeyFrameInterval",
+            "MaxKeyFrameIntervalDuration", "ProfileLevel", "AllowFrameReordering",
+            "RealTime", "ConstantBitRate", "DataRateLimits", "ColorPrimaries",
+            "TransferFunction", "YCbCrMatrix", "UsingHardwareAcceleratedVideoEncoder",
+        };
+        int n = snprintf(supXml, sizeof(supXml), "%s<dict>", kXmlHead);
+        for (size_t i = 0; i < sizeof(kKeys) / sizeof(kKeys[0]); ++i)
+            n += snprintf(supXml + n, sizeof(supXml) - (size_t)n, "<key>%s</key><dict/>", kKeys[i]);
+        snprintf(supXml + n, sizeof(supXml) - (size_t)n, "</dict>%s", kXmlTail);
+        wr.begin(kMsgEsup, kFlagH2GIsReply, guestUUID, replyId);
+        wr.addS32(kKeyErr, 0);
+        wr.addPls(kKeySup, supXml);
+        (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
+        return;
+    }
+
+    case kMsgEcop: {
+        const uint8_t *kp = nullptr; size_t kl = 0u;
+        char keyStr[96] = {};
+        if (findPara(msg, msgLen, kKeyKey, &kp, &kl))
+            (void)extractPlistString(kp, kl, keyStr, sizeof(keyStr));
+        IOLockLock(mSessLock);
+        VtpvEncSession *es = findEncSessionLocked(guestUUID);
+        EldenIrisEncConfig cfg = {};
+        if (es) cfg = es->cfg;
+        IOLockUnlock(mSessLock);
+
+        wr.begin(kMsgEcop, kFlagH2GIsReply, guestUUID, replyId);
+        char valXml[160] = {};
+        if (strcmp(keyStr, "UsingHardwareAcceleratedVideoEncoder") == 0) {
+            wr.addS32(kKeyErr, 0);
+            wr.addPls(kKeyVal, kXmlTrue);
+        } else if (strcmp(keyStr, "AllowFrameReordering") == 0) {
+            wr.addS32(kKeyErr, 0);
+            wr.addPls(kKeyVal, kXmlFalse);
+        } else if (es && strcmp(keyStr, "AverageBitRate") == 0) {
+            snprintf(valXml, sizeof(valXml), "%s<integer>%u</integer>%s", kXmlHead, cfg.bitrate, kXmlTail);
+            wr.addS32(kKeyErr, 0);
+            wr.addPls(kKeyVal, valXml);
+        } else if (es && strcmp(keyStr, "ExpectedFrameRate") == 0) {
+            snprintf(valXml, sizeof(valXml), "%s<integer>%u</integer>%s", kXmlHead, cfg.fpsNum ? cfg.fpsNum : 30u, kXmlTail);
+            wr.addS32(kKeyErr, 0);
+            wr.addPls(kKeyVal, valXml);
+        } else if (es && strcmp(keyStr, "MaxKeyFrameInterval") == 0) {
+            snprintf(valXml, sizeof(valXml), "%s<integer>%u</integer>%s", kXmlHead, cfg.gopFrames ? cfg.gopFrames : 60u, kXmlTail);
+            wr.addS32(kKeyErr, 0);
+            wr.addPls(kKeyVal, valXml);
+        } else if (es && strcmp(keyStr, "RealTime") == 0) {
+            wr.addS32(kKeyErr, 0);
+            wr.addPls(kKeyVal, cfg.realTime ? kXmlTrue : kXmlFalse);
+        } else if (es && strcmp(keyStr, "ConstantBitRate") == 0) {
+            const bool cbr = (cfg.rcMode == ELDEN_IRIS_ENC_RC_CBR_CFR ||
+                              cfg.rcMode == ELDEN_IRIS_ENC_RC_CBR_VFR);
+            wr.addS32(kKeyErr, 0);
+            wr.addPls(kKeyVal, cbr ? kXmlTrue : kXmlFalse);
+        } else {
+            wr.addS32(kKeyErr, kVTPropertyNotSupportedErr);
+        }
+        (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
+        return;
+    }
+
+    case kMsgEset: {
+        const uint8_t *kp = nullptr, *vp = nullptr;
+        size_t kl = 0u, vl = 0u;
+        char keyStr[96] = {};
+        if (findPara(msg, msgLen, kKeyKey, &kp, &kl))
+            (void)extractPlistString(kp, kl, keyStr, sizeof(keyStr));
+        (void)findPara(msg, msgLen, kKeyVal, &vp, &vl);
+
+        int32_t err = kVTPropertyNotSupportedErr;
+        uint32_t dynParam = 0u;
+        uint64_t dynVal = 0u;
+        EldenIrisEncSession *iris = nullptr;
+        IOLockLock(mSessLock);
+        VtpvEncSession *es = findEncSessionLocked(guestUUID);
+        if (es) {
+            err = applyEncPropPlist(es, keyStr, vp, vl, &dynParam, &dynVal);
+            iris = es->iris;
+        }
+        IOLockUnlock(mSessLock);
+
+        if (err == 0 && iris && dynParam != 0u)
+            (void)elden_iris_encode_set_param(iris, dynParam, dynVal);
+
+        wr.begin(kMsgEset, kFlagH2GIsReply, guestUUID, replyId);
+        wr.addS32(kKeyErr, err);
+        (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
+        return;
+    }
+
+    case kMsgEmul: {
+        const uint8_t *pro = nullptr;
+        size_t proLen = 0u;
+        if (findPara(msg, msgLen, kKeyPro, &pro, &proLen) && pro && proLen > 0u) {
+            uint32_t dynParams[8] = {};
+            uint64_t dynVals[8] = {};
+            uint32_t dynCnt = 0u;
+            EldenIrisEncSession *iris = nullptr;
+
+            IOLockLock(mSessLock);
+            VtpvEncSession *es = findEncSessionLocked(guestUUID);
+            if (es) {
+                iris = es->iris;
+                BplistView bp;
+                if (bp.init(pro, proLen)) {
+                    uint64_t off = 0u;
+                    if (bp.objOff(bp.topObj, &off) && (bp.buf[off] & 0xf0u) == 0xd0u) {
+                        uint64_t cnt = 0u, pos = 0u;
+                        if (bp.readCount(off, bp.buf[off], &cnt, &pos) &&
+                            cnt <= (bp.offTbl - pos) / (2u * bp.refSize)) {
+                            char kbuf[96], sbuf[96];
+                            for (uint64_t i = 0u; i < cnt && i < 64u; ++i) {
+                                const uint64_t kr = bp.readUIntBE(pos + i * bp.refSize, bp.refSize);
+                                const uint64_t vr = bp.readUIntBE(pos + (cnt + i) * bp.refSize, bp.refSize);
+                                if (!bp.getString(kr, kbuf, sizeof(kbuf))) continue;
+                                int64_t iv = 0, p0 = 0, p1 = 0;
+                                bool bv = false;
+                                sbuf[0] = '\0';
+                                const bool hi = bp.getInt64(vr, &iv);
+                                const bool hb = bp.getBool(vr, &bv);
+                                const bool hp = bp.getPairI64(vr, &p0, &p1);
+                                (void)bp.getString(vr, sbuf, sizeof(sbuf));
+                                uint32_t dp = 0u; uint64_t dv = 0u;
+                                (void)applyEncPropParsed(es, kbuf, hi, iv, hb, bv, sbuf, hp, p0, p1, &dp, &dv);
+                                if (dp && dynCnt < 8u) { dynParams[dynCnt] = dp; dynVals[dynCnt++] = dv; }
+                            }
+                        }
+                    }
+                } else {
+                    const char *s = reinterpret_cast<const char *>(pro);
+                    for (size_t i = 0u; i + 11u < proLen; ++i) {
+                        if (memcmp(s + i, "<key>", 5) != 0) continue;
+                        size_t ks = i + 5u, ke = ks;
+                        while (ke < proLen && s[ke] != '<') ++ke;
+                        if (ke + 6u > proLen || memcmp(s + ke, "</key>", 6) != 0) continue;
+                        char kbuf[96];
+                        size_t kl = ke - ks;
+                        if (kl >= sizeof(kbuf)) kl = sizeof(kbuf) - 1u;
+                        memcpy(kbuf, s + ks, kl);
+                        kbuf[kl] = '\0';
+                        size_t vs = ke + 6u;
+                        size_t ve = vs;
+                        while (ve + 5u < proLen && memcmp(s + ve, "<key>", 5) != 0 &&
+                               memcmp(s + ve, "</dict>", 7) != 0) ++ve;
+                        uint32_t dp = 0u; uint64_t dv = 0u;
+                        (void)applyEncPropPlist(es, kbuf, pro + vs, ve - vs, &dp, &dv);
+                        if (dp && dynCnt < 8u) { dynParams[dynCnt] = dp; dynVals[dynCnt++] = dv; }
+                        i = ve > 0u ? ve - 1u : ve;
+                    }
+                }
+            }
+            IOLockUnlock(mSessLock);
+
+            for (uint32_t i = 0u; iris && i < dynCnt; ++i)
+                (void)elden_iris_encode_set_param(iris, dynParams[i], dynVals[i]);
+        }
+        wr.begin(kMsgEmul, kFlagH2GIsReply, guestUUID, replyId);
+        wr.addS32(kKeyErr, 0);
+        (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
+        return;
+    }
+
+    case kMsgEsav: {
+        wr.begin(kMsgEsav, kFlagH2GIsReply, guestUUID, replyId);
+        wr.addS32(kKeyErr, 0);
+        wr.addPls(kKeyPro, kXmlEmptyDict);
+        (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
+        return;
+    }
+
+    case kMsgEsta: {
+        uint32_t fw = 0u, fh = 0u;
+        int32_t err = kVTParameterErr;
+        if (getParaWxh(msg, msgLen, kKeyVdi, &fw, &fh) &&
+            fw >= 64u && fh >= 64u && fw <= 4096u && fh <= 2304u) {
+            bool found = false;
+            IOLockLock(mSessLock);
+            VtpvEncSession *es = findEncSessionLocked(guestUUID);
+            if (es) {
+                es->cfg.width = fw;
+                es->cfg.height = fh;
+                found = true;
+            }
+            IOLockUnlock(mSessLock);
+
+            if (found) {
+                /* Send synchronous H2G 'Epba' requesting NV12 IOSurface-backed pixel buffers. */
+                char *pbaXml = static_cast<char *>(IOMallocData(1024u));
+                uint8_t *paraBuf = static_cast<uint8_t *>(IOMallocData(1152u));
+                if (pbaXml && paraBuf) {
+                    const uint32_t extBottom = ((fh + 31u) & ~31u) - fh;
+                    formatNv12PbaXml(pbaXml, 1024u, fw, fh);
+                    const size_t xlen = strlen(pbaXml);
+                    wrBe32(paraBuf + 0u, static_cast<uint32_t>(16u + xlen));
+                    wrBe32(paraBuf + 4u, kBoxPara);
+                    wrBe32(paraBuf + 8u, kKeyPba);
+                    wrBe32(paraBuf + 12u, kTypPls);
+                    memcpy(paraBuf + 16u, pbaXml, xlen);
+                    int32_t epbaErr = 0;
+                    (void)sendH2GSync(kMsgEpba, guestUUID, paraBuf, 16u + xlen,
+                                      &epbaErr, nullptr, nullptr);
+                    err = 0;
+                    IOLog("ELDEN-VTPV: 'esta' OK proc=%s %ux%u extB=%u epbaErr=%d\n",
+                          mProcName, fw, fh, extBottom, epbaErr);
+                } else {
+                    err = kVTVideoEncoderMalfunctionErr;
+                }
+                if (paraBuf) IOFreeData(paraBuf, 1152u);
+                if (pbaXml) IOFreeData(pbaXml, 1024u);
+            }
+        }
+        wr.begin(kMsgEsta, kFlagH2GIsReply, guestUUID, replyId);
+        wr.addS32(kKeyErr, err);
+        (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
+        return;
+    }
+
+    case kMsgEpfr: {
+        IOLockLock(mSessLock);
+        VtpvEncSession *es = findEncSessionLocked(guestUUID);
+        IOLockUnlock(mSessLock);
+        const int32_t err = (es && ensureEncIrisOpen(es)) ? 0 : kVTCouldNotFindVideoEncoderErr;
+        wr.begin(kMsgEpfr, kFlagH2GIsReply, guestUUID, replyId);
+        wr.addS32(kKeyErr, err);
+        (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
+        return;
+    }
+
+    case kMsgEfrm: {
+        uint64_t frameId = 0u;
+        EldenIrisCmTime pts = { 0, 1000000000, 1u, 0 };
+        EldenIrisCmTime dur = { 33333333, 1000000000, 1u, 0 };
+        (void)getParaS64(msg, msgLen, kKeyFrm, &frameId);
+        (void)getParaCmTime(msg, msgLen, kKeyPts, &pts);
+        (void)getParaCmTime(msg, msgLen, kKeyDur, &dur);
+
+        bool forceKey = false;
+        const uint8_t *fpr = nullptr; size_t fprLen = 0u;
+        if (findPara(msg, msgLen, kKeyFpr, &fpr, &fprLen))
+            (void)extractPlistDictBool(fpr, fprLen, "ForceKeyFrame", &forceKey);
+
+        const uint8_t *relUui = nullptr; size_t relUuiLen = 0u;
+        if (!findPara(msg, msgLen, kKeyUui, &relUui, &relUuiLen) || relUuiLen < 16u)
+            relUui = nullptr;
+
+        IOLockLock(mSessLock);
+        VtpvEncSession *es = findEncSessionLocked(guestUUID);
+        IOLockUnlock(mSessLock);
+
+        int32_t err = kVTVideoEncoderMalfunctionErr;
+        if (es && ensureEncIrisOpen(es) && surf0 != 0u && mOwner) {
+            OSObject *root = mOwner->getSurfaceRoot();
+            OSObject *surf = root ? native_legacy_surface_lookup(root, surf0, mTask) : nullptr;
+            IOMemoryDescriptor *mem = surf ? native_legacy_surface_descriptor(surf) : nullptr;
+            if (surf && mem) {
+                EldenIrisEncFrameIn fin = {};
+                fin.surfaceId = surf0;
+                fin.surface = surf;
+                fin.memDesc = mem;
+                fin.planes = native_legacy_surface_planes(surf);
+                fin.p0Offset = native_legacy_surface_plane_offset(surf, 0u);
+                fin.p0Stride = native_legacy_surface_plane_stride(surf, 0u);
+                fin.p1Offset = (fin.planes >= 2u) ? native_legacy_surface_plane_offset(surf, 1u) : 0u;
+                fin.p1Stride = (fin.planes >= 2u) ? native_legacy_surface_plane_stride(surf, 1u) : 0u;
+                fin.totalBytes = mem->getLength();
+                if ((pts.flags & 1u) && pts.timescale > 0 && pts.value >= 0)
+                    fin.ptsNs = (static_cast<uint64_t>(pts.value) * 1000000000ULL) /
+                                static_cast<uint64_t>(pts.timescale);
+                else
+                    fin.ptsNs = frameId * 33333333ULL;
+                fin.forceKeyframe = forceKey ? 1u : 0u;
+
+                IOLockLock(mSessLock);
+                EldenIrisEncSession *iris = es->iris;
+                const EldenIrisEncConfig cfgSnap = es->cfg;
+                IOLockUnlock(mSessLock);
+
+                const uint32_t avccCap = (cfgSnap.width > 1920u || cfgSnap.height > 1088u)
+                    ? (4u * 1024u * 1024u) : (2u * 1024u * 1024u);
+                const uint32_t sbufCap = avccCap + 4096u;
+                uint8_t *avccBuf = static_cast<uint8_t *>(IOMallocData(avccCap));
+                uint8_t *sbufBuf = static_cast<uint8_t *>(IOMallocData(sbufCap));
+                uint8_t cfgBox[512];
+
+                if (avccBuf && sbufBuf) {
+                    EldenIrisEncFrameOut fout = {};
+                    fout.outBuf = avccBuf;
+                    fout.outCap = avccCap;
+                    fout.configBuf = cfgBox;
+                    fout.configCap = sizeof(cfgBox);
+
+                    const int erc = iris ? elden_iris_encode_frame(iris, &fin, &fout) : -19;
+                    surf->release();
+                    surf = nullptr;
+
+                    if (erc == 0 && fout.outLen > 0u) {
+                        bool includeFdsc = false;
+                        const uint8_t *useCfg = nullptr;
+                        uint32_t useCfgLen = 0u;
+
+                        IOLockLock(mSessLock);
+                        if (fout.configLen > 0u && fout.configLen <= sizeof(es->lastConfig)) {
+                            const bool changed = (fout.configLen != es->lastConfigLen) ||
+                                                 (memcmp(es->lastConfig, cfgBox, fout.configLen) != 0);
+                            if (changed) {
+                                memcpy(es->lastConfig, cfgBox, fout.configLen);
+                                es->lastConfigLen = fout.configLen;
+                                includeFdsc = true;
+                            }
+                        }
+                        if (!es->sentFdsc && es->lastConfigLen > 0u)
+                            includeFdsc = true;
+                        if (includeFdsc && es->lastConfigLen > 0u) {
+                            memcpy(cfgBox, es->lastConfig, es->lastConfigLen);
+                            useCfg = cfgBox;
+                            useCfgLen = es->lastConfigLen;
+                            es->sentFdsc = true;
+                        }
+                        es->encodedCount++;
+                        IOLockUnlock(mSessLock);
+
+                        EldenIrisSbufParams sp = {};
+                        sp.codec = cfgSnap.codec;
+                        sp.width = cfgSnap.width;
+                        sp.height = cfgSnap.height;
+                        sp.include_fdsc = includeFdsc ? 1u : 0u;
+                        sp.is_keyframe = fout.isKeyframe;
+                        sp.config_box = useCfg;
+                        sp.config_len = useCfgLen;
+                        sp.sdat = avccBuf;
+                        sp.sdat_len = fout.outLen;
+                        sp.timing.duration = dur;
+                        sp.timing.pts = pts;
+                        sp.timing.dts = pts; /* 0 B-frames -> DTS == PTS */
+
+                        const uint32_t sbufLen = elden_iris_enc_build_sbuf(&sp, sbufBuf, sbufCap);
+                        if (sbufLen > 0u &&
+                            sendH2GEemt(guestUUID, frameId, 0, 0u, relUui, sbufBuf, sbufLen)) {
+                            err = 0;
+                        }
+                    } else if (relUui) {
+                        (void)sendH2GEemt(guestUUID, frameId, kVTVideoEncoderMalfunctionErr,
+                                          2u /* dropped */, relUui, nullptr, 0u);
+                    }
+                }
+                if (sbufBuf) IOFreeData(sbufBuf, sbufCap);
+                if (avccBuf) IOFreeData(avccBuf, avccCap);
+            }
+            if (surf) surf->release();
+        }
+
+        wr.begin(kMsgEfrm, kFlagH2GIsReply, guestUUID, replyId);
+        wr.addS32(kKeyErr, err);
+        wr.addU32(kKeyInf, 0u);
+        (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
+        return;
+    }
+
+    case kMsgEcfr: {
+        IOLockLock(mSessLock);
+        VtpvEncSession *es = findEncSessionLocked(guestUUID);
+        EldenIrisEncSession *iris = es ? es->iris : nullptr;
+        IOLockUnlock(mSessLock);
+        if (iris) (void)elden_iris_encode_drain(iris);
+        wr.begin(kMsgEcfr, kFlagH2GIsReply, guestUUID, replyId);
+        wr.addS32(kKeyErr, 0);
+        (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
+        return;
+    }
+
+    case kMsgEinv: {
+        IOLockLock(mSessLock);
+        VtpvEncSession *es = findEncSessionLocked(guestUUID);
+        IOLockUnlock(mSessLock);
+        if (es) closeAndFreeEncSession(es);
+        wr.begin(kMsgEinv, kFlagH2GIsReply, guestUUID, replyId);
         wr.addS32(kKeyErr, 0);
         (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
         return;

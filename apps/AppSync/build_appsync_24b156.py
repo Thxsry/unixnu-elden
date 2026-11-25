@@ -323,7 +323,7 @@ def build(os_root: Path, output: Path):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--os-root', type=Path, default=Path('/private/tmp/elden-os.yPRm'))
+    parser.add_argument('--os-root', type=Path, default=Path('<OS_ROOT_MOUNT>'))
     parser.add_argument('--output', type=Path, default=Path(__file__).resolve().parent / 'out-24b156')
     args = parser.parse_args()
     build(args.os_root.resolve(), args.output.resolve())

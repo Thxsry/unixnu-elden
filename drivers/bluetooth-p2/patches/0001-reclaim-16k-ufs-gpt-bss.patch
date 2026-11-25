@@ -1,0 +1,33 @@
+--- a/ShengUfs/NativeUfs.cpp
++++ b/ShengUfs/NativeUfs.cpp
+@@ -2016,15 +2016,22 @@
+ extern "C" unsigned native_ufs_store_gpt_check (void)
+ {
+   if (!gStoreGeometry.valid || !gHost.ready) return 1;
+-  static uint8_t block[4096];
+-  if (hostRead4k (gRootLun, 1, 1, block) != kIOReturnSuccess) return 2;
+-  uint32_t headerBytes = le32 (block + 12);
+-  if (headerBytes < 92 || headerBytes > 4096 || rootCrc32 (block, headerBytes, true) != le32 (block + 16) ||
+-      le32 (block + 16) != gStoreGeometry.headerCrc) return 3;
+   uint32_t blocks = (gStoreGeometry.entryCount * 128 + 4095) / 4096;
+-  static uint8_t entries[4096 * 4];
+-  if (blocks > 4 || hostRead4k (gRootLun, gStoreGeometry.entriesLba, blocks, entries) != kIOReturnSuccess) return 4;
+-  return rootCrc32 (entries, gStoreGeometry.entryCount * 128) == gStoreGeometry.entriesCrc ? 0 : 5;
++  if (blocks > 4) return 4;
++  uint8_t *buf = static_cast<uint8_t *> (IOMallocData (4096 * 4));
++  if (!buf) return 2;
++  unsigned rc = 0;
++  if (hostRead4k (gRootLun, 1, 1, buf) != kIOReturnSuccess) {
++    rc = 2;
++  } else {
++    uint32_t headerBytes = le32 (buf + 12);
++    if (headerBytes < 92 || headerBytes > 4096 || rootCrc32 (buf, headerBytes, true) != le32 (buf + 16) ||
++        le32 (buf + 16) != gStoreGeometry.headerCrc) rc = 3;
++    else if (hostRead4k (gRootLun, gStoreGeometry.entriesLba, blocks, buf) != kIOReturnSuccess) rc = 4;
++    else rc = rootCrc32 (buf, gStoreGeometry.entryCount * 128) == gStoreGeometry.entriesCrc ? 0 : 5;
++  }
++  IOFreeData (buf, 4096 * 4);
++  return rc;
+ }
+ 
+ // Root window requests, for the log (native_ufs_stats_text): their count, bytes and time from entry to the completion call (the wait

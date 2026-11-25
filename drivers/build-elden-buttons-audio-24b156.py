@@ -38,6 +38,7 @@ AUD_DIR = ARTIFACTS_24B156 / 'audio'
 SNS_DIR = ARTIFACTS_24B156 / 'sensors'
 HAP_DIR = ARTIFACTS_24B156 / 'haptics'
 BT_DIR = ARTIFACTS_24B156 / 'bluetooth'
+BT_P2_DIR = ARTIFACTS_24B156 / 'bluetooth-p2/kernel'
 BACKLIGHT_DIR = ARTIFACTS_24B156 / 'backlight'
 PMIC_DIR = DEVICE / 'package/EldenBattery24B156/pmic'
 WCN_INC = DEVICE / 'package/EldenWifi24B156/hw/wcn'
@@ -137,6 +138,7 @@ MEMBERS = [
     'EldenBtUfsFirmware.o', 'BtGeni.o', 'BtH4.o', 'BtTlv.o',
     'Wcn7861Peripheral.o', 'Wcn7861Startup.o', 'Wcn7861Hci.o',
     'UartPlatform.o', 'UartBackend.o', 'EldenBtPhase1Probe.o',
+    'BtIbs.o', 'BtBridge.o', 'EldenBtHost24B156.o',
 ]
 existing = run(['xcrun', 'ar', 't', ARCHIVE], text=True).split()
 drop = [m for m in MEMBERS if m in existing]
@@ -158,8 +160,9 @@ btn_inc = ['-I', str(BTN_DIR), '-I', str(HID_INC), '-idirafter', str(sdk_kernel)
 aud_inc = ['-I', str(AUD_DIR), '-I', str(BACKLIGHT_DIR), '-I', str(PMIC_DIR), '-idirafter', str(sdk_kernel)]
 sns_inc = ['-I', str(SNS_DIR), '-I', str(PMIC_DIR), '-I', str(HID_INC), '-idirafter', str(sdk_kernel)]
 hap_inc = ['-I', str(HAP_DIR), '-I', str(BACKLIGHT_DIR), '-idirafter', str(sdk_kernel)]
-bt_inc = ['-I', str(BT_DIR), '-I', str(PMIC_DIR), '-I', str(WCN_INC), '-I', str(SOC_INC),
-          '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / '.cache/xnu-work/libkern'),
+bt_inc = ['-I', str(BT_P2_DIR), '-I', str(BT_DIR), '-I', str(PMIC_DIR), '-I', str(WCN_INC), '-I', str(SOC_INC),
+          '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / '.cache/xnu-work/bsd'),
+          '-I', str(ROOT / '.cache/xnu-work/libkern'),
           '-idirafter', str(sdk_kernel)]
 
 run(recipe_cmd(rec_c, BTN_DIR / 'EldenButtonsCore.c', WORK / 'EldenButtonsCore.o') + c_common + btn_inc, cwd=rec_c['directory'])
@@ -185,6 +188,9 @@ for src in ('EldenBtUfsFirmware.c', 'BtGeni.c', 'BtH4.c', 'BtTlv.c',
     run(recipe_cmd(rec_c, BT_DIR / src, WORK / (Path(src).stem + '.o')) + c_common + bt_inc, cwd=rec_c['directory'])
 for src in ('UartBackend.cpp', 'EldenBtPhase1Probe.cpp'):
     run(recipe_cmd(rec_cpp, BT_DIR / src, WORK / (Path(src).stem + '.o')) + cpp_common + ['-mgeneral-regs-only'] + bt_inc, cwd=rec_cpp['directory'])
+for src in ('BtIbs.c', 'BtBridge.c'):
+    run(recipe_cmd(rec_c, BT_P2_DIR / src, WORK / (Path(src).stem + '.o')) + c_common + bt_inc, cwd=rec_c['directory'])
+run(recipe_cmd(rec_cpp, BT_P2_DIR / 'EldenBtHost24B156.cpp', WORK / 'EldenBtHost24B156.o') + cpp_common + ['-mgeneral-regs-only'] + bt_inc, cwd=rec_cpp['directory'])
 
 # PAC vtable audit for EldenButtonsService against hid-event-service-24B156.json (219 slots)
 svc_abi = json.loads(SVC_ABI_PATH.read_text())
@@ -321,7 +327,7 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_EldenSensorService.cpp',
      WORK / 'EldenSensorService.o', WORK / 'EldenSensorService.late.o'])
 
-for name in ('EldenButtonsProbe.o', 'EldenAudioProbe.o', 'EldenSensorsProbe.o', 'EldenHapticsProbe.o', 'UartBackend.o', 'EldenBtPhase1Probe.o'):
+for name in ('EldenButtonsProbe.o', 'EldenAudioProbe.o', 'EldenSensorsProbe.o', 'EldenHapticsProbe.o', 'UartBackend.o', 'EldenBtPhase1Probe.o', 'EldenBtHost24B156.o'):
     assert all('__GLOBAL__sub_I_' not in n for n, _, _, _ in object_symbols((WORK / name).read_bytes())), f'{name} has static init'
 
 out_objs = [WORK / m for m in MEMBERS]

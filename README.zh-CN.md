@@ -49,13 +49,14 @@
 | **Wi-Fi 7** | 高通 WCN7861（`ath12k` / Peach PCIe） | ✅ 已实测验证 | SM8750P PCIe Gen3×2 + MHI + QRTR + 4K SMMU + `wpa_supplicant 2.12` + 原生 CoreWiFi 集成（`wifi=3`），自动连接与满格信号图标，直接只读加载 UFS LUN 4 `modem_a` 固件 |
 | **音频输出与录音** | 双艾为 AW88461 功放 + WCD9395 双模拟麦克风 | ✅ 已实测验证 | 原生 CoreAudio `IOAudio2Device`（197/197 PAC 虚表审计通过），AudioReach SPF + SoundWire2 v2.1，精确 `+4800` 帧 ZeroTimeStamp 节拍，日间校准音量曲线（`-36..0 dB`，`elden-audio=3`），AMIC1+AMIC4 双麦录音（`audiomxd` 零用户态补丁原生同时映射输出 `id=1` 与输入 `id=2`） |
 | **全套传感器** | Hexagon ADSP/SSC FastRPC（6 轴 IMU、光感、霍尔、指南针、距离） | ✅ 已实测验证 | 6 路原生 `IOHIDEventService`（100 Hz 加速度计/陀螺仪、环境光 ALS、皮套霍尔、50 Hz `QMC6308` 指南针、门控 `mn78xxx` 距离传感器，`elden-sns=2`），219/219 PAC 虚表审计通过 |
-| **双 X 轴线性马达** | 双艾为 AW86937 X 轴 LRA（左 `0x5A` / 右 `0x5B`） | ✅ 已实测验证 | 双通道 GENI I2C6 触觉引擎实机点亮（实测声学信噪比 `+23.6~29.1 dB`，7.0 V 升压上限与强制两步 STOP 保护，7/7 主机 ASan/UBSan 单测通过） |
-| **硬件视频解码** | 高通 Iris VPU35（`vpu35_4v.mbn`） | ✅ 已实测验证 | 零拷贝 H.264 & HEVC 硬件解码，通过 `EldenIris24B156` + `EldenVideoToolboxPV`（`iris=2`）原生接入 VideoToolbox |
-| **存储与 microSD** | UFS 4.0 LUN 0 + SDHC2 microSD + `com.apple.filesystems.lifs` | ✅ UFS / 🟡 SD | UFS 4.0 校验只读 OS/SystemOS/AppOS + 持久化 APFS Data（`data-persist=2`、`data-fua=1`）已实机稳定运行；`EldenSdBlockDevice`（190/190 PAC，6/6 主机单测）+ 原生 `lifs` 已预链接（待实卡测试） |
+| **双 X 轴线性马达** | 双艾为 AW86937 X 轴 LRA（左 `0x5A` / 右 `0x5B`） | ✅ P1 / 🟡 P2 | 双通道 GENI I2C6 触觉引擎已实机点亮（`+23.6~29.1 dB` SNR，7.0 V 上限，强制两步 STOP）；Phase 2 `kern.elden_haptics` sysctl + 12 种语义波形与 Apple `SystemSoundID` 映射（`drivers/haptics-p2/`）已完成 ASan/UBSan 与 `arm64e` 审计（`8 B __DATA_rw`） |
+| **硬件视频解码与编码** | 高通 Iris VPU35（`vpu35_4v.mbn`） | ✅ 硬解 / 🟡 硬编 | 零拷贝 H.264 & HEVC 硬件解码已实机验证（`iris=2`）；H.264 & HEVC 硬件视频编码（`EldenIrisEncHfi` + `EldenVideoToolboxPV` `'encs'..'einv'`）已通过 1,668 项 ASan/UBSan 测试与 `arm64e` 审计并预链接入 `v29` / `RELEASE RC3`（`0 B __DATA_rw`，待实机验收） |
+| **存储与 microSD** | UFS 4.0 LUN 0 + SDHC2 microSD + `com.apple.filesystems.lifs` | ✅ UFS / 🟡 SD | UFS 4.0 校验只读 OS/SystemOS/AppOS + 持久化 APFS Data（`data-persist=2`、`data-fua=1`，已回收 `-20 KiB` UFS GPT BSS）已稳定运行；`EldenSdBlockDevice`（190/190 PAC，6/6 单测）+ 原生 `lifs` 已预链接入 `RELEASE RC3`（待实卡测试） |
 | **按键、电池与功耗** | PMIC PON / 音量键 / GLINK 电池 / RTC SDAM / CPU DVFS | ✅ 已实测验证 | 实体电源/音量±键（`elden-btns=2`，支持 5 秒三键组合进 Fastboot），PMIC GLINK 双电芯电量/电流遥测（`batt=3`），PMIC RTC SDAM 时间持久化，分簇温控调频（`cpugov=3`） |
-| **用户态与脱机启动** | AppSync + `EldenBoot` + 精简 `RELEASE` XNU | ✅ DEV / 🟡 REL | 动态按 CDHash 信任侧载应用（`appsync`）已实测；纯本地回环 `EldenBoot` 一键重启 Fastboot App（飞行模式/断网可用）+ UEFI `"Reboot to Fastboot"` 菜单 + 精简 `RELEASE_ARM64_BCM2837` 脱机镜像（`94.22 MiB < 96 MiB` `boot_a`）已完成本地编译与二进制审计（待现场实机验收刷入） |
-| **蓝牙** | 高通 WCN7861（GENI UART14 8 Mbps + H4/TLV） | 🟡 Phase 1 | UFS LUN 4 5/5 固件只读 SHA-256 校验 + 与 Wi-Fi 共享电源共存 + 8 Mbps 外设/TME-L 激活已实机通过；Phase 2（`com.apple.uart.sk.bluetooth` + `bluetoothd` 桥接）开发中 |
-| **硬编 / USB Host / 相机** | Iris VPU35 编码 / DWC3 Host + DP Alt-Mode / `GC08A8` + `S5KJNS` | 🔜 规划/开发中 | Iris VPU35 H.264/HEVC 硬件编码（`'encs'` VTPV）、USB-C Host OTG/DP 视频输出与 CAMSS RDI 摄像头正在推进中 |
+| **用户态与脱机启动** | AppSync + `EldenBoot` + 精简 `RELEASE RC3` + UEFI v2 | ✅ DEV / 🟡 REL | 动态按 CDHash 信任侧载应用已实测；纯本地回环 `EldenBoot` 一键重启 Fastboot App + UEFI `"Reboot to Fastboot"` 菜单与防卡键自动启动补丁（`0003-uefi-stuck-key-resilience.patch`，9/9 行为场景通过）+ 精简 `RELEASE RC3`（`94.25 MiB < 96 MiB` `boot_a`，已修复 `arm_vm_init.c` TrustCache 陷阱，`missing=0`）已完成离线构建与二进制审计 |
+| **蓝牙** | 高通 WCN7861（GENI UART14 8 Mbps + H4/TLV + `bluetoothd`） | 🟡 P1+P2 就绪 | 已修复 Phase 1 `stage=16` Peach 2.0 `EDL_APP_VER_RES_EVT`（`0x02`，超千万次断言通过）；完整 Phase 2 `com.apple.uart.sk.bluetooth` 内核桥接 + `elden-bluetool` XPC 垫片 + 13 条经 24B156 校验的 `bluetoothd` text-fixups（`drivers/bluetooth-p2/`）已完成审计（`8 B __DATA_rw`）并预链接入 `v29` / `RELEASE RC3`（待实机验证） |
+| **USB-C Host OTG (`xHCI`)** | SM8750P DWC3 + GPIO 29 多路复用 + NXP `PTN3222DUK` + `AppleUSBXHCI` | 🟡 Phase 1 已审计 | 纯 C11 DWC3/xHCI/QSCRATCH/GPIO29/I2C5-PTN3222DUK 驱动（`drivers/usbc-host/`，9,822 项 ASan/UBSan 断言，`8 B __DATA_rw`，不破坏 USB 串口控制台）+ 完整 24B156 `IOUSBHostFamily`/`AppleUSBXHCI`（323/323 PAC 虚表槽）预链接可行性审计 |
+| **前后双摄** | `WL2868C` PMIC + SM8750 `CCI0/1` + 后摄 `S5KJNS` (50 MP) + 前摄 `GC08A8` (8 MP) | 🟡 Phase 1 已审计 | 纯 C11 7 路 LDO PMIC + CCI I2C 控制器（`0x0ac7b000`/`0x0ac7c000`）+ 后摄 `S5KJNS` 与前摄 `GC08A8` 上电/MCLK/复位/芯片 ID 探测（`drivers/camera/`，与 AW99706 背光安全共享 `I2C10`，8/8 ASan/UBSan 单测，净增 `16 B __DATA_rw`） |
 
 更详细的寄存器地址、boot-args 与 `/chosen` 属性说明请参见 [`docs/HARDWARE-MATRIX.md`](docs/HARDWARE-MATRIX.md)。
 
@@ -99,7 +100,7 @@
 | 路径 | 内容说明 |
 | --- | --- |
 | [`xnu-patches/`](xnu-patches/) | 精简后的 100 个活跃 `arm64e-console-series` XNU 补丁 + 2 个脱机 `release/` 补丁（仅统一差异，不含任何苹果源码文件） |
-| [`drivers/`](drivers/) | 原生内核驱动：`adreno830`、`audio`、`backlight-lcd`、`battery`、`bluetooth`、`buttons`、`haptics`、`iris-vpu`、`sdcard`、`sensors`、`touch`、`usb`、`wifi` |
+| [`drivers/`](drivers/) | 原生内核驱动：`adreno830`、`audio`、`backlight-lcd`、`battery`、`bluetooth`、`bluetooth-p2`、`buttons`、`camera`、`haptics`、`haptics-p2`、`iris-vpu`、`sdcard`、`sensors`、`touch`、`usb`、`usbc-host`、`wifi` |
 | [`gpu-metal/`](gpu-metal/) | `adreno-metal/` 本地增量源码 + `metal2vulkan` 补丁 `0065..0092`（GLIR + v28 Apple4 Imageblock），以及 `mesa-patches/`（37 个 Turnip Darwin 补丁） |
 | [`uefi/`](uefi/) | `EldenPayloadDxe`、`EldenPayloadLoader`、`EldenRamDiskDxe`、`EldenUfsStage2`、UEFI `"Reboot to Fastboot"` 菜单补丁与纯文本覆盖层 |
 | [`apps/`](apps/) | `EldenBoot`（原生 UIKit 脱机一键重启 Fastboot 工具）与 `AppSync`（`unixnu-appinst`、`unixnu-appinstd` 与构建脚本） |

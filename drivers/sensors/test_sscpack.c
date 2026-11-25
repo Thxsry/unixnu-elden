@@ -46,7 +46,7 @@ int main(int argc, char **argv)
 {
     const char *pack_path = (argc > 1)
         ? argv[1]
-        : (getenv("ELDEN_SENSORS_PACK") ? getenv("ELDEN_SENSORS_PACK") : "./local-inputs/firmware/pack.bin");
+        : "<ELDEN_REPO>/drivers/android-stock-dump/pack.bin";
 
     FILE *fp = fopen(pack_path, "rb");
     assert(fp != NULL);

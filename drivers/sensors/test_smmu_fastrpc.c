@@ -735,7 +735,7 @@ int main(int argc, char **argv)
 {
     const char *pack_path = (argc > 1)
         ? argv[1]
-        : (getenv("ELDEN_SENSORS_PACK") ? getenv("ELDEN_SENSORS_PACK") : "./local-inputs/firmware/pack.bin");
+        : "<ELDEN_REPO>/drivers/android-stock-dump/pack.bin";
     test_imu_math();
     test_smmu();
     test_fastrpc(pack_path);
