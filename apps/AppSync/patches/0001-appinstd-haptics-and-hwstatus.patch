@@ -1,0 +1,632 @@
+--- a/unixnu-appinstd.m
++++ b/unixnu-appinstd.m
+@@ -371,26 +371,504 @@
+     return d;
+ }
+ 
+-static NSString *readSysctlString(const char *name) {
++static NSString *readSysctlStringWithStatus(const char *name, BOOL *outPresent) {
+     char buf[512] = {0};
+     size_t sz = sizeof(buf) - 1;
+-    if (sysctlbyname(name, buf, &sz, NULL, 0) != 0) return @"";
++    if (sysctlbyname(name, buf, &sz, NULL, 0) != 0) {
++        if (outPresent) *outPresent = NO;
++        return @"";
++    }
++    if (outPresent) *outPresent = YES;
+     buf[sizeof(buf) - 1] = '\0';
+     return @(buf);
+ }
+ 
+-static long long readUptimeSeconds(void) {
+-    uint64_t ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+-    if (ns > 0) return (long long)(ns / 1000000000ULL);
++static NSString *readSysctlString(const char *name) {
++    return readSysctlStringWithStatus(name, NULL);
++}
++
++static long long readBoottimeSeconds(void) {
+     struct timeval bt = {0, 0};
+     size_t sz = sizeof(bt);
+-    if (sysctlbyname("kern.boottime", &bt, &sz, NULL, 0) == 0) {
++    if (sysctlbyname("kern.boottime", &bt, &sz, NULL, 0) == 0 && sz == sizeof(bt)) {
++        return (long long)bt.tv_sec;
++    }
++    return 0;
++}
++
++static long long readUptimeSeconds(void) {
++    struct timeval bt = {0, 0};
++    size_t sz = sizeof(bt);
++    if (sysctlbyname("kern.boottime", &bt, &sz, NULL, 0) == 0 && sz == sizeof(bt)) {
+         time_t now = time(NULL);
+-        if (now > bt.tv_sec) return (long long)(now - bt.tv_sec);
++        if (now >= bt.tv_sec) return (long long)(now - bt.tv_sec);
+     }
++    uint64_t ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++    if (ns > 0) return (long long)(ns / 1000000000ULL);
+     return 0;
++}
++
++// ---- Shared ABI for kern.elden_bt_bootstrap (32 bytes, matches EldenBtBootstrapAbi.h) ----
++typedef struct {
++    uint32_t version;
++    uint32_t state;
++    uint16_t manufacturer;
++    uint16_t patch_version;
++    int32_t  error;
++    uint64_t epoch;
++    uint8_t  bdaddr[6];
++    uint16_t reserved;
++} EldenBtBootStatus;
++_Static_assert(sizeof(EldenBtBootStatus) == 32, "EldenBtBootStatus ABI must be 32 bytes");
++
++static NSString *btStateName(uint32_t state) {
++    switch (state) {
++        case 0: return @"Off";
++        case 1: return @"Starting";
++        case 2: return @"Ready";
++        case 3: return @"Failed";
++        default: return @"Unknown";
++    }
++}
++
++// ---- Dynamic IOKit registry helper (no extra link-time framework requirement) ----
++typedef uint32_t elden_io_object_t;
++typedef CFMutableDictionaryRef (*elden_IOServiceMatching_fn)(const char *name);
++typedef CFMutableDictionaryRef (*elden_IOServiceNameMatching_fn)(const char *name);
++typedef elden_io_object_t (*elden_IOServiceGetMatchingService_fn)(mach_port_t mainPort, CFDictionaryRef matching);
++typedef int (*elden_IORegistryEntryCreateCFProperties_fn)(elden_io_object_t entry,
++                                                          CFMutableDictionaryRef *properties,
++                                                          CFAllocatorRef allocator,
++                                                          uint32_t options);
++typedef int (*elden_IOObjectRelease_fn)(elden_io_object_t obj);
++
++typedef struct {
++    bool loaded;
++    elden_IOServiceMatching_fn matching;
++    elden_IOServiceNameMatching_fn nameMatching;
++    elden_IOServiceGetMatchingService_fn getMatchingService;
++    elden_IORegistryEntryCreateCFProperties_fn createCFProperties;
++    elden_IOObjectRelease_fn objectRelease;
++} EldenIOKitApi;
++
++static const EldenIOKitApi *eldenIOKit(void) {
++    static EldenIOKitApi api;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
++        if (!h) return;
++        api.matching = (elden_IOServiceMatching_fn)dlsym(h, "IOServiceMatching");
++        api.nameMatching = (elden_IOServiceNameMatching_fn)dlsym(h, "IOServiceNameMatching");
++        api.getMatchingService = (elden_IOServiceGetMatchingService_fn)dlsym(h, "IOServiceGetMatchingService");
++        api.createCFProperties = (elden_IORegistryEntryCreateCFProperties_fn)dlsym(h, "IORegistryEntryCreateCFProperties");
++        api.objectRelease = (elden_IOObjectRelease_fn)dlsym(h, "IOObjectRelease");
++        if (api.matching && api.nameMatching && api.getMatchingService && api.objectRelease) {
++            api.loaded = true;
++        }
++    });
++    return &api;
++}
++
++static BOOL lookupIOService(const char *name, bool byNameFirst, NSDictionary **outProps) {
++    if (outProps) *outProps = nil;
++    const EldenIOKitApi *io = eldenIOKit();
++    if (!io->loaded || !name || !*name) return NO;
++
++    elden_io_object_t svc = 0;
++    for (int pass = 0; pass < 2 && svc == 0; ++pass) {
++        bool useName = (pass == 0) ? byNameFirst : !byNameFirst;
++        CFMutableDictionaryRef match = useName ? io->nameMatching(name) : io->matching(name);
++        if (match) {
++            svc = io->getMatchingService(0 /* kIOMainPortDefault */, match);
++        }
++    }
++    if (svc == 0) return NO;
++
++    if (outProps && io->createCFProperties) {
++        CFMutableDictionaryRef rawProps = NULL;
++        if (io->createCFProperties(svc, &rawProps, kCFAllocatorDefault, 0) == 0 && rawProps) {
++            *outProps = (NSDictionary *)CFBridgingRelease(rawProps);
++        }
++    }
++    io->objectRelease(svc);
++    return YES;
++}
++
++// ---- Haptics command validation & canonicalization for kern.elden_haptics ----
++static bool hapticsEqCI(const char *a, size_t alen, const char *lit) {
++    size_t llen = strlen(lit);
++    if (alen != llen) return false;
++    for (size_t i = 0; i < alen; ++i) {
++        char c = a[i];
++        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
++        if (c != lit[i]) return false;
++    }
++    return true;
++}
++
++static bool hapticsParseInt(const char *s, size_t len, int32_t *out) {
++    if (!s || len == 0 || len > 11 || !out) return false;
++    size_t i = 0;
++    bool neg = false;
++    if (s[0] == '-') {
++        neg = true;
++        i = 1;
++    } else if (s[0] == '+') {
++        i = 1;
++    }
++    if (i >= len) return false;
++
++    uint32_t base = 10;
++    if (!neg && len - i > 2 && s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X')) {
++        base = 16;
++        i += 2;
++        if (i >= len) return false;
++    }
++
++    uint64_t acc = 0;
++    for (; i < len; ++i) {
++        char c = s[i];
++        uint32_t d = 0;
++        if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
++        else if (base == 16 && c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
++        else if (base == 16 && c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A' + 10);
++        else return false;
++        acc = acc * base + d;
++        if (acc > 0x7fffffffULL) return false;
++    }
++    *out = neg ? -(int32_t)acc : (int32_t)acc;
++    return true;
+ }
+ 
++// Maps user-facing /local/haptics commands (including impact-* / tap-* / stereo-sweep aliases)
++// to strict canonical kern.elden_haptics commands accepted by elden_haptics_parse_cmd().
++static bool validateAndMapHapticsCmd(const char *raw, size_t rawLen, char *outBuf, size_t outCap) {
++    if (!raw || !outBuf || outCap < 16) return false;
++    while (rawLen > 0 && (raw[rawLen - 1] == '\0' || raw[rawLen - 1] == '\n' ||
++                          raw[rawLen - 1] == '\r' || raw[rawLen - 1] == ' ' || raw[rawLen - 1] == '\t')) {
++        --rawLen;
++    }
++    while (rawLen > 0 && (*raw == ' ' || *raw == '\t')) {
++        ++raw;
++        --rawLen;
++    }
++    if (rawLen == 0 || rawLen > 63) return false;
++
++    const char *tok[5];
++    size_t tlen[5];
++    unsigned ntok = 0;
++    size_t pos = 0;
++    while (pos <= rawLen) {
++        if (ntok >= 5) return false;
++        size_t start = pos;
++        while (pos < rawLen && raw[pos] != ':') ++pos;
++        tok[ntok] = raw + start;
++        tlen[ntok] = pos - start;
++        ++ntok;
++        if (pos >= rawLen) break;
++        ++pos;
++    }
++    if (ntok == 0 || tlen[0] == 0) return false;
++
++    if (hapticsEqCI(tok[0], tlen[0], "stop")) {
++        if (ntok != 1) return false;
++        int n = snprintf(outBuf, outCap, "stop");
++        return n > 0 && (size_t)n < outCap;
++    }
++
++    if (hapticsEqCI(tok[0], tlen[0], "play")) {
++        int32_t pm = 0;
++        if (ntok != 2 || !hapticsParseInt(tok[1], tlen[1], &pm) || pm < 0 || pm > 2) return false;
++        int n = snprintf(outBuf, outCap, "play:%d", (int)pm);
++        return n > 0 && (size_t)n < outCap;
++    }
++
++    if (hapticsEqCI(tok[0], tlen[0], "custom")) {
++        if (ntok < 2 || ntok > 5) return false;
++        int32_t gain = 0, ms = 18, bal = 0, mask = 0;
++        if (!hapticsParseInt(tok[1], tlen[1], &gain) || gain < 1 || gain > 127) return false;
++        if (ntok >= 3 && tlen[2] > 0) {
++            if (!hapticsParseInt(tok[2], tlen[2], &ms) || ms < 5 || ms > 45) return false;
++        }
++        if (ntok >= 4 && tlen[3] > 0) {
++            if (!hapticsParseInt(tok[3], tlen[3], &bal) || bal < -100 || bal > 100) return false;
++        }
++        if (ntok >= 5 && tlen[4] > 0) {
++            if (!hapticsParseInt(tok[4], tlen[4], &mask) || mask < 0 || mask > 3) return false;
++        }
++        int n = (ntok >= 5 && tlen[4] > 0)
++            ? snprintf(outBuf, outCap, "custom:%d:%d:%d:%d", (int)gain, (int)ms, (int)bal, (int)mask)
++            : snprintf(outBuf, outCap, "custom:%d:%d:%d", (int)gain, (int)ms, (int)bal);
++        return n > 0 && (size_t)n < outCap && (size_t)n <= 63;
++    }
++
++    static const struct { const char *alias; const char *kernelName; } kPatternMap[] = {
++        { "selection",     "selection" },
++        { "impact-light",  "light"     },
++        { "light",         "light"     },
++        { "impact-medium", "medium"    },
++        { "medium",        "medium"    },
++        { "impact-heavy",  "heavy"     },
++        { "heavy",         "heavy"     },
++        { "impact-rigid",  "rigid"     },
++        { "rigid",         "rigid"     },
++        { "impact-soft",   "soft"      },
++        { "soft",          "soft"      },
++        { "success",       "success"   },
++        { "warning",       "warning"   },
++        { "error",         "error"     },
++        { "tap-left",      "left"      },
++        { "left",          "left"      },
++        { "tap-right",     "right"     },
++        { "right",         "right"     },
++        { "stereo-sweep",  "sweep"     },
++        { "sweep",         "sweep"     },
++    };
++    const char *kname = NULL;
++    for (size_t i = 0; i < sizeof(kPatternMap) / sizeof(kPatternMap[0]); ++i) {
++        if (hapticsEqCI(tok[0], tlen[0], kPatternMap[i].alias)) {
++            kname = kPatternMap[i].kernelName;
++            break;
++        }
++    }
++    if (!kname || ntok > 4) return false;
++
++    int32_t inten = 100, bal = 0, mask = 0;
++    bool hasInten = false, hasBal = false, hasMask = false;
++    if (ntok >= 2 && tlen[1] > 0) {
++        if (!hapticsParseInt(tok[1], tlen[1], &inten) || inten < 0 || inten > 100) return false;
++        hasInten = true;
++    }
++    if (ntok >= 3 && tlen[2] > 0) {
++        if (!hapticsParseInt(tok[2], tlen[2], &bal) || bal < -100 || bal > 100) return false;
++        hasBal = true;
++    }
++    if (ntok >= 4 && tlen[3] > 0) {
++        if (!hapticsParseInt(tok[3], tlen[3], &mask) || mask < 0 || mask > 3) return false;
++        hasMask = true;
++    }
++
++    int n = 0;
++    if (hasMask) {
++        n = snprintf(outBuf, outCap, "%s:%d:%d:%d", kname, (int)inten, (int)bal, (int)mask);
++    } else if (hasBal) {
++        n = snprintf(outBuf, outCap, "%s:%d:%d", kname, (int)inten, (int)bal);
++    } else if (hasInten) {
++        n = snprintf(outBuf, outCap, "%s:%d", kname, (int)inten);
++    } else {
++        n = snprintf(outBuf, outCap, "%s", kname);
++    }
++    return n > 0 && (size_t)n < outCap && (size_t)n <= 63;
++}
++
++static void handleLocalHaptics(int fd,
++                               const uint8_t *bodyPre,
++                               size_t bodyPreLen,
++                               NSDictionary<NSString *, NSString *> *headers,
++                               NSString *query) {
++    NSString *rawCmd = nil;
++    NSString *clStr = headers[@"content-length"];
++    if (clStr.length > 0) {
++        char *endPtr = NULL;
++        unsigned long long contentLen = strtoull(clStr.UTF8String, &endPtr, 10);
++        if (!endPtr || *endPtr != '\0' || contentLen > 512) {
++            sendJson(fd, 400, "Bad Request", @{@"ok": @NO, @"error": @"invalid_haptics_body_length"});
++            return;
++        }
++        if (contentLen > 0) {
++            NSData *body = readBody(fd, bodyPre, bodyPreLen, contentLen);
++            if (!body) {
++                sendJson(fd, 400, "Bad Request", @{@"ok": @NO, @"error": @"incomplete_haptics_body"});
++                return;
++            }
++            NSString *bodyStr = [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding];
++            NSString *trimmed = [bodyStr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
++            if ([trimmed hasPrefix:@"{"]) {
++                id parsed = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
++                if ([parsed isKindOfClass:[NSDictionary class]]) {
++                    NSDictionary *dict = (NSDictionary *)parsed;
++                    id c = dict[@"cmd"] ?: dict[@"command"] ?: dict[@"pattern"];
++                    if ([c isKindOfClass:[NSString class]]) rawCmd = (NSString *)c;
++                }
++            } else {
++                rawCmd = trimmed;
++            }
++        }
++    }
++    if (!rawCmd.length) {
++        rawCmd = queryParam(query, @"cmd") ?: queryParam(query, @"pattern");
++    }
++    if (!rawCmd.length) {
++        sendJson(fd, 400, "Bad Request", @{@"ok": @NO, @"error": @"missing_haptics_command"});
++        return;
++    }
++
++    const char *rawUtf8 = rawCmd.UTF8String;
++    char kcmd[80] = {0};
++    if (!rawUtf8 || !validateAndMapHapticsCmd(rawUtf8, strlen(rawUtf8), kcmd, sizeof(kcmd))) {
++        sendJson(fd, 400, "Bad Request", @{@"ok": @NO, @"error": @"invalid_haptics_command"});
++        return;
++    }
++
++    size_t klen = strlen(kcmd);
++    if (sysctlbyname("kern.elden_haptics", NULL, NULL, kcmd, klen) != 0) {
++        int en = errno;
++        int httpCode = 500;
++        const char *reason = "Internal Server Error";
++        const char *errKey = "sysctl_failed";
++        if (en == ENOENT) {
++            httpCode = 501; reason = "Not Implemented"; errKey = "haptics_kernel_not_supported";
++        } else if (en == ENODEV) {
++            httpCode = 503; reason = "Service Unavailable"; errKey = "haptics_hardware_unavailable";
++        } else if (en == EAGAIN) {
++            httpCode = 429; reason = "Too Many Requests"; errKey = "haptics_throttled";
++        } else if (en == EPERM) {
++            httpCode = 403; reason = "Forbidden"; errKey = "haptics_permission_denied";
++        } else if (en == EINVAL) {
++            httpCode = 400; reason = "Bad Request"; errKey = "invalid_haptics_command";
++        }
++        sendJson(fd, httpCode, reason, @{
++            @"ok": @NO,
++            @"error": @(errKey),
++            @"errno": @(en),
++            @"detail": @(strerror(en)),
++            @"kernel_cmd": @(kcmd),
++        });
++        return;
++    }
++
++    BOOL hapPresent = NO;
++    NSString *hapStatus = readSysctlStringWithStatus("kern.elden_haptics", &hapPresent);
++    sendJson(fd, 200, "OK", @{
++        @"ok": @YES,
++        @"cmd": rawCmd,
++        @"kernel_cmd": @(kcmd),
++        @"status": hapStatus ?: @"",
++    });
++}
++
++static NSDictionary *buildLocalHwStatus(void) {
++    NSString *osVersion = readSysctlString("kern.osversion");
++    NSString *osRelease = readSysctlString("kern.osrelease");
++    NSString *hwModel = readSysctlString("hw.model");
++    NSString *bootArgs = readSysctlString("kern.bootargs");
++    long long boottimeSec = readBoottimeSeconds();
++    long long uptimeSec = readUptimeSeconds();
++
++    int curAction = 0;
++    size_t curSz = sizeof(curAction);
++    BOOL rebootSysctlReady = (sysctlbyname("kern.elden_reboot_action", &curAction, &curSz, NULL, 0) == 0);
++
++    // 1. Bluetooth bootstrap status (kern.elden_bt_bootstrap + IOKit "bluetooth")
++    EldenBtBootStatus bt = {0};
++    size_t btSz = sizeof(bt);
++    BOOL btSysctlOk = (sysctlbyname("kern.elden_bt_bootstrap", &bt, &btSz, NULL, 0) == 0 && btSz == sizeof(bt));
++    NSDictionary *btIoProps = nil;
++    BOOL btIoPresent = lookupIOService("bluetooth", true, &btIoProps);
++    NSString *btAddr = [NSString stringWithFormat:@"%02X:%02X:%02X:%02X:%02X:%02X",
++                        bt.bdaddr[0], bt.bdaddr[1], bt.bdaddr[2],
++                        bt.bdaddr[3], bt.bdaddr[4], bt.bdaddr[5]];
++    NSDictionary *btDict = @{
++        @"sysctl_present": @(btSysctlOk),
++        @"iokit_present": @(btIoPresent),
++        @"version": @(btSysctlOk ? bt.version : 0u),
++        @"state_code": @(btSysctlOk ? bt.state : 0u),
++        @"state": btSysctlOk ? btStateName(bt.state) : @"Unavailable",
++        @"mfg": [NSString stringWithFormat:@"0x%04x", btSysctlOk ? bt.manufacturer : 0u],
++        @"manufacturer": @(btSysctlOk ? bt.manufacturer : 0u),
++        @"patch": [NSString stringWithFormat:@"0x%04x", btSysctlOk ? bt.patch_version : 0u],
++        @"patch_version": @(btSysctlOk ? bt.patch_version : 0u),
++        @"bdaddr": btAddr,
++        @"error": @(btSysctlOk ? bt.error : 0),
++        @"epoch": @(btSysctlOk ? bt.epoch : 0ULL),
++    };
++
++    // 2. Dual AW86937 haptics status (kern.elden_haptics + IOKit "EldenHaptics")
++    BOOL hapSysctlOk = NO;
++    NSString *hapStatus = readSysctlStringWithStatus("kern.elden_haptics", &hapSysctlOk);
++    NSDictionary *hapIoProps = nil;
++    BOOL hapIoPresent = lookupIOService("EldenHaptics", true, &hapIoProps);
++    NSMutableDictionary *hapDict = [NSMutableDictionary dictionaryWithDictionary:@{
++        @"sysctl_present": @(hapSysctlOk),
++        @"iokit_present": @(hapIoPresent),
++        @"status": hapStatus ?: @"",
++    }];
++    if (hapIoProps) {
++        if ([hapIoProps[@"elden-haptics-version"] isKindOfClass:[NSNumber class]])
++            hapDict[@"iokit_version"] = hapIoProps[@"elden-haptics-version"];
++        if ([hapIoProps[@"elden-haptics-channels"] isKindOfClass:[NSNumber class]])
++            hapDict[@"iokit_channels"] = hapIoProps[@"elden-haptics-channels"];
++        if ([hapIoProps[@"elden-haptics-max-boost-mv"] isKindOfClass:[NSNumber class]])
++            hapDict[@"max_boost_mv"] = hapIoProps[@"elden-haptics-max-boost-mv"];
++        if ([hapIoProps[@"left-chip-id"] isKindOfClass:[NSNumber class]])
++            hapDict[@"left_chip_id"] = [NSString stringWithFormat:@"0x%x", [hapIoProps[@"left-chip-id"] unsignedIntValue]];
++        if ([hapIoProps[@"right-chip-id"] isKindOfClass:[NSNumber class]])
++            hapDict[@"right_chip_id"] = [NSString stringWithFormat:@"0x%x", [hapIoProps[@"right-chip-id"] unsignedIntValue]];
++    }
++
++    // 3. Battery IOKit registry presence & power telemetry
++    NSDictionary *batIoProps = nil;
++    BOOL batIoPresent = lookupIOService("IOPMPowerSource", false, &batIoProps);
++    NSString *batService = batIoPresent ? @"IOPMPowerSource" : @"";
++    if (!batIoPresent) {
++        batIoPresent = lookupIOService("AppleSmartBattery", false, &batIoProps);
++        if (batIoPresent) batService = @"AppleSmartBattery";
++    }
++    if (!batIoPresent) {
++        batIoPresent = lookupIOService("AppleARMPMUCharger", false, &batIoProps);
++        if (batIoPresent) batService = @"AppleARMPMUCharger";
++    }
++    if (!batIoPresent) {
++        batIoPresent = lookupIOService("battery", true, &batIoProps);
++        if (batIoPresent) batService = @"battery";
++    }
++    NSMutableDictionary *batDict = [NSMutableDictionary dictionaryWithDictionary:@{
++        @"iokit_present": @(batIoPresent),
++        @"service": batService,
++    }];
++    if (batIoProps) {
++        NSArray<NSString *> *numKeys = @[
++            @"CurrentCapacity", @"MaxCapacity", @"DesignCapacity", @"IsCharging",
++            @"ExternalConnected", @"FullyCharged", @"BatteryInstalled",
++            @"Voltage", @"Amperage", @"InstantAmperage", @"Temperature", @"CycleCount"
++        ];
++        for (NSString *k in numKeys) {
++            id v = batIoProps[k];
++            if ([v isKindOfClass:[NSNumber class]]) {
++                batDict[k] = v;
++            }
++        }
++    }
++
++    NSString *bootMode = @"normal";
++    if ([bootArgs containsString:@"ephemeral-storage"]) {
++        bootMode = @"ephemeral";
++    } else if ([bootArgs containsString:@"data-persist=2"] || [bootArgs containsString:@"elden-persist-probe=2"]) {
++        bootMode = @"persistent";
++    } else if (bootArgs.length > 0) {
++        bootMode = @"custom";
++    }
++
++    return @{
++        @"ok": @YES,
++        @"osversion": osVersion,
++        @"osrelease": osRelease,
++        @"hw_model": hwModel,
++        @"boot_mode": bootMode,
++        @"boottime_s": @(boottimeSec),
++        @"uptime_s": @(uptimeSec),
++        @"reboot_sysctl_ready": @(rebootSysctlReady),
++        @"bt_bootstrap": btDict,
++        @"haptics": hapDict,
++        @"battery": batDict,
++        @"iokit": @{
++            @"battery": @(batIoPresent),
++            @"EldenHaptics": @(hapIoPresent),
++            @"bluetooth": @(btIoPresent),
++        },
++    };
++}
++
+ static NSDictionary *buildLocalStatus(void) {
+     NSString *osVersion = readSysctlString("kern.osversion");
+     NSString *osRelease = readSysctlString("kern.osrelease");
+@@ -548,6 +1026,18 @@
+                 } else {
+                     sendJson(fd, 405, "Method Not Allowed", @{@"ok": @NO, @"error": @"method_not_allowed"});
+                 }
++            } else if ([path isEqualToString:@"/local/hwstatus"]) {
++                if ([method isEqualToString:@"GET"]) {
++                    sendJson(fd, 200, "OK", buildLocalHwStatus());
++                } else {
++                    sendJson(fd, 405, "Method Not Allowed", @{@"ok": @NO, @"error": @"method_not_allowed"});
++                }
++            } else if ([path isEqualToString:@"/local/haptics"]) {
++                if ([method isEqualToString:@"POST"]) {
++                    handleLocalHaptics(fd, bodyPre, bodyPreLen, headers, query);
++                } else {
++                    sendJson(fd, 405, "Method Not Allowed", @{@"ok": @NO, @"error": @"method_not_allowed"});
++                }
+             } else if ([path isEqualToString:@"/local/reboot-fastboot"]) {
+                 if ([method isEqualToString:@"POST"]) {
+                     handleLocalReboot(fd, @"fastboot", 2, headers[@"x-elden-confirm"]);
+@@ -784,6 +1274,24 @@
+     return NULL;
+ }
+ 
++static bool isLoopbackSockaddr(const struct sockaddr_storage *ss) {
++    if (!ss) return false;
++    if (ss->ss_family == AF_INET) {
++        const struct sockaddr_in *sin = (const struct sockaddr_in *)ss;
++        return ntohl(sin->sin_addr.s_addr) == INADDR_LOOPBACK;
++    }
++    if (ss->ss_family == AF_INET6) {
++        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)ss;
++        if (IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)) return true;
++        if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
++            const uint8_t *b = sin6->sin6_addr.s6_addr;
++            return b[12] == 127u && b[13] == 0u && b[14] == 0u && b[15] == 1u;
++        }
++        return false;
++    }
++    return false;
++}
++
+ int main(void) {
+     @autoreleasepool {
+         signal(SIGPIPE, SIG_IGN);
+@@ -825,28 +1333,47 @@
+             close(tfd);
+         }
+ 
+-        int srv = socket(AF_INET, SOCK_STREAM, 0);
+-        if (srv < 0) {
+-            consoleLog("APPINSTD: socket failed errno=%d", errno);
+-            return 1;
+-        }
++        int srv = -1;
+         int one = 1;
+-        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+-        struct sockaddr_in addr;
+-        memset(&addr, 0, sizeof(addr));
+-        addr.sin_family = AF_INET;
+-        addr.sin_port = htons(kListenPort);
+-        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+-        if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(srv, 16) != 0) {
+-            consoleLog("APPINSTD: bind/listen :%u failed errno=%d", kListenPort, errno);
+-            close(srv);
+-            return 1;
++        int zero = 0;
++        int srv6 = socket(AF_INET6, SOCK_STREAM, 0);
++        if (srv6 >= 0) {
++            setsockopt(srv6, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++            setsockopt(srv6, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
++            struct sockaddr_in6 addr6;
++            memset(&addr6, 0, sizeof(addr6));
++            addr6.sin6_family = AF_INET6;
++            addr6.sin6_port = htons(kListenPort);
++            addr6.sin6_addr = in6addr_any;
++            if (bind(srv6, (struct sockaddr *)&addr6, sizeof(addr6)) == 0 && listen(srv6, 16) == 0) {
++                srv = srv6;
++            } else {
++                close(srv6);
++            }
+         }
++        if (srv < 0) {
++            srv = socket(AF_INET, SOCK_STREAM, 0);
++            if (srv < 0) {
++                consoleLog("APPINSTD: socket failed errno=%d", errno);
++                return 1;
++            }
++            setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++            struct sockaddr_in addr;
++            memset(&addr, 0, sizeof(addr));
++            addr.sin_family = AF_INET;
++            addr.sin_port = htons(kListenPort);
++            addr.sin_addr.s_addr = htonl(INADDR_ANY);
++            if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(srv, 16) != 0) {
++                consoleLog("APPINSTD: bind/listen :%u failed errno=%d", kListenPort, errno);
++                close(srv);
++                return 1;
++            }
++        }
+ 
+-        consoleLog("APPINSTD: listening :%u (127.0.0.1 open; LAN token=%s)", kListenPort, gBootToken);
++        consoleLog("APPINSTD: listening :%u (127.0.0.1/::1 open; LAN token=%s)", kListenPort, gBootToken);
+ 
+         for (;;) {
+-            struct sockaddr_in peer;
++            struct sockaddr_storage peer;
+             socklen_t peerLen = sizeof(peer);
+             int cfd = accept(srv, (struct sockaddr *)&peer, &peerLen);
+             if (cfd < 0) {
+@@ -857,7 +1384,7 @@
+             ClientCtx *ctx = (ClientCtx *)malloc(sizeof(ClientCtx));
+             if (!ctx) { close(cfd); continue; }
+             ctx->fd = cfd;
+-            ctx->isLoopback = (ntohl(peer.sin_addr.s_addr) == INADDR_LOOPBACK);
++            ctx->isLoopback = isLoopbackSockaddr(&peer);
+             pthread_t th;
+             pthread_attr_t attr;
+             pthread_attr_init(&attr);

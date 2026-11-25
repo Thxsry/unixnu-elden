@@ -44,7 +44,7 @@
 | 子系统 | 硬件 / 芯片 | 状态 | 实测成果与关键参数 |
 | --- | --- | --- | --- |
 | **显示与背光** | CSOT `1904×3040` 120 Hz LCD + AW99706 + 双 DSI | ✅ 已实测验证 | 原生 120 Hz 10-bit Display P3（`fb-half=2`、`elden-scanout-10bit=2`），GPU Direct-Flip 零拷贝直扫（`elden-direct-flip=2`），DPU12 硬件 VBlank 中断，AW99706 背光实时调节，双 DSI 真息屏/亮屏（`0x28`/`0x10` ↔ `0x11`/`0x29`，`elden-dsi-sleep=2`） |
-| **GPU 与图形栈** | 高通 Adreno 830（Gen8） | ✅ 已实测验证 | Metal / Vulkan（Turnip）/ OpenGL ES（GLIR）/ MPSGraph 全栈加速；**`EldenGpuSuite` 125/125 通过**，120 Hz 桌面手势流畅度 **81.9%**（卡顿帧历史最低 **252**），Apple4 协同 Imageblock（Liquid Glass 渲染 Pass `-53%`），IFPC 省电（`-302 mW`）+ `ScreenSlumber` CxKeep（`elden-a830-pwr=3`），快升频 DCVS，按进程 4K Stage-1 SMMU 隔离 |
+| **GPU 与图形栈** | 高通 Adreno 830（Gen8） | ✅ 已实测验证 | Metal / Vulkan（Turnip）/ OpenGL ES（GLIR）/ MPSGraph 全栈加速；**`EldenGpuSuite` 125/125 通过**，120 Hz 桌面手势流畅度 **81.9%**（卡顿帧历史最低 **252**），Apple4 协同 Imageblock（Liquid Glass 渲染 Pass `-53%`），IFPC 省电（`-302 mW`）+ `ScreenSlumber` CxKeep（`elden-a830-pwr=3`），快升频 DCVS，按进程 4K Stage-1 SMMU 隔离；`v29b` 补丁修复 `0x6821` 客户端着色器缓存丢失与 32 线程高水位（`gpu-metal/patches/`）；完整原生 Metal 3/3.2/4 差异审计见 [`docs/METAL-GAP-AUDIT-24B156.md`](docs/METAL-GAP-AUDIT-24B156.md) |
 | **触控屏** | 联咏 Novatek NT36536 TDDI（SPI4 + GSI/SE-DMA） | ✅ 已实测验证 | 原生 `IOHIDEventService` 多点触控，固件 SHA-256 校验，已实现与双 DSI 同步的 TDDI 休眠/唤醒恢复（亮屏 ~220 ms SE-DMA 重传固件），实机连续 **6/6** 次锁屏/唤醒 `errors=0`、`storms=0` |
 | **Wi-Fi 7** | 高通 WCN7861（`ath12k` / Peach PCIe） | ✅ 已实测验证 | SM8750P PCIe Gen3×2 + MHI + QRTR + 4K SMMU + `wpa_supplicant 2.12` + 原生 CoreWiFi 集成（`wifi=3`），自动连接与满格信号图标，直接只读加载 UFS LUN 4 `modem_a` 固件 |
 | **音频输出与录音** | 双艾为 AW88461 功放 + WCD9395 双模拟麦克风 | ✅ 已实测验证 | 原生 CoreAudio `IOAudio2Device`（197/197 PAC 虚表审计通过），AudioReach SPF + SoundWire2 v2.1，精确 `+4800` 帧 ZeroTimeStamp 节拍，日间校准音量曲线（`-36..0 dB`，`elden-audio=3`），AMIC1+AMIC4 双麦录音（`audiomxd` 零用户态补丁原生同时映射输出 `id=1` 与输入 `id=2`） |
@@ -53,10 +53,11 @@
 | **硬件视频解码与编码** | 高通 Iris VPU35（`vpu35_4v.mbn`） | ✅ 硬解 / 🟡 硬编 | 零拷贝 H.264 & HEVC 硬件解码已实机验证（`iris=2`）；H.264 & HEVC 硬件视频编码（`EldenIrisEncHfi` + `EldenVideoToolboxPV` `'encs'..'einv'`）已通过 1,668 项 ASan/UBSan 测试与 `arm64e` 审计并预链接入 `v29` / `RELEASE RC3`（`0 B __DATA_rw`，待实机验收） |
 | **存储与 microSD** | UFS 4.0 LUN 0 + SDHC2 microSD + `com.apple.filesystems.lifs` | ✅ UFS / 🟡 SD | UFS 4.0 校验只读 OS/SystemOS/AppOS + 持久化 APFS Data（`data-persist=2`、`data-fua=1`，已回收 `-20 KiB` UFS GPT BSS）已稳定运行；`EldenSdBlockDevice`（190/190 PAC，6/6 单测）+ 原生 `lifs` 已预链接入 `RELEASE RC3`（待实卡测试） |
 | **按键、电池与功耗** | PMIC PON / 音量键 / GLINK 电池 / RTC SDAM / CPU DVFS | ✅ 已实测验证 | 实体电源/音量±键（`elden-btns=2`，支持 5 秒三键组合进 Fastboot），PMIC GLINK 双电芯电量/电流遥测（`batt=3`），PMIC RTC SDAM 时间持久化，分簇温控调频（`cpugov=3`） |
-| **用户态与脱机启动** | AppSync + `EldenBoot` + 精简 `RELEASE RC3` + UEFI v2 | ✅ DEV / 🟡 REL | 动态按 CDHash 信任侧载应用已实测；纯本地回环 `EldenBoot` 一键重启 Fastboot App + UEFI `"Reboot to Fastboot"` 菜单与防卡键自动启动补丁（`0003-uefi-stuck-key-resilience.patch`，9/9 行为场景通过）+ 精简 `RELEASE RC3`（`94.25 MiB < 96 MiB` `boot_a`，已修复 `arm_vm_init.c` TrustCache 陷阱，`missing=0`）已完成离线构建与二进制审计 |
-| **蓝牙** | 高通 WCN7861（GENI UART14 8 Mbps + H4/TLV + `bluetoothd`） | 🟡 P1+P2 就绪 | 已修复 Phase 1 `stage=16` Peach 2.0 `EDL_APP_VER_RES_EVT`（`0x02`，超千万次断言通过）；完整 Phase 2 `com.apple.uart.sk.bluetooth` 内核桥接 + `elden-bluetool` XPC 垫片 + 13 条经 24B156 校验的 `bluetoothd` text-fixups（`drivers/bluetooth-p2/`）已完成审计（`8 B __DATA_rw`）并预链接入 `v29` / `RELEASE RC3`（待实机验证） |
-| **USB-C Host OTG (`xHCI`)** | SM8750P DWC3 + GPIO 29 多路复用 + NXP `PTN3222DUK` + `AppleUSBXHCI` | 🟡 Phase 1 已审计 | 纯 C11 DWC3/xHCI/QSCRATCH/GPIO29/I2C5-PTN3222DUK 驱动（`drivers/usbc-host/`，9,822 项 ASan/UBSan 断言，`8 B __DATA_rw`，不破坏 USB 串口控制台）+ 完整 24B156 `IOUSBHostFamily`/`AppleUSBXHCI`（323/323 PAC 虚表槽）预链接可行性审计 |
-| **前后双摄** | `WL2868C` PMIC + SM8750 `CCI0/1` + 后摄 `S5KJNS` (50 MP) + 前摄 `GC08A8` (8 MP) | 🟡 Phase 1 已审计 | 纯 C11 7 路 LDO PMIC + CCI I2C 控制器（`0x0ac7b000`/`0x0ac7c000`）+ 后摄 `S5KJNS` 与前摄 `GC08A8` 上电/MCLK/复位/芯片 ID 探测（`drivers/camera/`，与 AW99706 背光安全共享 `I2C10`，8/8 ASan/UBSan 单测，净增 `16 B __DATA_rw`） |
+| **用户态与脱机启动** | AppSync + `EldenBootV2` + 精简 `RELEASE RC4` + UEFI v2 | ✅ DEV / 🟡 REL | 动态按 CDHash 信任侧载应用已实测；3 标签页 `EldenBootV2`（启动/电源 + 线性马达实验室 + 硬件状态中心，经回环 `/local/haptics` 与 `/local/hwstatus`，36/36 单测通过）+ UEFI 防卡键自动启动补丁（`0003-uefi-stuck-key-resilience.patch`，9/9 场景）+ 精简 `RELEASE RC4`（`94.27 MiB < 96 MiB` `boot_a`，含 TrustCache 修复、Haptics P2、`v29b` 持久客户端缓存、`missing=0`）已完成离线构建与二进制审计 |
+| **蓝牙** | 高通 WCN7861（GENI UART14 8 Mbps + H4/TLV + `bluetoothd`） | 🟡 P1+P2 就绪 | 已修复 Phase 1 `stage=16` Peach 2.0 `EDL_APP_VER_RES_EVT`（`0x02`，超千万次断言通过）；完整 Phase 2 `com.apple.uart.sk.bluetooth` 内核桥接 + `elden-bluetool` XPC 垫片 + 13 条经 24B156 校验的 `bluetoothd` text-fixups（`drivers/bluetooth-p2/`）已完成审计（`8 B __DATA_rw`）并预链接入 `v29` / `RELEASE RC4`（待实机验证） |
+| **USB-C Host OTG (`xHCI`)** | SM8750P DWC3 + GPIO 29 多路复用 + `PTN3222DUK` + `AppleUSBXHCI` | 🟡 P1+P2 已审计 | Phase 1（`drivers/usbc-host/`，9,822 断言）+ Phase 2（`drivers/usbc-host-p2/`）：原生 `EldenUsbXhciDevice : AppleUSBXHCI`（**323/323** PAC 虚表槽位校验）、Type-C GLINK UCSI 角色/正反插仲裁、APPS SMMU CB3 1:1 DMA、`0001-usb-host-kernel-exports.patch`（`--fuzz=0`）、`RELEASE` 隔离预链干跑通过（`closure=54, missing=0, stubbed=5`，gzip 增量仅 `+15 KiB`），449/449 ASan/UBSan 断言 |
+| **USB-C DP Alt-Mode** | SM8750P QMP v8 Combo PHY + MDSS DP0 + `FSA4480` | 🟡 Phase 1 已审计 | 纯 C11 QMP v8 Combo PHY + MDSS DP0 AUX/E-DDC EDID/CTA-861 解析 + DP 1.4 CR/EQ 链路训练 + 纯整数 MSA/TU（`drivers/dp-altmode/`，7,131 条 ASan/UBSan 断言，`16 B __DATA_rw`，0 ctors/FP）+ 免新增 kext 双 `IOMobileFramebufferLegacy` / DPU `INTF_0` Phase 2 架构蓝图（`DP-24B156-ARCHITECTURE.md`） |
+| **前后双摄** | `WL2868C` + `CCI0/1` + `CSIPHY` v2.4.0 + `CSID-980`/`IFE` RDI + `S5KJNS`/`GC08A8` | 🟡 P1+P2 已审计 | Phase 1（`drivers/camera/`，8/8 单测）+ Phase 2（`drivers/camera-p2/`）：逐位校验 866 项 `S5KJNS` (50 MP) 与 `GC08A8` (8 MP) 出流模式表、SM8750 `CSIPHY3/4` v2.4.0（103/103 表）、`CSID-980` + `VFE-gen4` RDI 乒乓 DMA + 纯整数 RAW10→NV12（4/4 ASan/UBSan 测试，净增 `16 B __DATA_rw`），以及 24B156 零补丁 `CMIOExtension` 后台守护进程架构（`CAMERA-24B156-IOS-BRIDGE.md`） |
 
 更详细的寄存器地址、boot-args 与 `/chosen` 属性说明请参见 [`docs/HARDWARE-MATRIX.md`](docs/HARDWARE-MATRIX.md)。
 
@@ -100,15 +101,15 @@
 | 路径 | 内容说明 |
 | --- | --- |
 | [`xnu-patches/`](xnu-patches/) | 精简后的 100 个活跃 `arm64e-console-series` XNU 补丁 + 2 个脱机 `release/` 补丁（仅统一差异，不含任何苹果源码文件） |
-| [`drivers/`](drivers/) | 原生内核驱动：`adreno830`、`audio`、`backlight-lcd`、`battery`、`bluetooth`、`bluetooth-p2`、`buttons`、`camera`、`haptics`、`haptics-p2`、`iris-vpu`、`sdcard`、`sensors`、`touch`、`usb`、`usbc-host`、`wifi` |
-| [`gpu-metal/`](gpu-metal/) | `adreno-metal/` 本地增量源码 + `metal2vulkan` 补丁 `0065..0092`（GLIR + v28 Apple4 Imageblock），以及 `mesa-patches/`（37 个 Turnip Darwin 补丁） |
-| [`uefi/`](uefi/) | `EldenPayloadDxe`、`EldenPayloadLoader`、`EldenRamDiskDxe`、`EldenUfsStage2`、UEFI `"Reboot to Fastboot"` 菜单补丁与纯文本覆盖层 |
-| [`apps/`](apps/) | `EldenBoot`（原生 UIKit 脱机一键重启 Fastboot 工具）与 `AppSync`（`unixnu-appinst`、`unixnu-appinstd` 与构建脚本） |
+| [`drivers/`](drivers/) | 原生内核驱动：`adreno830`、`audio`、`backlight-lcd`、`battery`、`bluetooth`、`bluetooth-p2`、`buttons`、`camera`、`camera-p2`、`dp-altmode`、`haptics`、`haptics-p2`、`iris-vpu`、`sdcard`、`sensors`、`touch`、`usb`、`usbc-host`、`usbc-host-p2`、`wifi` |
+| [`gpu-metal/`](gpu-metal/) | `adreno-metal/` 本地增量源码 + `metal2vulkan` 补丁 `0065..0092`、`mesa-patches/`（37 个 Turnip Darwin 补丁）与 `patches/0001-metal-client-persistent-cache-and-threads.patch`（`v29b` 客户端着色器缓存与 32 线程高水位修复） |
+| [`uefi/`](uefi/) | `EldenPayloadDxe`、`EldenPayloadLoader`、`EldenRamDiskDxe`、`EldenUfsStage2`、UEFI `"Reboot to Fastboot"` 与防卡键补丁及纯文本覆盖层 |
+| [`apps/`](apps/) | `EldenBoot` / `EldenBootV2`（3 标签页原生 UIKit 启动/马达/硬件状态工具）、`EldenGpuSuiteV29`（Iris VPU35 硬编与 v29 硬件测试源码）与 `AppSync`（`unixnu-appinst`、`unixnu-appinstd` 及回环补丁） |
 | [`soc/sm8750/`](soc/sm8750/) & [`dts/`](dts/) | SM8750P SoC 头文件、RPMh/CmdDB/SMMU/GPU 功耗辅助模块与 TB322FC 设备树 |
 | [`configs/`](configs/) | 脱敏后的 `elden-ufs_ipados27_display_defconfig` 与脱机 `unixnu.toml.release.example` |
 | [`manifests/`](manifests/) | `firmware-hashes.json` — 全部必需 Apple IPSW 与 TB322FC 厂商固件的精确字节数与 SHA-256 清单 |
 | [`tools/`](tools/) | `extract-vendor-fw.py`、`gen-firmware-headers.py`、`ci-audit.py`、`build-release.sh` 与主机控制/抓图工具 |
-| [`docs/`](docs/) | `HARDWARE-MATRIX.md`、`BUILD-GUIDE.md` 与 `ARCHITECTURE.md` |
+| [`docs/`](docs/) | `HARDWARE-MATRIX.md`、`BUILD-GUIDE.md`、`ARCHITECTURE.md`、`METAL-GAP-AUDIT-24B156.md` 与 `ICONSERVICESAGENT-AUDIT-24B156.md` |
 | [`LICENSES/`](LICENSES/) | 完整 SPDX 许可证全文、`APSL-2.0-BOUNDARY.md` 与 `SUBSYSTEM-LICENSES.md` 分目录许可证溯源矩阵 |
 
 ---

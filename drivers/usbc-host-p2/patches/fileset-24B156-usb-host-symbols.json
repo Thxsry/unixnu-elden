@@ -1,0 +1,56 @@
+{
+  "inputs": {
+    "kernelcache_sha256": "26766ede824116440f25d3f21392e6a2882a02927643b9abdd7bf92215de2da4",
+    "entry": "com.apple.kernel"
+  },
+  "functions": [
+    {
+      "original": "0xfffffe000b314a98",
+      "original_size": 120,
+      "original_sha256": "5260b67b37ab94954c69f7672279a03bd590057c419a19619142e0caccd33867",
+      "native_symbol": "_ttsetwater",
+      "evidence": "IOSerialFamily import (USB host H0). Body is bsd/kern/tty.c ttsetwater: t_ospeed at +0x190 divided by 10 (umulh 0xcccc...cccd), low water clamped to [32, 256] (TTMINLOWAT/TTMAXLOWAT) and stored at +0x1d0, plus cps and clamped again for t_hiwat. Placement agrees: in the donor it sits 0x158 after matched _ttnread and 0x78 before matched _ttyselect; in the native reference tty.c order is ttnread, ttsetwater, ttyselect."
+    },
+    {
+      "original": "0xfffffe000b42bfb4",
+      "original_size": 164,
+      "original_sha256": "c60d9f14a2b9a00d5beb9acefb49df8b7189cf5d4909b6a959a76f6745563404",
+      "native_symbol": "_cdevsw_setkqueueok",
+      "evidence": "IOSerialFamily import (USB host H0). Body is bsd/kern/bsd_stubs.c cdevsw_setkqueueok(maj, csw, extra_flags): maj > 63 (nchrdev 64) returns -1; memcmp(&cdevsw[maj], csw, 0x70) != 0 returns -1; else cdevsw_flags[maj] = CDEVSW_SELECT_KQUEUE (1) | extra_flags, return 0. Donor placement: 0x168 after matched _cdevsw_add_with_bdev, 0xa4 before matched _bsd_hostname, the same neighbours as in the native reference."
+    },
+    {
+      "original": "0xfffffe000b2f6198",
+      "original_size": 756,
+      "original_sha256": "53a4d44b0eb563e31c55d38f2bb8a9cb67452ca49f1327b0c8abfe9c1f70402f",
+      "native_symbol": "_mbuf_copyback",
+      "evidence": "IOAccessoryManager import (USB host H0, pulled in by IOUSBHostFamily). bsd/kern/kpi_mbuf.c mbuf_copyback(m, off, len, data, how): returns EINVAL (22) first for a null mbuf/data, walks the chain, and allocates the extension with m_getclr(how, m->m_type) (m_type halfword at +0x1c). Donor placement: 0xc0 after matched _mbuf_allocpacket_list and 0x2f4 before matched _mbuf_get_mlen; in the native reference mbuf_copyback is exactly between those two (0xc0 after mbuf_allocpacket_list). Native body 0x354 bytes."
+    },
+    {
+      "original": "0xfffffe000b5ae670",
+      "original_size": 76,
+      "original_sha256": "0c4494a11ca4a78093800f640bb46895db42b9928560b7c6055275d9697fd7c2",
+      "native_symbol": "__ZN14IOPMrootDomain9isLPWModeEv",
+      "evidence": "IOAccessoryManager import (USB host H0). IOPMrootDomain::isLPWMode(): a global (gLPWFlags) and currentOrPendingPowerState(AOT_STATE = 3), inlined as the power manager's current (+0x160) or pending (+0xa0) state == 3. The 24B156 body additionally requires a byte flag of the root domain (+0x35c) first, i.e. it can only be more restrictive than the native one; with gLPWFlags 0 on this board both return false. Donor placement: 0x14 after matched IOPMrootDomain::isAOTMode() and 0xa4 before matched claimSystemWakeEvent, the native reference order (isAOTMode, isLPWMode, claimSystemWakeEvent)."
+    }
+  ],
+  "data": [
+    {
+      "original": "0xfffffe000b8f7e14",
+      "native_symbol": "_gPESerialBaud",
+      "addend": 0,
+      "evidence": "IOSerialFamily GOT slot 0xfffffe00083b4590. IOSerialBSDClient loads the 32-bit value, replaces -1 by 9600 (0x2580) and stores it as the default termios speed: the open-source IOSerialBSDClient use of gPESerialBaud. Donor offset from matched _gIOKitDebug is 0x2b4, exactly the native reference distance from _gIOKitDebug to _gPESerialBaud."
+    },
+    {
+      "original": "0xfffffe000b96cb20",
+      "native_symbol": "_tk_nin",
+      "addend": 0,
+      "evidence": "IOSerialFamily GOT slot 0xfffffe00083b45a0. The receive path adds the byte count to this 64-bit counter and then to the one at 0xfffffe000b96cb18 (tk_nin += count; tk_rawcc += count), next to the tty's own count. The two are 8 bytes apart with this one higher, as tk_rawcc and tk_nin in the native reference layout (tk_cancc, tk_rawcc, tk_nin, tk_nout), and both precede matched _mbstat. Statistics only: a swap of the two would not change behaviour."
+    },
+    {
+      "original": "0xfffffe000b96cb18",
+      "native_symbol": "_tk_rawcc",
+      "addend": 0,
+      "evidence": "IOSerialFamily GOT slot 0xfffffe00083b45a8, the second counter of the receive path (see _tk_nin at 0xfffffe000b96cb20): tk_rawcc, 8 bytes below tk_nin as in the native reference layout. Statistics only."
+    }
+  ]
+}

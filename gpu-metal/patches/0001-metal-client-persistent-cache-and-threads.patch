@@ -1,0 +1,159 @@
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -250,20 +250,50 @@
+         return native_bridge_metal_open(turnip, root.c_str(), registryID, nullptr);
+     }
+ #endif
+-    char candidates[5][512] = {};
+-    if (!confstr(_CS_DARWIN_USER_CACHE_DIR, candidates[0], sizeof candidates[0] - 16)) candidates[0][0] = 0;
+-    if (!confstr(_CS_DARWIN_USER_TEMP_DIR, candidates[1], sizeof candidates[1] - 16)) candidates[1][0] = 0;
++    auto mkdirP = [](const char *path, mode_t mode) {
++        if (!path || path[0] != '/') return;
++        char buf[512];
++        size_t len = strlcpy(buf, path, sizeof buf);
++        if (len == 0 || len >= sizeof buf) return;
++        while (len > 1 && buf[len - 1] == '/') buf[--len] = '\0';
++        for (char *p = buf + 1; *p; ++p) {
++            if (*p == '/') {
++                *p = '\0';
++                mkdir(buf, mode);
++                *p = '/';
++            }
++        }
++        mkdir(buf, mode);
++    };
++    auto sanitizeProg = [](char *dst, size_t dstSize) {
++        const char *raw = getprogname();
++        if (!raw || !raw[0]) raw = "client";
++        size_t o = 0;
++        for (size_t k = 0; raw[k] && o + 1 < dstSize && o < 48; ++k) {
++            unsigned char c = static_cast<unsigned char>(raw[k]);
++            bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++                      (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
++            dst[o++] = ok ? static_cast<char>(c) : '_';
++        }
++        if (o == 0) strlcpy(dst, "client", dstSize);
++        else dst[o] = '\0';
++    };
++    char progSafe[64] = {};
++    sanitizeProg(progSafe, sizeof progSafe);
++    char candidates[6][512] = {};
++    if (!confstr(_CS_DARWIN_USER_CACHE_DIR, candidates[0], sizeof candidates[0] - 48)) candidates[0][0] = 0;
++    if (!confstr(_CS_DARWIN_USER_TEMP_DIR, candidates[1], sizeof candidates[1] - 48)) candidates[1][0] = 0;
+     strlcpy(candidates[2], sharedShaderCacheDirectory().c_str(), sizeof candidates[2]);
+ #if !TARGET_OS_OSX
+     // Service daemons (e.g. iconservicesagent, UID 276, pw_dir=/var/empty) configure Metal's persistent
+-    // shader cache path via MTLSetShaderCachePath() and have sandbox entitlements for com.apple.metal.
+-    // Try Metal's configured cache directory before falling back to dirs_cleaner-wiped temp storage.
++    // shader cache path via MTLSetShaderCachePath() and have sandbox entitlements for com.apple.<prog> and com.apple.metal.
++    // Try every persistent cache directory (creating missing parents with mkdirP) before falling back to dirs_cleaner-wiped temp storage.
+     if (auto getPath = (NSString *(*)(void))dlsym(RTLD_DEFAULT, "MTLGetShaderCachePath")) {
+         @try {
+             NSString *metalPath = getPath();
+-            if ([metalPath isKindOfClass:[NSString class]] && metalPath.length > 0 && metalPath.length < sizeof(candidates[3]) - 16) {
++            if ([metalPath isKindOfClass:[NSString class]] && metalPath.length > 0 && metalPath.length < sizeof(candidates[3]) - 48) {
+                 const char *utf8 = metalPath.UTF8String;
+-                if (utf8 && utf8[0] == '/') strlcpy(candidates[3], utf8, sizeof candidates[3] - 16);
++                if (utf8 && utf8[0] == '/') strlcpy(candidates[3], utf8, sizeof candidates[3] - 48);
+             }
+         } @catch (NSException *) {
+             candidates[3][0] = 0;
+@@ -277,33 +307,59 @@
+             native_bridge_metal_system_cache(kIPadSystemCache, kIPadOwners, 2, false);
+         }
+     }
+-    if (sandbox_check(getpid(), nullptr, 0) != 1 ||
+-        sandbox_check(getpid(), "file-write-create", 1 | 0x40000000,
+-                      "/private/var/mobile/Library/Caches/com.apple.metal/.m2v-probe") == 0) {
+-        strlcpy(candidates[4], "/private/var/mobile/Library/Caches/com.apple.metal/", sizeof candidates[4] - 16);
++    {
++        // Per-process persistent cache (e.g. /private/var/mobile/Library/Caches/com.apple.iconservicesagent/m2v),
++        // explicitly allowed by iconservicesagent's temporary-sandbox read-write exception entitlement.
++        char procProbe[512] = {};
++        snprintf(procProbe, sizeof procProbe, "/private/var/mobile/Library/Caches/com.apple.%s/.m2v-probe", progSafe);
++        if (sandbox_check(getpid(), nullptr, 0) != 1 ||
++            sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, procProbe) == 0) {
++            snprintf(candidates[5], sizeof candidates[5] - 16, "/private/var/mobile/Library/Caches/com.apple.%s/", progSafe);
++        }
++    }
++    {
++        char metalProbe[512] = {};
++        snprintf(metalProbe, sizeof metalProbe, "/private/var/mobile/Library/Caches/com.apple.metal/%s-%u/.m2v-probe",
++                 progSafe, static_cast<unsigned>(geteuid()));
++        if (sandbox_check(getpid(), nullptr, 0) != 1 ||
++            sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, metalProbe) == 0) {
++            snprintf(candidates[4], sizeof candidates[4] - 16, "/private/var/mobile/Library/Caches/com.apple.metal/%s-%u/",
++                     progSafe, static_cast<unsigned>(geteuid()));
++        }
+     }
+ #endif
+     id device = nil;
+     const char *lastError = "";
+     unsigned usable = 0;
+     unsigned chosen = 9u;
+-    for (unsigned i : {2u, 3u, 0u, 4u, 1u}) {
++    for (unsigned i : {2u, 3u, 0u, 5u, 4u, 1u}) {
+         if (device) break;
+         if (!candidates[i][0]) continue;
+         // In the user cache directory the cache sits inside Metal's own shader cache directory (com.apple.metal): a sandboxed process may
+-        // write there whenever its profile lets Metal cache shaders at all (macOS iconservicesagent: its profile allows METAL_CACHE_PATH
+-        // and denied every write to <cache>/m2v, so each of its launches compiled every pipeline again and it was killed at its memory
+-        // limit within seconds).
+-        if (i == 0) {strlcat(candidates[i], "com.apple.metal", sizeof candidates[i]); mkdir(candidates[i], 0700); strlcat(candidates[i], "/", sizeof candidates[i]);}
++        // write there whenever its profile lets Metal cache shaders at all. Unlike confstr(_CS_DARWIN_USER_TEMP_DIR), _CS_DARWIN_USER_CACHE_DIR
++        // does not always pre-create the C/ directory, so create missing parents with mkdirP before appending com.apple.metal/m2v.
++        if (i == 0) {
++            mkdirP(candidates[i], 0700);
++            if (candidates[i][strlen(candidates[i]) - 1] != '/') strlcat(candidates[i], "/", sizeof candidates[i]);
++            strlcat(candidates[i], "com.apple.metal/", sizeof candidates[i]);
++            mkdirP(candidates[i], 0700);
++        }
+         if (i == 3) {
+             if (sandbox_check(getpid(), nullptr, 0) == 1 &&
+                 sandbox_check(getpid(), "file-write-create", 1 | 0x40000000,
+                               (std::string(candidates[i]) + "/m2v/.write-probe").c_str()) != 0) continue;
+-            mkdir(candidates[i], 0700);
+-            strlcat(candidates[i], "/", sizeof candidates[i]);
++            mkdirP(candidates[i], 0700);
++            if (candidates[i][strlen(candidates[i]) - 1] != '/') strlcat(candidates[i], "/", sizeof candidates[i]);
++        }
++        if (i == 4) {
++            mkdirP("/private/var/mobile/Library/Caches/com.apple.metal", 0755);
++            mkdirP(candidates[i], 0700);
++        }
++        if (i == 5) {
++            mkdirP(candidates[i], 0700);
+         }
+         if (i != 2) strlcat(candidates[i], "m2v", sizeof candidates[i]);
+-        mkdir(candidates[i], 0700);
++        mkdirP(candidates[i], 0700);
+         if (access(candidates[i], W_OK) != 0) continue;
+         ++usable;
+         @try {
+--- a/NBCompilePool.h
++++ b/NBCompilePool.h
+@@ -16,6 +16,7 @@
+ #include <pthread/qos.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include "NativeRenderServer.h"
+ 
+ namespace nbcompile {
+ 
+@@ -30,6 +31,7 @@
+     static constexpr size_t kMslStackBytes = 16u << 20;   // 16 MiB for MTLCompiler/LLVM recursion
+     static constexpr size_t kPipeStackBytes = 8u << 20;   // 8 MiB (>= 2 MiB for 0041 direct compile)
+     static constexpr unsigned kPipeWorkers = 4;
++    static constexpr unsigned kPipeWorkersClient = 2;
+ 
+     struct Lane {
+         std::mutex lock;
+@@ -108,7 +110,7 @@
+         mslLane_.workerCount = 1;
+         mslLane_.stackBytes = kMslStackBytes;
+         mslLane_.name = "nb-msl-worker";
+-        pipeLane_.workerCount = kPipeWorkers;
++        pipeLane_.workerCount = nativeIsRenderServer() ? kPipeWorkers : kPipeWorkersClient;
+         pipeLane_.stackBytes = kPipeStackBytes;
+         pipeLane_.name = "nb-pipe-worker";
+     }
