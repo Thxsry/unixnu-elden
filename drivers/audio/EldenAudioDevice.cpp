@@ -1,13 +1,16 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Phase 1C IOAudio2Device subclass for TB322FC Dual AW88461 Stereo Speakers on iPadOS 27.2.1 (24B156).
+/* Native Built-In IOAudio2Device subclass for TB322FC Dual AW88461 Stereo Speakers +
+ * WCD9395 Dual Analog Microphones on iPadOS 27.2.1 (24B156).
  *
  * Compiled with -fno-sanitize=signed-integer-overflow; __DATA,__mod_init_func is stripped and
  * __GLOBAL__sub_I_EldenAudioDevice.cpp is globalized for explicit preModLoad/postModLoad registration
  * (identical to EldenButtonsService.cpp & EldenTouchService.cpp).
  *
- * Publishes transport type = 'usb ' (0x75736220) + stream terminal type = 'spkr' (0x73706b72) so
- * VirtualAudio.plugin routes cleanly to Device_USB_Aspen (2ch 48 kHz S16LE, avoiding J820 AID2029's
- * 8ch + 16ch closed-loop Speaker Protection failure) with hardware Output Volume & Mute controls. */
+ * Single OSMetaClass instantiated up to twice (zero extra __DATA):
+ *   1. "Speaker"    (transport 'bltn', stream 'spkr', 2ch 48k S16LE, 'vlme'+'mute' controls)
+ *      -> VirtualAudio.plugin Device_Speaker_Aspen on ProductID 0xc5 (2ch, no SpeakerProtection!)
+ *   2. "DigitalMic" (transport 'bltn', stream 'imic', 2ch 48k S16LE)
+ *      -> VirtualAudio.plugin Device_DigitalMic_Aspen on ProductID 0xc5 -> BuiltInMic ('pmbi')! */
 
 #include "IOAudio2Device.h"
 #include "EldenAudioDevice.h"
@@ -156,25 +159,91 @@ static OSArray *makeControls(uint32_t initVolStep, bool initMuted)
     return ctrls;
 }
 
+static OSDictionary *makeSelectorItem(uint32_t fourcc, const char *name)
+{
+    OSDictionary *it = OSDictionary::withCapacity(3);
+    if (!it) return nullptr;
+    setU32(it, "value", fourcc);
+    if (OSString *s = OSString::withCString(name)) {
+        it->setObject("name", s);
+        s->release();
+    }
+    return it;
+}
+
+/* Native 'slct'/'dsrc' multi-selector control for DigitalMic matching IOAudio2Family
+ * createMultiSelectorControl (0xfffffe000a0d6a68) and VirtualAudio.plugin
+ * Device_DigitalMic_Aspen + BuiltInMicDatabase(0xc5) (2 physical mics: 'imic' + 'smic'). */
+static OSArray *makeMicControls(const uint32_t *active, uint32_t activeCount)
+{
+    OSArray *ctrls = OSArray::withCapacity(1);
+    OSDictionary *dsrc = OSDictionary::withCapacity(10);
+    OSArray *sels = OSArray::withCapacity(2);
+    OSArray *vals = OSArray::withCapacity(activeCount ? activeCount : 2u);
+    OSDictionary *imic = makeSelectorItem(0x696d6963u /* 'imic' */, "Top Microphone");
+    OSDictionary *smic = makeSelectorItem(0x736d6963u /* 'smic' */, "Back Microphone");
+    if (!ctrls || !dsrc || !sels || !vals || !imic || !smic) {
+        OSSafeReleaseNULL(smic); OSSafeReleaseNULL(imic);
+        OSSafeReleaseNULL(vals); OSSafeReleaseNULL(sels);
+        OSSafeReleaseNULL(dsrc); OSSafeReleaseNULL(ctrls);
+        return nullptr;
+    }
+
+    sels->setObject(imic);
+    imic->release();
+    sels->setObject(smic);
+    smic->release();
+
+    for (uint32_t i = 0; i < activeCount; ++i) {
+        if (OSNumber *n = OSNumber::withNumber(active[i], 32u)) {
+            vals->setObject(n);
+            n->release();
+        }
+    }
+
+    setU32(dsrc, "control ID", ELDEN_AUD_CTRL_MIC_SRC_ID);
+    setU32(dsrc, "base class", 0x736c6374u);    /* 'slct' */
+    setU32(dsrc, "class", 0x64737263u);         /* 'dsrc' */
+    setU32(dsrc, "scope", 0x696e7074u);         /* 'inpt' */
+    setU32(dsrc, "element", 0u);
+    dsrc->setObject("read only", kOSBooleanFalse);
+    dsrc->setObject("multi-selector", kOSBooleanTrue);
+    dsrc->setObject("selectors", sels);
+    sels->release();
+    dsrc->setObject("value", vals);
+    vals->release();
+
+    ctrls->setObject(dsrc);
+    dsrc->release();
+    return ctrls;
+}
+
 } // namespace
 
 class EldenAudioDevice : public IOAudio2Device {
     OSDeclareDefaultStructors(EldenAudioDevice)
 
+public:
+    enum Role : uint32_t {
+        kRoleSpeaker = 0u,
+        kRoleMic     = 1u,
+    };
+
 private:
     IOWorkLoop *mWorkLoop;
-    IOBufferMemoryDescriptor *mOutputRing;
-    IOBufferMemoryDescriptor *mInputRing;
+    IOBufferMemoryDescriptor *mRing;
     EldenAudioDeviceHooks mHooks;
+    Role mRole;
     volatile uint32_t mVolStep;
     volatile uint32_t mMuted;
     volatile uint32_t mIoActive;
-    volatile uint32_t mOutStreamActive;
-    volatile uint32_t mInStreamActive;
-    volatile uint32_t mStreamActiveSeen;
+    uint32_t mMicSrcs[2];
+    uint32_t mMicSrcCount;
     uint32_t mStartCount;
     uint32_t mStopCount;
     uint32_t mVolCount;
+
+    const char *tag() const { return mRole == kRoleMic ? "MIC" : "SPK"; }
 
 public:
     bool init(OSDictionary *dictionary = nullptr) override;
@@ -189,50 +258,48 @@ public:
     IOReturn startIOEngineWithFlags(uint32_t flags, uint64_t *outHostTime) override;
     IOReturn clientMemoryForType(uint32_t type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
     IOReturn setControlValue(uint32_t controlID, uint32_t value, uint32_t *outValue) override;
+    IOReturn opaque184_98859(void *inBuf, void *outBuf, uint64_t inSize, uint64_t *outSize) override;
     IOReturn handleConfigChange(IOAudio2Notification *notif, uint64_t size) override;
     IOReturn opaque188_327037(uint64_t *q32_32Rate, uint64_t size) override;
     IOReturn requestStreamFormatChange(uint32_t streamID, IOAudio2Format *fmt, uint64_t size) override;
     IOReturn setStreamActive(uint32_t streamID, uint32_t active) override;
     IOReturn getIOBufferForStream(uint32_t streamID, IOOptionBits *options, IOMemoryDescriptor **memory) override;
 
-    void configureHooks(const EldenAudioDeviceHooks *hooks);
+    void configure(Role role, const EldenAudioDeviceHooks *hooks);
     int16_t *ringPcm() const;
-    int16_t *inRingPcm() const;
     void updateStatus(uint64_t sampleTime, uint64_t hostTime, bool bumpSeed);
     void getVol(uint32_t *step, bool *muted) const;
-    void streamActive(bool *outActive, bool *inActive) const;
     uint64_t clientOutPos() const;
     uint64_t clientInPos() const;
 };
 
 OSDefineMetaClassAndStructors(EldenAudioDevice, IOAudio2Device)
 
-static EldenAudioDevice *gAudioDev = nullptr;
+static EldenAudioDevice *gSpeakerDev = nullptr;
+static EldenAudioDevice *gMicDev     = nullptr;
 
 bool EldenAudioDevice::init(OSDictionary *dictionary)
 {
     mWorkLoop = nullptr;
-    mOutputRing = nullptr;
-    mInputRing = nullptr;
+    mRing = nullptr;
     memset(&mHooks, 0, sizeof(mHooks));
+    mRole = kRoleSpeaker;
     mVolStep = 128u; /* -12 dB default on -36..0 dB range map */
     mMuted = 0u;
     mIoActive = 0u;
-    mOutStreamActive = 1u;
-    mInStreamActive = 0u;
-    mStreamActiveSeen = 0u;
+    mMicSrcs[0] = 0x696d6963u; /* 'imic' */
+    mMicSrcs[1] = 0x736d6963u; /* 'smic' */
+    mMicSrcCount = 2u;
     mStartCount = 0u;
     mStopCount = 0u;
     mVolCount = 0u;
     return IOAudio2Device::init(dictionary);
 }
 
-void EldenAudioDevice::configureHooks(const EldenAudioDeviceHooks *hooks)
+void EldenAudioDevice::configure(Role role, const EldenAudioDeviceHooks *hooks)
 {
-    if (hooks) {
-        mHooks = *hooks;
-        mInStreamActive = hooks->enable_input ? 1u : 0u;
-    }
+    mRole = role;
+    if (hooks) mHooks = *hooks;
 }
 
 IOWorkLoop *EldenAudioDevice::getWorkLoop() const
@@ -244,92 +311,71 @@ bool EldenAudioDevice::start(IOService *provider)
 {
     mWorkLoop = IOWorkLoop::workLoop();
     if (!mWorkLoop) {
-        printf("ELDEN-AUDIO-DEV: workLoop alloc failed\n");
+        printf("ELDEN-AUDIO-DEV[%s]: workLoop alloc failed\n", tag());
         return false;
     }
 
-    mOutputRing = IOBufferMemoryDescriptor::withOptions(
+    mRing = IOBufferMemoryDescriptor::withOptions(
         (IOOptionBits)kIOMemoryKernelUserShared | (IOOptionBits)kIODirectionInOut,
         ELDEN_AUD_RING_BYTES,
         page_size);
-    if (!mOutputRing || !mOutputRing->getBytesNoCopy()) {
-        printf("ELDEN-AUDIO-DEV: output ring alloc failed\n");
-        OSSafeReleaseNULL(mOutputRing);
+    if (!mRing || !mRing->getBytesNoCopy()) {
+        printf("ELDEN-AUDIO-DEV[%s]: ring alloc failed\n", tag());
+        OSSafeReleaseNULL(mRing);
         OSSafeReleaseNULL(mWorkLoop);
         return false;
     }
-    (void)mOutputRing->prepare(kIODirectionInOut);
-    memset(mOutputRing->getBytesNoCopy(), 0, ELDEN_AUD_RING_BYTES);
-
-    if (mHooks.enable_input) {
-        mInputRing = IOBufferMemoryDescriptor::withOptions(
-            (IOOptionBits)kIOMemoryKernelUserShared | (IOOptionBits)kIODirectionInOut,
-            ELDEN_AUD_RING_BYTES,
-            page_size);
-        if (!mInputRing || !mInputRing->getBytesNoCopy()) {
-            printf("ELDEN-AUDIO-DEV: input ring alloc failed\n");
-            OSSafeReleaseNULL(mInputRing);
-            mOutputRing->complete(kIODirectionInOut);
-            OSSafeReleaseNULL(mOutputRing);
-            OSSafeReleaseNULL(mWorkLoop);
-            return false;
-        }
-        (void)mInputRing->prepare(kIODirectionInOut);
-        memset(mInputRing->getBytesNoCopy(), 0, ELDEN_AUD_RING_BYTES);
-    }
+    (void)mRing->prepare(kIODirectionInOut);
+    memset(mRing->getBytesNoCopy(), 0, ELDEN_AUD_RING_BYTES);
 
     /* Publish ALL IORegistry properties BEFORE IOAudio2Device::start(provider), because
      * IOAudio2Device::start() reads "device UID" for setupIOReporter() and calls registerService(0)!
-     * VirtualAudio.plugin Device_USB_Aspen factory queries custom HAL property 'lcID' (0x6c634944)
-     * BEFORE calling PhysicalDevice::PhysicalDevice() -> TakeHogMode('oink') -> IOServiceOpen(),
-     * and parses trailing ':VID:PID' hex fields from "model UID"! */
-    setProperty("device UID", "EldenAudioSpeakers");
-    setProperty("model UID", "AppleUSBAudioEngine:Lenovo:EldenSpeakers:17ef:0001");
-    setProperty("device name", "Legion Y700 Speakers");
+     * VirtualAudio.plugin DeviceFactory matches transport='bltn' + device UID="Speaker" ->
+     * Device_Speaker_Aspen (2ch stereo, no SpeakerProtection on ProductID 0xc5, hardware 'outp'
+     * volume/mute) and device UID="DigitalMic" -> Device_DigitalMic_Aspen ('imic' <-> 'pmbi'
+     * BuiltInMic in AVAudioSession.availableInputs). */
+    setProperty("transport type", 0x626c746eu, 32u);     /* 'bltn' */
     setProperty("device manufacturer", "Lenovo");
-    setProperty("transport type", 0x75736220u, 32u);     /* 'usb ' -> Device_USB_Aspen */
-    setProperty("locationID", 0x01000000u, 32u);         /* CFNumber for 'lcID' custom property */
-    if (OSArray *customProps = OSArray::withCapacity(1)) {
-        if (OSDictionary *lcProp = OSDictionary::withCapacity(4)) {
-            setU32(lcProp, "property selector", 0x6c634944u); /* 'lcID' */
-            setU32(lcProp, "property scope",    0x676c6f62u); /* 'glob' */
-            setU32(lcProp, "property element",  0u);
-            if (OSString *rk = OSString::withCStringNoCopy("locationID")) {
-                lcProp->setObject("registry key", rk);
-                rk->release();
-            }
-            customProps->setObject(lcProp);
-            lcProp->release();
-        }
-        setProperty("custom property info", customProps);
-        customProps->release();
-    }
     setProperty("clock domain", 1u, 32u);
     setProperty("sample rate", kRate48kQ32_32, 64u);     /* Q32.32 fixed-point 48 kHz */
     setProperty("io buffer frame size", ELDEN_AUD_RING_FRAMES, 32u);
-    setProperty("output latency", 960u, 32u);            /* 20 ms (2 x 10 ms ADSP DMA periods) */
-    setProperty("output safety offset", 1440u, 32u);     /* 30 ms (10 ms cushion ahead of 20 ms DMA read cursor) */
     setProperty("allows auto route", 1u, 32u);           /* OSNumber(32), NOT OSBoolean! */
     setProperty("is private", kOSBooleanFalse);
-    setProperty("wants output trap", kOSBooleanFalse);
 
-    if (OSArray *streams = makeStreams(ELDEN_AUD_STREAM_ID, 0x73706b72u /* 'spkr' */)) {
-        setProperty("output streams", streams);
-        streams->release();
+    if (mRole == kRoleSpeaker) {
+        setProperty("device UID", "Speaker");
+        setProperty("model UID", "Speaker");
+        setProperty("device name", "Speaker");
+        setProperty("output latency", 960u, 32u);        /* 20 ms (2 x 10 ms ADSP DMA periods) */
+        setProperty("output safety offset", 1440u, 32u); /* 30 ms */
+        setProperty("wants output trap", kOSBooleanFalse);
+
+        if (OSArray *streams = makeStreams(ELDEN_AUD_STREAM_ID, 0x73706b72u /* 'spkr' */)) {
+            setProperty("output streams", streams);
+            streams->release();
+        } else {
+            goto fail_start;
+        }
+        if (OSArray *chLayout = makeStereoLayout()) {
+            setProperty("output channel layout", chLayout);
+            chLayout->release();
+        }
+        if (OSArray *ctrls = makeControls(mVolStep, mMuted != 0u)) {
+            setProperty("controls", ctrls);
+            ctrls->release();
+        } else {
+            goto fail_start;
+        }
     } else {
-        goto fail_start;
-    }
-    if (OSArray *chLayout = makeStereoLayout()) {
-        setProperty("output channel layout", chLayout);
-        chLayout->release();
-    }
-
-    if (mHooks.enable_input) {
-        /* Terminal type MUST be 'mic ' (0x6d696320) — NEVER 'hmic' (which triggers IsHeadphones()!). */
+        setProperty("device UID", "DigitalMic");
+        setProperty("model UID", "DigitalMic");
+        setProperty("device name", "Microphone");
         setProperty("input latency", 960u, 32u);         /* 20 ms */
         setProperty("input safety offset", 960u, 32u);   /* 20 ms */
         setProperty("wants input trap", kOSBooleanFalse);
-        if (OSArray *inStreams = makeStreams(ELDEN_AUD_IN_STREAM_ID, 0x6d696320u /* 'mic ' */)) {
+
+        /* Terminal type 'imic' (0x696d6963) maps directly to 'pmbi' (BuiltInMic) in Device_DigitalMic_Aspen! */
+        if (OSArray *inStreams = makeStreams(ELDEN_AUD_IN_STREAM_ID, 0x696d6963u /* 'imic' */)) {
             setProperty("input streams", inStreams);
             inStreams->release();
         } else {
@@ -339,18 +385,17 @@ bool EldenAudioDevice::start(IOService *provider)
             setProperty("input channel layout", inLayout);
             inLayout->release();
         }
-    }
-
-    if (OSArray *ctrls = makeControls(mVolStep, mMuted != 0u)) {
-        setProperty("controls", ctrls);
-        ctrls->release();
-    } else {
-        goto fail_start;
+        if (OSArray *ctrls = makeMicControls(mMicSrcs, mMicSrcCount)) {
+            setProperty("controls", ctrls);
+            ctrls->release();
+        } else {
+            goto fail_start;
+        }
     }
 
     /* IOAudio2Device::start() allocates mEngineStatusDesc (40 B) and calls registerService(0). */
     if (!IOAudio2Device::start(provider)) {
-        printf("ELDEN-AUDIO-DEV: IOAudio2Device::start failed\n");
+        printf("ELDEN-AUDIO-DEV[%s]: IOAudio2Device::start failed\n", tag());
         goto fail_start;
     }
 
@@ -361,18 +406,14 @@ bool EldenAudioDevice::start(IOService *provider)
             es->mTimeStampSeed = 1u;
             __asm__ volatile("dmb ish" ::: "memory");
         }
-        printf("ELDEN-AUDIO-DEV: started outRing=%p inRing=%p(%uB) status=%p\n",
-               mOutputRing->getBytesNoCopy(),
-               mInputRing ? mInputRing->getBytesNoCopy() : nullptr,
-               ELDEN_AUD_RING_BYTES, es);
+        printf("ELDEN-AUDIO-DEV[%s]: started bltn ring=%p(%uB) status=%p\n",
+               tag(), mRing->getBytesNoCopy(), ELDEN_AUD_RING_BYTES, es);
     }
     return true;
 
 fail_start:
-    if (mInputRing) mInputRing->complete(kIODirectionInOut);
-    OSSafeReleaseNULL(mInputRing);
-    mOutputRing->complete(kIODirectionInOut);
-    OSSafeReleaseNULL(mOutputRing);
+    mRing->complete(kIODirectionInOut);
+    OSSafeReleaseNULL(mRing);
     OSSafeReleaseNULL(mWorkLoop);
     return false;
 }
@@ -387,10 +428,8 @@ void EldenAudioDevice::stop(IOService *provider)
 
 void EldenAudioDevice::free()
 {
-    if (mInputRing) mInputRing->complete(kIODirectionInOut);
-    OSSafeReleaseNULL(mInputRing);
-    if (mOutputRing) mOutputRing->complete(kIODirectionInOut);
-    OSSafeReleaseNULL(mOutputRing);
+    if (mRing) mRing->complete(kIODirectionInOut);
+    OSSafeReleaseNULL(mRing);
     OSSafeReleaseNULL(mWorkLoop);
     IOAudio2Device::free();
 }
@@ -398,41 +437,31 @@ void EldenAudioDevice::free()
 IOReturn EldenAudioDevice::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties, IOUserClient **handler)
 {
     IOReturn ir = IOAudio2Device::newUserClient(owningTask, securityID, type, properties, handler);
-    printf("ELDEN-AUDIO-DEV: newUC type=%u ir=%#x h=%p\n",
-           (unsigned)type, (unsigned)ir, handler ? *handler : nullptr);
+    printf("ELDEN-AUDIO-DEV[%s]: newUC type=%u ir=%#x h=%p\n",
+           tag(), (unsigned)type, (unsigned)ir, handler ? *handler : nullptr);
     return ir;
 }
 
 IOReturn EldenAudioDevice::startIOEngineWithFlags(uint32_t flags, uint64_t *outHostTime)
 {
-    printf("ELDEN-AUDIO-DEV: startIOWithFlags flags=%#x\n", (unsigned)flags);
+    printf("ELDEN-AUDIO-DEV[%s]: startIOWithFlags flags=%#x\n", tag(), (unsigned)flags);
     return IOAudio2Device::startIOEngineWithFlags(flags, outHostTime);
 }
 
 IOReturn EldenAudioDevice::clientMemoryForType(uint32_t type, IOOptionBits *options, IOMemoryDescriptor **memory)
 {
     IOReturn ir = IOAudio2Device::clientMemoryForType(type, options, memory);
-    printf("ELDEN-AUDIO-DEV: clientMem type=%#x ir=%#x opt=%#x len=%llu\n",
-           (unsigned)type, (unsigned)ir, options ? (unsigned)*options : 0u,
+    printf("ELDEN-AUDIO-DEV[%s]: clientMem type=%#x ir=%#x opt=%#x len=%llu\n",
+           tag(), (unsigned)type, (unsigned)ir, options ? (unsigned)*options : 0u,
            (memory && *memory) ? (unsigned long long)(*memory)->getLength() : 0ULL);
     return ir;
 }
 
 IOReturn EldenAudioDevice::setStreamActive(uint32_t streamID, uint32_t active)
 {
-    if (streamID == ELDEN_AUD_STREAM_ID) {
-        __atomic_store_n(&mOutStreamActive, active ? 1u : 0u, __ATOMIC_RELEASE);
-        __atomic_or_fetch(&mStreamActiveSeen, 1u, __ATOMIC_ACQ_REL);
-    } else if (mHooks.enable_input && streamID == ELDEN_AUD_IN_STREAM_ID) {
-        __atomic_store_n(&mInStreamActive, active ? 1u : 0u, __ATOMIC_RELEASE);
-        __atomic_or_fetch(&mStreamActiveSeen, 2u, __ATOMIC_ACQ_REL);
-    }
-    if (mHooks.on_stream_active) {
-        mHooks.on_stream_active(mHooks.ctx, streamID, active != 0u);
-    }
     IOReturn ir = IOAudio2Device::setStreamActive(streamID, active);
-    printf("ELDEN-AUDIO-DEV: streamActive id=%u active=%u ir=%#x\n",
-           (unsigned)streamID, (unsigned)active, (unsigned)ir);
+    printf("ELDEN-AUDIO-DEV[%s]: streamActive id=%u active=%u ir=%#x\n",
+           tag(), (unsigned)streamID, (unsigned)active, (unsigned)ir);
     return ir;
 }
 
@@ -442,12 +471,13 @@ IOReturn EldenAudioDevice::startIOEngine()
         return kIOReturnSuccess;
     }
     ++mStartCount;
-    if (mOutputRing && mOutputRing->getBytesNoCopy()) {
-        int16_t *p = static_cast<int16_t *>(mOutputRing->getBytesNoCopy());
-        for (uint32_t i = 0; i < ELDEN_AUD_RING_FRAMES * 2u; ++i) p[i] = 1;
-    }
-    if (mInputRing && mInputRing->getBytesNoCopy()) {
-        memset(mInputRing->getBytesNoCopy(), 0, ELDEN_AUD_RING_BYTES);
+    if (mRing && mRing->getBytesNoCopy()) {
+        if (mRole == kRoleSpeaker) {
+            int16_t *p = static_cast<int16_t *>(mRing->getBytesNoCopy());
+            for (uint32_t i = 0; i < ELDEN_AUD_RING_FRAMES * 2u; ++i) p[i] = 1;
+        } else {
+            memset(mRing->getBytesNoCopy(), 0, ELDEN_AUD_RING_BYTES);
+        }
     }
     if (IOAudio2EngineStatus *es = getIOEngineStatus()) {
         uint64_t nextSeed = es->mTimeStampSeed + 1u;
@@ -460,15 +490,16 @@ IOReturn EldenAudioDevice::startIOEngine()
         es->mTimeStampSeed = nextSeed;
         __asm__ volatile("dmb ish" ::: "memory");
     }
-    int rc = mHooks.on_start_io ? mHooks.on_start_io(mHooks.ctx) : 0;
+    int (*fn)(void *) = (mRole == kRoleMic) ? mHooks.on_in_start_io : mHooks.on_start_io;
+    int rc = fn ? fn(mHooks.ctx) : 0;
     if (rc != 0) {
         __atomic_store_n(&mIoActive, 0u, __ATOMIC_RELEASE);
-        printf("ELDEN-AUDIO-DEV: startIO #%u hook fail rc=%d\n", mStartCount, rc);
+        printf("ELDEN-AUDIO-DEV[%s]: startIO #%u hook fail rc=%d\n", tag(), mStartCount, rc);
         return kIOReturnIOError;
     }
     IOReturn ir = IOAudio2Device::startIOEngine();
-    printf("ELDEN-AUDIO-DEV: startIO #%u ir=%#x vol=%u mute=%u\n",
-           mStartCount, (unsigned)ir, mVolStep, mMuted);
+    printf("ELDEN-AUDIO-DEV[%s]: startIO #%u ir=%#x vol=%u mute=%u\n",
+           tag(), mStartCount, (unsigned)ir, mVolStep, mMuted);
     return ir;
 }
 
@@ -479,20 +510,21 @@ IOReturn EldenAudioDevice::stopIOEngine()
     }
     ++mStopCount;
     IOReturn ir = IOAudio2Device::stopIOEngine();
-    if (mHooks.on_stop_io) mHooks.on_stop_io(mHooks.ctx);
-    printf("ELDEN-AUDIO-DEV: stopIO #%u ir=%#x\n", mStopCount, (unsigned)ir);
+    void (*fn)(void *) = (mRole == kRoleMic) ? mHooks.on_in_stop_io : mHooks.on_stop_io;
+    if (fn) fn(mHooks.ctx);
+    printf("ELDEN-AUDIO-DEV[%s]: stopIO #%u ir=%#x\n", tag(), mStopCount, (unsigned)ir);
     return ir;
 }
 
 IOReturn EldenAudioDevice::setControlValue(uint32_t controlID, uint32_t value, uint32_t *outValue)
 {
-    if (controlID == ELDEN_AUD_CTRL_VOL_ID) {
+    if (mRole == kRoleSpeaker && controlID == ELDEN_AUD_CTRL_VOL_ID) {
         if (value > ELDEN_AUD_VOL_STEPS) value = ELDEN_AUD_VOL_STEPS;
         __atomic_store_n(&mVolStep, value, __ATOMIC_RELEASE);
         if (outValue) *outValue = value;
         ++mVolCount;
         if (mVolCount <= 8u || (mVolCount % 16u) == 0u) {
-            printf("ELDEN-AUDIO-DEV: vol=%u/%u mute=%u (#%u)\n",
+            printf("ELDEN-AUDIO-DEV[SPK]: vol=%u/%u mute=%u (#%u)\n",
                    value, ELDEN_AUD_VOL_STEPS, mMuted, mVolCount);
         }
         if (mHooks.on_volume) {
@@ -505,11 +537,11 @@ IOReturn EldenAudioDevice::setControlValue(uint32_t controlID, uint32_t value, u
         sendSingleNotification(0x6374726cu /* 'ctrl' */, controlID, value, 0u, 0u, 0u);
         return kIOReturnSuccess;
     }
-    if (controlID == ELDEN_AUD_CTRL_MUTE_ID) {
+    if (mRole == kRoleSpeaker && controlID == ELDEN_AUD_CTRL_MUTE_ID) {
         uint32_t mv = value ? 1u : 0u;
         __atomic_store_n(&mMuted, mv, __ATOMIC_RELEASE);
         if (outValue) *outValue = mv;
-        printf("ELDEN-AUDIO-DEV: mute=%u vol=%u/%u\n", mv, mVolStep, ELDEN_AUD_VOL_STEPS);
+        printf("ELDEN-AUDIO-DEV[SPK]: mute=%u vol=%u/%u\n", mv, mVolStep, ELDEN_AUD_VOL_STEPS);
         if (mHooks.on_volume) {
             mHooks.on_volume(mHooks.ctx, __atomic_load_n(&mVolStep, __ATOMIC_ACQUIRE), ELDEN_AUD_VOL_STEPS, mv != 0u);
         }
@@ -520,15 +552,66 @@ IOReturn EldenAudioDevice::setControlValue(uint32_t controlID, uint32_t value, u
         sendSingleNotification(0x6374726cu /* 'ctrl' */, controlID, mv, 0u, 0u, 0u);
         return kIOReturnSuccess;
     }
+    if (mRole == kRoleMic && controlID == ELDEN_AUD_CTRL_MIC_SRC_ID) {
+        if (value != 0x696d6963u /* 'imic' */ && value != 0x736d6963u /* 'smic' */)
+            return kIOReturnBadArgument;
+        mMicSrcs[0] = value;
+        mMicSrcCount = 1u;
+        if (outValue) *outValue = value;
+        printf("ELDEN-AUDIO-DEV[MIC]: setCtrl id=%u val=%#x\n", controlID, value);
+        if (OSArray *ctrls = makeMicControls(mMicSrcs, mMicSrcCount)) {
+            setProperty("controls", ctrls);
+            ctrls->release();
+        }
+        sendSingleNotification(0x6376616cu /* 'cval' */, controlID, value, 0u, 0u, 0u);
+        return kIOReturnSuccess;
+    }
     if (outValue) *outValue = value;
     return kIOReturnUnsupported;
+}
+
+/* Slot 184 (setMultiControlValue, kIOUCStructIStructO):
+ *   inBuf  = [uint32_t controlID, uint32_t val0, uint32_t val1, ...] (inSize = (1 + count) * 4)
+ *   outBuf = [uint32_t val0, uint32_t val1, ...] (*outSize = count * 4) */
+IOReturn EldenAudioDevice::opaque184_98859(void *inBuf, void *outBuf, uint64_t inSize, uint64_t *outSize)
+{
+    if (!inBuf || inSize < 8u || (inSize & 3u) != 0u)
+        return kIOReturnBadArgument;
+    const uint32_t *in = static_cast<const uint32_t *>(inBuf);
+    const uint32_t controlID = in[0];
+    const uint32_t count = static_cast<uint32_t>((inSize >> 2) - 1u);
+    if (mRole != kRoleMic || controlID != ELDEN_AUD_CTRL_MIC_SRC_ID)
+        return kIOReturnUnsupported;
+    if (count == 0u || count > 2u)
+        return kIOReturnBadArgument;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t v = in[1u + i];
+        if (v != 0x696d6963u /* 'imic' */ && v != 0x736d6963u /* 'smic' */)
+            return kIOReturnBadArgument;
+    }
+    for (uint32_t i = 0; i < count; ++i)
+        mMicSrcs[i] = in[1u + i];
+    mMicSrcCount = count;
+    const uint64_t outBytes = static_cast<uint64_t>(count) * 4u;
+    if (outBuf && outSize && *outSize >= outBytes) {
+        memcpy(outBuf, in + 1u, static_cast<size_t>(outBytes));
+        *outSize = outBytes;
+    }
+    printf("ELDEN-AUDIO-DEV[MIC]: setMultiCtrl id=%u n=%u v0=%#x v1=%#x\n",
+           controlID, count, mMicSrcs[0], (count > 1u) ? mMicSrcs[1] : 0u);
+    if (OSArray *ctrls = makeMicControls(mMicSrcs, mMicSrcCount)) {
+        setProperty("controls", ctrls);
+        ctrls->release();
+    }
+    sendSingleNotification(0x6376616cu /* 'cval' */, controlID, 0u, 0u, 0u, 0u);
+    return kIOReturnSuccess;
 }
 
 IOReturn EldenAudioDevice::handleConfigChange(IOAudio2Notification *notif, uint64_t size)
 {
     IOReturn ir = IOAudio2Device::handleConfigChange(notif, size);
-    printf("ELDEN-AUDIO-DEV: cfgChange msg=%#x obj=%#x sz=%llu ir=%#x\n",
-           notif ? notif->mMessageID : 0u, notif ? notif->mObjectID : 0u,
+    printf("ELDEN-AUDIO-DEV[%s]: cfgChange msg=%#x obj=%#x sz=%llu ir=%#x\n",
+           tag(), notif ? notif->mMessageID : 0u, notif ? notif->mObjectID : 0u,
            (unsigned long long)size, (unsigned)ir);
     return ir;
 }
@@ -537,23 +620,22 @@ IOReturn EldenAudioDevice::opaque188_327037(uint64_t *q32_32Rate, uint64_t size)
 {
     IOReturn ir = (size == 8u && q32_32Rate && *q32_32Rate == kRate48kQ32_32)
         ? kIOReturnSuccess : kIOReturnBadArgument;
-    printf("ELDEN-AUDIO-DEV: setRate rate=%llu sz=%llu ir=%#x\n",
-           q32_32Rate ? (unsigned long long)(*q32_32Rate >> 32) : 0ULL,
+    printf("ELDEN-AUDIO-DEV[%s]: setRate rate=%llu sz=%llu ir=%#x\n",
+           tag(), q32_32Rate ? (unsigned long long)(*q32_32Rate >> 32) : 0ULL,
            (unsigned long long)size, (unsigned)ir);
     return ir;
 }
 
 IOReturn EldenAudioDevice::requestStreamFormatChange(uint32_t streamID, IOAudio2Format *fmt, uint64_t size)
 {
-    const bool idOk = (streamID == ELDEN_AUD_STREAM_ID) ||
-                      (mHooks.enable_input && streamID == ELDEN_AUD_IN_STREAM_ID);
-    IOReturn ir = (idOk && size == sizeof(IOAudio2Format) && fmt &&
+    const uint32_t expectId = (mRole == kRoleMic) ? ELDEN_AUD_IN_STREAM_ID : ELDEN_AUD_STREAM_ID;
+    IOReturn ir = (streamID == expectId && size == sizeof(IOAudio2Format) && fmt &&
         fmt->mSampleRateQ32_32 == kRate48kQ32_32 &&
         fmt->mFormatID == 0x6c70636du &&
         fmt->mChannelsPerFrame == 2u &&
         fmt->mBitsPerChannel == 16u) ? kIOReturnSuccess : kIOReturnBadArgument;
-    printf("ELDEN-AUDIO-DEV: fmtChange id=%u sz=%llu fmt=%#x ch=%u bits=%u ir=%#x\n",
-           (unsigned)streamID, (unsigned long long)size,
+    printf("ELDEN-AUDIO-DEV[%s]: fmtChange id=%u sz=%llu fmt=%#x ch=%u bits=%u ir=%#x\n",
+           tag(), (unsigned)streamID, (unsigned long long)size,
            fmt ? fmt->mFormatID : 0u, fmt ? fmt->mChannelsPerFrame : 0u,
            fmt ? fmt->mBitsPerChannel : 0u, (unsigned)ir);
     return ir;
@@ -561,35 +643,23 @@ IOReturn EldenAudioDevice::requestStreamFormatChange(uint32_t streamID, IOAudio2
 
 IOReturn EldenAudioDevice::getIOBufferForStream(uint32_t streamID, IOOptionBits *options, IOMemoryDescriptor **memory)
 {
-    IOBufferMemoryDescriptor *ring = nullptr;
-    if (streamID == ELDEN_AUD_STREAM_ID) {
-        ring = mOutputRing;
-    } else if (mHooks.enable_input && streamID == ELDEN_AUD_IN_STREAM_ID) {
-        ring = mInputRing;
-    }
-    if (!ring || !memory) {
-        printf("ELDEN-AUDIO-DEV: getIOBuffer id=%u NOT_FOUND\n", (unsigned)streamID);
+    const uint32_t expectId = (mRole == kRoleMic) ? ELDEN_AUD_IN_STREAM_ID : ELDEN_AUD_STREAM_ID;
+    if (streamID != expectId || !mRing || !memory) {
+        printf("ELDEN-AUDIO-DEV[%s]: getIOBuffer id=%u NOT_FOUND\n", tag(), (unsigned)streamID);
         return kIOReturnNotFound;
     }
     if (options) *options = kIOMapAnywhere;
-    ring->retain();
-    *memory = ring;
-    printf("ELDEN-AUDIO-DEV: getIOBuffer id=%u OK len=%llu\n",
-           (unsigned)streamID, (unsigned long long)ring->getLength());
+    mRing->retain();
+    *memory = mRing;
+    printf("ELDEN-AUDIO-DEV[%s]: getIOBuffer id=%u OK len=%llu\n",
+           tag(), (unsigned)streamID, (unsigned long long)mRing->getLength());
     return kIOReturnSuccess;
 }
 
 int16_t *EldenAudioDevice::ringPcm() const
 {
-    return (mOutputRing && mOutputRing->getBytesNoCopy())
-        ? static_cast<int16_t *>(mOutputRing->getBytesNoCopy())
-        : nullptr;
-}
-
-int16_t *EldenAudioDevice::inRingPcm() const
-{
-    return (mInputRing && mInputRing->getBytesNoCopy())
-        ? static_cast<int16_t *>(mInputRing->getBytesNoCopy())
+    return (mRing && mRing->getBytesNoCopy())
+        ? static_cast<int16_t *>(mRing->getBytesNoCopy())
         : nullptr;
 }
 
@@ -614,20 +684,6 @@ void EldenAudioDevice::getVol(uint32_t *step, bool *muted) const
     if (muted) *muted = (__atomic_load_n(&mMuted, __ATOMIC_ACQUIRE) != 0u);
 }
 
-void EldenAudioDevice::streamActive(bool *outActive, bool *inActive) const
-{
-    if (!mHooks.enable_input) {
-        if (outActive) *outActive = true;
-        if (inActive)  *inActive  = false;
-        return;
-    }
-    uint32_t seen = __atomic_load_n(&mStreamActiveSeen, __ATOMIC_ACQUIRE);
-    bool oa = (seen & 1u) ? (__atomic_load_n(&mOutStreamActive, __ATOMIC_ACQUIRE) != 0u) : true;
-    bool ia = (seen & 2u) ? (__atomic_load_n(&mInStreamActive, __ATOMIC_ACQUIRE) != 0u) : true;
-    if (outActive) *outActive = oa;
-    if (inActive)  *inActive  = ia;
-}
-
 uint64_t EldenAudioDevice::clientOutPos() const
 {
     const IOAudio2EngineStatus *es = getIOEngineStatus();
@@ -642,11 +698,44 @@ uint64_t EldenAudioDevice::clientInPos() const
 
 /* ---------------- C Bridge for EldenAudioProbe.cpp ---------------- */
 
+static int publishOne(IOService *resources, EldenAudioDevice::Role role,
+                      const EldenAudioDeviceHooks *hooks, EldenAudioDevice **slot)
+{
+    EldenAudioDevice *dev = OSTypeAlloc(EldenAudioDevice);
+    if (!dev) return -4;
+    if (!dev->metaCast("IOAudio2Device")) {
+        printf("ELDEN-AUDIO-DEV: metaCast(IOAudio2Device) FAILED\n");
+        dev->release();
+        return -11;
+    }
+    if (!dev->init(nullptr)) {
+        dev->release();
+        return -5;
+    }
+    dev->configure(role, hooks);
+    if (!dev->attach(resources)) {
+        dev->release();
+        return -6;
+    }
+    if (!dev->start(resources)) {
+        dev->detach(resources);
+        dev->release();
+        return -7;
+    }
+    *slot = dev;
+    return 0;
+}
+
 extern "C" int elden_audio_device_publish(const EldenAudioDeviceHooks *hooks, EldenAudioDeviceState *out_state)
 {
     if (out_state) memset(out_state, 0, sizeof(*out_state));
-    if (gAudioDev) {
-        if (out_state) { out_state->registered = out_state->created = out_state->attached = out_state->started = 1; }
+    if (!hooks || (!hooks->enable_speaker && !hooks->enable_input)) return -22;
+    if ((hooks->enable_speaker && gSpeakerDev) || (hooks->enable_input && gMicDev)) {
+        if (out_state) {
+            out_state->registered = out_state->created = out_state->attached = 1;
+            out_state->started = gSpeakerDev ? 1 : 0;
+            out_state->mic_started = gMicDev ? 1 : 0;
+        }
         return 0;
     }
 
@@ -676,71 +765,54 @@ extern "C" int elden_audio_device_publish(const EldenAudioDeviceHooks *hooks, El
     IOService *resources = IOService::getResourceService();
     if (!resources) return -3;
 
-    EldenAudioDevice *dev = OSTypeAlloc(EldenAudioDevice);
-    if (!dev) return -4;
-    if (!dev->metaCast("IOAudio2Device")) {
-        printf("ELDEN-AUDIO-DEV: metaCast(IOAudio2Device) FAILED\n");
-        dev->release();
-        return -11;
+    int rc = 0;
+    if (hooks->enable_speaker && !gSpeakerDev) {
+        rc = publishOne(resources, EldenAudioDevice::kRoleSpeaker, hooks, &gSpeakerDev);
+        if (rc != 0) return rc;
+        if (out_state) { out_state->created = out_state->attached = out_state->started = 1; }
     }
-    if (!dev->init(nullptr)) {
-        dev->release();
-        return -5;
+    if (hooks->enable_input && !gMicDev) {
+        rc = publishOne(resources, EldenAudioDevice::kRoleMic, hooks, &gMicDev);
+        if (rc != 0) return rc;
+        if (out_state) { out_state->created = out_state->attached = 1; out_state->mic_started = 1; }
     }
-    dev->configureHooks(hooks);
-    if (out_state) out_state->created = 1;
-
-    if (!dev->attach(resources)) {
-        dev->release();
-        return -6;
-    }
-    if (out_state) out_state->attached = 1;
-
-    if (!dev->start(resources)) {
-        dev->detach(resources);
-        dev->release();
-        return -7;
-    }
-    if (out_state) out_state->started = 1;
-    gAudioDev = dev;
     return 0;
 }
 
 extern "C" int16_t *elden_audio_device_ring_pcm(uint32_t *out_ring_frames)
 {
     if (out_ring_frames) *out_ring_frames = ELDEN_AUD_RING_FRAMES;
-    return gAudioDev ? gAudioDev->ringPcm() : nullptr;
+    return gSpeakerDev ? gSpeakerDev->ringPcm() : nullptr;
 }
 
 extern "C" int16_t *elden_audio_device_in_ring_pcm(uint32_t *out_ring_frames)
 {
     if (out_ring_frames) *out_ring_frames = ELDEN_AUD_RING_FRAMES;
-    return gAudioDev ? gAudioDev->inRingPcm() : nullptr;
+    return gMicDev ? gMicDev->ringPcm() : nullptr;
 }
 
 extern "C" void elden_audio_device_update_status(uint64_t sample_time, uint64_t host_time, bool bump_seed)
 {
-    if (gAudioDev) gAudioDev->updateStatus(sample_time, host_time, bump_seed);
+    if (gSpeakerDev) gSpeakerDev->updateStatus(sample_time, host_time, bump_seed);
+}
+
+extern "C" void elden_audio_device_update_in_status(uint64_t sample_time, uint64_t host_time, bool bump_seed)
+{
+    if (gMicDev) gMicDev->updateStatus(sample_time, host_time, bump_seed);
 }
 
 extern "C" void elden_audio_device_get_vol(uint32_t *raw_step, bool *muted)
 {
-    if (gAudioDev) gAudioDev->getVol(raw_step, muted);
+    if (gSpeakerDev) gSpeakerDev->getVol(raw_step, muted);
     else { if (raw_step) *raw_step = 128u; if (muted) *muted = false; }
-}
-
-extern "C" void elden_audio_device_stream_active(bool *out_active, bool *in_active)
-{
-    if (gAudioDev) gAudioDev->streamActive(out_active, in_active);
-    else { if (out_active) *out_active = true; if (in_active) *in_active = false; }
 }
 
 extern "C" uint64_t elden_audio_device_client_pos(void)
 {
-    return gAudioDev ? gAudioDev->clientOutPos() : 0u;
+    return gSpeakerDev ? gSpeakerDev->clientOutPos() : 0u;
 }
 
 extern "C" uint64_t elden_audio_device_client_in_pos(void)
 {
-    return gAudioDev ? gAudioDev->clientInPos() : 0u;
+    return gMicDev ? gMicDev->clientInPos() : 0u;
 }

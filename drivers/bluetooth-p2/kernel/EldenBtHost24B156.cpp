@@ -146,7 +146,10 @@ static errno_t ctlConnect(kern_ctl_ref, struct sockaddr_ctl *sa, void **info)
     const int pid = proc_selfpid();
     char name[32] = {};
     proc_name(pid, name, sizeof(name));
-    if (strcmp(name, "bluetoothd") != 0) return EPERM;
+    if (strcmp(name, "bluetoothd") != 0) {
+        printf("ELDEN-BT-P2: ctlConnect denied proc=%s pid=%d\n", name, pid);
+        return EPERM;
+    }
     proc_t p = proc_find(pid);
     if (!p) return ESRCH;
     const uint64_t uid = proc_uniqueid(p);
@@ -155,7 +158,9 @@ static errno_t ctlConnect(kern_ctl_ref, struct sockaddr_ctl *sa, void **info)
 
     IOLockLock(h->lock);
     if (h->clientPid != 0) {
+        const int curPid = h->clientPid;
         IOLockUnlock(h->lock);
+        printf("ELDEN-BT-P2: ctlConnect busy pid=%d cur=%d\n", pid, curPid);
         return EBUSY;
     }
     h->clientPid = pid;
@@ -172,8 +177,10 @@ static errno_t ctlConnect(kern_ctl_ref, struct sockaddr_ctl *sa, void **info)
             h->clientUnit = 0;
         }
         IOLockUnlock(h->lock);
+        printf("ELDEN-BT-P2: ctlConnect failed pid=%d unit=%u rc=%d\n", pid, sa->sc_unit, rc);
         return rc == PbBridgeBusy ? EBUSY : ECONNREFUSED;
     }
+    printf("ELDEN-BT-P2: ctlConnect OK pid=%d unit=%u\n", pid, sa->sc_unit);
     *info = h;
     return 0;
 }
@@ -184,12 +191,16 @@ static errno_t ctlDisconnect(kern_ctl_ref, u_int32_t unit, void *info)
     if (!h) return 0;
     pb_bridge_disconnect(&h->bridge, unit);
     IOLockLock(h->lock);
+    const uint32_t outPkts = h->bridge.packets_out;
+    const uint32_t upFrms = h->bridge.frames_up;
+    const uint32_t vscAns = h->bridge.vsc_answered;
     if (h->clientUnit == unit) {
         h->clientPid = 0;
         h->clientUid = 0;
         h->clientUnit = 0;
     }
     IOLockUnlock(h->lock);
+    printf("ELDEN-BT-P2: ctlDisconnect unit=%u out=%u up=%u vsc=%u\n", unit, outPkts, upFrms, vscAns);
     return 0;
 }
 
@@ -378,7 +389,7 @@ static int sysctlBootstrap SYSCTL_HANDLER_ARGS
 
 } // namespace
 
-SYSCTL_PROC(_kern, OID_AUTO, elden_bt_bootstrap, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+SYSCTL_PROC(_kern, OID_AUTO, elden_bt_bootstrap, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
             nullptr, 0, sysctlBootstrap, "S,EldenBtBootStatus", "bt");
 
 extern "C" int elden_bt_p2_begin(void)
@@ -469,7 +480,7 @@ extern "C" void elden_bt_p2_fail(int error)
 {
     HostState *h = __atomic_load_n(&gBtHost, __ATOMIC_ACQUIRE);
     if (!h) return;
-    pb_bridge_fail(&h->bridge);
+    if (h->bridge.io) pb_bridge_fail(&h->bridge);
     retractAll(h, error ? error : -EIO);
 }
 

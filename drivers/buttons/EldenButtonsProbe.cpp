@@ -185,7 +185,7 @@ static void buttonsThread(void *, wait_result_t)
             printf("ELDEN-BTNS: hid reg=%d create=%u attach=%u start=%u\n",
                    rreg, (unsigned)(svc != nullptr), (unsigned)att, (unsigned)st);
             if (st) {
-                gHidService = svc;
+                __atomic_store_n(&gHidService, svc, __ATOMIC_RELEASE);
             } else {
                 if (att) svc->detach(gResource);
                 OSSafeReleaseNULL(svc);
@@ -277,6 +277,18 @@ static void buttonsThread(void *, wait_result_t)
 }
 
 } // namespace
+
+extern "C" int elden_buttons_inject_usage(uint32_t usage, uint32_t pressed)
+{
+    IOService *svc = __atomic_load_n(&gHidService, __ATOMIC_ACQUIRE);
+    if (!svc) return -1;
+    const uint64_t ts = mach_absolute_time();
+    __atomic_fetch_add(&pagani_input_key_events, 1u, __ATOMIC_RELAXED);
+    if (pressed) adreno830_dcvs_touch();
+    int drc = elden_buttons_service_dispatch(svc, ELDEN_HID_PAGE_CONSUMER, usage, pressed ? 1u : 0u, ts);
+    printf("ELDEN-BTNS: inject usage=%#x %s drc=%d\n", usage, pressed ? "down" : "up", drc);
+    return drc;
+}
 
 extern "C" void elden_buttons_probe(void)
 {

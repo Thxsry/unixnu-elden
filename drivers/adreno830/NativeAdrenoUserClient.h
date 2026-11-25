@@ -98,7 +98,7 @@ class NativeAdrenoUserClient final {
     uint32_t source_=NativeAdrenoRingSourceExternal;   /* whose jobs the queue meter counts them as (setRenderServer) */
     /* Metal GPU priority (MTLGPUPriority 0..5, -1 unset): urgent order {5,4,0,1,2,3}; high = {0,4,5}. */
     int32_t fg_prio_=-1,bg_prio_=-1;
-    bool high_prio_=false,allow_throttle_=true;
+    bool high_prio_=false,allow_throttle_=true,allow_heavy_pace_=true;
     /* A client owns a queue range once setScope() gave it one or it has submitted into the default one (a single client that never scopes
      * owns range 0). Before either, queue_base_ is only the default 0, which a scoped client may own, so a check of "this client's own
      * range" would test someone else's jobs. */
@@ -172,12 +172,14 @@ public:
     /* Metal GPU priority (MTLGPUPriority: 0 high, 1 normal, 2 low, 3 disabled/bg, 4 normal-high, 5 real-time). */
     static bool isHighPriorityValue(int32_t p) {return p==0 || p==4 || p==5;}
     static bool isHighPriorityFor(int32_t fg,int32_t bg,int32_t *out_role=nullptr);
+    static bool isFocalUiRole(int32_t role);
     IOReturn setPriority(const NativeAdrenoAbiPriority *request,bool *changed=nullptr,int32_t *out_role=nullptr);
     bool effectiveHighPriority(int32_t *out_role=nullptr) const;
     bool highPriority() const {return __atomic_load_n(&high_prio_,__ATOMIC_ACQUIRE);}
     int32_t fgPriority() const {return __atomic_load_n(&fg_prio_,__ATOMIC_ACQUIRE);}
     int32_t bgPriority() const {return __atomic_load_n(&bg_prio_,__ATOMIC_ACQUIRE);}
     void setAllowThrottle(bool allow) {allow_throttle_=allow;}
+    void setAllowHeavyPace(bool allow) {allow_heavy_pace_=allow;}
 
     /* Lock-free BO allocation & import helpers (Phase 1 outside connection->lock_, Phase 2 adoptBo under lock_). */
     uint32_t outputBits() const {return output_bits_;}
@@ -210,6 +212,8 @@ public:
     /* Unmaps if still mapped, then releases the backing object. A failure at
      * either step keeps the entry live and unmapped where possible. */
     IOReturn freeBo(const NativeAdrenoAbiBoFree *);
+    /* Two-phase BoFree: detaches handle & unmaps under connection->lock_ so page release runs lock-free. */
+    IOReturn detachBo(const NativeAdrenoAbiBoFree *request,NativeAdrenoMemory *out_mem,uint32_t *out_token);
     /* A submission. wait_fence is only validated (validateWaitFence): the ring orders it, there is no CPU wait. Besides the ABI's
      * answers it can return NativeAdrenoSubmitRetry (the caller has nothing in flight and the ring is full): the IOKit wrapper sleeps
      * on retryFence() without any lock and submits again (NativeAdrenoSubmitWithRetry); that status never reaches user space. */

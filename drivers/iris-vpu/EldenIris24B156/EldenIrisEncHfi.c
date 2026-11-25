@@ -251,7 +251,9 @@ int elden_iris_vpu35_enc_buf_sizes(uint32_t hfi_codec, uint32_t width, uint32_t 
     out->bitstream = enc_size_output_bitstream(cw, ch, rc_mode);
     out->bitstream_count = IRIS_HFI_ENC_BITSTREAM_COUNT;
 
-    out->nv12_stride = enc_align_up(width, 128u);
+    /* Match VTPV 'Epba' BytesPerRowAlignment=256 so 1080p (1920 -> 2048) matches IOSurface zero-copy
+     * natively at PORT_RAW START (vpu35_4v.mbn ignores LINEAR_STRIDE_SCAN changes after START). */
+    out->nv12_stride = enc_align_up(width, 256u);
     out->nv12_scan_y = enc_align_up(height, 32u);
     out->nv12_scan_uv = out->nv12_scan_y / 2u;
     out->nv12_size = enc_align_up(out->nv12_stride * (out->nv12_scan_y + out->nv12_scan_uv), 4096u);
@@ -376,14 +378,10 @@ static int enc_hfi_add_u64(EldenIrisHfi *hfi, IrisHfiHeader *hdr, uint32_t cap,
                           hfi->packet_id++, pay, (uint32_t)sizeof(pay));
 }
 
-static uint32_t enc_clamp_bitrate(uint32_t br, uint32_t codec, uint32_t profile)
+static uint32_t enc_clamp_bitrate(uint32_t br)
 {
     if (br == 0u) br = 4000000u;
-    const int is_cavlc = (codec == ELDEN_IRIS_ENC_CODEC_H264) &&
-                         (profile == ELDEN_IRIS_ENC_H264_PROF_BASELINE ||
-                          profile == ELDEN_IRIS_ENC_H264_PROF_CONSTRAINED_BL);
-    const uint32_t max_br = is_cavlc ? 220000000u : 160000000u;
-    if (br > max_br) br = max_br;
+    if (br > 220000000u) br = 220000000u;
     return br;
 }
 
@@ -394,7 +392,7 @@ uint32_t elden_iris_enc_hfi_build_port_none(EldenIrisHfi *hfi, uint32_t session_
     if (!hfi || !cfg || !buf || !session_id) return 0u;
     if (cfg->codec != ELDEN_IRIS_ENC_CODEC_H264 && cfg->codec != ELDEN_IRIS_ENC_CODEC_HEVC)
         return 0u;
-    if (cap < sizeof(IrisHfiHeader) + 2u * (sizeof(IrisHfiPacket) + 4u))
+    if (cap < sizeof(IrisHfiHeader) + 3u * (sizeof(IrisHfiPacket) + 4u))
         return 0u;
 
     const uint32_t hfi_codec = (cfg->codec == ELDEN_IRIS_ENC_CODEC_HEVC)
@@ -408,6 +406,9 @@ uint32_t elden_iris_enc_hfi_build_port_none(EldenIrisHfi *hfi, uint32_t session_
         return 0u;
     if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_STAGE, IRIS_HFI_PORT_NONE,
                         IRIS_HFI_PAYLOAD_U32, stage) != 0)
+        return 0u;
+    if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_PIPE, IRIS_HFI_PORT_NONE,
+                        IRIS_HFI_PAYLOAD_U32, 4u) != 0)
         return 0u;
     return hdr->size;
 }
@@ -428,12 +429,6 @@ uint32_t elden_iris_enc_hfi_build_port_raw(EldenIrisHfi *hfi, uint32_t session_i
     const uint32_t uv_ss = (nv12_stride << 16) | (nv12_scan_y / 2u);
     const uint32_t color = elden_iris_enc_pack_color_info(
         cfg->colorPrimaries, cfg->transferFn, cfg->ycbcrMatrix, cfg->fullRange);
-    const uint32_t br = enc_clamp_bitrate(cfg->bitrate, cfg->codec, cfg->profile);
-    const uint32_t gop = cfg->gopFrames ? cfg->gopFrames : 60u;
-    const int is_cbr = (cfg->rcMode == ELDEN_IRIS_ENC_RC_CBR_CFR ||
-                        cfg->rcMode == ELDEN_IRIS_ENC_RC_CBR_VFR);
-    uint32_t peak = cfg->peakBitrate;
-    if (is_cbr && peak < br) peak = br;
 
     IrisHfiHeader *hdr = (IrisHfiHeader *)buf;
     if (cap < sizeof(IrisHfiHeader)) return 0u;
@@ -451,15 +446,10 @@ uint32_t elden_iris_enc_hfi_build_port_raw(EldenIrisHfi *hfi, uint32_t session_i
                         IRIS_HFI_PAYLOAD_32_PACKED, color) != 0) return 0u;
     if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_BUF_HOST_MAX_COUNT, IRIS_HFI_PORT_RAW,
                         IRIS_HFI_PAYLOAD_U32, IRIS_HFI_ENC_HOST_MAX_COUNT) != 0) return 0u;
-    if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_TOTAL_BITRATE, IRIS_HFI_PORT_RAW,
-                        IRIS_HFI_PAYLOAD_U32, br) != 0) return 0u;
-    if (peak > 0u) {
-        peak = enc_clamp_bitrate(peak, cfg->codec, cfg->profile);
-        if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_TOTAL_PEAK_BITRATE, IRIS_HFI_PORT_RAW,
-                            IRIS_HFI_PAYLOAD_U32, peak) != 0) return 0u;
-    }
-    if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_MAX_GOP_FRAMES, IRIS_HFI_PORT_RAW,
-                        IRIS_HFI_PAYLOAD_U32, gop) != 0) return 0u;
+    /* NOTE: TOTAL_BITRATE, TOTAL_PEAK_BITRATE, and MAX_GOP_FRAMES MUST be sent AFTER
+     * build_port_bitstream (BITSTREAM_RES, FRAME_RATE, RATE_CONTROL, TIME_DELTA_RC) and
+     * PORT_RAW START (matches Linux iris_venc_streamon_output), otherwise VPU35 RC init
+     * ignores/overwrites the initial target bitrate! */
 
     return hdr->size;
 }
@@ -522,6 +512,110 @@ uint32_t elden_iris_enc_hfi_build_port_bitstream(EldenIrisHfi *hfi, uint32_t ses
     return hdr->size;
 }
 
+uint32_t elden_iris_enc_hfi_build_rc_caps(EldenIrisHfi *hfi, uint32_t session_id,
+                                          const EldenIrisEncConfig *cfg,
+                                          void *buf, uint32_t cap)
+{
+    if (!hfi || !cfg || !buf || !session_id) return 0u;
+    if (cfg->codec != ELDEN_IRIS_ENC_CODEC_H264 && cfg->codec != ELDEN_IRIS_ENC_CODEC_HEVC)
+        return 0u;
+    if (cap < sizeof(IrisHfiHeader)) return 0u;
+
+    const int is_hevc = (cfg->codec == ELDEN_IRIS_ENC_CODEC_HEVC);
+    const uint32_t prof = is_hevc ? ELDEN_IRIS_ENC_HEVC_PROF_MAIN : cfg->profile;
+    const uint32_t lvl = cfg->level
+        ? cfg->level
+        : elden_iris_enc_default_level(cfg->codec, cfg->width, cfg->height,
+                                       cfg->fpsNum, cfg->fpsDen);
+    const uint32_t fps_q16 = elden_iris_enc_fps_q16(cfg->fpsNum, cfg->fpsDen);
+    const uint32_t bitrate = enc_clamp_bitrate(cfg->bitrate ? cfg->bitrate : 4000000u);
+    const uint32_t gop = cfg->gopFrames ? cfg->gopFrames : 60u;
+    const int is_cbr = (cfg->rcMode == ELDEN_IRIS_ENC_RC_CBR_CFR ||
+                        cfg->rcMode == ELDEN_IRIS_ENC_RC_CBR_VFR);
+    const uint32_t default_vbr_peak = enc_clamp_bitrate(bitrate + (bitrate / 2u));
+    const uint32_t peak = is_cbr
+        ? enc_clamp_bitrate(cfg->peakBitrate >= bitrate ? cfg->peakBitrate : bitrate)
+        : (cfg->peakBitrate ? enc_clamp_bitrate(cfg->peakBitrate >= bitrate ? cfg->peakBitrate : bitrate)
+                            : default_vbr_peak);
+    /* Full 8-bit QP range [1..51] for I/P/B (enable mask 7 << 24) so VPU35 RC can compress
+     * high-entropy content down to 1 Mbps as well as expand up to 10+ Mbps cleanly. */
+    const uint32_t min_qp = 1u | (1u << 8) | (1u << 16) | (7u << 24);
+    const uint32_t max_qp = 51u | (51u << 8) | (51u << 16) | (7u << 24);
+
+    /* Constant-QP fallback for RC_OFF mode only (vpu35_4v.mbn encRCOffFrameQPCalc). */
+    const uint32_t fps = (cfg->fpsNum && cfg->fpsDen)
+        ? enc_max_u32(1u, cfg->fpsNum / cfg->fpsDen) : 30u;
+    const uint64_t pps = (uint64_t)(cfg->width ? cfg->width : 1280u) *
+                         (uint64_t)(cfg->height ? cfg->height : 720u) * (uint64_t)fps;
+    const uint64_t bpp_x1000 = pps ? (((uint64_t)bitrate * 1000ULL) / pps) : 100ULL;
+    uint32_t iqp, pqp;
+    if (bpp_x1000 <= 25ULL)      { iqp = 46u; pqp = 48u; }
+    else if (bpp_x1000 <= 50ULL) { iqp = 44u; pqp = 46u; }
+    else if (bpp_x1000 <= 80ULL) { iqp = 34u; pqp = 36u; }
+    else if (bpp_x1000 <= 120ULL){ iqp = 30u; pqp = 32u; }
+    else if (bpp_x1000 <= 200ULL){ iqp = 26u; pqp = 28u; }
+    else                         { iqp = 22u; pqp = 24u; }
+    const uint32_t init_qp = iqp | (pqp << 8) | (pqp << 16) | (7u << 24);
+
+    IrisHfiHeader *hdr = (IrisHfiHeader *)buf;
+    enc_hfi_begin(hdr, session_id, hfi->header_id++);
+
+    /* Matches Linux iris_venc_streamon_input/output apply_caps() + vpu35_4v.mbn validation table:
+     * TOTAL_BITRATE, TOTAL_PEAK_BITRATE, MAX_GOP_FRAMES -> PORT_RAW;
+     * FRAME_RATE, PROFILE, LEVEL, SEQ_HEADER_MODE, RATE_CONTROL, TIME_DELTA_RC,
+     * BITRATE_BOOST, MAINTAIN_MIN_QUALITY, CABAC, MAX_B, MIN/MAX_QP -> PORT_BITSTREAM. */
+    if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_FRAME_RATE, IRIS_HFI_PORT_BITSTREAM,
+                        IRIS_HFI_PAYLOAD_Q16, fps_q16) != 0) return 0u;
+    if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_PROFILE, IRIS_HFI_PORT_BITSTREAM,
+                        IRIS_HFI_PAYLOAD_U32_ENUM, prof) != 0) return 0u;
+    if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_LEVEL, IRIS_HFI_PORT_BITSTREAM,
+                        IRIS_HFI_PAYLOAD_U32_ENUM, lvl) != 0) return 0u;
+    if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_SEQ_HEADER_MODE, IRIS_HFI_PORT_BITSTREAM,
+                        IRIS_HFI_PAYLOAD_U32_ENUM, IRIS_HFI_SEQ_HDR_PREFIX_WITH_SYNC) != 0) return 0u;
+    if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_TOTAL_BITRATE, IRIS_HFI_PORT_RAW,
+                        IRIS_HFI_PAYLOAD_U32, bitrate) != 0) return 0u;
+    if (peak > 0u) {
+        if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_TOTAL_PEAK_BITRATE, IRIS_HFI_PORT_RAW,
+                            IRIS_HFI_PAYLOAD_U32, peak) != 0) return 0u;
+    }
+    if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_RATE_CONTROL, IRIS_HFI_PORT_BITSTREAM,
+                        IRIS_HFI_PAYLOAD_U32_ENUM, cfg->rcMode) != 0) return 0u;
+    if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_TIME_DELTA_RC, IRIS_HFI_PORT_BITSTREAM,
+                        IRIS_HFI_PAYLOAD_U32, 0u) != 0) return 0u;
+    if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_CONTENT_ADAPTIVE_CODING, IRIS_HFI_PORT_BITSTREAM,
+                        IRIS_HFI_PAYLOAD_U32, 0u) != 0) return 0u;
+    if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_BITRATE_BOOST, IRIS_HFI_PORT_BITSTREAM,
+                        IRIS_HFI_PAYLOAD_U32, 0u) != 0) return 0u;
+    if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_MAINTAIN_MIN_QUALITY, IRIS_HFI_PORT_BITSTREAM,
+                        IRIS_HFI_PAYLOAD_U32, 0u) != 0) return 0u;
+    if (is_cbr) {
+        /* 120 ms HRD VBV buffer (>= 100 ms vpu35_4v.mbn multi-pipe floor) prevents huge
+         * initial frame-0 burst on low-bitrate high-entropy streams while keeping full 4-pipe speed. */
+        if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_VBV_DELAY, IRIS_HFI_PORT_BITSTREAM,
+                            IRIS_HFI_PAYLOAD_U32, 120u) != 0) return 0u;
+    }
+    if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_MAX_GOP_FRAMES, IRIS_HFI_PORT_RAW,
+                        IRIS_HFI_PAYLOAD_U32, gop) != 0) return 0u;
+    if (!is_hevc) {
+        const uint32_t cabac = (prof == ELDEN_IRIS_ENC_H264_PROF_BASELINE ||
+                                prof == ELDEN_IRIS_ENC_H264_PROF_CONSTRAINED_BL) ? 0u : 1u;
+        if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_CABAC_SESSION, IRIS_HFI_PORT_BITSTREAM,
+                            IRIS_HFI_PAYLOAD_U32, cabac) != 0) return 0u;
+    }
+    if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_MAX_B_FRAMES, IRIS_HFI_PORT_BITSTREAM,
+                        IRIS_HFI_PAYLOAD_U32, 0u) != 0) return 0u;
+    if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_MIN_QP_PACKED, IRIS_HFI_PORT_BITSTREAM,
+                        IRIS_HFI_PAYLOAD_32_PACKED, min_qp) != 0) return 0u;
+    if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_MAX_QP_PACKED, IRIS_HFI_PORT_BITSTREAM,
+                        IRIS_HFI_PAYLOAD_32_PACKED, max_qp) != 0) return 0u;
+    if (cfg->rcMode == ELDEN_IRIS_ENC_RC_OFF) {
+        if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_QP_PACKED, IRIS_HFI_PORT_RAW,
+                            IRIS_HFI_PAYLOAD_32_PACKED, init_qp) != 0) return 0u;
+    }
+
+    return hdr->size;
+}
+
 uint32_t elden_iris_enc_hfi_build_comv_count(EldenIrisHfi *hfi, uint32_t session_id,
                                              uint32_t comv_count,
                                              void *buf, uint32_t cap)
@@ -550,10 +644,12 @@ uint32_t elden_iris_enc_hfi_build_dyn_param(EldenIrisHfi *hfi, uint32_t session_
     case ELDEN_IRIS_ENC_PARAM_BITRATE:
         prop = IRIS_HFI_PROP_TOTAL_BITRATE;
         if (v32 == 0u) return 0u;
+        v32 = enc_clamp_bitrate(v32);
         break;
     case ELDEN_IRIS_ENC_PARAM_PEAK_BITRATE:
         prop = IRIS_HFI_PROP_TOTAL_PEAK_BITRATE;
         if (v32 == 0u) return 0u;
+        v32 = enc_clamp_bitrate(v32);
         break;
     case ELDEN_IRIS_ENC_PARAM_GOP_FRAMES:
         prop = IRIS_HFI_PROP_MAX_GOP_FRAMES;
@@ -661,6 +757,8 @@ int elden_iris_enc_annexb_to_avcc(uint32_t codec, const uint8_t *src, uint32_t s
                 info->pps_off = nal_start;
                 info->pps_len = nal_len;
                 is_ps = 1;
+            } else if (ntype == 35u) {
+                is_ps = 1; /* Strip HEVC AUD so parameter sets stay adjacent to IDR */
             } else if (ntype == 19u || ntype == 20u || ntype == 21u) {
                 info->is_keyframe = 1u;
             }
@@ -676,6 +774,8 @@ int elden_iris_enc_annexb_to_avcc(uint32_t codec, const uint8_t *src, uint32_t s
                 info->pps_off = nal_start;
                 info->pps_len = nal_len;
                 is_ps = 1;
+            } else if (ntype == 9u) {
+                is_ps = 1; /* Strip H.264 AUD so SPS+PPS stay adjacent to IDR */
             } else if (ntype == 5u) {
                 info->is_keyframe = 1u;
             }
@@ -731,7 +831,9 @@ uint32_t elden_iris_enc_build_avcc(const uint8_t *sps, uint32_t sps_len,
 {
     if (!sps || !pps || !out) return 0u;
     if (sps_len < 4u || sps_len > 65535u || pps_len < 1u || pps_len > 65535u) return 0u;
-    const uint32_t total = 11u + sps_len + pps_len;
+    const uint8_t prof_idc = sps[1];
+    const int has_high_ext = (prof_idc == 100u || prof_idc == 110u || prof_idc == 122u || prof_idc == 244u);
+    const uint32_t total = 11u + sps_len + pps_len + (has_high_ext ? 4u : 0u);
     if (total > cap) return 0u;
 
     uint32_t pos = 0u;
@@ -750,6 +852,13 @@ uint32_t elden_iris_enc_build_avcc(const uint8_t *sps, uint32_t sps_len,
     pos += 2u;
     memcpy(out + pos, pps, pps_len);
     pos += pps_len;
+    if (has_high_ext) {
+        /* ISO 14496-15 §5.3.3.1.2 High/High10/422/444 extension (4:2:0, 8-bit luma/chroma, 0 SPS ext) */
+        out[pos++] = 0xfdu; /* 6 bits '111111' | chroma_format=1 (4:2:0) */
+        out[pos++] = 0xf8u; /* 5 bits '11111'  | bit_depth_luma_minus8=0 */
+        out[pos++] = 0xf8u; /* 5 bits '11111'  | bit_depth_chroma_minus8=0 */
+        out[pos++] = 0x00u; /* numOfSequenceParameterSetExt=0 */
+    }
     return pos;
 }
 

@@ -9,7 +9,7 @@
  
  /* Translate hypercall error code to syscall error code */
  static int
-@@ -147,6 +149,37 @@
+@@ -147,6 +149,38 @@
  #endif
  
  	vmm_present = !!vmm_present;
@@ -31,14 +31,15 @@
 +		elden_vmm_user = (value == 0 || value == 2) ? value : 1;
 +	}
 +	/*
-+	 * WebKit's GPU process (com.apple.WebKit.GPU, or GPUExtension) is answered 0 in
-+	 * every mode: WebGPU refuses an adapter on a VM (WebKit HardwareCapabilities
-+	 * isPhysicalHardware), and the GPU is this device's own. p_name, not p_comm:
-+	 * p_comm keeps 16 characters, the same for every com.apple.WebKit.* process.
++	 * WebKit's GPU process (com.apple.WebKit.GPU) and bluetoothd are answered 0
++	 * in every mode: WebGPU refuses an adapter on a VM, and bluetoothd skips chip
++	 * init ("running inside a Virtual Machine") when kern.hv_vmm_present != 0.
++	 * p_name for WebKit (p_comm truncates at 16 chars); p_comm for bluetoothd.
 +	 */
 +	if (vmm_present && req->p != NULL && req->p != kernproc) {
 +		if (elden_vmm_user == 0 ||
 +		    (elden_vmm_user == 2 && strncmp(req->p->p_comm, "backboardd", MAXCOMLEN) == 0) ||
++		    strncmp(req->p->p_comm, "bluetoothd", MAXCOMLEN) == 0 ||
 +		    strncmp(req->p->p_name, "com.apple.WebKit.GPU", strlen("com.apple.WebKit.GPU")) == 0) {
 +			vmm_present = 0;
 +		}

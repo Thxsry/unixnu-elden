@@ -76,6 +76,7 @@ typedef struct EldenIrisSessEvents {
     uint8_t       got_drain;
     uint8_t       got_drain_last;
     uint8_t       got_psc;
+    uint8_t       got_opsc;
     uint8_t       got_psc_last;
     uint8_t       got_data_corrupt;
     uint8_t       got_no_output;

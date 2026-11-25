@@ -16,7 +16,11 @@ typedef struct NmbBuffer NmbBuffer;
 typedef struct NmbHeap NmbHeap;
 typedef struct NmbTexture NmbTexture;
 typedef struct NmbLibrary NmbLibrary;
+typedef struct NmbDynamicLibrary NmbDynamicLibrary;
 typedef struct NmbFunction NmbFunction;
+typedef struct NmbFunctionHandle NmbFunctionHandle;
+typedef struct NmbVisibleFunctionTable NmbVisibleFunctionTable;
+typedef struct NmbRateMap NmbRateMap;
 typedef struct NmbComputePipeline NmbComputePipeline;
 typedef struct NmbRenderPipeline NmbRenderPipeline;
 typedef struct NmbSampler NmbSampler;
@@ -222,8 +226,17 @@ bool nmb_texture_get_bytes(const NmbTexture *, void *bytes, uint64_t bytes_per_r
 /* A metallib (a universal one gives its AIR64 slice), or with air set bare AIR bitcode. */
 NmbLibrary *nmb_library_new(NmbDevice *, const void *bytes, size_t length, bool air);
 void nmb_library_release(NmbLibrary *);
+uint64_t nmb_library_type(const NmbLibrary *);
+size_t nmb_library_install_name(const NmbLibrary *, char *out, size_t size);
 uint32_t nmb_library_function_count(const NmbLibrary *);
 size_t nmb_library_function_name(const NmbLibrary *, uint32_t index, char *out, size_t size);
+
+/* Dynamic libraries (MTLDynamicLibrary). */
+NmbDynamicLibrary *nmb_dynamic_library_new(NmbDevice *, NmbLibrary *);
+NmbDynamicLibrary *nmb_dynamic_library_new_with_url(NmbDevice *, const char *path);
+void nmb_dynamic_library_release(NmbDynamicLibrary *);
+size_t nmb_dynamic_library_install_name(const NmbDynamicLibrary *, char *out, size_t size);
+bool nmb_dynamic_library_serialize(const NmbDynamicLibrary *, const char *path);
 NmbFunction *nmb_function_new(NmbLibrary *, const char *name);
 /* A function specialized with constant values (newFunctionWithName:constantValues:error:): type is Metal's MTLDataType, name is null for an
  * indexed value; bytes holds the value's bytes. */
@@ -233,8 +246,13 @@ NmbFunction *nmb_function_new_specialized(NmbLibrary *, const char *name, const 
 NmbFunction *nmb_function_new_zero_constants(NmbLibrary *, const char *name);
 /* nmb_function_new_specialized, with every declared constant the caller left out set to zero (false for a bool). */
 NmbFunction *nmb_function_new_specialized_zero_rest(NmbLibrary *, const char *name, const struct NmbConstant *constants, uint32_t count);
+/* newFunctionWithDescriptor:error: preserves MTLFunctionOptions (including MTLFunctionOptionCompileToBinary) and specializedName. */
+NmbFunction *nmb_function_new_with_descriptor(NmbLibrary *, const char *name, const char *specialized_name,
+                                              const struct NmbConstant *constants, uint32_t count, bool has_constants,
+                                              uint64_t options);
 void nmb_function_release(NmbFunction *);
 bool nmb_function_set_specialized_name(NmbFunction *, const char *);
+uint64_t nmb_function_options(const NmbFunction *);
 /* Metal's MTLFunctionType (1 vertex, 2 fragment, 3 kernel, ...). */
 uint64_t nmb_function_type(const NmbFunction *);
 uint64_t nmb_function_patch_type(const NmbFunction *);              /* MTLPatchType */
@@ -277,6 +295,14 @@ struct NmbRenderPipelineDescriptor {
         uint64_t present, sample_mask, sample_coverage_bits, sample_coverage_invert, alpha_test_enabled, alpha_test_function,
             logic_operation_enabled, logic_operation, clip_distance_enable_mask, fragment_depth_compare_clamp_mask, open_gl_mode_enabled;
     } private_state;
+    NmbFunction *const *vertex_binary_linked; uint64_t vertex_binary_linked_count;
+    NmbFunction *const *fragment_binary_linked; uint64_t fragment_binary_linked_count;
+    NmbDynamicLibrary *const *vertex_preloaded; uint64_t vertex_preloaded_count;
+    NmbDynamicLibrary *const *fragment_preloaded; uint64_t fragment_preloaded_count;
+    uint64_t support_adding_vertex_binary_functions;
+    uint64_t support_adding_fragment_binary_functions;
+    uint64_t max_vertex_call_stack_depth;
+    uint64_t max_fragment_call_stack_depth;
 };
 NmbRenderPipeline *nmb_render_pipeline_new(NmbDevice *, const struct NmbRenderPipelineDescriptor *);
 /* Descriptor binaryArchives and MTLPipelineOption bits. NULL options means defaults.
@@ -289,6 +315,8 @@ struct NmbComputePipelineDescriptor {
     /* linkedFunctions.functions and .privateFunctions: visible functions the kernel calls. */
     NmbFunction *const *linked; uint64_t linked_count;
     NmbFunction *const *private_linked; uint64_t private_linked_count;
+    NmbFunction *const *binary_linked; uint64_t binary_linked_count;
+    NmbDynamicLibrary *const *preloaded; uint64_t preloaded_count;
 };
 NmbComputePipeline *nmb_compute_pipeline_new_with_options(NmbDevice *, NmbFunction *, const struct NmbPipelineOptions *);
 NmbComputePipeline *nmb_compute_pipeline_new_with_descriptor(NmbDevice *, const struct NmbComputePipelineDescriptor *, const struct NmbPipelineOptions *);
@@ -384,6 +412,7 @@ struct NmbRenderPassDescriptor {
     uint64_t width, height, array_length, samples;
     NmbBuffer *visibility; /* the pass's visibility result buffer, or null */
     uint64_t tile_width, tile_height, imageblock_sample_length, threadgroup_memory_length; /* 0: Metal's defaults */
+    const NmbRateMap *rate_map; /* MTLRenderPassDescriptor.rasterizationRateMap, or null */
 };
 NmbEncoder *nmb_render_encoder_new(NmbCommandBuffer *, const struct NmbRenderPassDescriptor *);
 bool nmb_encoder_end(NmbEncoder *);
@@ -410,6 +439,10 @@ typedef struct {
  uint64_t linked_count;
  NmbFunction *const *private_linked;
  uint64_t private_linked_count;
+ NmbFunction *const *binary_linked;
+ uint64_t binary_linked_count;
+ NmbDynamicLibrary *const *preloaded;
+ uint64_t preloaded_count;
 } NmbTilePipelineDescriptor;
 NmbRenderPipeline *nmb_tile_pipeline_new(NmbDevice *, const NmbTilePipelineDescriptor *, const struct NmbPipelineOptions *options);
 bool nmb_render_tile_size(NmbEncoder *, uint64_t *size);   // width, height
@@ -522,6 +555,47 @@ bool nmb_icb_compute_command(NmbIcb *, uint64_t at, const struct NmbIcbCommand *
 bool nmb_encoder_execute_icb(NmbEncoder *, NmbIcb *, uint64_t location, uint64_t length);
 /* useResource: kind 0 NmbBuffer, 1 NmbTexture, 2 NmbIcb; stages 0 = vertex|fragment (render encoders). */
 bool nmb_encoder_use_resource(NmbEncoder *, uint32_t kind, void *resource, uint64_t usage, uint64_t stages);
+
+/* Additional binary functions, function handles, and visible function tables (MTLVisibleFunctionTable / MTLFunctionHandle). */
+NmbComputePipeline *nmb_compute_pipeline_add_binary_functions(const NmbComputePipeline *, NmbFunction *const *functions, uint64_t count);
+NmbRenderPipeline *nmb_render_pipeline_add_binary_functions(const NmbRenderPipeline *, NmbFunction *const *vertex, uint64_t vertex_count,
+                                                            NmbFunction *const *fragment, uint64_t fragment_count,
+                                                            NmbFunction *const *tile, uint64_t tile_count);
+NmbFunctionHandle *nmb_compute_pipeline_function_handle(const NmbComputePipeline *, const NmbFunction *);
+NmbFunctionHandle *nmb_render_pipeline_function_handle(const NmbRenderPipeline *, const NmbFunction *, uint64_t stage);
+void nmb_function_handle_release(NmbFunctionHandle *);
+size_t nmb_function_handle_name(const NmbFunctionHandle *, char *out, size_t size);
+bool nmb_function_handle_equal(const NmbFunctionHandle *, const NmbFunctionHandle *);
+NmbVisibleFunctionTable *nmb_compute_pipeline_new_vft(const NmbComputePipeline *, uint64_t function_count);
+NmbVisibleFunctionTable *nmb_render_pipeline_new_vft(const NmbRenderPipeline *, uint64_t function_count, uint64_t stage);
+void nmb_vft_release(NmbVisibleFunctionTable *);
+bool nmb_vft_set_function(const NmbVisibleFunctionTable *, const NmbFunctionHandle *, uint32_t index);
+bool nmb_vft_set_functions(const NmbVisibleFunctionTable *, const NmbFunctionHandle *const *functions, size_t count, uint32_t first);
+bool nmb_vft_info(const NmbVisibleFunctionTable *, uint64_t out[2]); /* gpu_resource_id, allocated_size */
+/* stage: 0 compute, 1 vertex, 2 fragment, 3 tile */
+bool nmb_encoder_set_vft(NmbEncoder *, uint32_t stage, const NmbVisibleFunctionTable *, uint32_t index);
+bool nmb_argument_encoder_set_vft(NmbArgumentEncoder *, const NmbVisibleFunctionTable *, uint32_t index);
+
+/* Rasterization rate maps (MTLRasterizationRateMap). */
+struct NmbRateMapLayer {
+    const float *horizontal; size_t horizontal_count;
+    const float *vertical; size_t vertical_count;
+};
+struct NmbRateMapDescriptor {
+    uint32_t screen_width, screen_height;
+    const struct NmbRateMapLayer *layers; size_t layer_count;
+    const char *label;
+    uint64_t mutability;
+};
+NmbRateMap *nmb_rate_map_new(NmbDevice *, const struct NmbRateMapDescriptor *);
+void nmb_rate_map_release(NmbRateMap *);
+bool nmb_rate_map_reset(const NmbRateMap *, const struct NmbRateMapDescriptor *);
+/* out: screen_w, screen_h, screen_d, gran_w, gran_h, gran_d, layer_count, param_size, param_align */
+bool nmb_rate_map_info(const NmbRateMap *, uint64_t out[9]);
+bool nmb_rate_map_physical_size(const NmbRateMap *, uint64_t layer, uint64_t out[3]);
+bool nmb_rate_map_screen_to_physical(const NmbRateMap *, float x, float y, uint64_t layer, float out[2]);
+bool nmb_rate_map_physical_to_screen(const NmbRateMap *, float x, float y, uint64_t layer, float out[2]);
+bool nmb_rate_map_copy_parameters(const NmbRateMap *, NmbBuffer *, uint64_t offset);
 
 #ifdef __cplusplus
 }

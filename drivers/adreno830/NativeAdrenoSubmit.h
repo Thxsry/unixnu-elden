@@ -19,7 +19,7 @@ enum : uint32_t {
     NativeAdrenoSubmitHighContentionUs=50000,              /* contention window after a high-priority submit (50 ms) */
     NativeAdrenoSubmitHeavyEmaUs=6000,                     /* heavy low-prio client threshold (>6 ms EMA GPU time) */
     NativeAdrenoSubmitPostHighWindowUs=2500,               /* post-high-prio completion launch window (<=2.5 ms) */
-    NativeAdrenoSubmitHeavyPaceUs=200000,                  /* minimum spacing between heavy low-prio submits under contention (200 ms, breaks 33 ms resonance) */
+    NativeAdrenoSubmitHeavyPaceUs=200000,                  /* 200 ms spacing for heavy non-focal clients under contention (breaks 28-33 ms resonance) */
     NativeAdrenoSubmitHistory=64,                          /* fences remembered for fault attribution */
 };
 
@@ -86,6 +86,7 @@ class NativeAdrenoSubmit final {
     void *table_cookie_=nullptr;
     bool attached_=false,poisoned_=false,halted_=false;
     volatile uint32_t high_prio_waiters_=0;
+    volatile uint32_t last_high_fence_=0;
     uint64_t last_high_submit_us_=0;
     uint64_t last_high_complete_us_=0;
     uint64_t last_job_complete_us_=0;
@@ -137,11 +138,13 @@ public:
 
     IOReturn submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitBuffer *,size_t,uint32_t queue,uint32_t *fence,
         uint32_t *retry_fence=nullptr,uint32_t context=0,uint32_t source=NativeAdrenoRingSourceExternal,
-        bool high_prio=false,uint64_t now_us=0,bool allow_throttle=true,uint32_t *retry_wait_us=nullptr);
+        bool high_prio=false,uint64_t now_us=0,bool allow_throttle=true,uint32_t *retry_wait_us=nullptr,
+        bool allow_heavy_pace=true);
     IOReturn submit(const NativeAdrenoSubmitBuffer *buffers,size_t count,uint32_t queue,uint32_t *fence,
         uint32_t *retry_fence=nullptr,uint32_t context=0,uint32_t source=NativeAdrenoRingSourceExternal,
-        bool high_prio=false,uint64_t now_us=0,bool allow_throttle=true,uint32_t *retry_wait_us=nullptr)
-    {return submit(vm_,buffers,count,queue,fence,retry_fence,context,source,high_prio,now_us,allow_throttle,retry_wait_us);}
+        bool high_prio=false,uint64_t now_us=0,bool allow_throttle=true,uint32_t *retry_wait_us=nullptr,
+        bool allow_heavy_pace=true)
+    {return submit(vm_,buffers,count,queue,fence,retry_fence,context,source,high_prio,now_us,allow_throttle,retry_wait_us,allow_heavy_pace);}
 
     bool queueOutstanding(uint32_t queue) const;
     bool rangeOutstanding(uint32_t first,uint32_t count) const;
@@ -152,6 +155,7 @@ public:
     bool issued(uint64_t fence) const;
     bool completed(uint32_t fence) const;
     uint32_t lastSubmitted() const;
+    uint32_t lastHighSubmitted() const {return __atomic_load_n(&last_high_fence_,__ATOMIC_ACQUIRE);}
     IOReturn rangesInFlight(uint32_t completed,uint32_t issued,uint32_t *ranges) const;
     /* Returns kIOReturnSuccess and *client_id when every fence in (completed, issued] belongs to one client_id. */
     IOReturn clientInFlight(uint32_t completed,uint32_t issued,uint32_t *client_id) const;

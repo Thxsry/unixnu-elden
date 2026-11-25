@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Host ASan/UBSan verification of Phase 1 Wcn7861Hci.c stage=16 fix:
- *  - Real WCN7861 Peach 2.0 hardware returns h4.buf[8] == 0x02 (EDL_APP_VER_RES_EVT)
- *    in the 21-byte Command Complete for 0xfc00 sub=0x19.
+ *  - Real WCN7861 Peach 2.0 hardware returns h4.buf[8] == 0x0c (12-byte qca_btsoc_version
+ *    payload length) in the 21-byte Command Complete for 0xfc00 sub=0x19.
  *  - Synthetic fixtures return h4.buf[8] == 0x00.
- *  - Any other value (e.g. 0x01, 0x03, 0x05, 0xff) MUST still be rejected with
+ *  - Any other value (e.g. 0x01, 0x02, 0x05, 0xff) MUST still be rejected with
  *    EldenWcnStartupIdentity (-19) at stage=16 (EldenWcnHciVersion) and poison the session. */
 #define main upstream_startup_main
 #include "TestWcn7861Startup.c"
@@ -127,18 +127,18 @@ int main(int argc, char **argv)
     size_t sz[5];
     for (unsigned i = 0; i < 5; ++i) fw[i] = load(argv[i + 1], &sz[i]);
 
-    /* 1. Real Peach 2.0 hardware: f[8] == 0x02 (EDL_APP_VER_RES_EVT) MUST pass! */
-    EldenWcnHci h2 = {0};
-    int rc2 = run_case(fw, sz, 0x02, &h2);
-    CHECK(rc2 == 0 && h2.ready && !h2.poisoned && h2.stage == EldenWcnHciReady && h2.reported_patch == 0x80ab);
+    /* 1. Real Peach 2.0 hardware: f[8] == 0x0c (12-byte payload length) MUST pass! */
+    EldenWcnHci h12 = {0};
+    int rc12 = run_case(fw, sz, 0x0c, &h12);
+    CHECK(rc12 == 0 && h12.ready && !h12.poisoned && h12.stage == EldenWcnHciReady && h12.reported_patch == 0x80ab);
 
     /* 2. Synthetic fixture: f[8] == 0x00 MUST pass! */
     EldenWcnHci h0 = {0};
     int rc0 = run_case(fw, sz, 0x00, &h0);
     CHECK(rc0 == 0 && h0.ready && !h0.poisoned && h0.stage == EldenWcnHciReady && h0.reported_patch == 0x80ab);
 
-    /* 3. Unexpected rtype codes (0x01, 0x03, 0x05, 0xff) MUST fail at stage=16 with -19! */
-    const uint8_t bad_codes[] = { 0x01, 0x03, 0x05, 0xff };
+    /* 3. Unexpected length/codes (0x01, 0x02, 0x05, 0xff) MUST fail at stage=16 with -19! */
+    const uint8_t bad_codes[] = { 0x01, 0x02, 0x05, 0xff };
     for (unsigned i = 0; i < sizeof(bad_codes); ++i) {
         EldenWcnHci hb = {0};
         int rcb = run_case(fw, sz, bad_codes[i], &hb);
@@ -146,6 +146,6 @@ int main(int argc, char **argv)
     }
 
     for (unsigned i = 0; i < 5; ++i) free(fw[i]);
-    printf("PASS Wcn7861Hci stage=16 rtype tests (0x02 Peach20 OK, 0x00 OK, 4 invalid rejected; %u checks)\n", checks);
+    printf("PASS Wcn7861Hci stage=16 tests (0x0c Peach20 OK, 0x00 OK, 4 invalid rejected; %u checks)\n", checks);
     return 0;
 }

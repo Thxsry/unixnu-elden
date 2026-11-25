@@ -96,6 +96,7 @@ struct A830DcvsConfig {
     /* policy (4.16) */
     uint32_t windowMs=16;               /* timer window when no TE arrives */
     uint32_t teTimeoutMs=50;            /* TEs older than this: back to the timer */
+    uint8_t teWindowVsyncs=2;           /* TEs per DCVS window (kernel governor overrides to 1 = 8.33 ms @120Hz) */
     uint16_t targetBusyPermille=750;
     uint16_t upBusyPermille=900,upJump=2,upBoostPermille=1250,upMarginPermille=1100;
     uint16_t downMarginPermille=850,downWindows=4,downWindowsAfterUp=6;

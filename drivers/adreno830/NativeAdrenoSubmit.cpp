@@ -228,10 +228,14 @@ IOReturn NativeAdrenoSubmit::retireCompletedLocked(uint64_t now_us)
             uint64_t started=single_done->start_us;
             if(!started)started=last_job_complete_us_>single_done->submit_us?last_job_complete_us_:single_done->submit_us;
             if(started && done_us>=started) {
-                updateClientEmaLocked(single_done->queue/NativeAdrenoSubmitRangeQueues,single_done->context,done_us-started);
+                const uint64_t dur=done_us-started;
+                if(dur<=100000u)
+                    updateClientEmaLocked(single_done->queue/NativeAdrenoSubmitRangeQueues,single_done->context,dur);
             }
         } else if(same_client && earliest_start && done_us>=earliest_start) {
-            updateClientEmaLocked(common_range,common_ctx,(done_us-earliest_start)/completed_count);
+            const uint64_t dur=(done_us-earliest_start)/completed_count;
+            if(dur<=100000u)
+                updateClientEmaLocked(common_range,common_ctx,dur);
         }
         last_job_complete_us_=done_us;
         if(any_high)last_high_complete_us_=done_us;
@@ -351,7 +355,7 @@ size_t NativeAdrenoSubmit::outstanding() const
 }
 IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitBuffer *buffers,size_t count,uint32_t queue,
     uint32_t *fence,uint32_t *retry_fence,uint32_t context,uint32_t source,bool high_prio,uint64_t now_us,bool allow_throttle,
-    uint32_t *retry_wait_us)
+    uint32_t *retry_wait_us,bool allow_heavy_pace)
 {
     if(!fence)return kIOReturnBadArgument;
     *fence=0;
@@ -423,7 +427,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                     ++stats_.retries;
                     return NativeAdrenoSubmitRetry;
                 }
-                if(high_recent && pacing && pacing->ema_gpu_us>NativeAdrenoSubmitHeavyEmaUs) {
+                if(allow_heavy_pace && high_recent && pacing && pacing->ema_gpu_us>NativeAdrenoSubmitHeavyEmaUs) {
                     uint32_t hi_unfinished=0;
                     const uint32_t hi_newest=newestHighFenceLocked(&hi_unfinished);
                     const bool hi_in_flight=hi_unfinished>0;
@@ -557,6 +561,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     }
     ++stats_.submissions;
     if(high_prio) {
+        __atomic_store_n(&last_high_fence_,value,__ATOMIC_RELEASE);
         if(eff_now_us)last_high_submit_us_=eff_now_us;
         __atomic_fetch_add(&native_adreno_prio_stats[1],1u,__ATOMIC_RELAXED);
     } else {

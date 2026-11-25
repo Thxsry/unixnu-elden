@@ -115,8 +115,9 @@ uint32_t elden_iris_hfi_build_sys_init(EldenIrisHfi *hfi, void *buf, uint32_t ca
     IrisHfiHeader *hdr = (IrisHfiHeader *)buf;
     hfi_hdr_begin(hdr, 0u, hfi->header_id++);
 
-    /* SM8750 UBWC 5.0 parameters from Linux drivers/soc/qcom/ubwc_config.c (sm8750_data). */
-    const struct { uint32_t type, flags, val; } pkts[8] = {
+    /* SM8750 UBWC 5.0 parameters from Linux drivers/soc/qcom/ubwc_config.c (sm8750_data)
+     * plus FATAL|ERROR (0x3) firmware debug queue logging so DBGQ captures any reject reason. */
+    const struct { uint32_t type, flags, val; } pkts[9] = {
         { IRIS_HFI_CMD_INIT,
           IRIS_HFI_HOST_INTR_REQ | IRIS_HFI_HOST_RESP_REQ | IRIS_HFI_HOST_NON_DISC,
           IRIS_VIDEO_ARCH_LX },
@@ -127,8 +128,9 @@ uint32_t elden_iris_hfi_build_sys_init(EldenIrisHfi *hfi, void *buf, uint32_t ca
         { IRIS_HFI_PROP_UBWC_SWZL_L2,  0u, 1u  },
         { IRIS_HFI_PROP_UBWC_SWZL_L3,  0u, 1u  },
         { IRIS_HFI_PROP_UBWC_SPREAD,   0u, 1u  }, /* bank_spread = true */
+        { IRIS_HFI_PROP_DEBUG_LOG_LEVEL, 0u, 0x18u }, /* ERROR (0x08) | FATAL (0x10) */
     };
-    for (unsigned i = 0; i < 8u; ++i) {
+    for (unsigned i = 0; i < 9u; ++i) {
         uint32_t v = pkts[i].val;
         if (hfi_pkt_append(hdr, cap, pkts[i].type, pkts[i].flags,
                            IRIS_HFI_PAYLOAD_U32, IRIS_HFI_PORT_NONE,
@@ -500,6 +502,7 @@ void elden_iris_hfi_parse_sess_msg(const void *msg_buf, uint32_t msg_bytes,
                         break;
                     case IRIS_HFI_CMD_SETTINGS_CHANGE:
                         if (pkt.port == IRIS_HFI_PORT_BITSTREAM) ev->got_psc = 1u;
+                        else if (pkt.port == IRIS_HFI_PORT_RAW) ev->got_opsc = 1u;
                         break;
                     case IRIS_HFI_CMD_BUFFER:
                         if (pkt.payload_info != IRIS_HFI_PAYLOAD_NONE &&
@@ -532,7 +535,7 @@ void elden_iris_vpu35_buf_sizes(uint32_t hfi_codec, uint32_t width, uint32_t hei
     memset(out, 0, sizeof(*out));
     if (width < 64u) width = 64u;
     if (height < 64u) height = 64u;
-    if (fw_min_count < 4u) fw_min_count = 4u;
+    if (fw_min_count < 1u) fw_min_count = 1u;
 
     /* BIN (num_vpp_pipes = 4) */
     const uint32_t aw16 = iris_align_up(width, 16u);

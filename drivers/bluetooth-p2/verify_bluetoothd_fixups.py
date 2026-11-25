@@ -26,7 +26,7 @@ DEFAULT_OUT = Path(__file__).resolve().parent / 'bluetoothd-fixups-24b156.json'
 EXPECTED_SHA256 = 'cc0e4f55af7a21c9621f98da11f738dfbcc3a419aa25240d7dae84c6d0538c79'
 EXPECTED_UUID = '5bc9e651-b0d3-34dd-b99f-6aea0b691519'
 BASE = 0x100000000
-CS_TEXT_FIXUP_MAX = 32
+CS_TEXT_FIXUP_MAX = 64
 CS_TEXT_FIXUP_BYTES = 16
 EXISTING_FIXUPS = 11  # dyld_shared_cache_arm64e.01 (6) + .32 (5) in build-v28b.sh
 
@@ -35,8 +35,10 @@ VA_SKYWALK_CBZ       = BASE + 0x273f68  # cbz w0, 0x10027401c after strcmp(path,
 VA_CHIP_THUNK        = BASE + 0x4b0cb8  # b 0x1004aff88 (called by all 95 ChipModel factory branches)
 VA_CHIP_CTOR         = BASE + 0x4aff88  # ChipModel::ChipModel(this, type)
 VA_FACTORY_FALLBACK  = BASE + 0x51931c  # cbz w0, 0x100519370 (last unknown-product check in factory)
-VA_CAVE_START        = BASE + 0x003880  # zero header padding 0x3880..0x3a30 (432 B)
-VA_CAVE_END          = BASE + 0x003a30
+# CRITICAL: Keep cave inside __text (dead tail of 0x1004b2168 after our ret at 0x4b217c),
+# NEVER in Mach-O header pages 0x0..0x3fff (mutating header pages breaks AMFI vc on respawn!).
+VA_CAVE_START        = BASE + 0x4b2180  # 40 B dead tail of supportsExtendedScan (0x4b2180..0x4b21a7)
+VA_CAVE_END          = BASE + 0x4b21a8
 VA_VENDOR_REG        = BASE + 0x37c1b0  # sub w9, w0, #1 -> accepts 1..6000; change to mov w9, w0 to allow type 0
 VA_OPT_HOST_BUF      = BASE + 0x32f484  # initCmdHostBufferSizeCB: mov x0, x19 -> mov x0, xzr
 VA_OPT_HOST_FLOW     = BASE + 0x32f4bc  # initCmdHostFlowControlCB: b.ne +0x38 -> cbz w0, +0x38
@@ -46,10 +48,25 @@ VA_INIT_CTX          = BASE + 0xc3b5c0  # init chain context pointer global
 VA_INIT_CHAIN_NEXT   = BASE + 0x3dbd70  # advance to next init chain step (starts with pacibsp)
 VA_SUPPORT_CMDS      = BASE + 0xcbe808  # 64-byte Read_Local_Supported_Commands bitmap (used by 0x100064e8c)
 VA_EXT_SCAN_GETTER   = BASE + 0x4b2168  # ChipModel::supportsExtendedScan (vtable +0xac0, called at 0x1005657b8)
+VA_EXT_ADV_GETTER    = BASE + 0x4b15c0  # ChipModel::supportsExtendedAdvertising (vtable +0xa30, called at 0x100565ac4)
+VA_INIT_EXT_SCAN_CBZ = BASE + 0x565790  # initExtScan: cbz w0, 0x10056592c (Apple/Broadcom chip gate)
+VA_INIT_EXT_ADV_CBZ  = BASE + 0x565a9c  # initExtAdv:  cbz w0, 0x100565c38 (Apple/Broadcom chip gate)
+VA_BTSPEC_ADV_GETTER = BASE + 0x4b2234  # ChipModel::supportsBtSpecAdvSets (vtable +0xad8, called at 0x100569c50+path)
+VA_INIT_BTSPEC_ADV_CBZ = BASE + 0x569c50  # initBtSpecAdvSets: cbz w0, 0x100569dec (Apple/Broadcom chip gate)
+VA_ENH_CONN_GETTER   = BASE + 0x4b21c0  # ChipModel::supportsEnhancedConnections (vtable +0xac8, called at 0x100569f5c+path)
+VA_INIT_ENH_CONN_CBZ = BASE + 0x569f5c  # initEnhConn: cbz w0, 0x10056a0f8 (Apple/Broadcom chip gate)
+VA_MAX_ADV_HANDLES_CBZ = BASE + 0x4d1e18  # ChipModel::getMaxAdvHandles (vtable +0x1138): cbz w20, 0x1004d1e68 -> 0x1004d1fd8
 
 NOP = 0xd503201f
 PACIBSP = 0xd503237f
 RET = 0xd65f03c0
+MOV_W0_1 = 0x52800020
+
+
+def enc_cbz(pc: int, rt: int, target: int) -> int:
+    delta = target - pc
+    assert delta % 4 == 0 and -(1 << 20) <= delta < (1 << 20) and 0 <= rt < 32
+    return 0x34000000 | (((delta // 4) & 0x7ffff) << 5) | rt
 
 
 def enc_b(pc: int, target: int) -> int:
@@ -114,18 +131,12 @@ def build_specs():
         enc_b(VA_CAVE_START + 36, VA_INIT_CHAIN_NEXT),       # 0x38a4: b 0x1003dbd70
     ]
 
-    # Extended LE Scan getter (0x1004b2168, ChipModel vtable +0xac0, called at 0x1005657b8):
-    # Checks real SUPPORT[37] & 0x60 (0x2041 bit 5 + 0x2042 bit 6) in place!
-    ext0 = [
-        enc_adrp(VA_EXT_SCAN_GETTER, 8, VA_SUPPORT_CMDS + 37),    # 0x4b2168: adrp x8, 0x100cbe000
-        enc_ldrb_uimm(8, 8, (VA_SUPPORT_CMDS + 37) & 0xfff),      # 0x4b216c: ldrb w8, [x8, #0x82d]
-        0x121b0508,                                               # 0x4b2170: and w8, w8, #0x60
-        0x7101811f,                                               # 0x4b2174: cmp w8, #0x60
-    ]
-    ext1 = [
-        0x1a9f17e0,                                               # 0x4b2178: cset w0, eq
-        RET,                                                      # 0x4b217c: ret
-    ]
+    # CRITICAL TIMING: bluetoothd calls 0x1006569f0 during "Starting Live Logging" BEFORE HCI 0x1002
+    # Read_Local_Supported_Commands populates VA_SUPPORT_CMDS (0x100cbe808), and caches all 4 Extended LE
+    # capability getters via dispatch_once! Stock Apple ChipModel getters return static chip capability
+    # (never reading SUPPORT_CMDS). For WCN7861 (BT 5.4, lmp=0x0e, confirmed SUPPORT[36..37] all set),
+    # each getter returns 1 (mov w0, #1; ret) immediately, leaving __text cave 0x4b2180..0x4b21a7 untouched!
+    ret_true = [MOV_W0_1, RET]
 
     return [
         {
@@ -140,7 +151,7 @@ def build_specs():
             'va': VA_CHIP_THUNK,
             'orig': [0x17fffcb4],
             'new': [enc_b(VA_CHIP_THUNK, VA_CAVE_START)],
-            'purpose': 'Redirect all 95 ChipModel factory branches to type-0 (THIRD_PARTY_DONGLE) cave trampoline.',
+            'purpose': 'Redirect all 95 ChipModel factory branches to type-0 (THIRD_PARTY_DONGLE) __text cave trampoline.',
         },
         {
             'id': 'chip_model_factory_fallback',
@@ -152,23 +163,23 @@ def build_specs():
         {
             'id': 'cave_type0_and_0c5b_p1',
             'va': VA_CAVE_START,
-            'orig': [0, 0, 0, 0],
+            'orig': [0x54000182, 0x52800020, 0xd65f03c0, 0x713e7d1f],
             'new': cave0,
-            'purpose': 'Header cave 0x3880..0x388f: ChipModel(this, 0) trampoline + SUPPORT[18] load for 0x0c5b gate.',
+            'purpose': '__text cave 0x4b2180..0x4b218f (dead tail of supportsExtendedScan): ChipModel(this, 0) trampoline + SUPPORT[18] load for 0x0c5b gate.',
         },
         {
             'id': 'cave_0c5b_p2',
             'va': VA_CAVE_START + 16,
-            'orig': [0, 0, 0, 0],
+            'orig': [0x54000088, 0x711f411f, 0x54ffff61, 0x14000005],
             'new': cave1,
-            'purpose': 'Header cave 0x3890..0x389f: test SUPPORT[18]&0x08; execute displaced pacibsp+b 0x10032e354 if supported, else load init ctx page.',
+            'purpose': '__text cave 0x4b2190..0x4b219f: test SUPPORT[18]&0x08; execute displaced pacibsp+b 0x10032e354 if supported, else load init ctx page.',
         },
         {
             'id': 'cave_0c5b_p3',
             'va': VA_CAVE_START + 32,
-            'orig': [0, 0],
+            'orig': [0x128270e9, 0x0b090109],
             'new': cave2,
-            'purpose': 'Header cave 0x38a0..0x38a7: skip unsupported 0x0c5b by loading [0x100c3b5c0] and tail-branching to initChainNext (0x1003dbd70).',
+            'purpose': '__text cave 0x4b21a0..0x4b21a7: skip unsupported 0x0c5b by loading [0x100c3b5c0] and tail-branching to initChainNext (0x1003dbd70).',
         },
         {
             'id': 'init_0c5b_support_gate',
@@ -206,18 +217,67 @@ def build_specs():
             'purpose': 'initCmdWriteErroneousDataReportingCB: preserve error logging, advance init chain with status 0 if controller rejects 0x0c5b.',
         },
         {
-            'id': 'ext_scan_support_p1',
+            'id': 'ext_scan_support',
             'va': VA_EXT_SCAN_GETTER,
-            'orig': [0xb9435008, 0x34000228, 0x711f3d1f, 0x540000c8],
-            'new': ext0,
-            'purpose': 'ChipModel::supportsExtendedScan (vtable +0xac0, feeds 0x1005656cc->0x100565918): test real SUPPORT[37]&0x60 (0x2041+0x2042).',
+            'orig': [0xb9435008, 0x34000228],
+            'new': ret_true,
+            'purpose': 'ChipModel::supportsExtendedScan (vtable +0xac0): return 1 before HCI 0x1002 so dispatch_once enables BT 5.0 0x2041/0x2042 instead of legacy 0x200b.',
         },
         {
-            'id': 'ext_scan_support_p2',
-            'va': VA_EXT_SCAN_GETTER + 16,
-            'orig': [0x51004d09, 0x71001d3f],
-            'new': ext1,
-            'purpose': 'ChipModel::supportsExtendedScan return: cset w0, eq; ret (1 iff controller reports both 0x2041 and 0x2042).',
+            'id': 'init_ext_scan_chip_gate',
+            'va': VA_INIT_EXT_SCAN_CBZ,
+            'orig': [0x34000ce0],
+            'new': [NOP],
+            'purpose': 'initExtScan (0x100565790): allow Type-0 controller to reach supportsExtendedScan (0x1004b2168) instead of skipping to legacy 0x200b.',
+        },
+        {
+            'id': 'ext_adv_support',
+            'va': VA_EXT_ADV_GETTER,
+            'orig': [0xb9435008, 0x711f411f],
+            'new': ret_true,
+            'purpose': 'ChipModel::supportsExtendedAdvertising (vtable +0xa30): return 1 before HCI 0x1002 so dispatch_once enables BT 5.0 0x2036..0x2039 instead of legacy 0x2007.',
+        },
+        {
+            'id': 'init_ext_adv_chip_gate',
+            'va': VA_INIT_EXT_ADV_CBZ,
+            'orig': [0x34000ce0],
+            'new': [NOP],
+            'purpose': 'initExtAdv (0x100565a9c): allow Type-0 controller to reach supportsExtendedAdvertising (0x1004b15c0) instead of skipping to legacy 0x2007.',
+        },
+        {
+            'id': 'btspec_adv_support',
+            'va': VA_BTSPEC_ADV_GETTER,
+            'orig': [0xb9435008, 0x711f411f],
+            'new': ret_true,
+            'purpose': 'ChipModel::supportsBtSpecAdvSets (vtable +0xad8): return 1 so bluetoothd uses standard BT 5.0 extended advertising sets.',
+        },
+        {
+            'id': 'init_btspec_adv_chip_gate',
+            'va': VA_INIT_BTSPEC_ADV_CBZ,
+            'orig': [0x34000ce0],
+            'new': [NOP],
+            'purpose': 'initBtSpecAdvSets (0x100569c50): allow Type-0 controller to reach supportsBtSpecAdvSets (0x1004b2234).',
+        },
+        {
+            'id': 'enh_conn_support',
+            'va': VA_ENH_CONN_GETTER,
+            'orig': [0xb9435008, 0x34000288],
+            'new': ret_true,
+            'purpose': 'ChipModel::supportsEnhancedConnections (vtable +0xac8): return 1 so LE connections use BT 5.0 0x2043 instead of legacy 0x200d.',
+        },
+        {
+            'id': 'init_enh_conn_chip_gate',
+            'va': VA_INIT_ENH_CONN_CBZ,
+            'orig': [0x34000ce0],
+            'new': [NOP],
+            'purpose': 'initEnhConn (0x100569f5c): allow Type-0 controller to reach supportsEnhancedConnections (0x1004b21c0).',
+        },
+        {
+            'id': 'max_adv_handles_type0',
+            'va': VA_MAX_ADV_HANDLES_CBZ,
+            'orig': [0x34000294],
+            'new': [enc_cbz(VA_MAX_ADV_HANDLES_CBZ, 20, BASE + 0x4d1fd8)],
+            'purpose': 'ChipModel::getMaxAdvHandles (vtable +0x1138): route chip_type==0 to +0xa30 extended-adv check so bluetoothd allocates 6 adv handles instead of 0.',
         },
     ]
 
@@ -292,8 +352,8 @@ def main():
     assert all(b == 0 for b in data[0x3880:0x3a30]), 'Header cave 0x3880..0x3a30 is not all zeros'
 
     specs = build_specs()
-    assert len(specs) <= 15, f'Too many new bluetoothd fixups: {len(specs)}'
-    assert EXISTING_FIXUPS + len(specs) <= CS_TEXT_FIXUP_MAX, 'Exceeds CS_TEXT_FIXUP_MAX=32'
+    assert len(specs) <= 20, f'Too many new bluetoothd fixups: {len(specs)}'
+    assert EXISTING_FIXUPS + len(specs) <= CS_TEXT_FIXUP_MAX, f'Exceeds CS_TEXT_FIXUP_MAX={CS_TEXT_FIXUP_MAX}'
 
     llvm_bin = Path(subprocess.check_output(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
     objdump = llvm_bin / 'llvm-objdump'
@@ -313,6 +373,7 @@ def main():
             new_bytes = pack_u32s(sp['new'])
             nbytes = len(orig_bytes)
             assert nbytes == len(new_bytes) and 4 <= nbytes <= CS_TEXT_FIXUP_BYTES
+            assert file_off >= first_sec_off, f'Fixup mutates Mach-O header page (breaks AMFI vc on respawn!): {sp["id"]} @ {hex(file_off)}'
             assert (file_off & 0x3fff) + nbytes <= 0x4000, f'Fixup crosses 16 KiB page: {sp["id"]}'
             actual = data[file_off:file_off + nbytes]
             assert actual == orig_bytes, (
@@ -331,13 +392,8 @@ def main():
             orig_bytes = pack_u32s(sp['orig'])
             new_bytes = pack_u32s(sp['new'])
             nbytes = len(orig_bytes)
-            in_cave = (VA_CAVE_START <= sp['va'] < VA_CAVE_END)
-            if in_cave:
-                dis_before = [f'{sp["va"] + i:x}: 00000000  <zero cave padding>' for i in range(0, nbytes, 4)]
-                dis_after = disasm_raw_cave(objdump, patch_copy, sp['va'], nbytes)
-            else:
-                dis_before = disasm_range(objdump, orig_copy, sp['va'], nbytes)
-                dis_after = disasm_range(objdump, patch_copy, sp['va'], nbytes)
+            dis_before = disasm_range(objdump, orig_copy, sp['va'], nbytes)
+            dis_after = disasm_range(objdump, patch_copy, sp['va'], nbytes)
             assert len(dis_after) == nbytes // 4, f'Disassembly line count mismatch for {sp["id"]}: {dis_after}'
             entries.append({
                 'id': sp['id'],

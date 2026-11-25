@@ -1,0 +1,79 @@
+diff --git a/crates/metal2vulkan-runtime/src/event.rs b/crates/metal2vulkan-runtime/src/event.rs
+--- a/crates/metal2vulkan-runtime/src/event.rs
++++ b/crates/metal2vulkan-runtime/src/event.rs
+@@ -61,7 +61,8 @@ use super::exit_guard::{self, Call};
+ use crate::release;
+ use ash::vk::{self, Handle};
+ use std::collections::VecDeque;
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+ use std::time::{Duration, Instant};
+ 
+ /// How long a host wait goes at most without reading the semaphore's counter.
+@@ -135,6 +136,10 @@ pub(super) struct EventShared {
+     /// When true, `semaphore`'s counter IS the Metal signaled value directly (no `EventTimeline`
+     /// index indirection), so cross-process host/GPU signals and waits share one monotonic timeline.
+     direct: bool,
++    /// True once `raw_vk_handles()` was requested for cross-process Mach port export/import.
++    /// While false, waits above `direct_promised` are held in the scheduler until this process
++    /// promises or sets the value, preventing single-VkQueue FIFO deadlocks (e.g. 2-queue ping-pong).
++    direct_shared: AtomicBool,
+     /// The semaphore was made exportable as an opaque file descriptor
+     /// (`exported_semaphore.rs`).
+     #[cfg(unix)]
+@@ -290,6 +295,7 @@ impl EventShared {
+             device: MadeOn::new(device.clone()),
+             semaphore,
+             direct,
++            direct_shared: AtomicBool::new(false),
+             #[cfg(unix)]
+             exportable: export.is_some(),
+             state: Mutex::new(EventState {
+@@ -447,11 +453,13 @@ impl EventShared {
+     /// cross-process GPU and host signals wake them via kernel `SyncWait(AVAILABLE)`.
+     pub(super) fn wait(&self, value: u64) -> Option<WaitFor> {
+         if self.direct {
+-            return Some(if value == 0 {
+-                WaitFor::Reached
+-            } else {
+-                WaitFor::Index(value)
+-            });
++            if value == 0 {
++                return Some(WaitFor::Reached);
++            }
++            if value <= lock(&self.state).direct_promised || self.direct_shared.load(Ordering::Acquire) {
++                return Some(WaitFor::Index(value));
++            }
++            return None;
+         }
+         lock(&self.state).timeline.wait(value)
+     }
+@@ -461,11 +469,13 @@ impl EventShared {
+     /// nothing submitted or set reaches it.
+     pub(super) fn landing(&self, value: u64) -> Option<WaitFor> {
+         if self.direct {
+-            return Some(if value == 0 {
+-                WaitFor::Reached
+-            } else {
+-                WaitFor::Index(value)
+-            });
++            if value == 0 {
++                return Some(WaitFor::Reached);
++            }
++            if value <= lock(&self.state).direct_promised || self.direct_shared.load(Ordering::Acquire) {
++                return Some(WaitFor::Index(value));
++            }
++            return None;
+         }
+         lock(&self.state).timeline.landing(value)
+     }
+@@ -1226,6 +1236,9 @@ impl SharedEvent {
+         if serving.device.gone() {
+             return None;
+         }
++        if !serving.direct_shared.swap(true, Ordering::AcqRel) {
++            serving.woke();
++        }
+         Some((
+             serving.device.shared().vk().handle().as_raw(),
+             serving.semaphore.as_raw(),

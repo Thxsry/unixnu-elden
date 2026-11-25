@@ -33,6 +33,9 @@ extern "C" {
 #ifndef IRIS_HFI_PAYLOAD_Q16
 #define IRIS_HFI_PAYLOAD_Q16              0x08u
 #endif
+#ifndef IRIS_HFI_PROP_PIPE
+#define IRIS_HFI_PROP_PIPE                0x0300010bu
+#endif
 #ifndef IRIS_HFI_PROP_FRAME_RATE
 #define IRIS_HFI_PROP_FRAME_RATE          0x0300010cu
 #endif
@@ -41,6 +44,21 @@ extern "C" {
 #endif
 #ifndef IRIS_HFI_PROP_TIME_DELTA_RC
 #define IRIS_HFI_PROP_TIME_DELTA_RC       0x0300012bu
+#endif
+#ifndef IRIS_HFI_PROP_CONTENT_ADAPTIVE_CODING
+#define IRIS_HFI_PROP_CONTENT_ADAPTIVE_CODING 0x0300012cu
+#endif
+#ifndef IRIS_HFI_PROP_BITRATE_BOOST
+#define IRIS_HFI_PROP_BITRATE_BOOST       0x0300012du
+#endif
+#ifndef IRIS_HFI_PROP_QP_PACKED
+#define IRIS_HFI_PROP_QP_PACKED           0x0300012eu
+#endif
+#ifndef IRIS_HFI_PROP_MIN_QP_PACKED
+#define IRIS_HFI_PROP_MIN_QP_PACKED       0x0300012fu
+#endif
+#ifndef IRIS_HFI_PROP_MAX_QP_PACKED
+#define IRIS_HFI_PROP_MAX_QP_PACKED       0x03000130u
 #endif
 #ifndef IRIS_HFI_PROP_TOTAL_BITRATE
 #define IRIS_HFI_PROP_TOTAL_BITRATE       0x0300013bu
@@ -57,11 +75,17 @@ extern "C" {
 #ifndef IRIS_HFI_PROP_SEQ_HEADER_MODE
 #define IRIS_HFI_PROP_SEQ_HEADER_MODE     0x03000149u
 #endif
+#ifndef IRIS_HFI_PROP_VBV_DELAY
+#define IRIS_HFI_PROP_VBV_DELAY           0x03000176u
+#endif
 #ifndef IRIS_HFI_PROP_RAW_RESOLUTION
 #define IRIS_HFI_PROP_RAW_RESOLUTION      0x03000178u
 #endif
 #ifndef IRIS_HFI_PROP_TOTAL_PEAK_BITRATE
 #define IRIS_HFI_PROP_TOTAL_PEAK_BITRATE  0x0300017cu
+#endif
+#ifndef IRIS_HFI_PROP_MAINTAIN_MIN_QUALITY
+#define IRIS_HFI_PROP_MAINTAIN_MIN_QUALITY 0x0300017du
 #endif
 
 /* HFIv2 encoder property enum values */
@@ -186,6 +210,9 @@ uint32_t elden_iris_enc_hfi_build_port_raw(EldenIrisHfi *hfi, uint32_t session_i
 uint32_t elden_iris_enc_hfi_build_port_bitstream(EldenIrisHfi *hfi, uint32_t session_id,
                                                  const EldenIrisEncConfig *cfg,
                                                  void *buf, uint32_t cap);
+uint32_t elden_iris_enc_hfi_build_rc_caps(EldenIrisHfi *hfi, uint32_t session_id,
+                                          const EldenIrisEncConfig *cfg,
+                                          void *buf, uint32_t cap);
 
 uint32_t elden_iris_enc_hfi_build_comv_count(EldenIrisHfi *hfi, uint32_t session_id,
                                              uint32_t comv_count,

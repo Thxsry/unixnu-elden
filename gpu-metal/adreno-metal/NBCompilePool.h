@@ -37,6 +37,8 @@ class Pool {
         std::deque<void (^)(void)> queues[kPriorityCount];
         bool started = false;
         unsigned workerCount = 0;
+        unsigned activePrime = 0;
+        unsigned maxActivePrime = 2;
         size_t stackBytes = 0;
         const char *name = "nb-compile";
 
@@ -60,25 +62,40 @@ class Pool {
             pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
             for (;;) {
                 void (^job)(void) = nil;
+                unsigned prio = kPriorityAsync;
                 {
                     std::unique_lock<std::mutex> guard(lane->lock);
                     lane->cv.wait(guard, [&] {
-                        for (unsigned p = 0; p < kPriorityCount; ++p)
-                            if (!lane->queues[p].empty()) return true;
-                        return false;
+                        if (!lane->queues[kPrioritySync].empty() || !lane->queues[kPriorityAsync].empty())
+                            return true;
+                        return !lane->queues[kPriorityPrime].empty() && lane->activePrime < lane->maxActivePrime;
                     });
                     for (unsigned p = 0; p < kPriorityCount; ++p) {
+                        if (p == kPriorityPrime && lane->activePrime >= lane->maxActivePrime) continue;
                         if (!lane->queues[p].empty()) {
+                            prio = p;
                             job = lane->queues[p].front();
                             lane->queues[p].pop_front();
+                            if (p == kPriorityPrime) ++lane->activePrime;
                             break;
                         }
                     }
                 }
                 if (job) {
+                    pthread_set_qos_class_self_np(
+                        prio == kPriorityPrime ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED, 0);
                     @autoreleasepool {
                         job();
                         job = nil;
+                    }
+                    if (prio == kPriorityPrime) {
+                        bool notify = false;
+                        {
+                            std::lock_guard<std::mutex> guard(lane->lock);
+                            if (lane->activePrime > 0) --lane->activePrime;
+                            notify = !lane->queues[kPriorityPrime].empty();
+                        }
+                        if (notify) lane->cv.notify_one();
                     }
                 }
             }
@@ -106,9 +123,11 @@ class Pool {
 public:
     Pool() {
         mslLane_.workerCount = 1;
+        mslLane_.maxActivePrime = 1;
         mslLane_.stackBytes = kMslStackBytes;
         mslLane_.name = "nb-msl-worker";
         pipeLane_.workerCount = kPipeWorkers;
+        pipeLane_.maxActivePrime = 2;
         pipeLane_.stackBytes = kPipeStackBytes;
         pipeLane_.name = "nb-pipe-worker";
     }

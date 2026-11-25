@@ -246,7 +246,7 @@ static int sysctlHaptics SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern, OID_AUTO, elden_haptics,
             CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
             nullptr, 0, sysctlHaptics, "A",
-            "TB322FC dual AW86937 haptics status & bounded pattern trigger");
+            "haptics");
 
 extern "C" int elden_haptics_p2_publish(void *hw_lock,
                                         EldenAw86937 *left,

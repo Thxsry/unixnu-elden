@@ -78,8 +78,9 @@ static int shared_acquire_locked(EldenWcnSharedPower *s,unsigned consumer,uint64
          * the first shared preparation may have belonged to Bluetooth. */
         if((rc=shared_set(s,consumer,false)))return shared_hold(s,rc);
     }
-    /* WCN7861 has no inter-GPIO delay, but both targets have post-enable50ms. */
-    if((rc=rails(p))||(rc=shared_set(s,consumer,true))||(rc=delay(p,50000)))
+    /* WCN7861 has no inter-GPIO delay; BT needs 150ms post-enable ROM settle while WLAN is active (matches Linux qca_setup). */
+    const uint64_t post_us=(consumer==EldenWcnBluetooth)?150000:50000;
+    if((rc=rails(p))||(rc=shared_set(s,consumer,true))||(rc=delay(p,post_us)))
         return shared_hold(s,rc);
     s->state[consumer]=EldenWcnLeaseOn;
     if((rc=shared_check_levels(s))||(rc=rails(p)))return shared_hold(s,rc);

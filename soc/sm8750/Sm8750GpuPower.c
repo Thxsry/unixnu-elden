@@ -167,16 +167,17 @@ enable_branch(Power *p, unsigned index)
         if ((error = write_reg(p, block, reg, p->state->value | ClockEnable))) return error;
     }
 
-    if (mode == GateOnly || mode == GateDelay) {
-        if ((error = poll(p, block, reg, ClockEnable, ClockEnable, 0))) return error;
-        return mode == GateDelay ? wait_us(p, 10) : Sm8750GpuPowerOk;
-    }
+    /* GPUCC AHB uses Linux's HALT_DELAY policy. Root-103 read back the
+     * old enable bit on Elden. Allow settling before checking downstream gates. */
+    if (mode == GateDelay) return wait_us(p, 10);
+    if (mode == GateOnly) return poll(p, block, reg, ClockEnable, ClockEnable, 0);
     for (unsigned elapsed = 0; ; ++elapsed) {
         if ((error = read_reg(p, block, reg))) return error;
         uint32_t value = p->state->value;
-        if ((value & ClockEnable) &&
-            (!(value & ClockOff) || (value & ClockFsmMask) == ClockFsmOn ||
-             (mode == GateHwcg && (value & ClockHwcg)))) return Sm8750GpuPowerOk;
+        /* A voted CBCR can hide its enable bit from the AP. Like Linux's
+         * branch2 check, verify running state from the halt and FSM bits. */
+        if (!(value & ClockOff) || (value & ClockFsmMask) == ClockFsmOn ||
+            (mode == GateHwcg && (value & ClockHwcg))) return Sm8750GpuPowerOk;
         if (elapsed == 500) return Sm8750GpuPowerTimeout;
         if ((error = wait_us(p, 1))) return error;
     }
@@ -267,8 +268,12 @@ Sm8750GpuPowerOff(Sm8750GpuPower *state, const Sm8750GpuPowerIo *io)
     state->step = Sm8750GpuStepBranches;
     for (unsigned i = sizeof(branches) / sizeof(branches[0]); i-- > 0;) {
         if (!(state->acquired_branches & (1u << i))) continue;
-        if ((error = update(&p, branches[i].block, branches[i].reg, ClockEnable, 0)) ||
-            (error = poll(&p, branches[i].block, branches[i].reg, ClockEnable, 0, 500))) return error;
+        Sm8750GpuPowerBlock block = branches[i].block;
+        uint32_t reg = branches[i].reg;
+        if ((error = read_reg(&p, block, reg)) ||
+            (error = write_reg(&p, block, reg, state->value & ~ClockEnable))) return error;
+        if (branches[i].mode != GateDelay &&
+            (error = poll(&p, block, reg, ClockEnable, 0, 500))) return error;
     }
     if ((error = wait_us(&p, 10))) return error;
 

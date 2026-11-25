@@ -99,14 +99,39 @@ static void stage(EldenWcnHci *s,unsigned value){
 }
 /* A partial old frame is not quiescence. No new command may make its remaining
  * bytes look like a reply to another transaction. Full stale CC is refused too. */
+static bool controller_log(const EldenWcnStartup *w){
+    /* Async controller diagnostics observed on real WCN7861 Peach 2.0 (especially right
+     * after NVM download + HCI_Reset):
+     *  - ACL debug handle 0x0edc (any PB/BC flags, e.g. 0x2edc or 0x0edc)
+     *  - Non-crash QCA Vendor Specific Events (0x04 0xFF ...), excluding crash dumps
+     *    (pb_frame_crashed) and malformed EDL replies (f[4]==0x00 && f[5]==0xfc)
+     *  - Non-crash peripheral async events (0x34 ...) */
+    const uint8_t *f=w->h4.buf;size_t n=w->h4.have;
+    if(n<3||n!=w->h4.need||pb_frame_crashed(f,(uint32_t)n))return false;
+    if(f[0]==PbH4Acl&&n>=5&&(le16(f+1)&0x0fffu)==(PbDebugHandle&0x0fffu)&&
+       (size_t)le16(f+3)==n-5)return true;
+    if(f[0]==PbH4Evt&&f[1]==PbEvtVendor&&(size_t)f[2]==n-3){
+        if(n>=7&&f[3]==1&&f[4]==0x00&&f[5]==0xfc)return false;
+        return true;
+    }
+    if(f[0]==PbH4Peri&&n>=4&&(size_t)f[3]==n-4)return true;
+    return false;
+}
 static int quiet(EldenWcnHci *s){
     EldenWcnStartup *w=s->wire;
-    for(unsigned i=0;i<32;i++){
+    uint64_t wait_start=0;
+    for(unsigned i=0;i<256;i++){
         int rc=elden_wcn_wire_frame(w);if(rc<0)return fail(s,rc);
+        if(rc==1&&controller_log(w)){wait_start=0;continue;}
         if(rc==1)return fail(s,EldenWcnStartupProtocol);
         if(!rc&&w->position==w->received){
-            if(w->h4.skip||(w->h4.have&&w->h4.have!=w->h4.need))
-                return fail(s,EldenWcnStartupProtocol);
+            if(w->h4.skip||(w->h4.have&&w->h4.have!=w->h4.need)){
+                uint64_t now=w->io.now_ms(w->io.context);
+                if(!wait_start)wait_start=now?now:1;
+                if(now-wait_start>=100)return fail(s,EldenWcnStartupProtocol);
+                w->io.delay_ms(w->io.context,1);
+                continue;
+            }
             return 0;
         }
     }
@@ -120,6 +145,7 @@ static int wake(EldenWcnHci *s){
     uint64_t start=w->io.now_ms(w->io.context);
     for(unsigned i=0;i<200;i++){
         rc=elden_wcn_wire_frame(w);if(rc<0)return fail(s,rc);
+        if(rc==1&&controller_log(w))continue;
         if(rc==1)return fail(s,EldenWcnStartupProtocol);
         if(w->wake_ack)return 0;
         if(w->io.now_ms(w->io.context)-start>=100)return fail(s,EldenWcnStartupTimeout);
@@ -136,7 +162,7 @@ static int complete(EldenWcnHci *s,uint16_t opcode,int sub,size_t expected_bytes
     EldenWcnStartup *w=s->wire;uint64_t start=w->io.now_ms(w->io.context);
     for(unsigned i=0;i<6000;i++){
         int rc=elden_wcn_wire_frame(w);if(rc<0)return fail(s,rc);
-        if(rc==1){
+        if(rc==1&&!controller_log(w)){
             const uint8_t *f=w->h4.buf;uint16_t op=0;uint8_t status=255;int actual=-1;
             if(w->h4.have!=expected_bytes||f[2]!=expected_bytes-3||!f[3]||
                !pb_hci_complete(f,w->h4.have,&op,&status,&actual)||op!=opcode||
@@ -158,7 +184,8 @@ static int command(EldenWcnHci *s,uint16_t opcode,int sub,size_t reply_bytes){
 static int version(EldenWcnHci *s,bool patched){
     if(command(s,PbOpEdl,PbEdlGetVer,21))return s->error;
     EldenWcnStartup *w=s->wire;PbEdlVersion v;
-    if((w->h4.buf[8]!=0&&w->h4.buf[8]!=2)||pb_edl_version(w->h4.buf,w->h4.have,&v)||
+    /* Unified EDL carries a 12-byte (0x0c) version payload length here on real Peach 2.0; status is byte 6. */
+    if((w->h4.buf[8]!=12&&w->h4.buf[8]!=0)||pb_edl_version(w->h4.buf,w->h4.have,&v)||
        (v.product!=0x21&&v.product!=0x1e)||v.build!=0x200||v.soc!=0x40210200||
        v.build!=w->identity.rom||v.soc!=w->identity.soc||
        (patched&&v.patch!=s->firmware.patch_version))

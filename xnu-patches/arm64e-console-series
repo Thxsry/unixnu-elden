@@ -174,3 +174,7 @@ elden-24b156-usb-smmu-probe-groups.patch
 elden-24b156-usb-handoff.patch
 # Display report commands + flip/timing rings default on (elden-present-trace=0 disables, NAKs); boot args are full. display/proposed, Root-393.
 elden-24b156-present-trace-default-on.patch
+# DEV v30: kern.elden_reboot_action + kern.elden_input_cmd + RO sysctl bypass for BT/Haptics + disable CONFIG_XNUPOST (~329 KiB __TEXT_EXEC reclaimed).
+elden-24b156-v30-reboot-sysctls-xnupost.patch
+# DEV v30: retain 7 USB-Host closure KPI symbols against LTO/dead-stripping (IOSerialFamily / IOAccessoryManager).
+elden-24b156-v30-usb-host-exports.patch

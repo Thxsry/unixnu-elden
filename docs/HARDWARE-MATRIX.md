@@ -13,10 +13,10 @@ Target OS: **iPadOS 27.2.1 (`24B156`, `arm64e`, 4 KiB native XNU + prelinked `MH
 ### 2. Adreno 830 GPU (Metal / Vulkan / OpenGL ES / MPSGraph)
 - **Kernel Driver (`drivers/adreno830/`):** Native SM8750P GMU/HFI boot, 4K Stage-1 SMMU per-process contexts (`elden-a830-va=16`), ZAP shader bring-up, priority submission queues, fast-ramp DCVS (touch-boost + OPP table up to OPP 13), IFPC + ScreenSlumber CxKeep (`elden-a830-pwr=3`).
 - **Userspace Stack (`gpu-metal/`):** `AdrenoMetal` plugin → `metal2vulkan` translator (pinned `46e7cc96` + patches `0065..0092`, including GLIR OpenGL ES decoder and v28 Apple4 cooperative compute imageblock) → Mesa `Turnip` Vulkan Darwin KMD (`85fda3b3` + 37 patches).
-- **Verified Benchmarks:**
-  - GPU Conformance Suite: **125 / 125 PASS** (Metal, Vulkan, GLES, MPSGraph)
-  - Home Screen Swipe Smoothness: **81.9%**
-  - Apple4 Compute Backdrop (`elden-ca-debug=16`): **-53% render passes**, pixel-accurate Liquid Glass blur/downsample.
+- **Verified Benchmarks (`DEV v30`):**
+  - GPU & Hardware Conformance Suite (`EldenGpuSuiteV29`): **134 PASS / 0 FAIL / 0 TIMEOUT** (`Root-499`: Metal Tier 1 / Apple4-5 / WebGPU / Vulkan / GLES / MPSGraph / Iris VPU35 H.264 & HEVC HW Encode / Audio / BT / Haptics) + `v30b` smoothness regression (`Root-502`, 0 WPTR retries)
+  - 14-Scenario 120 Hz System Gesture Smoothness (`Root-501` warm): **89.3%** (`1336/1496`, **+7.4%** over `81.9%` `Root-476`), GPU hitches `129 → 38` (**-70.5%**), `PTa` `1255 → 575 µs` (**-54.2%**), `fence-over-8ms` `123 → 59` (**-52%**), `wptr_retry` `30,823 → 12` (**2,568×** reduction)
+  - Apple4/Apple5 Metal Tier 1 (`elden-ca-debug=16`): **-53% render passes**, shared `m2v-sys` shader cache (`SDb 6K`), `web/webgpu-native` **PASS**.
 
 ### 3. Novatek NT36536 TDDI Touchscreen
 - **Transport:** QUPv3 SPI4 + GSI / SE-DMA (`elden-touch=11`, `elden-touch-dma=0xd1000000`, `elden-touch-sedma=1`).

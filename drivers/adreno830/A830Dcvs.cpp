@@ -74,20 +74,24 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
         }
         if(config_.governor) {
             config_.windowMs=8u;
+            config_.teWindowVsyncs=1u;
             config_.touchBoostKhz=967000u;
-            config_.touchHoldMs=450u;
-            config_.wakeBoostKhz=525000u;
-            config_.wakeBoostMs=80u;
-            config_.sustainKhz=1050000u;
+            config_.touchHoldMs=550u;
+            config_.wakeBoostKhz=967000u;
+            config_.wakeBoostMs=150u;
+            config_.sustainKhz=1100000u;
             config_.sustainWindows=1u;
-            /* Fast-ramp 120 Hz DCVS (v25): target 55% busy (~4.6 ms @120Hz), 8 ms non-TE window,
-             * 967 MHz / 450 ms touch boost, 1050 MHz sustain (1 window), uncapped late-frame step-up;
-             * 160 MHz / 64 ms idle floor and 95 C closed thermal loop remain intact. */
-            config_.targetBusyPermille=550u;
-            config_.upBusyPermille=850u;
-            config_.downMarginPermille=900u;
-            config_.lateBusyPermille=500u;
-            config_.lateHoldMs=200u;
+            /* Responsive 120 Hz DCVS (v30b): 1-TE (8.33 ms) window, 967 MHz (OPP 12 + bus=7 18.6 GB/s max DDR) /
+             * 550 ms touch boost + 150 ms wake boost, 45% busy target (3.75 ms @120Hz), 68% fast ramp, 200 ms idle
+             * hysteresis to avoid mid-animation 160 MHz drops while preserving 160 MHz idle + IFPC + 95 C thermal loop. */
+            config_.targetBusyPermille=450u;
+            config_.upBusyPermille=680u;
+            config_.downMarginPermille=880u;
+            config_.downWindows=8u;
+            config_.downWindowsAfterUp=12u;
+            config_.idleMs=200u;
+            config_.lateBusyPermille=400u;
+            config_.lateHoldMs=300u;
             if(config_.hostFloorKbps) {
                 for(uint8_t b=1;b<table_.ddrLevels;++b) {
                     gMinBus=b;
@@ -255,8 +259,9 @@ void A830Dcvs::noteVsync()
 {
     __atomic_store_n(&lastVsyncNs_,env_.nowNs(env_.context),__ATOMIC_RELEASE);
     const uint32_t count=__atomic_add_fetch(&vsyncs_,1u,__ATOMIC_ACQ_REL);
-    /* A window every two TEs, while the GPU is up (asleep, the thread keeps its own touch cadence). */
-    if(!(count&1u) && power_->phase()==A830PowerActive)env_.wake(env_.context);
+    /* A window every teWindowVsyncs TEs (1 TE = 8.33 ms in kernel governor, 2 TEs default), while the GPU is up. */
+    const bool wakeDue=(config_.teWindowVsyncs<=1u) || !(count&1u);
+    if(wakeDue && power_->phase()==A830PowerActive)env_.wake(env_.context);
     /* Refresh ticks again while the GPU sleeps through a dark display (the display ticks only while it is on): the thread looks
      * at the screen at once and wakes the GPU before the first frame (A830PowerState screen rule). */
     else if(power_->screenSlept() && power_->phase()==A830PowerSlumber)env_.wake(env_.context);
@@ -319,11 +324,12 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
             account(now);
             level_=power_->votedLevel();bus_=power_->votedBus();
         }
-        /* 4. Window: two TEs when the display reports them, else the timer. */
+        /* 4. Window: teWindowVsyncs TEs when the display reports them, else the timer. */
         const bool teMode=__atomic_load_n(&vsyncs_,__ATOMIC_ACQUIRE) &&
                           now-__atomic_load_n(&lastVsyncNs_,__ATOMIC_ACQUIRE)<ms(config_.teTimeoutMs);
         const uint32_t vsyncs=__atomic_load_n(&vsyncs_,__ATOMIC_ACQUIRE);
-        const bool due=teMode?vsyncs-windowVsyncs_>=2u || now-lastWindow_>=ms(config_.teTimeoutMs)
+        const uint32_t teStep=config_.teWindowVsyncs?uint32_t(config_.teWindowVsyncs):1u;
+        const bool due=teMode?vsyncs-windowVsyncs_>=teStep || now-lastWindow_>=ms(config_.teTimeoutMs)
                              :now-lastWindow_>=ms(config_.windowMs);
         if(due || !haveSample_)window(now);
         /* Boosts can start between windows (first submission after idle, a touch): apply them right away. */
@@ -418,10 +424,11 @@ void A830Dcvs::window(uint64_t now)
     if(late!=seenLate_) {
         stats_.lateFrames+=late-seenLate_;
         seenLate_=late;
-        if(busy>config_.lateBusyPermille) {
-            /* Uncapped from sustainLevel_ (v25): step immediately above current policy/level toward ceiling() (thermal cap still enforced). */
+        if(busy>250u) {
+            /* Uncapped from sustainLevel_ (v30b): +2 levels if loaded on late frame, else +1 (thermal cap still enforced). */
             const uint8_t base=max8(policy_,level_);
-            lateLevel_=min8(uint8_t(base+1),ceiling());
+            const uint8_t step=(busy>config_.lateBusyPermille)?2u:1u;
+            lateLevel_=min8(uint8_t(base+step),ceiling());
             lateUntil_=now+ms(config_.lateHoldMs);
             ++stats_.lateBoosts;
         }

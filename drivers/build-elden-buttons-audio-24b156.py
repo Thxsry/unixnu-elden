@@ -37,8 +37,11 @@ BTN_DIR = ARTIFACTS_24B156 / 'buttons'
 AUD_DIR = ARTIFACTS_24B156 / 'audio'
 SNS_DIR = ARTIFACTS_24B156 / 'sensors'
 HAP_DIR = ARTIFACTS_24B156 / 'haptics'
+HAP_P2_DIR = ARTIFACTS_24B156 / 'haptics-p2'
 BT_DIR = ARTIFACTS_24B156 / 'bluetooth'
 BT_P2_DIR = ARTIFACTS_24B156 / 'bluetooth-p2/kernel'
+USBH_P1_DIR = ARTIFACTS_24B156 / 'usbc-host'
+USBH_P2_DIR = ARTIFACTS_24B156 / 'usbc-host-p2'
 BACKLIGHT_DIR = ARTIFACTS_24B156 / 'backlight'
 PMIC_DIR = DEVICE / 'package/EldenBattery24B156/pmic'
 WCN_INC = DEVICE / 'package/EldenWifi24B156/hw/wcn'
@@ -46,6 +49,7 @@ SOC_INC = DEVICE / 'soc/sm8750/include'
 HID_INC = OUT.parent / 'elden-touch/include'
 SVC_ABI_PATH = DEVICE / f'scripts/hid-event-service-{BUILD}.json'
 IOA2_ABI_PATH = AUD_DIR / f'io-audio2-device-{BUILD}.json'
+XHCI_ABI_PATH = USBH_P2_DIR / f'apple-usb-xhci-{BUILD}.json'
 WORK = OUT.parent / 'elden-buttons-audio'
 WORK.mkdir(parents=True, exist_ok=True)
 
@@ -134,11 +138,14 @@ MEMBERS = [
     'EldenSscPackFs.o', 'EldenSensorsSmmu.o', 'EldenFastRpc.o',
     'EldenSensorService.late.o', 'elden-sensors-hid-bindings.o', 'elden-sensors-hid-addresses.o',
     'EldenSensorsProbe.o',
-    'EldenAw86937.o', 'EldenHapticsHw.o', 'EldenHapticsProbe.o',
+    'EldenAw86937.o', 'EldenHapticsHw.o', 'EldenHapticsPatterns.o', 'EldenHapticsSysctl.o', 'EldenHapticsProbe.o',
     'EldenBtUfsFirmware.o', 'BtGeni.o', 'BtH4.o', 'BtTlv.o',
     'Wcn7861Peripheral.o', 'Wcn7861Startup.o', 'Wcn7861Hci.o',
     'UartPlatform.o', 'UartBackend.o', 'EldenBtPhase1Probe.o',
     'BtIbs.o', 'BtBridge.o', 'EldenBtHost24B156.o',
+    'EldenUsbHostHw.o', 'EldenUsbTypecRole.o', 'EldenUsbXhciSmmu.o',
+    'EldenUsbXhciDevice.late.o', 'elden-xhci-bindings.o', 'elden-xhci-addresses.o',
+    'EldenUsbXhciProbe.o',
 ]
 existing = run(['xcrun', 'ar', 't', ARCHIVE], text=True).split()
 drop = [m for m in MEMBERS if m in existing]
@@ -159,11 +166,18 @@ cpp_common = ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unne
 btn_inc = ['-I', str(BTN_DIR), '-I', str(HID_INC), '-idirafter', str(sdk_kernel)]
 aud_inc = ['-I', str(AUD_DIR), '-I', str(BACKLIGHT_DIR), '-I', str(PMIC_DIR), '-idirafter', str(sdk_kernel)]
 sns_inc = ['-I', str(SNS_DIR), '-I', str(PMIC_DIR), '-I', str(HID_INC), '-idirafter', str(sdk_kernel)]
-hap_inc = ['-I', str(HAP_DIR), '-I', str(BACKLIGHT_DIR), '-idirafter', str(sdk_kernel)]
+hap_inc = ['-I', str(HAP_DIR), '-I', str(HAP_P2_DIR), '-I', str(BACKLIGHT_DIR),
+           '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / '.cache/xnu-work/bsd'),
+           '-I', str(ROOT / '.cache/xnu-work/libkern'),
+           '-idirafter', str(sdk_kernel)]
 bt_inc = ['-I', str(BT_P2_DIR), '-I', str(BT_DIR), '-I', str(PMIC_DIR), '-I', str(WCN_INC), '-I', str(SOC_INC),
           '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / '.cache/xnu-work/bsd'),
           '-I', str(ROOT / '.cache/xnu-work/libkern'),
           '-idirafter', str(sdk_kernel)]
+usbh_inc = ['-I', str(USBH_P2_DIR), '-I', str(USBH_P1_DIR),
+            '-I', str(ROOT / '.cache/xnu-work/osfmk'),
+            '-I', str(ROOT / '.cache/xnu-work/libkern'),
+            '-idirafter', str(sdk_kernel)]
 
 run(recipe_cmd(rec_c, BTN_DIR / 'EldenButtonsCore.c', WORK / 'EldenButtonsCore.o') + c_common + btn_inc, cwd=rec_c['directory'])
 run(recipe_cmd(rec_cpp, BTN_DIR / 'EldenButtonsService.cpp', WORK / 'EldenButtonsService.o') + cpp_common + btn_inc, cwd=rec_cpp['directory'])
@@ -181,6 +195,8 @@ run(recipe_cmd(rec_cpp, SNS_DIR / 'EldenSensorsProbe.cpp', WORK / 'EldenSensorsP
 
 for src in ('EldenAw86937.c', 'EldenHapticsHw.c'):
     run(recipe_cmd(rec_c, HAP_DIR / src, WORK / (Path(src).stem + '.o')) + c_common + hap_inc, cwd=rec_c['directory'])
+run(recipe_cmd(rec_c, HAP_P2_DIR / 'EldenHapticsPatterns.c', WORK / 'EldenHapticsPatterns.o') + c_common + hap_inc, cwd=rec_c['directory'])
+run(recipe_cmd(rec_cpp, HAP_P2_DIR / 'EldenHapticsSysctl.cpp', WORK / 'EldenHapticsSysctl.o') + cpp_common + ['-mgeneral-regs-only'] + hap_inc, cwd=rec_cpp['directory'])
 run(recipe_cmd(rec_cpp, HAP_DIR / 'EldenHapticsProbe.cpp', WORK / 'EldenHapticsProbe.o') + cpp_common + ['-mgeneral-regs-only'] + hap_inc, cwd=rec_cpp['directory'])
 
 for src in ('EldenBtUfsFirmware.c', 'BtGeni.c', 'BtH4.c', 'BtTlv.c',
@@ -191,6 +207,13 @@ for src in ('UartBackend.cpp', 'EldenBtPhase1Probe.cpp'):
 for src in ('BtIbs.c', 'BtBridge.c'):
     run(recipe_cmd(rec_c, BT_P2_DIR / src, WORK / (Path(src).stem + '.o')) + c_common + bt_inc, cwd=rec_c['directory'])
 run(recipe_cmd(rec_cpp, BT_P2_DIR / 'EldenBtHost24B156.cpp', WORK / 'EldenBtHost24B156.o') + cpp_common + ['-mgeneral-regs-only'] + bt_inc, cwd=rec_cpp['directory'])
+
+# USB-C Host OTG Phase 2 (EldenUsbHostHw + Type-C role + SMMU + AppleUSBXHCI subclass + zero-ctor probe)
+run(recipe_cmd(rec_c, USBH_P1_DIR / 'EldenUsbHostHw.c', WORK / 'EldenUsbHostHw.o') + c_common + usbh_inc, cwd=rec_c['directory'])
+for src in ('EldenUsbTypecRole.c', 'EldenUsbXhciSmmu.c'):
+    run(recipe_cmd(rec_c, USBH_P2_DIR / src, WORK / (Path(src).stem + '.o')) + c_common + usbh_inc, cwd=rec_c['directory'])
+for src in ('EldenUsbXhciDevice.cpp', 'EldenUsbXhciProbe.cpp'):
+    run(recipe_cmd(rec_cpp, USBH_P2_DIR / src, WORK / (Path(src).stem + '.o')) + cpp_common + ['-mgeneral-regs-only'] + usbh_inc, cwd=rec_cpp['directory'])
 
 # PAC vtable audit for EldenButtonsService against hid-event-service-24B156.json (219 slots)
 svc_abi = json.loads(SVC_ABI_PATH.read_text())
@@ -327,7 +350,61 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_EldenSensorService.cpp',
      WORK / 'EldenSensorService.o', WORK / 'EldenSensorService.late.o'])
 
-for name in ('EldenButtonsProbe.o', 'EldenAudioProbe.o', 'EldenSensorsProbe.o', 'EldenHapticsProbe.o', 'UartBackend.o', 'EldenBtPhase1Probe.o', 'EldenBtHost24B156.o'):
+# PAC vtable audit + original AppleUSBXHCI binding emission for EldenUsbXhciDevice (323 slots)
+xhci_abi = json.loads(XHCI_ABI_PATH.read_text())
+xhci_slide = int(xhci_abi['collection_slide'], 16)
+xhci_slots = [(int(t, 16), int(d, 16)) for t, d in xhci_abi['slots']]
+xhci_pure = set(xhci_abi['pure_slots'])
+xhci_base = int(xhci_abi['base_slots'])
+xhci_total = int(xhci_abi['total_slots'])
+xhci_ranges = [(int(r['start'], 16), int(r['end'], 16)) for r in xhci_abi['family_text_ranges']]
+assert xhci_total == 323 and len(xhci_slots) == 323
+xhci_raw = (WORK / 'EldenUsbXhciDevice.o').read_bytes()
+xhci_found = object_symbols(xhci_raw)
+xhci_vt = next(n for n, _, k, _ in xhci_found if n == '__ZTV18EldenUsbXhciDevice' and k != 1)
+xhci_comp, xhci_extra = object_vtable(xhci_raw, xhci_found, xhci_vt, xhci_total)
+assert all(xhci_comp) and xhci_extra is None, 'EldenUsbXhciDevice vtable length != 323'
+xhci_bindings = {n: int(v, 16) + xhci_slide for n, v in xhci_abi['bindings'].items()}
+for i, (name, word) in enumerate(xhci_comp):
+    got_div = (word >> 32) & 0xffff
+    exp_div = xhci_slots[i][1]
+    assert (word >> 63) and ((word >> 48) & 1) and (((word >> 49) & 3) == 0) and (got_div == exp_div), \
+        f'EldenUsbXhciDevice slot {i} ({name}) PAC diversity mismatch: got {got_div:#x} expected {exp_div:#x}'
+    if '18EldenUsbXhciDevice' in name:
+        pass
+    elif '12AppleUSBXHCI' in name:
+        assert i not in xhci_pure, f'EldenUsbXhciDevice slot {i} ({name}) pure virtual unimplemented'
+        va = xhci_slots[i][0] + xhci_slide
+        assert xhci_bindings.get(name, va) == va
+        xhci_bindings[name] = va
+    else:
+        assert i < xhci_base and not any(lo <= xhci_slots[i][0] < hi for lo, hi in xhci_ranges), \
+            f'EldenUsbXhciDevice slot {i} ({name}) missed AppleUSBXHCI override'
+for name, entry in xhci_abi['introduced_imports'].items():
+    slot = entry['slot']
+    assert xhci_slots[slot][1] == int(entry['diversity'], 16) and any(lo <= xhci_slots[slot][0] < hi for lo, hi in xhci_ranges)
+    xhci_bindings[name] = xhci_slots[slot][0] + xhci_slide
+xhci_undef = {n for n, _, k, _ in xhci_found if k == 1 and '12AppleUSBXHCI' in n}
+missing_xhci = sorted(xhci_undef - set(xhci_bindings))
+assert not missing_xhci, f'Unbound AppleUSBXHCI symbols: {missing_xhci}'
+XHCI_DATA = {'__ZN12AppleUSBXHCI10gMetaClassE', '__ZTV12AppleUSBXHCI'}
+xhci_text, xhci_addrs = '.text\n.p2align 2\n', ''
+for name, va in sorted(xhci_bindings.items()):
+    if name in XHCI_DATA:
+        xhci_addrs += f'.globl {name}\n.set {name}, {va:#x}\n'
+    else:
+        xhci_addrs += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+        xhci_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+(WORK / 'elden-xhci-bindings.S').write_text(xhci_text)
+(WORK / 'elden-xhci-addresses.S').write_text(xhci_addrs)
+for stem in ('elden-xhci-bindings', 'elden-xhci-addresses'):
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk_ios, '-c',
+         WORK / (stem + '.S'), '-o', WORK / (stem + '.o')])
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_EldenUsbXhciDevice.cpp',
+     WORK / 'EldenUsbXhciDevice.o', WORK / 'EldenUsbXhciDevice.late.o'])
+
+for name in ('EldenButtonsProbe.o', 'EldenAudioProbe.o', 'EldenSensorsProbe.o', 'EldenHapticsSysctl.o', 'EldenHapticsProbe.o', 'UartBackend.o', 'EldenBtPhase1Probe.o', 'EldenBtHost24B156.o', 'EldenUsbXhciProbe.o'):
     assert all('__GLOBAL__sub_I_' not in n for n, _, _, _ in object_symbols((WORK / name).read_bytes())), f'{name} has static init'
 
 out_objs = [WORK / m for m in MEMBERS]

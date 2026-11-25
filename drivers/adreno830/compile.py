@@ -13,6 +13,9 @@ COLD_OZ = {
     'A830Gmu.cpp',
     'A830Recovery.cpp',
     'A830Zap.cpp',
+    'NativeAdrenoUserClient.cpp',
+    'NativeAdrenoMemory.cpp',
+    'A830Dcvs.cpp',
 }
 a=rec['arguments'];r=[];i=0
 while i<len(a):

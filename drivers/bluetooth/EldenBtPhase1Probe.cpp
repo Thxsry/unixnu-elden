@@ -140,7 +140,10 @@ void waitCoexistencePeers(void)
             if (__atomic_load_n(&elden_wifi_stats[0], __ATOMIC_ACQUIRE) != 0) break;
             IOSleep(100);
         }
-        IOSleep(300);
+        /* Wait for Peach BHIe amss20.bin download + MISSION MODE + QMI OL-CPR (~1.5-2.5 s after PCIe L0)
+         * before acquiring shared WCN BT power / UART14 so Wi-Fi OL-CPR never sees -EAGAIN and WCN7861
+         * is out of SBL before BT wake. */
+        IOSleep(3500);
     }
 }
 
@@ -236,9 +239,9 @@ void runBtPhase1(unsigned mode)
 
     waitCoexistencePeers();
 
+    EldenWcnStartupIo uartIo = {};
     rc = elden_wcn_bt_acquire(&st->epoch);
     printf("ELDEN-BT: power acquire rc=%d epoch=%llu\n", rc, (unsigned long long)st->epoch);
-    EldenWcnStartupIo uartIo = {};
     if (!rc) {
         rc = elden_wcn_uart_backend_open(st->epoch, &uartIo, &st->uartHandle);
     }
@@ -276,10 +279,15 @@ void runBtPhase1(unsigned mode)
         const uint8_t *hb = st->startup.h4.buf;
         PbEdlVersion ev = {};
         const int evOk = (pb_edl_version(hb, st->startup.h4.have, &ev) == 0);
-        printf("ELDEN-BT: hci fail rc=%d stage=%u ready=%u patch=%04x segs=%u h4=%u f7=%02x f8=%02x prod=%08x pat=%04x rom=%04x soc=%08x\n",
+        printf("ELDEN-BT: hci fail rc=%d stage=%u ready=%u patch=%04x segs=%u h4=%u hdr=%02x%02x%02x%02x%02x%02x%02x f7=%02x f8=%02x\n",
                rc, st->hci.stage, (unsigned)st->hci.ready, st->hci.reported_patch, st->hci.segments,
-               st->startup.h4.have, st->startup.h4.have > 7 ? hb[7] : 0xffu, st->startup.h4.have > 8 ? hb[8] : 0xffu,
-               evOk ? ev.product : 0u, evOk ? ev.patch : 0u, evOk ? ev.build : 0u, evOk ? ev.soc : 0u);
+               st->startup.h4.have,
+               st->startup.h4.have > 0 ? hb[0] : 0xffu, st->startup.h4.have > 1 ? hb[1] : 0xffu,
+               st->startup.h4.have > 2 ? hb[2] : 0xffu, st->startup.h4.have > 3 ? hb[3] : 0xffu,
+               st->startup.h4.have > 4 ? hb[4] : 0xffu, st->startup.h4.have > 5 ? hb[5] : 0xffu,
+               st->startup.h4.have > 6 ? hb[6] : 0xffu,
+               st->startup.h4.have > 7 ? hb[7] : 0xffu, st->startup.h4.have > 8 ? hb[8] : 0xffu);
+        (void)ev; (void)evOk;
     }
 
     releaseBlobs(st);

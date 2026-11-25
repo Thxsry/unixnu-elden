@@ -270,7 +270,7 @@ static id clientDevice(unsigned port) {
         }
     }
     if (!bootArgSet("gpu-prime-system=0")) {
-        static const char kIPadSystemCache[] = "/private/var/mobile/Library/Caches/com.apple.metal/org.unixnu.system";
+        static const char kIPadSystemCache[] = "/System/Library/Extensions/NativeAdrenoMetal.cache";
         static const uint32_t kIPadOwners[] = {0, 501};
         if (sandbox_check(getpid(), nullptr, 0) != 1 ||
             sandbox_check(getpid(), "file-read-data", 1 | 0x40000000, kIPadSystemCache) == 0) {
@@ -442,12 +442,8 @@ static id deviceForPort(unsigned port) {
         if (id ms = [NSBundle.mainBundle objectForInfoDictionaryKey:@"NativeMetalMultisample"];
             [ms respondsToSelector:@selector(boolValue)])
             setenv("NATIVE_METAL_SINGLE_SAMPLE", [ms boolValue] ? "0" : "1", 1);
-        // WebKit's GPU process: WebGPU makes an adapter only for MTLGPUFamilyApple4 and later; answer Apple4 there (no tile shaders).
-        // (an XPC service com.apple.WebKit.GPU, or the BrowserEngineKit extension GPUExtension of newer releases).
-        if (NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"", *prog = @(getprogname() ?: "");
-            [bid hasPrefix:@"com.apple.WebKit.GPU"] || [prog hasPrefix:@"com.apple.WebKit.GPU"] || [bid containsString:@"GPUExtension"] ||
-            [prog containsString:@"GPUExtension"])
-            setenv("NATIVE_METAL_APPLE4", "1", 0);
+        // MTLGPUFamilyApple4/Apple5/Common3 are now advertised globally in NativeMetalObjects.rs (TARGET_FAMILIES),
+        // while supportsTileShaders stays NO unless metal-tile=1 / NATIVE_METAL_TILE=1.
         // Turnip chooses each pass's rendering: tile memory (GMEM) or system memory, by its own rules (a pass with a memoryless
         // attachment or a feedback loop in tile memory, a pass of few draws in system memory, the others by the bandwidth each would
         // take). A pass in system memory has no tile load and store, which is what a screen-size pass that
@@ -631,8 +627,8 @@ static id deviceForPort(unsigned port) {
         if (!bootArgSet("gpu-prime-system=0")) strlcpy(candidates[6], systemcache::writerDirectory().c_str(), sizeof candidates[6]);
 #else
         if (!bootArgSet("gpu-prime-system=0")) {
-            static const char kParent[] = "/private/var/mobile/Library/Caches/com.apple.metal";
-            static const char kSysDir[] = "/private/var/mobile/Library/Caches/com.apple.metal/org.unixnu.system";
+            static const char kParent[] = "/private/var/mobile/Library/Caches/com.apple.backboardd";
+            static const char kSysDir[] = "/private/var/mobile/Library/Caches/com.apple.backboardd/m2v-sys";
             mkdir(kParent, 0755);
             chmod(kParent, 0755);
             mkdir(kSysDir, 0755);

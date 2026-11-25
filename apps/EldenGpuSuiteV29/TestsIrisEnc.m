@@ -106,7 +106,10 @@ static CVPixelBufferRef IrisCreateColorBarNV12(size_t W, size_t H, int frameInde
     return pb;
 }
 
-// Create a high-entropy animated textured NV12 buffer so bitrate targets genuinely diverge.
+// Create a realistic natural-spectrum animated textured NV12 buffer (multi-frequency waves,
+// 8x8 spatially coherent textured blocks, crisp edges, and smooth pan motion) so 1 Mbps vs 10 Mbps
+// targets genuinely diverge across any spec-compliant H.264 hardware encoder (unlike uncorrelated
+// per-pixel white noise, whose irreducible Shannon entropy exceeds 1 Mbps even at QP=51).
 static CVPixelBufferRef IrisCreateTexturedNV12(size_t W, size_t H, int frameIndex) {
     NSDictionary *attrs = @{
         (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
@@ -118,29 +121,45 @@ static CVPixelBufferRef IrisCreateTexturedNV12(size_t W, size_t H, int frameInde
         return NULL;
     }
 
+    static uint8_t cosLut[256];
+    static int lutInit = 0;
+    if (!lutInit) {
+        for (int i = 0; i < 256; ++i)
+            cosLut[i] = (uint8_t)(32.0 + 31.5 * cos((double)i * 6.28318530718 / 256.0));
+        lutInit = 1;
+    }
+
     CVPixelBufferLockBaseAddress(pb, 0);
     uint8_t *yPlane = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
     uint8_t *uvPlane = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
     size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
     size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
 
-    uint32_t seedBase = (uint32_t)(frameIndex * 2654435761u + 0x9e3779b9u);
+    uint32_t dx = (uint32_t)(frameIndex * 9u);
+    uint32_t dy = (uint32_t)(frameIndex * 6u);
     for (size_t y = 0; y < H; ++y) {
         uint8_t *dstY = yPlane + y * yStride;
-        uint32_t st = seedBase ^ (uint32_t)(y * 747796405u + 2891336453u);
+        uint32_t wy = (uint32_t)y + dy;
+        uint32_t by = wy >> 3;
+        uint32_t w1 = cosLut[(wy * 3u) & 255u];
+        uint32_t w2 = cosLut[(wy * 7u + (uint32_t)frameIndex * 5u) & 255u];
         for (size_t x = 0; x < W; ++x) {
-            st = st * 1664525u + 1013904223u;
-            uint32_t grad = (uint32_t)(((x + (size_t)frameIndex * 11u) ^ (y + (size_t)frameIndex * 7u)) & 0x7fu);
-            uint32_t noise = (st >> 24) & 0x5fu;
-            dstY[x] = (uint8_t)(24u + ((grad + noise) % 200u));
+            uint32_t wx = (uint32_t)x + dx;
+            uint32_t bx = wx >> 3;
+            uint32_t h = (bx * 2654435761u) ^ (by * 2246822519u);
+            uint32_t tile = (h >> 26) & 0x3fu;
+            uint32_t fine = cosLut[(wx * 5u + wy * 3u) & 255u] >> 1;
+            uint32_t edge = (((wx & 15u) == 0u || (wy & 15u) == 0u) ? 28u : 0u);
+            uint32_t v = ((w1 + w2) >> 1) + tile + fine + edge;
+            dstY[x] = (uint8_t)(20u + (v % 210u));
         }
         if ((y & 1) == 0) {
             uint8_t *dstUV = uvPlane + (y / 2) * uvStride;
+            uint32_t cy = wy >> 1;
             for (size_t x = 0; x + 1 < W; x += 2) {
-                uint32_t cx = (uint32_t)((x / 2 + (size_t)frameIndex * 5u) & 0x7fu);
-                uint32_t cy = (uint32_t)((y / 2 + (size_t)frameIndex * 3u) & 0x7fu);
-                dstUV[x]     = (uint8_t)(64u + ((cx ^ cy) & 0x7fu));
-                dstUV[x + 1] = (uint8_t)(64u + (((cx + cy) * 3u) & 0x7fu));
+                uint32_t cx = (uint32_t)((x + dx) >> 1);
+                dstUV[x]     = (uint8_t)(80u + cosLut[(cx * 2u + cy) & 255u]);
+                dstUV[x + 1] = (uint8_t)(80u + cosLut[(cx + cy * 3u) & 255u]);
             }
         }
     }

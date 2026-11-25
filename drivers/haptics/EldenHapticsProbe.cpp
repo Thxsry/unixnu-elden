@@ -11,6 +11,7 @@
 #include "EldenHapticsProbe.h"
 #include "EldenAw86937.h"
 #include "EldenHapticsHw.h"
+#include "EldenHapticsSysctl.h"
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <kern/locks.h>
@@ -328,6 +329,11 @@ static void hapticsThread(void *arg, wait_result_t)
 
         if (st->mode >= 2u) {
             runSelfTest(st);
+        }
+        if (elden_haptics_p2_publish(st->lock, &st->left, &st->right,
+                                     st->leftReady, st->rightReady,
+                                     st->mode, st->playMode) == 0) {
+            elden_haptics_p2_run();
         }
     }
 

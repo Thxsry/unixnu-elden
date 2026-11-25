@@ -201,7 +201,7 @@ IOReturn NativeAdrenoUserClient::open(uint32_t abi_version,NativeAdrenoVm *vm,
     vm_=vm;submit_=submit;ring_=ring;input_bits_=input_bits;output_bits_=output_bits;
     next_handle_=1;open_=true;retry_fence_=0;retry_wait_us_=0;scanout_={};source_=NativeAdrenoRingSourceExternal;
     __atomic_store_n(&fg_prio_,-1,__ATOMIC_RELEASE);__atomic_store_n(&bg_prio_,-1,__ATOMIC_RELEASE);
-    __atomic_store_n(&high_prio_,false,__ATOMIC_RELEASE);allow_throttle_=true;
+    __atomic_store_n(&high_prio_,false,__ATOMIC_RELEASE);allow_throttle_=true;allow_heavy_pace_=true;
     queues_[0]={0,true};
     /* Each client is a new GPU context for the CP (the ring's context entry when the submitting client changes). */
     static uint32_t contexts;
@@ -241,7 +241,7 @@ IOReturn NativeAdrenoUserClient::close()
     queue_base_=0;scoped_=used_=false;window_start_=window_bytes_=window_peak_=0;scanout_={};retry_fence_=0;retry_wait_us_=0;
     keep_objects_=keep_spans_=keep_pool_=0;source_=NativeAdrenoRingSourceExternal;
     __atomic_store_n(&fg_prio_,-1,__ATOMIC_RELEASE);__atomic_store_n(&bg_prio_,-1,__ATOMIC_RELEASE);
-    __atomic_store_n(&high_prio_,false,__ATOMIC_RELEASE);allow_throttle_=true;
+    __atomic_store_n(&high_prio_,false,__ATOMIC_RELEASE);allow_throttle_=true;allow_heavy_pace_=true;
     open_=false;for(auto &queue:queues_)queue=Queue{};vm_=nullptr;submit_=nullptr;ring_=nullptr;timer_=nullptr;status_=nullptr;info_=nullptr;
     return kIOReturnSuccess;
 }
@@ -307,6 +307,15 @@ bool NativeAdrenoUserClient::isHighPriorityFor(int32_t fg,int32_t bg,int32_t *ou
     if(fg<0 && bg<0)return false;
     const int32_t eff=background?(bg>=0?bg:fg):(fg>=0?fg:bg);
     return isHighPriorityValue(eff);
+}
+bool NativeAdrenoUserClient::isFocalUiRole(int32_t role)
+{
+#if defined(KERNEL) && defined(PRIO_DARWIN_GPU_UI_FOCAL)
+    return role==PRIO_DARWIN_GPU_UI_FOCAL;
+#else
+    (void)role;
+    return false;
+#endif
 }
 bool NativeAdrenoUserClient::effectiveHighPriority(int32_t *out_role) const
 {
@@ -621,6 +630,29 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
     noteLive(queue_base_,window_bytes_,liveObjects());
     return kIOReturnSuccess;
 }
+IOReturn NativeAdrenoUserClient::detachBo(const NativeAdrenoAbiBoFree *request,NativeAdrenoMemory *out_mem,uint32_t *out_token)
+{
+    if(out_token)*out_token=0;
+    if(!request || !out_mem)return kIOReturnBadArgument;
+    if(!open_)return kIOReturnNotReady;
+    Entry *entry=find(request->handle);
+    if(!entry)return kIOReturnBadArgument;
+    if(entry->unreleasable || entry->mapping_leases) {noteFreeRefused(entry->imported,entry->handle,kIOReturnBusy);return kIOReturnBusy;}
+    if(entry->mapped_state) {
+        submit_->retireCompleted();
+        const IOReturn unmap=vm_->unmap(entry->mapped);
+        if(unmap) {noteFreeRefused(entry->imported,entry->handle,unmap);return unmap;}
+        entry->mapped_state=false;entry->mapped=0;entry->iova=0;
+    }
+    if(out_token)*out_token=entry->token;
+    account(*entry,false);
+    const IOReturn moved=out_mem->moveFrom(entry->memory);
+    if(moved) {account(*entry,true);noteFreeRefused(entry->imported,entry->handle,moved);return moved;}
+    if(entry->imported) {__atomic_fetch_sub(&native_adreno_import_live[0],1u,__ATOMIC_RELAXED);noteImportState(entry->handle,2);}
+    clear(*entry);
+    noteLive(queue_base_,window_bytes_,liveObjects());
+    return kIOReturnSuccess;
+}
 IOReturn NativeAdrenoUserClient::validateWaitFence(uint64_t fence) const
 {
     if(!fence)return kIOReturnSuccess;
@@ -654,7 +686,7 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
     const bool high_prio=effectiveHighPriority();
     const uint64_t now_us=(clock && clock->now_us)?clock->now_us(clock->cookie):0;
     const IOReturn status=submit_->submit(vm_,buffers,request->buffer_count,queue_base_+static_cast<uint32_t>(request->queue),&fence,&retry,
-        context_,source_,high_prio,now_us,allow_throttle_,&retry_wait);
+        context_,source_,high_prio,now_us,allow_throttle_,&retry_wait,allow_heavy_pace_);
     if(status==NativeAdrenoSubmitRetry) {retry_fence_=retry;retry_wait_us_=retry_wait;}
     if(status)return status;
     reply->fence=fence;

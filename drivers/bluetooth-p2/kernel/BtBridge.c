@@ -83,7 +83,7 @@ static void say(PbBridge *b, const PbBridgeNote *n)
         pb_text_kd(&t, "a", n->a);
         pb_text_kd(&t, "b", n->b);
     }
-    if (n->kind == NoteGuard) {
+    if (n->kind == NoteGuard || n->kind == NoteGone) {
         for (unsigned i = PbBridgeRecent; i > 0; --i) {
             if (b->recent_count < i) continue;
             pb_text_char(&t, ' ');
@@ -427,6 +427,7 @@ void pb_bridge_down(PbBridge *b)
 
 void pb_bridge_fail(PbBridge *b)
 {
+    if (!b || !b->io) return;
     lock(b);
     trip(b, PbGuardBringup);
     unlock(b);

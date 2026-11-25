@@ -68,13 +68,14 @@ struct AudioState {
     bool micPrmVoted;
     bool adspReady;
 
-    /* Phase 1C / Phase 2 CoreAudio IOAudio2Device state (atomics touched from IOAudio2Device callbacks). */
-    volatile uint32_t wantRun;
-    volatile uint32_t runGen;
+    /* Native 'bltn' Speaker + DigitalMic CoreAudio IOAudio2Device state (independent RX/TX engines). */
+    volatile uint32_t wantRx;
+    volatile uint32_t rxGen;
+    volatile uint32_t wantTx;
+    volatile uint32_t txGen;
     volatile uint32_t volStep;
     volatile uint32_t volMuted;
     volatile uint32_t volDirty;
-    volatile uint32_t streamDirty;
 
     IOMemoryMap *maps[EldenAudWinCount];
     uintptr_t bases[EldenAudWinCount];
@@ -953,18 +954,32 @@ static uint16_t mapStepToAwVol(uint32_t rawStep, bool muted, uint32_t volMax)
     return (atten >= volMax) ? 0u : (uint16_t)(volMax - atten);
 }
 
-static int devOnStartIO(void *ctx)
+static int devOnRxStartIO(void *ctx)
 {
     auto *st = static_cast<AudioState *>(ctx);
-    __atomic_add_fetch(&st->runGen, 1u, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&st->wantRun, 1u, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&st->rxGen, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&st->wantRx, 1u, __ATOMIC_RELEASE);
     return 0;
 }
 
-static void devOnStopIO(void *ctx)
+static void devOnRxStopIO(void *ctx)
 {
     auto *st = static_cast<AudioState *>(ctx);
-    __atomic_store_n(&st->wantRun, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&st->wantRx, 0u, __ATOMIC_RELEASE);
+}
+
+static int devOnTxStartIO(void *ctx)
+{
+    auto *st = static_cast<AudioState *>(ctx);
+    __atomic_add_fetch(&st->txGen, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&st->wantTx, 1u, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static void devOnTxStopIO(void *ctx)
+{
+    auto *st = static_cast<AudioState *>(ctx);
+    __atomic_store_n(&st->wantTx, 0u, __ATOMIC_RELEASE);
 }
 
 static void devOnVolume(void *ctx, uint32_t rawStep, uint32_t, bool muted)
@@ -975,21 +990,16 @@ static void devOnVolume(void *ctx, uint32_t rawStep, uint32_t, bool muted)
     __atomic_store_n(&st->volDirty, 1u, __ATOMIC_RELEASE);
 }
 
-static void devOnStreamActive(void *ctx, uint32_t, bool)
-{
-    auto *st = static_cast<AudioState *>(ctx);
-    __atomic_store_n(&st->streamDirty, 1u, __ATOMIC_RELEASE);
-}
-
 struct RxSession {
     bool active, clkOn, beOpen, feOpen, beStarted, feStarted;
+    uint32_t sessionId, myGen;
     uint32_t baseDone, lastDone, submitted, slotCursor;
     uint32_t nonzeroPeriods, untouchedPeriods, zeroedPeriods;
-    uint64_t readFrame;
+    uint64_t hwSample, ztsSample, readFrame;
     bool loggedNonzero;
 };
 
-static bool startRxPath(AudioState *st, RxSession &rx, uint32_t session, uint64_t curHwSample)
+static bool startRxPath(AudioState *st, RxSession &rx, uint32_t session)
 {
     static constexpr uint32_t kInFlight1C = 2u;
     if (rx.active || !st->hasSpeakers) return rx.active;
@@ -1037,9 +1047,12 @@ static bool startRxPath(AudioState *st, RxSession &rx, uint32_t session, uint64_
     IOLockLock(st->lock);
     rx.baseDone = rx.lastDone = st->writeDoneCount;
     IOLockUnlock(st->lock);
+    rx.sessionId = session;
     rx.submitted = rx.slotCursor = rx.nonzeroPeriods = rx.untouchedPeriods = rx.zeroedPeriods = 0u;
     rx.loggedNonzero = false;
-    rx.readFrame = curHwSample + (uint64_t)kInFlight1C * ELDEN_AUD_PERIOD_FRAMES;
+    rx.hwSample = 0u;
+    rx.ztsSample = 0u;
+    rx.readFrame = (uint64_t)kInFlight1C * ELDEN_AUD_PERIOD_FRAMES;
 
     for (uint32_t p = 0; p < kInFlight1C; ++p) {
         uint32_t slot = rx.slotCursor++ % kDmaSlots;
@@ -1052,12 +1065,18 @@ static bool startRxPath(AudioState *st, RxSession &rx, uint32_t session, uint64_
                                           st->dspBase + offset, st->memHandle, ELDEN_AUD_PERIOD_BYTES);
         if (sheng_adsp_send(st->chan, st->pktBuf, len) == 0) ++rx.submitted;
     }
+    elden_audio_device_update_status(0u, mach_absolute_time(), true);
     rx.active = true;
     return true;
 }
 
 static void stopRxPath(AudioState *st, RxSession &rx)
 {
+    if (rx.active) {
+        printf("ELDEN-AUDIO: 1C sess#%u stopping sub=%u unt=%u zro=%u nz=%u werr=%u peak=%u/%u\n",
+               rx.sessionId, rx.submitted, rx.untouchedPeriods, rx.zeroedPeriods, rx.nonzeroPeriods,
+               st->writeErrCount, st->limiter.peak_in, st->limiter.peak_out);
+    }
     if (st->hasSpeakers) {
         (void)elden_aw88461_stop(&st->left);
         (void)elden_aw88461_stop(&st->right);
@@ -1093,12 +1112,13 @@ static void stopRxPath(AudioState *st, RxSession &rx)
 
 struct TxSession {
     bool active, beOpen, feOpen, beStarted, feStarted;
+    uint32_t sessionId, myGen;
     uint32_t asked, done, inFlight, peakL, peakR, nonzero;
-    uint64_t writeFrame;
+    uint64_t hwSample, ztsSample, writeFrame;
     bool loggedFirst;
 };
 
-static bool startTxPath(AudioState *st, TxSession &tx, uint64_t curHwSample)
+static bool startTxPath(AudioState *st, TxSession &tx, uint32_t session)
 {
     if (tx.active || !st->micReady) return tx.active;
     flushCapDone(st);
@@ -1107,8 +1127,11 @@ static bool startTxPath(AudioState *st, TxSession &tx, uint64_t curHwSample)
         stopTxGraphs(st, tx.beOpen, tx.feOpen, tx.beStarted, tx.feStarted);
         return false;
     }
+    tx.sessionId = session;
     tx.asked = tx.done = tx.inFlight = tx.peakL = tx.peakR = tx.nonzero = 0u;
-    tx.writeFrame = curHwSample;
+    tx.hwSample = 0u;
+    tx.ztsSample = 0u;
+    tx.writeFrame = 0u;
     tx.loggedFirst = false;
     for (uint32_t i = 0; i < kCapInFlight; ++i) {
         if (submitCapRead(st, tx.asked, capPeriodBytes)) {
@@ -1116,18 +1139,23 @@ static bool startTxPath(AudioState *st, TxSession &tx, uint64_t curHwSample)
             ++tx.inFlight;
         }
     }
+    elden_audio_device_update_in_status(0u, mach_absolute_time(), true);
     tx.active = true;
     return true;
 }
 
 static void stopTxPath(AudioState *st, TxSession &tx)
 {
+    if (tx.active) {
+        printf("ELDEN-MIC: sess#%u stopping cap=%u rerr=%u peakL=%u peakR=%u nz=%u\n",
+               tx.sessionId, tx.done, st->readErrCount, tx.peakL, tx.peakR, tx.nonzero);
+    }
     stopTxGraphs(st, tx.beOpen, tx.feOpen, tx.beStarted, tx.feStarted);
     tx.active = false;
     tx.inFlight = 0u;
 }
 
-static void advanceZts(uint64_t hwSampleTime, uint64_t &ztsSampleTime, uint32_t ringFrames)
+static void advanceZts(uint64_t hwSampleTime, uint64_t &ztsSampleTime, uint32_t ringFrames, bool isInput)
 {
     if (hwSampleTime < ztsSampleTime + ringFrames) return;
     uint64_t now = mach_absolute_time();
@@ -1139,7 +1167,8 @@ static void advanceZts(uint64_t hwSampleTime, uint64_t &ztsSampleTime, uint32_t 
     if (overFrames) {
         nanoseconds_to_absolutetime((overFrames * 1000000000ULL) / 48000ULL, &overTicks);
     }
-    elden_audio_device_update_status(ztsSampleTime, now - overTicks, false);
+    if (isInput) elden_audio_device_update_in_status(ztsSampleTime, now - overTicks, false);
+    else         elden_audio_device_update_status(ztsSampleTime, now - overTicks, false);
 }
 
 static void runPhase1C(AudioState *st)
@@ -1161,259 +1190,210 @@ static void runPhase1C(AudioState *st)
     st->volStep = 128u;
     st->volMuted = 0u;
     st->volDirty = 0u;
-    st->streamDirty = 0u;
+    st->wantRx = 0u;
+    st->rxGen = 0u;
+    st->wantTx = 0u;
+    st->txGen = 0u;
     const EldenAudioDeviceHooks hooks = {
-        st, devOnStartIO, devOnStopIO, devOnVolume,
-        enableInput, enableInput ? devOnStreamActive : nullptr
+        st, devOnRxStartIO, devOnRxStopIO, devOnVolume,
+        st->hasSpeakers, enableInput, devOnTxStartIO, devOnTxStopIO
     };
     EldenAudioDeviceState ds = {};
     int prc = elden_audio_device_publish(&hooks, &ds);
-    printf("ELDEN-AUDIO: 1C IOAudio2Device publish=%d reg=%d cr=%d att=%d st=%d volMax=%u ceil=%udB in=%u\n",
-           prc, ds.registered, ds.created, ds.attached, ds.started, st->volMax, st->ceilingDb, (unsigned)enableInput);
+    printf("ELDEN-AUDIO: 1C IOAudio2Device publish=%d reg=%d cr=%d att=%d spk=%d mic=%d volMax=%u ceil=%udB\n",
+           prc, ds.registered, ds.created, ds.attached, ds.started, ds.mic_started, st->volMax, st->ceilingDb);
     if (prc != 0) return;
 
-    uint32_t ringFrames = 0;
-    int16_t *ringPcm = elden_audio_device_ring_pcm(&ringFrames);
-    int16_t *inRingPcm = enableInput ? elden_audio_device_in_ring_pcm(nullptr) : nullptr;
-    if (!ringPcm || !ringFrames) return;
+    uint32_t ringFrames = ELDEN_AUD_RING_FRAMES;
+    int16_t *ringPcm = st->hasSpeakers ? elden_audio_device_ring_pcm(&ringFrames) : nullptr;
+    int16_t *inRingPcm = enableInput ? elden_audio_device_in_ring_pcm(&ringFrames) : nullptr;
+    if ((!ringPcm && !inRingPcm) || !ringFrames) return;
 
     constexpr uint32_t kInFlight1C = 2u; /* 20 ms DMA pipeline; matches output latency=960, safetyOffset=1440 */
     const uint32_t capPeriodBytes = ELDEN_AUD_PERIOD_FRAMES * st->micChannels * 2u;
     const uint32_t capFrameBytes = st->micChannels * 2u;
 
-    uint32_t session = 0;
+    RxSession rx = {};
+    TxSession tx = {};
+    uint32_t rxSessCount = 0u, txSessCount = 0u;
+
     for (;;) {
-        while (!__atomic_load_n(&st->wantRun, __ATOMIC_ACQUIRE)) {
-            IOSleep(10);
-        }
-        uint32_t myGen = __atomic_load_n(&st->runGen, __ATOMIC_ACQUIRE);
-        ++session;
-        __atomic_store_n(&st->streamDirty, 0u, __ATOMIC_RELEASE);
+        const bool wantRx = st->hasSpeakers && ringPcm && (__atomic_load_n(&st->wantRx, __ATOMIC_ACQUIRE) != 0u);
+        const uint32_t curRxGen = __atomic_load_n(&st->rxGen, __ATOMIC_ACQUIRE);
+        const bool wantTx = enableInput && inRingPcm && (__atomic_load_n(&st->wantTx, __ATOMIC_ACQUIRE) != 0u);
+        const uint32_t curTxGen = __atomic_load_n(&st->txGen, __ATOMIC_ACQUIRE);
 
-        RxSession rx = {};
-        TxSession tx = {};
-        uint64_t hwSampleTime = 0u, ztsSampleTime = 0u;
-
-        bool wantOut = true, wantIn = false;
-        if (enableInput) {
-            elden_audio_device_stream_active(&wantOut, &wantIn);
-            wantOut = wantOut && st->hasSpeakers;
-            wantIn  = wantIn && st->micReady && (inRingPcm != nullptr);
-            if (!wantOut && !wantIn) {
-                wantOut = st->hasSpeakers;
-                wantIn  = st->micReady && (inRingPcm != nullptr);
-            }
-        } else {
-            wantOut = st->hasSpeakers;
-        }
-
-        if (wantOut && !startRxPath(st, rx, session, hwSampleTime)) {
+        if (rx.active && (!wantRx || rx.myGen != curRxGen)) {
             stopRxPath(st, rx);
-            if (!wantIn) goto session_end;
         }
-        if (wantIn && !startTxPath(st, tx, hwSampleTime)) {
+        if (wantRx && !rx.active) {
+            rx.myGen = curRxGen;
+            if (!startRxPath(st, rx, ++rxSessCount)) {
+                stopRxPath(st, rx);
+                IOSleep(250);
+            }
+        }
+
+        if (tx.active && (!wantTx || tx.myGen != curTxGen)) {
             stopTxPath(st, tx);
-            if (!rx.active) goto session_end;
         }
-        if (!rx.active && !tx.active) goto session_end;
-
-        elden_audio_device_update_status(0u, mach_absolute_time(), true);
-
-        while (__atomic_load_n(&st->wantRun, __ATOMIC_ACQUIRE) &&
-               __atomic_load_n(&st->runGen, __ATOMIC_ACQUIRE) == myGen) {
-            /* Dynamic stream transitions (e.g. TX-only -> full-duplex or RX-only -> full-duplex). */
-            if (enableInput && __atomic_exchange_n(&st->streamDirty, 0u, __ATOMIC_ACQ_REL) != 0u) {
-                bool oAct = false, iAct = false;
-                elden_audio_device_stream_active(&oAct, &iAct);
-                oAct = oAct && st->hasSpeakers;
-                iAct = iAct && st->micReady && (inRingPcm != nullptr);
-                if (oAct || iAct) {
-                    if (oAct && !rx.active) {
-                        if (!startRxPath(st, rx, session, hwSampleTime)) stopRxPath(st, rx);
-                    } else if (!oAct && rx.active && iAct) {
-                        stopRxPath(st, rx);
-                    }
-                    if (iAct && !tx.active) {
-                        if (!startTxPath(st, tx, hwSampleTime)) stopTxPath(st, tx);
-                    } else if (!iAct && tx.active && rx.active) {
-                        stopTxPath(st, tx);
-                    }
-                }
+        if (wantTx && !tx.active) {
+            tx.myGen = curTxGen;
+            if (!startTxPath(st, tx, ++txSessCount)) {
+                stopTxPath(st, tx);
+                IOSleep(250);
             }
-
-            /* Apply live Volume/Mute changes to AW88461 when RX is active. */
-            if (rx.active && __atomic_exchange_n(&st->volDirty, 0u, __ATOMIC_ACQ_REL) != 0u) {
-                uint32_t vstep = __atomic_load_n(&st->volStep, __ATOMIC_ACQUIRE);
-                bool muted = (__atomic_load_n(&st->volMuted, __ATOMIC_ACQUIRE) != 0u);
-                uint16_t awVol = mapStepToAwVol(vstep, muted, st->volMax);
-                int rl = elden_aw88461_set_volume(&st->left, awVol);
-                int rr = elden_aw88461_set_volume(&st->right, awVol);
-                printf("ELDEN-AUDIO: 1C vol step=%u mute=%u -> awVol=%u L=%d R=%d\n",
-                       vstep, (unsigned)muted, awVol, rl, rr);
-            }
-
-            bool didWork = false;
-
-            /* 1. Service TX capture completions (copy into mInputRing aligned with ZeroTimeStamp). */
-            if (tx.active) {
-                CapDoneEntry ev;
-                while (popCapDone(st, &ev)) {
-                    didWork = true;
-                    if (tx.inFlight) --tx.inFlight;
-                    ++tx.done;
-                    uint32_t copiedFrames = ELDEN_AUD_PERIOD_FRAMES;
-                    if (ev.status == 0u && ev.address >= st->dspBase + ELDEN_AUD_CAP_DMA_OFFSET) {
-                        const uint32_t slot = (uint32_t)((ev.address - (st->dspBase + ELDEN_AUD_CAP_DMA_OFFSET)) / capPeriodBytes) % kCapDmaSlots;
-                        uint32_t off = (ev.offset < capPeriodBytes) ? (ev.offset & ~(capFrameBytes - 1u)) : 0u;
-                        uint32_t bytes = ev.dataBytes ? ev.dataBytes : capPeriodBytes;
-                        if (bytes > capPeriodBytes - off) bytes = capPeriodBytes - off;
-                        const uint8_t *srcRaw = st->dmaVa + ELDEN_AUD_CAP_DMA_OFFSET + slot * capPeriodBytes + off;
-                        syncCapDma(st, srcRaw, bytes);
-                        const int16_t *src = reinterpret_cast<const int16_t *>(srcRaw);
-                        copiedFrames = bytes / capFrameBytes;
-
-                        /* Keep full-duplex capture ring write cursor drift-locked to shared clock. */
-                        if (rx.active) {
-                            int64_t diff = (int64_t)tx.writeFrame - (int64_t)hwSampleTime;
-                            if (diff > (int64_t)(3u * ELDEN_AUD_PERIOD_FRAMES) ||
-                                diff < -(int64_t)(3u * ELDEN_AUD_PERIOD_FRAMES)) {
-                                tx.writeFrame = hwSampleTime;
-                            }
-                        }
-
-                        for (uint32_t f = 0; f < copiedFrames; ++f) {
-                            uint32_t dstIdx = (uint32_t)((tx.writeFrame + f) % ringFrames);
-                            int16_t sl = src[f * st->micChannels];
-                            int16_t sr = (st->micChannels == 2u) ? src[f * st->micChannels + 1u] : sl;
-                            inRingPcm[dstIdx * 2u + 0u] = sl;
-                            inRingPcm[dstIdx * 2u + 1u] = sr;
-                            uint32_t al = (uint32_t)(sl < 0 ? -(int32_t)sl : (int32_t)sl);
-                            uint32_t ar = (uint32_t)(sr < 0 ? -(int32_t)sr : (int32_t)sr);
-                            if (al > tx.peakL) tx.peakL = al;
-                            if (ar > tx.peakR) tx.peakR = ar;
-                            if (al || ar) ++tx.nonzero;
-                        }
-                        __asm__ volatile("dmb ish" ::: "memory");
-                        tx.writeFrame += copiedFrames;
-                        if (!tx.loggedFirst && (tx.peakL >= 4u || tx.peakR >= 4u)) {
-                            tx.loggedFirst = true;
-                            printf("ELDEN-MIC: sess#%u FIRST LIVE CAPTURE peakL=%u peakR=%u frame=%llu icpos=%llu\n",
-                                   session, tx.peakL, tx.peakR, (unsigned long long)tx.writeFrame,
-                                   (unsigned long long)elden_audio_device_client_in_pos());
-                        }
-                    }
-                    if (!rx.active) {
-                        hwSampleTime += copiedFrames;
-                        advanceZts(hwSampleTime, ztsSampleTime, ringFrames);
-                    }
-                    while (tx.inFlight < kCapInFlight && submitCapRead(st, tx.asked, capPeriodBytes)) {
-                        ++tx.asked;
-                        ++tx.inFlight;
-                    }
-                    if ((tx.done % 500u) == 0u) {
-                        printf("ELDEN-MIC: sess#%u cap=%u rerr=%u peakL=%u peakR=%u nz=%u icpos=%llu hw=%llu\n",
-                               session, tx.done, st->readErrCount, tx.peakL, tx.peakR, tx.nonzero,
-                               (unsigned long long)elden_audio_device_client_in_pos(),
-                               (unsigned long long)hwSampleTime);
-                    }
-                }
-            }
-
-            /* 2. Service RX playback completions & feed next 480-frame period (exact Phase 1C logic). */
-            if (rx.active) {
-                IOLockLock(st->lock);
-                uint32_t curDone = st->writeDoneCount;
-                IOLockUnlock(st->lock);
-                if (curDone > rx.lastDone) {
-                    uint32_t delta = curDone - rx.lastDone;
-                    rx.lastDone = curDone;
-                    hwSampleTime += (uint64_t)delta * ELDEN_AUD_PERIOD_FRAMES;
-                    advanceZts(hwSampleTime, ztsSampleTime, ringFrames);
-                }
-
-                uint32_t inFlight = rx.submitted - (curDone - rx.baseDone);
-                if (inFlight < kInFlight1C) {
-                    didWork = true;
-                    bool muted = (__atomic_load_n(&st->volMuted, __ATOMIC_ACQUIRE) != 0u);
-                    uint32_t ringIdx = (uint32_t)(rx.readFrame % ringFrames);
-                    uint32_t chunk1 = ELDEN_AUD_PERIOD_FRAMES;
-                    if (ringIdx + chunk1 > ringFrames) chunk1 = ringFrames - ringIdx;
-                    uint32_t chunk2 = ELDEN_AUD_PERIOD_FRAMES - chunk1;
-
-                    if (muted) {
-                        memset(st->rawPeriod, 0, ELDEN_AUD_PERIOD_BYTES);
-                    } else {
-                        memcpy(st->rawPeriod, ringPcm + ringIdx * 2u, chunk1 * 4u);
-                        if (chunk2) memcpy(st->rawPeriod + chunk1 * 2u, ringPcm, chunk2 * 4u);
-                    }
-                    for (uint32_t i = 0; i < chunk1 * 2u; ++i) ringPcm[ringIdx * 2u + i] = 1;
-                    for (uint32_t i = 0; i < chunk2 * 2u; ++i) ringPcm[i] = 1;
-                    rx.readFrame += ELDEN_AUD_PERIOD_FRAMES;
-
-                    bool allSentinel = !muted;
-                    uint32_t periodPeak = 0u;
-                    for (unsigned i = 0; i < ELDEN_AUD_PERIOD_FRAMES * ELDEN_AUD_CHANNELS; ++i) {
-                        int32_t s = st->rawPeriod[i];
-                        if (s != 1) allSentinel = false;
-                        uint32_t a = (uint32_t)(s < 0 ? -s : s);
-                        if (a > periodPeak) periodPeak = a;
-                    }
-                    if (allSentinel) {
-                        ++rx.untouchedPeriods;
-                        memset(st->rawPeriod, 0, ELDEN_AUD_PERIOD_BYTES);
-                    } else if (periodPeak == 0u) {
-                        ++rx.zeroedPeriods;
-                    } else if (periodPeak >= 4u) {
-                        ++rx.nonzeroPeriods;
-                        if (!rx.loggedNonzero) {
-                            rx.loggedNonzero = true;
-                            printf("ELDEN-AUDIO: 1C sess#%u FIRST LIVE PCM peak=%u frame=%llu cpos=%llu\n",
-                                   session, periodPeak, (unsigned long long)rx.readFrame,
-                                   (unsigned long long)elden_audio_device_client_pos());
-                        }
-                    }
-
-                    uint32_t slot = rx.slotCursor++ % kDmaSlots;
-                    uint32_t offset = slot * ELDEN_AUD_PERIOD_BYTES;
-                    int16_t *dst = reinterpret_cast<int16_t *>(st->dmaVa + offset);
-                    elden_limiter_run(&st->limiter, st->rawPeriod, dst, ELDEN_AUD_PERIOD_FRAMES);
-                    cleanToPoc(dst, ELDEN_AUD_PERIOD_BYTES);
-
-                    uint32_t tok = ++st->nextToken;
-                    uint32_t len = elden_ar_write_buf(st->pktBuf, sizeof(st->pktBuf), tok,
-                                                      st->dspBase + offset, st->memHandle, ELDEN_AUD_PERIOD_BYTES);
-                    if (sheng_adsp_send(st->chan, st->pktBuf, len) == 0) {
-                        ++rx.submitted;
-                    }
-                    if ((rx.submitted % 500u) == 0u) {
-                        printf("ELDEN-AUDIO: 1C sess#%u sub=%u unt=%u zro=%u nz=%u werr=%u peak=%u/%u cpos=%llu hw=%llu\n",
-                               session, rx.submitted, rx.untouchedPeriods, rx.zeroedPeriods, rx.nonzeroPeriods,
-                               st->writeErrCount, st->limiter.peak_in, st->limiter.peak_out,
-                               (unsigned long long)elden_audio_device_client_pos(),
-                               (unsigned long long)hwSampleTime);
-                    }
-                }
-            }
-
-            if (!didWork) IOSleep(2);
         }
 
-        if (rx.active) {
-            printf("ELDEN-AUDIO: 1C sess#%u stopping sub=%u unt=%u zro=%u nz=%u werr=%u peak=%u/%u\n",
-                   session, rx.submitted, rx.untouchedPeriods, rx.zeroedPeriods, rx.nonzeroPeriods,
-                   st->writeErrCount, st->limiter.peak_in, st->limiter.peak_out);
+        if (!rx.active && !tx.active) {
+            IOSleep(10);
+            continue;
         }
+
+        /* Apply live Volume/Mute changes to AW88461 when RX is active. */
+        if (rx.active && __atomic_exchange_n(&st->volDirty, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            uint32_t vstep = __atomic_load_n(&st->volStep, __ATOMIC_ACQUIRE);
+            bool muted = (__atomic_load_n(&st->volMuted, __ATOMIC_ACQUIRE) != 0u);
+            uint16_t awVol = mapStepToAwVol(vstep, muted, st->volMax);
+            int rl = elden_aw88461_set_volume(&st->left, awVol);
+            int rr = elden_aw88461_set_volume(&st->right, awVol);
+            printf("ELDEN-AUDIO: 1C vol step=%u mute=%u -> awVol=%u L=%d R=%d\n",
+                   vstep, (unsigned)muted, awVol, rl, rr);
+        }
+
+        bool didWork = false;
+
+        /* 1. Service TX capture completions on DigitalMic's own ZeroTimeStamp clock. */
         if (tx.active) {
-            printf("ELDEN-MIC: sess#%u stopping cap=%u rerr=%u peakL=%u peakR=%u nz=%u\n",
-                   session, tx.done, st->readErrCount, tx.peakL, tx.peakR, tx.nonzero);
+            CapDoneEntry ev;
+            while (popCapDone(st, &ev)) {
+                didWork = true;
+                if (tx.inFlight) --tx.inFlight;
+                ++tx.done;
+                uint32_t copiedFrames = ELDEN_AUD_PERIOD_FRAMES;
+                if (ev.status == 0u && ev.address >= st->dspBase + ELDEN_AUD_CAP_DMA_OFFSET) {
+                    const uint32_t slot = (uint32_t)((ev.address - (st->dspBase + ELDEN_AUD_CAP_DMA_OFFSET)) / capPeriodBytes) % kCapDmaSlots;
+                    uint32_t off = (ev.offset < capPeriodBytes) ? (ev.offset & ~(capFrameBytes - 1u)) : 0u;
+                    uint32_t bytes = ev.dataBytes ? ev.dataBytes : capPeriodBytes;
+                    if (bytes > capPeriodBytes - off) bytes = capPeriodBytes - off;
+                    const uint8_t *srcRaw = st->dmaVa + ELDEN_AUD_CAP_DMA_OFFSET + slot * capPeriodBytes + off;
+                    syncCapDma(st, srcRaw, bytes);
+                    const int16_t *src = reinterpret_cast<const int16_t *>(srcRaw);
+                    copiedFrames = bytes / capFrameBytes;
+
+                    for (uint32_t f = 0; f < copiedFrames; ++f) {
+                        uint32_t dstIdx = (uint32_t)((tx.writeFrame + f) % ringFrames);
+                        int16_t sl = src[f * st->micChannels];
+                        int16_t sr = (st->micChannels == 2u) ? src[f * st->micChannels + 1u] : sl;
+                        inRingPcm[dstIdx * 2u + 0u] = sl;
+                        inRingPcm[dstIdx * 2u + 1u] = sr;
+                        uint32_t al = (uint32_t)(sl < 0 ? -(int32_t)sl : (int32_t)sl);
+                        uint32_t ar = (uint32_t)(sr < 0 ? -(int32_t)sr : (int32_t)sr);
+                        if (al > tx.peakL) tx.peakL = al;
+                        if (ar > tx.peakR) tx.peakR = ar;
+                        if (al || ar) ++tx.nonzero;
+                    }
+                    __asm__ volatile("dmb ish" ::: "memory");
+                    tx.writeFrame += copiedFrames;
+                    if (!tx.loggedFirst && (tx.peakL >= 4u || tx.peakR >= 4u)) {
+                        tx.loggedFirst = true;
+                        printf("ELDEN-MIC: sess#%u FIRST LIVE CAPTURE peakL=%u peakR=%u frame=%llu icpos=%llu\n",
+                               tx.sessionId, tx.peakL, tx.peakR, (unsigned long long)tx.writeFrame,
+                               (unsigned long long)elden_audio_device_client_in_pos());
+                    }
+                }
+                tx.hwSample += copiedFrames;
+                advanceZts(tx.hwSample, tx.ztsSample, ringFrames, true);
+                while (tx.inFlight < kCapInFlight && submitCapRead(st, tx.asked, capPeriodBytes)) {
+                    ++tx.asked;
+                    ++tx.inFlight;
+                }
+                if ((tx.done % 500u) == 0u) {
+                    printf("ELDEN-MIC: sess#%u cap=%u rerr=%u peakL=%u peakR=%u nz=%u icpos=%llu hw=%llu\n",
+                           tx.sessionId, tx.done, st->readErrCount, tx.peakL, tx.peakR, tx.nonzero,
+                           (unsigned long long)elden_audio_device_client_in_pos(),
+                           (unsigned long long)tx.hwSample);
+                }
+            }
         }
 
-session_end:
-        stopTxPath(st, tx);
-        stopRxPath(st, rx);
-        if (__atomic_load_n(&st->wantRun, __ATOMIC_ACQUIRE)) {
-            IOSleep(500);
+        /* 2. Service RX playback completions on Speaker's own ZeroTimeStamp clock. */
+        if (rx.active) {
+            IOLockLock(st->lock);
+            uint32_t curDone = st->writeDoneCount;
+            IOLockUnlock(st->lock);
+            if (curDone > rx.lastDone) {
+                uint32_t delta = curDone - rx.lastDone;
+                rx.lastDone = curDone;
+                rx.hwSample += (uint64_t)delta * ELDEN_AUD_PERIOD_FRAMES;
+                advanceZts(rx.hwSample, rx.ztsSample, ringFrames, false);
+            }
+
+            uint32_t inFlight = rx.submitted - (curDone - rx.baseDone);
+            if (inFlight < kInFlight1C) {
+                didWork = true;
+                bool muted = (__atomic_load_n(&st->volMuted, __ATOMIC_ACQUIRE) != 0u);
+                uint32_t ringIdx = (uint32_t)(rx.readFrame % ringFrames);
+                uint32_t chunk1 = ELDEN_AUD_PERIOD_FRAMES;
+                if (ringIdx + chunk1 > ringFrames) chunk1 = ringFrames - ringIdx;
+                uint32_t chunk2 = ELDEN_AUD_PERIOD_FRAMES - chunk1;
+
+                if (muted) {
+                    memset(st->rawPeriod, 0, ELDEN_AUD_PERIOD_BYTES);
+                } else {
+                    memcpy(st->rawPeriod, ringPcm + ringIdx * 2u, chunk1 * 4u);
+                    if (chunk2) memcpy(st->rawPeriod + chunk1 * 2u, ringPcm, chunk2 * 4u);
+                }
+                for (uint32_t i = 0; i < chunk1 * 2u; ++i) ringPcm[ringIdx * 2u + i] = 1;
+                for (uint32_t i = 0; i < chunk2 * 2u; ++i) ringPcm[i] = 1;
+                rx.readFrame += ELDEN_AUD_PERIOD_FRAMES;
+
+                bool allSentinel = !muted;
+                uint32_t periodPeak = 0u;
+                for (unsigned i = 0; i < ELDEN_AUD_PERIOD_FRAMES * ELDEN_AUD_CHANNELS; ++i) {
+                    int32_t s = st->rawPeriod[i];
+                    if (s != 1) allSentinel = false;
+                    uint32_t a = (uint32_t)(s < 0 ? -s : s);
+                    if (a > periodPeak) periodPeak = a;
+                }
+                if (allSentinel) {
+                    ++rx.untouchedPeriods;
+                    memset(st->rawPeriod, 0, ELDEN_AUD_PERIOD_BYTES);
+                } else if (periodPeak == 0u) {
+                    ++rx.zeroedPeriods;
+                } else if (periodPeak >= 4u) {
+                    ++rx.nonzeroPeriods;
+                    if (!rx.loggedNonzero) {
+                        rx.loggedNonzero = true;
+                        printf("ELDEN-AUDIO: 1C sess#%u FIRST LIVE PCM peak=%u frame=%llu cpos=%llu\n",
+                               rx.sessionId, periodPeak, (unsigned long long)rx.readFrame,
+                               (unsigned long long)elden_audio_device_client_pos());
+                    }
+                }
+
+                uint32_t slot = rx.slotCursor++ % kDmaSlots;
+                uint32_t offset = slot * ELDEN_AUD_PERIOD_BYTES;
+                int16_t *dst = reinterpret_cast<int16_t *>(st->dmaVa + offset);
+                elden_limiter_run(&st->limiter, st->rawPeriod, dst, ELDEN_AUD_PERIOD_FRAMES);
+                cleanToPoc(dst, ELDEN_AUD_PERIOD_BYTES);
+
+                uint32_t tok = ++st->nextToken;
+                uint32_t len = elden_ar_write_buf(st->pktBuf, sizeof(st->pktBuf), tok,
+                                                  st->dspBase + offset, st->memHandle, ELDEN_AUD_PERIOD_BYTES);
+                if (sheng_adsp_send(st->chan, st->pktBuf, len) == 0) {
+                    ++rx.submitted;
+                }
+                if ((rx.submitted % 500u) == 0u) {
+                    printf("ELDEN-AUDIO: 1C sess#%u sub=%u unt=%u zro=%u nz=%u werr=%u peak=%u/%u cpos=%llu hw=%llu\n",
+                           rx.sessionId, rx.submitted, rx.untouchedPeriods, rx.zeroedPeriods, rx.nonzeroPeriods,
+                           st->writeErrCount, st->limiter.peak_in, st->limiter.peak_out,
+                           (unsigned long long)elden_audio_device_client_pos(),
+                           (unsigned long long)rx.hwSample);
+                }
+            }
         }
+
+        if (!didWork) IOSleep(2);
     }
 }
 

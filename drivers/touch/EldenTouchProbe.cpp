@@ -37,6 +37,7 @@ extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern const uint8_t elden_touch_firmware[];
 extern const uint32_t elden_touch_firmware_size;
 extern int (*elden_usb_input_hook)(const char *);
+extern int elden_buttons_inject_usage(uint32_t usage, uint32_t pressed);
 extern void elden_bind_ncc0(unsigned core);
 extern IOReturn armcpu_spi_share(uint32_t intid, void (*handler)(void *), void *context) __attribute__((weak_import));
 }
@@ -546,6 +547,20 @@ int queueInput(const char *line) {
 
 int runInput(Controller *c, const EldenInputRequest &request) {
     if (request.kind == EldenInputKind::Key) {
+        /* Route power(1<<1=0x30), volup(1<<2=0xe9), voldown(1<<3=0xea) through EldenButtonsService
+         * when active so test key injection exercises the exact physical SPMI button HID path. */
+        uint32_t consumerUsage = 0;
+        if (request.keyMask == (1u << 1)) consumerUsage = 0x30u;
+        else if (request.keyMask == (1u << 2)) consumerUsage = 0xe9u;
+        else if (request.keyMask == (1u << 3)) consumerUsage = 0xeau;
+        if (consumerUsage) {
+            int press = elden_buttons_inject_usage(consumerUsage, 1u);
+            if (press != -1) {
+                IOSleep(80);
+                int release = elden_buttons_inject_usage(consumerUsage, 0u);
+                return press ? press : release;
+            }
+        }
         if (!c->buttons || !c->buttons->isOpen() || !findEventDriver(c->buttons, 4)) return kIOReturnNotReady;
         int press = elden_touch_hid_buttons(c->buttons, request.keyMask);
         IOSleep(80);

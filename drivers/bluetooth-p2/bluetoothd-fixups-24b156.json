@@ -6,19 +6,19 @@
     "uuid": "5bc9e651-b0d3-34dd-b99f-6aea0b691519",
     "sha256": "cc0e4f55af7a21c9621f98da11f738dfbcc3a419aa25240d7dae84c6d0538c79",
     "header_cave": {
-      "start": "0x100003880",
-      "end": "0x100003a30",
+      "start": "0x1004b2180",
+      "end": "0x1004b21a8",
       "used_bytes": 40,
       "total_bytes": 432
     }
   },
   "budget": {
-    "cs_text_fixup_max": 32,
+    "cs_text_fixup_max": 64,
     "cs_text_fixup_bytes_max": 16,
     "existing_v28_fixups": 11,
-    "new_bluetoothd_fixups": 13,
-    "combined_total": 24,
-    "headroom_slots": 8
+    "new_bluetoothd_fixups": 20,
+    "combined_total": 31,
+    "headroom_slots": 33
   },
   "inspected_no_patch_needed": [
     {
@@ -61,16 +61,16 @@
       "file_offset": "0x4b0cb8",
       "length": 4,
       "orig_le_hex": "b4fcff17",
-      "new_le_hex": "f24aed17",
-      "cli_flag": "--text-fixup bluetoothd,4b0cb8,b4fcff17,f24aed17",
-      "dt_entry": "bluetoothd,4b0cb8,b4fcff17,f24aed17",
+      "new_le_hex": "32050014",
+      "cli_flag": "--text-fixup bluetoothd,4b0cb8,b4fcff17,32050014",
+      "dt_entry": "bluetoothd,4b0cb8,b4fcff17,32050014",
       "disasm_before": [
         "1004b0cb8: 17fffcb4  b 0x1004aff88 <__text+0x4ac558>"
       ],
       "disasm_after": [
-        "1004b0cb8: 17ed4af2  b 0x100003880 <_xpc_uuid_get_bytes+0x100003880>"
+        "1004b0cb8: 14000532  b 0x1004b2180 <__text+0x4ae750>"
       ],
-      "purpose": "Redirect all 95 ChipModel factory branches to type-0 (THIRD_PARTY_DONGLE) cave trampoline."
+      "purpose": "Redirect all 95 ChipModel factory branches to type-0 (THIRD_PARTY_DONGLE) __text cave trampoline."
     },
     {
       "id": "chip_model_factory_fallback",
@@ -91,68 +91,68 @@
     },
     {
       "id": "cave_type0_and_0c5b_p1",
-      "va": "0x100003880",
-      "file_offset": "0x3880",
+      "va": "0x1004b2180",
+      "file_offset": "0x4b2180",
       "length": 16,
-      "orig_le_hex": "00000000000000000000000000000000",
-      "new_le_hex": "01008052c1b11214d06500f0106a6039",
-      "cli_flag": "--text-fixup bluetoothd,3880,00000000000000000000000000000000,01008052c1b11214d06500f0106a6039",
-      "dt_entry": "bluetoothd,3880,00000000000000000000000000000000,01008052c1b11214d06500f0106a6039",
+      "orig_le_hex": "8201005420008052c0035fd61f7d3e71",
+      "new_le_hex": "0100805281f7ff1770400090106a6039",
+      "cli_flag": "--text-fixup bluetoothd,4b2180,8201005420008052c0035fd61f7d3e71,0100805281f7ff1770400090106a6039",
+      "dt_entry": "bluetoothd,4b2180,8201005420008052c0035fd61f7d3e71,0100805281f7ff1770400090106a6039",
       "disasm_before": [
-        "100003880: 00000000  <zero cave padding>",
-        "100003884: 00000000  <zero cave padding>",
-        "100003888: 00000000  <zero cave padding>",
-        "10000388c: 00000000  <zero cave padding>"
+        "1004b2180: 54000182  b.hs 0x1004b21b0 <__text+0x4ae780>",
+        "1004b2184: 52800020  mov w0, #0x1                ; =1",
+        "1004b2188: d65f03c0  ret",
+        "1004b218c: 713e7d1f  cmp w8, #0xf9f"
       ],
       "disasm_after": [
-        "100003880: 52800001  mov\tw1, #0                          ; =0x0",
-        "100003884: 1412b1c1  b\t#4900612",
-        "100003888: f00065d0  adrp\tx16, #13348864",
-        "10000388c: 39606a10  ldrb\tw16, [x16, #2074]"
+        "1004b2180: 52800001  mov w1, #0x0                ; =0",
+        "1004b2184: 17fff781  b 0x1004aff88 <__text+0x4ac558>",
+        "1004b2188: 90004070  adrp x16, 0x100cbe000 <_xpc_uuid_get_bytes+0x100cbe000>",
+        "1004b218c: 39606a10  ldrb w16, [x16, #0x81a]"
       ],
-      "purpose": "Header cave 0x3880..0x388f: ChipModel(this, 0) trampoline + SUPPORT[18] load for 0x0c5b gate."
+      "purpose": "__text cave 0x4b2180..0x4b218f (dead tail of supportsExtendedScan): ChipModel(this, 0) trampoline + SUPPORT[18] load for 0x0c5b gate."
     },
     {
       "id": "cave_0c5b_p2",
-      "va": "0x100003890",
-      "file_offset": "0x3890",
+      "va": "0x1004b2190",
+      "file_offset": "0x4b2190",
       "length": 16,
-      "orig_le_hex": "00000000000000000000000000000000",
-      "new_le_hex": "700018367f2303d5afaa0c14c8610090",
-      "cli_flag": "--text-fixup bluetoothd,3890,00000000000000000000000000000000,700018367f2303d5afaa0c14c8610090",
-      "dt_entry": "bluetoothd,3890,00000000000000000000000000000000,700018367f2303d5afaa0c14c8610090",
+      "orig_le_hex": "880000541f411f7161ffff5405000014",
+      "new_le_hex": "700018367f2303d56ff0f917483c00b0",
+      "cli_flag": "--text-fixup bluetoothd,4b2190,880000541f411f7161ffff5405000014,700018367f2303d56ff0f917483c00b0",
+      "dt_entry": "bluetoothd,4b2190,880000541f411f7161ffff5405000014,700018367f2303d56ff0f917483c00b0",
       "disasm_before": [
-        "100003890: 00000000  <zero cave padding>",
-        "100003894: 00000000  <zero cave padding>",
-        "100003898: 00000000  <zero cave padding>",
-        "10000389c: 00000000  <zero cave padding>"
+        "1004b2190: 54000088  b.hi 0x1004b21a0 <__text+0x4ae770>",
+        "1004b2194: 711f411f  cmp w8, #0x7d0",
+        "1004b2198: 54ffff61  b.ne 0x1004b2184 <__text+0x4ae754>",
+        "1004b219c: 14000005  b 0x1004b21b0 <__text+0x4ae780>"
       ],
       "disasm_after": [
-        "100003890: 36180070  tbz\tw16, #3, #12",
-        "100003894: d503237f  pacibsp",
-        "100003898: 140caaaf  b\t#3320508",
-        "10000389c: 900061c8  adrp\tx8, #12812288"
+        "1004b2190: 36180070  tbz w16, #0x3, 0x1004b219c <__text+0x4ae76c>",
+        "1004b2194: d503237f  pacibsp",
+        "1004b2198: 17f9f06f  b 0x10032e354 <__text+0x32a924>",
+        "1004b219c: b0003c48  adrp x8, 0x100c3b000 <_xpc_uuid_get_bytes+0x100c3b000>"
       ],
-      "purpose": "Header cave 0x3890..0x389f: test SUPPORT[18]&0x08; execute displaced pacibsp+b 0x10032e354 if supported, else load init ctx page."
+      "purpose": "__text cave 0x4b2190..0x4b219f: test SUPPORT[18]&0x08; execute displaced pacibsp+b 0x10032e354 if supported, else load init ctx page."
     },
     {
       "id": "cave_0c5b_p3",
-      "va": "0x1000038a0",
-      "file_offset": "0x38a0",
+      "va": "0x1004b21a0",
+      "file_offset": "0x4b21a0",
       "length": 8,
-      "orig_le_hex": "0000000000000000",
-      "new_le_hex": "00e142f933610f14",
-      "cli_flag": "--text-fixup bluetoothd,38a0,0000000000000000,00e142f933610f14",
-      "dt_entry": "bluetoothd,38a0,0000000000000000,00e142f933610f14",
+      "orig_le_hex": "e97082120901090b",
+      "new_le_hex": "00e142f9f3a6fc17",
+      "cli_flag": "--text-fixup bluetoothd,4b21a0,e97082120901090b,00e142f9f3a6fc17",
+      "dt_entry": "bluetoothd,4b21a0,e97082120901090b,00e142f9f3a6fc17",
       "disasm_before": [
-        "1000038a0: 00000000  <zero cave padding>",
-        "1000038a4: 00000000  <zero cave padding>"
+        "1004b21a0: 128270e9  mov w9, #-0x1388            ; =-5000",
+        "1004b21a4: 0b090109  add w9, w8, w9"
       ],
       "disasm_after": [
-        "1000038a0: f942e100  ldr\tx0, [x8, #1472]",
-        "1000038a4: 140f6133  b\t#4031692"
+        "1004b21a0: f942e100  ldr x0, [x8, #0x5c0]",
+        "1004b21a4: 17fca6f3  b 0x1003dbd70 <__text+0x3d8340>"
       ],
-      "purpose": "Header cave 0x38a0..0x38a7: skip unsupported 0x0c5b by loading [0x100c3b5c0] and tail-branching to initChainNext (0x1003dbd70)."
+      "purpose": "__text cave 0x4b21a0..0x4b21a7: skip unsupported 0x0c5b by loading [0x100c3b5c0] and tail-branching to initChainNext (0x1003dbd70)."
     },
     {
       "id": "init_0c5b_support_gate",
@@ -160,14 +160,14 @@
       "file_offset": "0x32e350",
       "length": 4,
       "orig_le_hex": "7f2303d5",
-      "new_le_hex": "4e55f317",
-      "cli_flag": "--text-fixup bluetoothd,32e350,7f2303d5,4e55f317",
-      "dt_entry": "bluetoothd,32e350,7f2303d5,4e55f317",
+      "new_le_hex": "8e0f0614",
+      "cli_flag": "--text-fixup bluetoothd,32e350,7f2303d5,8e0f0614",
+      "dt_entry": "bluetoothd,32e350,7f2303d5,8e0f0614",
       "disasm_before": [
         "10032e350: d503237f  pacibsp"
       ],
       "disasm_after": [
-        "10032e350: 17f3554e  b 0x100003888 <_xpc_uuid_get_bytes+0x100003888>"
+        "10032e350: 14060f8e  b 0x1004b2188 <__text+0x4ae758>"
       ],
       "purpose": "Gate OI_HCICMD_WriteDefaultErroneousDataReporting (0x0c5b) on real SUPPORT[18]&0x08 bit; PAC-safe on both paths."
     },
@@ -240,46 +240,165 @@
       "purpose": "initCmdWriteErroneousDataReportingCB: preserve error logging, advance init chain with status 0 if controller rejects 0x0c5b."
     },
     {
-      "id": "ext_scan_support_p1",
+      "id": "ext_scan_support",
       "va": "0x1004b2168",
       "file_offset": "0x4b2168",
-      "length": 16,
-      "orig_le_hex": "085043b9280200341f3d1f71c8000054",
-      "new_le_hex": "6840009008b5603908051b121f810171",
-      "cli_flag": "--text-fixup bluetoothd,4b2168,085043b9280200341f3d1f71c8000054,6840009008b5603908051b121f810171",
-      "dt_entry": "bluetoothd,4b2168,085043b9280200341f3d1f71c8000054,6840009008b5603908051b121f810171",
+      "length": 8,
+      "orig_le_hex": "085043b928020034",
+      "new_le_hex": "20008052c0035fd6",
+      "cli_flag": "--text-fixup bluetoothd,4b2168,085043b928020034,20008052c0035fd6",
+      "dt_entry": "bluetoothd,4b2168,085043b928020034,20008052c0035fd6",
       "disasm_before": [
         "1004b2168: b9435008  ldr w8, [x0, #0x350]",
-        "1004b216c: 34000228  cbz w8, 0x1004b21b0 <__text+0x4ae780>",
-        "1004b2170: 711f3d1f  cmp w8, #0x7cf",
-        "1004b2174: 540000c8  b.hi 0x1004b218c <__text+0x4ae75c>"
+        "1004b216c: 34000228  cbz w8, 0x1004b21b0 <__text+0x4ae780>"
       ],
       "disasm_after": [
-        "1004b2168: 90004068  adrp x8, 0x100cbe000 <_xpc_uuid_get_bytes+0x100cbe000>",
-        "1004b216c: 3960b508  ldrb w8, [x8, #0x82d]",
-        "1004b2170: 121b0508  and w8, w8, #0x60",
-        "1004b2174: 7101811f  cmp w8, #0x60"
+        "1004b2168: 52800020  mov w0, #0x1                ; =1",
+        "1004b216c: d65f03c0  ret"
       ],
-      "purpose": "ChipModel::supportsExtendedScan (vtable +0xac0, feeds 0x1005656cc->0x100565918): test real SUPPORT[37]&0x60 (0x2041+0x2042)."
+      "purpose": "ChipModel::supportsExtendedScan (vtable +0xac0): return 1 before HCI 0x1002 so dispatch_once enables BT 5.0 0x2041/0x2042 instead of legacy 0x200b."
     },
     {
-      "id": "ext_scan_support_p2",
-      "va": "0x1004b2178",
-      "file_offset": "0x4b2178",
-      "length": 8,
-      "orig_le_hex": "094d00513f1d0071",
-      "new_le_hex": "e0179f1ac0035fd6",
-      "cli_flag": "--text-fixup bluetoothd,4b2178,094d00513f1d0071,e0179f1ac0035fd6",
-      "dt_entry": "bluetoothd,4b2178,094d00513f1d0071,e0179f1ac0035fd6",
+      "id": "init_ext_scan_chip_gate",
+      "va": "0x100565790",
+      "file_offset": "0x565790",
+      "length": 4,
+      "orig_le_hex": "e00c0034",
+      "new_le_hex": "1f2003d5",
+      "cli_flag": "--text-fixup bluetoothd,565790,e00c0034,1f2003d5",
+      "dt_entry": "bluetoothd,565790,e00c0034,1f2003d5",
       "disasm_before": [
-        "1004b2178: 51004d09  sub w9, w8, #0x13",
-        "1004b217c: 71001d3f  cmp w9, #0x7"
+        "100565790: 34000ce0  cbz w0, 0x10056592c <__text+0x561efc>"
       ],
       "disasm_after": [
-        "1004b2178: 1a9f17e0  cset w0, eq",
-        "1004b217c: d65f03c0  ret"
+        "100565790: d503201f  nop"
       ],
-      "purpose": "ChipModel::supportsExtendedScan return: cset w0, eq; ret (1 iff controller reports both 0x2041 and 0x2042)."
+      "purpose": "initExtScan (0x100565790): allow Type-0 controller to reach supportsExtendedScan (0x1004b2168) instead of skipping to legacy 0x200b."
+    },
+    {
+      "id": "ext_adv_support",
+      "va": "0x1004b15c0",
+      "file_offset": "0x4b15c0",
+      "length": 8,
+      "orig_le_hex": "085043b91f411f71",
+      "new_le_hex": "20008052c0035fd6",
+      "cli_flag": "--text-fixup bluetoothd,4b15c0,085043b91f411f71,20008052c0035fd6",
+      "dt_entry": "bluetoothd,4b15c0,085043b91f411f71,20008052c0035fd6",
+      "disasm_before": [
+        "1004b15c0: b9435008  ldr w8, [x0, #0x350]",
+        "1004b15c4: 711f411f  cmp w8, #0x7d0"
+      ],
+      "disasm_after": [
+        "1004b15c0: 52800020  mov w0, #0x1                ; =1",
+        "1004b15c4: d65f03c0  ret"
+      ],
+      "purpose": "ChipModel::supportsExtendedAdvertising (vtable +0xa30): return 1 before HCI 0x1002 so dispatch_once enables BT 5.0 0x2036..0x2039 instead of legacy 0x2007."
+    },
+    {
+      "id": "init_ext_adv_chip_gate",
+      "va": "0x100565a9c",
+      "file_offset": "0x565a9c",
+      "length": 4,
+      "orig_le_hex": "e00c0034",
+      "new_le_hex": "1f2003d5",
+      "cli_flag": "--text-fixup bluetoothd,565a9c,e00c0034,1f2003d5",
+      "dt_entry": "bluetoothd,565a9c,e00c0034,1f2003d5",
+      "disasm_before": [
+        "100565a9c: 34000ce0  cbz w0, 0x100565c38 <__text+0x562208>"
+      ],
+      "disasm_after": [
+        "100565a9c: d503201f  nop"
+      ],
+      "purpose": "initExtAdv (0x100565a9c): allow Type-0 controller to reach supportsExtendedAdvertising (0x1004b15c0) instead of skipping to legacy 0x2007."
+    },
+    {
+      "id": "btspec_adv_support",
+      "va": "0x1004b2234",
+      "file_offset": "0x4b2234",
+      "length": 8,
+      "orig_le_hex": "085043b91f411f71",
+      "new_le_hex": "20008052c0035fd6",
+      "cli_flag": "--text-fixup bluetoothd,4b2234,085043b91f411f71,20008052c0035fd6",
+      "dt_entry": "bluetoothd,4b2234,085043b91f411f71,20008052c0035fd6",
+      "disasm_before": [
+        "1004b2234: b9435008  ldr w8, [x0, #0x350]",
+        "1004b2238: 711f411f  cmp w8, #0x7d0"
+      ],
+      "disasm_after": [
+        "1004b2234: 52800020  mov w0, #0x1                ; =1",
+        "1004b2238: d65f03c0  ret"
+      ],
+      "purpose": "ChipModel::supportsBtSpecAdvSets (vtable +0xad8): return 1 so bluetoothd uses standard BT 5.0 extended advertising sets."
+    },
+    {
+      "id": "init_btspec_adv_chip_gate",
+      "va": "0x100569c50",
+      "file_offset": "0x569c50",
+      "length": 4,
+      "orig_le_hex": "e00c0034",
+      "new_le_hex": "1f2003d5",
+      "cli_flag": "--text-fixup bluetoothd,569c50,e00c0034,1f2003d5",
+      "dt_entry": "bluetoothd,569c50,e00c0034,1f2003d5",
+      "disasm_before": [
+        "100569c50: 34000ce0  cbz w0, 0x100569dec <__text+0x5663bc>"
+      ],
+      "disasm_after": [
+        "100569c50: d503201f  nop"
+      ],
+      "purpose": "initBtSpecAdvSets (0x100569c50): allow Type-0 controller to reach supportsBtSpecAdvSets (0x1004b2234)."
+    },
+    {
+      "id": "enh_conn_support",
+      "va": "0x1004b21c0",
+      "file_offset": "0x4b21c0",
+      "length": 8,
+      "orig_le_hex": "085043b988020034",
+      "new_le_hex": "20008052c0035fd6",
+      "cli_flag": "--text-fixup bluetoothd,4b21c0,085043b988020034,20008052c0035fd6",
+      "dt_entry": "bluetoothd,4b21c0,085043b988020034,20008052c0035fd6",
+      "disasm_before": [
+        "1004b21c0: b9435008  ldr w8, [x0, #0x350]",
+        "1004b21c4: 34000288  cbz w8, 0x1004b2214 <__text+0x4ae7e4>"
+      ],
+      "disasm_after": [
+        "1004b21c0: 52800020  mov w0, #0x1                ; =1",
+        "1004b21c4: d65f03c0  ret"
+      ],
+      "purpose": "ChipModel::supportsEnhancedConnections (vtable +0xac8): return 1 so LE connections use BT 5.0 0x2043 instead of legacy 0x200d."
+    },
+    {
+      "id": "init_enh_conn_chip_gate",
+      "va": "0x100569f5c",
+      "file_offset": "0x569f5c",
+      "length": 4,
+      "orig_le_hex": "e00c0034",
+      "new_le_hex": "1f2003d5",
+      "cli_flag": "--text-fixup bluetoothd,569f5c,e00c0034,1f2003d5",
+      "dt_entry": "bluetoothd,569f5c,e00c0034,1f2003d5",
+      "disasm_before": [
+        "100569f5c: 34000ce0  cbz w0, 0x10056a0f8 <__text+0x5666c8>"
+      ],
+      "disasm_after": [
+        "100569f5c: d503201f  nop"
+      ],
+      "purpose": "initEnhConn (0x100569f5c): allow Type-0 controller to reach supportsEnhancedConnections (0x1004b21c0)."
+    },
+    {
+      "id": "max_adv_handles_type0",
+      "va": "0x1004d1e18",
+      "file_offset": "0x4d1e18",
+      "length": 4,
+      "orig_le_hex": "94020034",
+      "new_le_hex": "140e0034",
+      "cli_flag": "--text-fixup bluetoothd,4d1e18,94020034,140e0034",
+      "dt_entry": "bluetoothd,4d1e18,94020034,140e0034",
+      "disasm_before": [
+        "1004d1e18: 34000294  cbz w20, 0x1004d1e68 <__text+0x4ce438>"
+      ],
+      "disasm_after": [
+        "1004d1e18: 34000e14  cbz w20, 0x1004d1fd8 <__text+0x4ce5a8>"
+      ],
+      "purpose": "ChipModel::getMaxAdvHandles (vtable +0x1138): route chip_type==0 to +0xa30 extended-adv check so bluetoothd allocates 6 adv handles instead of 0."
     }
   ]
 }

@@ -5,6 +5,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
+#include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -23,6 +24,7 @@ constexpr uint32_t kMinLitLevel = 16u;
 static const OSMetaClass *gAppleClass = nullptr;
 static volatile uint32_t gImpersonating = 0;
 static volatile uint32_t gSetCalls = 0;
+static volatile uint32_t gUnknownCalls = 0;
 static volatile uint32_t gLastGoal = 0;
 
 static uint32_t levelForNits(int32_t fixed)
@@ -31,6 +33,19 @@ static uint32_t levelForNits(int32_t fixed)
         return 0u;
     const uint64_t scale = static_cast<uint64_t>(kMaxNits) << 16;
     const uint64_t scaled = (static_cast<uint64_t>(static_cast<uint32_t>(fixed)) * kMaxLevel + scale / 2u) / scale;
+    if (scaled < kMinLitLevel)
+        return kMinLitLevel;
+    if (scaled > kMaxLevel)
+        return kMaxLevel;
+    return static_cast<uint32_t>(scaled);
+}
+
+static uint32_t levelForMilliNits(int32_t milliNits)
+{
+    if (milliNits <= 0)
+        return 0u;
+    const uint64_t scale = static_cast<uint64_t>(kMaxNits) * 1000ULL;
+    const uint64_t scaled = (static_cast<uint64_t>(static_cast<uint32_t>(milliNits)) * kMaxLevel + scale / 2u) / scale;
     if (scaled < kMinLitLevel)
         return kMinLitLevel;
     if (scaled > kMaxLevel)
@@ -55,6 +70,8 @@ class EldenBacklightService : public IOService {
         OSNumber *minMilli = OSNumber::withNumber(static_cast<uint64_t>(kMinNits) * 1000ULL, 32);
         OSNumber *maxMilli = OSNumber::withNumber(static_cast<uint64_t>(kMaxNits) * 1000ULL, 32);
         OSNumber *currentMilli = OSNumber::withNumber(static_cast<uint64_t>(value) * kMaxNits * 1000ULL / kMaxLevel, 32);
+        const uint64_t nitsFixed = (static_cast<uint64_t>(value) * (static_cast<uint64_t>(kMaxNits) << 16) + kMaxLevel / 2u) / kMaxLevel;
+        setProperty("brightness-nits", nitsFixed, 32);
         if (brightness && milliNits && parameters && min && max && current && minMilli && maxMilli && currentMilli) {
             brightness->setObject("min", min);
             brightness->setObject("max", max);
@@ -90,15 +107,15 @@ class EldenBacklightService : public IOService {
             setProperty("backlight-marketing-table", marketing);
             marketing->release();
         }
-        // BrightnessControl reads LmaxProduct as 4 bytes of 16.16 nits (OSData),
-        // and LmidProduct / LminProduct as numeric nits (OSNumber).
+        // BCAppleBacklightBrtControl::initWithService: converts LmidProduct / LminProduct OSNumber
+        // via `scvtf s0, w0, #0x10` (16.16 fixed-point nits) and rejects values < 1.0!
         const int32_t lmaxFixed = static_cast<int32_t>(kMaxNits << 16);
         if (OSData *lmax = OSData::withBytes(&lmaxFixed, sizeof(lmaxFixed))) {
             setProperty("LmaxProduct", lmax);
             lmax->release();
         }
-        setProperty("LmidProduct", static_cast<uint64_t>(kMidNits), 32);
-        setProperty("LminProduct", static_cast<uint64_t>(kMinNits), 32);
+        setProperty("LmidProduct", static_cast<uint64_t>(kMidNits) << 16, 32);
+        setProperty("LminProduct", static_cast<uint64_t>(kMinNits) << 16, 32);
         const uint8_t forceBrt = 1u;
         if (OSData *force = OSData::withBytes(&forceBrt, sizeof(forceBrt))) {
             setProperty("force-brightness-control", force);
@@ -184,10 +201,27 @@ public:
         if (!dict)
             return kIOReturnBadArgument;
 
+        // Persist all incoming properties (DisplayBrightness, DisplayBrightnessSliderPosition,
+        // DisplayBrightnessNitsNVRAM, brightness-nits-cap, CompensationTweak, etc.) into the IORegistry
+        // so BCAppleBacklightBrtControl::copyProperty:error: (IORegistryEntryCreateCFProperty) reads back
+        // the exact values written by CoreBrightness / Control Center instead of nil -> 0.0!
+        if (OSCollectionIterator *it = OSCollectionIterator::withCollection(dict)) {
+            while (const OSSymbol *sym = OSDynamicCast(OSSymbol, it->getNextObject())) {
+                if (OSObject *val = dict->getObject(sym)) {
+                    setProperty(sym, val);
+                }
+            }
+            it->release();
+        }
+
         uint32_t goal = 0;
         const char *kind = nullptr;
         int32_t raw = 0;
-        if (OSNumber *nits = OSDynamicCast(OSNumber, dict->getObject("brightness-nits"))) {
+        if (OSNumber *mn = OSDynamicCast(OSNumber, dict->getObject("BrightnessMilliNits"))) {
+            raw = static_cast<int32_t>(mn->unsigned32BitValue());
+            goal = levelForMilliNits(raw);
+            kind = "milliNits";
+        } else if (OSNumber *nits = OSDynamicCast(OSNumber, dict->getObject("brightness-nits"))) {
             raw = static_cast<int32_t>(nits->unsigned32BitValue());
             goal = levelForNits(raw);
             kind = "nits";
@@ -196,6 +230,16 @@ public:
             goal = raw < 0 ? 0u : (static_cast<uint32_t>(raw) > kMaxLevel ? kMaxLevel : static_cast<uint32_t>(raw));
             kind = "raw";
         } else {
+            const uint32_t u = __atomic_fetch_add(&gUnknownCalls, 1u, __ATOMIC_RELAXED) + 1u;
+            if (u <= 8u) {
+                const OSSymbol *k0 = nullptr;
+                if (OSCollectionIterator *it = OSCollectionIterator::withCollection(dict)) {
+                    k0 = OSDynamicCast(OSSymbol, it->getNextObject());
+                    it->release();
+                }
+                IOLog("ELDEN_LCD setProperties stored #%u count=%u key0=%s\n",
+                      u, dict->getCount(), k0 ? k0->getCStringNoCopy() : "(none)");
+            }
             return kIOReturnSuccess;
         }
 

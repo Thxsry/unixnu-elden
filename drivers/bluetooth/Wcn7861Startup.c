@@ -83,14 +83,19 @@ static int control(EldenWcnStartup *s,enum EldenWcnPeripheralControl which,Elden
 }
 static int wake(EldenWcnStartup *s){
     if(quiet_input(s))return s->error;
-    s->wake_ack=false;uint8_t b=0xfd;if(send(s,&b,1))return s->error;
-    uint64_t start=s->io.now_ms(s->io.context);
-    for(unsigned spins=0;spins<200;spins++){
-        int result=frame(s);if(result<0)return result;
-        if(s->wake_ack)return 0;
-        if(result==1)return fail(s,EldenWcnStartupProtocol);
-        if(s->io.now_ms(s->io.context)-start>=100)return fail(s,EldenWcnStartupTimeout);
-        s->io.delay_ms(s->io.context,1);
+    s->wake_ack=false;
+    /* Retry IBS wake pulse (0xfd) up to 10 times x 50ms = 500ms (matches Linux hci_qca warm-reboot ROM bring-up). */
+    for(unsigned attempt=0;attempt<10;attempt++){
+        uint8_t b=0xfd;
+        if(send(s,&b,1))return s->error;
+        uint64_t start=s->io.now_ms(s->io.context);
+        for(unsigned spins=0;spins<100;spins++){
+            int result=frame(s);if(result<0)return result;
+            if(s->wake_ack)return 0;
+            if(result==1)return fail(s,EldenWcnStartupProtocol);
+            if(s->io.now_ms(s->io.context)-start>=50)break;
+            s->io.delay_ms(s->io.context,1);
+        }
     }
     return fail(s,EldenWcnStartupTimeout);
 }

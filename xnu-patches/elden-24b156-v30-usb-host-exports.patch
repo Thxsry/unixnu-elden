@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Preserve the 7 USB-Host closure KPI symbols (_ttsetwater, _cdevsw_setkqueueok,
+# _mbuf_copyback, IOPMrootDomain::isLPWMode, _gPESerialBaud, _tk_nin, _tk_rawcc)
+# against RELEASE/LTO inlining or dead-stripping in xnu-12377.121.6 (iPadOS 27.2.1 24B156).
+#
+# All 7 symbols are already listed in config/{Private,BSDKernel,IOKit,Unsupported}.exports
+# (adding duplicates to *.arm64.exports triggers kextsymboltool duplicate-export error).
+# Pair donor 24B156 stripped VAs in XnuPrelink via patches/fileset-24B156-usb-host-symbols.json.
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -229,9 +229,10 @@
+ proc_t XNU_PTRAUTH_SIGNED_PTR("initproc") initproc;
+ 
+ long tk_cancc;
+-long tk_nin;
++/* Elden USB-Host KPI export (IOSerialFamily): retain under RELEASE/LTO. */
++__attribute__((used)) long tk_nin;
+ long tk_nout;
+-long tk_rawcc;
++__attribute__((used)) long tk_rawcc;
+ 
+ int lock_trace = 0;
+ /* Global variables to make pstat happy. We do swapping differently */
+--- a/bsd/kern/bsd_stubs.c
++++ b/bsd/kern/bsd_stubs.c
+@@ -283,6 +283,8 @@
+ 	return index;
+ }
+ 
++/* Elden USB-Host KPI export (IOSerialFamily): retain under RELEASE/LTO. */
++__attribute__((used, noinline))
+ int
+ cdevsw_setkqueueok(int maj, const struct cdevsw * csw, int extra_flags)
+ {
+--- a/bsd/kern/kpi_mbuf.c
++++ b/bsd/kern/kpi_mbuf.c
+@@ -1513,6 +1513,8 @@
+  * 3) mbuf_copyback reports whether or not the operation succeeded
+  * 4) mbuf_copyback allows the caller to specify M_WAITOK or M_NOWAIT
+  */
++/* Elden USB-Host KPI export (IOAccessoryManager): retain under RELEASE/LTO. */
++__attribute__((used, noinline))
+ errno_t
+ mbuf_copyback(
+ 	mbuf_t          m,
+--- a/bsd/kern/tty.c
++++ b/bsd/kern/tty.c
+@@ -2946,6 +2946,8 @@
+  *
+  * Locks:	Assumes tty_lock() is held prior to calling.
+  */
++/* Elden USB-Host KPI export (IOSerialFamily): retain under RELEASE/LTO. */
++__attribute__((used, noinline))
+ void
+ ttsetwater(struct tty *tp)
+ {
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -8192,6 +8192,8 @@
+ 	return _aotNow;
+ }
+ 
++/* Elden USB-Host KPI export (IOAccessoryManager): retain under RELEASE/LTO. */
++__attribute__((used, noinline))
+ bool
+ IOPMrootDomain::isLPWMode()
+ {
+--- a/pexpert/gen/pe_gen.c
++++ b/pexpert/gen/pe_gen.c
+@@ -46,7 +46,8 @@
+ static uint32_t gPEKernelConfigurationBitmask;
+ #endif
+ 
+-int32_t gPESerialBaud = -1;
++/* Elden USB-Host KPI export (IOSerialFamily): retain under RELEASE/LTO. */
++__attribute__((used)) int32_t gPESerialBaud = -1;
+ 
+ int debug_cpu_performance_degradation_factor = 1;
+ 

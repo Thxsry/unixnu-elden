@@ -748,7 +748,8 @@ extern void elden_buttons_probe(void);     // EldenButtonsProbe.cpp: /chosen eld
 extern void elden_audio_probe(void);       // EldenAudioProbe.cpp: /chosen elden-audio=<1|2|3>, inert by default
 extern void elden_sensors_probe(void);     // EldenSensorsProbe.cpp: /chosen elden-sns=2 or sns=2, inert by default
 extern void elden_haptics_probe(void);     // EldenHapticsProbe.cpp: /chosen elden-haptics=<1|2>, inert by default
-extern void elden_bt_probe(void);          // EldenBtPhase1Probe.cpp: /chosen elden-bt=<1|2|3>, inert by default
+extern void elden_bt_probe(void);          // EldenBtPhase1Probe.cpp: /chosen elden-bt=<1|2|3|4>, inert by default
+extern void elden_usb_xhci_probe(void);    // EldenUsbXhciProbe.cpp: /chosen elden-usb-host=<1|2|3>, inert by default
 void native_legacy_display_late_probe(void) {
     // elden: only the display and the (boot-arg gated) keystore state service. The sheng board drivers (cpufreq, GPU power, touch/HID,
     // Wi-Fi, Bluetooth, USB, ADSP, battery, audio, buttons, DPU, software AES, thermal, video) do not exist on this board.
@@ -763,6 +764,7 @@ void native_legacy_display_late_probe(void) {
     elden_sensors_probe();
     elden_haptics_probe();
     elden_bt_probe();
+    elden_usb_xhci_probe();
     IOService *display=pendingLegacyDisplay;if(!display){native_legacy_display_checkpoint();return;}pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
     // The IOSurface root service: iOS and iPadOS name it IOCoreSurfaceRoot; macOS leaves it unnamed, so its name is its class,

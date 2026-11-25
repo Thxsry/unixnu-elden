@@ -1,0 +1,46 @@
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/budget.rs b/crates/metal2vulkan-runtime/src/pipeline/budget.rs
+index 45250eb..13e1046 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline/budget.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/budget.rs
+@@ -106,7 +106,9 @@ use std::time::{Duration, Instant};
+ ///   measured above half their threads, and keep it. Never fewer than the four every host had
+ ///   before.
+ pub(crate) fn turns_for(threads: usize) -> usize {
+-    if cfg!(target_vendor = "apple") {
++    if cfg!(target_os = "ios") {
++        IOS_TURNS
++    } else if cfg!(target_vendor = "apple") {
+         APPLE_TURNS
+     } else if threads >= WIDE_HOST {
+         MOST_TURNS
+@@ -118,6 +120,12 @@ pub(crate) fn turns_for(threads: usize) -> usize {
+ /// The turns on Apple's platforms, and the fewest anywhere ([`turns_for`]).
+ pub(crate) const APPLE_TURNS: usize = 4;
+ 
++/// On iOS / iPadOS (or when `METAL2VULKAN_COMPILE_ON_ASKING_THREAD=1`), Turnip compiles
++/// in-process on the asking thread. Allow 6 concurrent compiles with at most 2 ahead/warm turns,
++/// reserving 4 turns for waited UI/command-buffer pipelines.
++pub(crate) const IOS_TURNS: usize = 6;
++pub(crate) const IOS_AHEAD_TURNS: usize = 2;
++
+ /// The most turns any host gets ([`turns_for`]): twelve, measured on a 24-thread host and a
+ /// 16-thread one.
+ pub(crate) const MOST_TURNS: usize = 12;
+@@ -196,9 +204,16 @@ pub(crate) fn ticket() -> u64 {
+     TICKETS.fetch_add(1, Ordering::Relaxed)
+ }
+ 
+-/// The process's budget: [`turns_for`] the host, all but one of them ahead.
++/// The process's budget: [`turns_for`] the host, all but one of them ahead (on iOS or when
++/// `METAL2VULKAN_COMPILE_ON_ASKING_THREAD=1`, 6 turns with 2 ahead so 4 stay reserved for waited
++/// pipelines).
+ pub(crate) fn process() -> &'static Arc<Budget> {
+     PROCESS.get_or_init(|| {
++        let compile_on_asking = std::env::var("METAL2VULKAN_COMPILE_ON_ASKING_THREAD")
++            .is_ok_and(|value| value == "1");
++        if cfg!(target_os = "ios") || compile_on_asking {
++            return Arc::new(Budget::new(IOS_TURNS, IOS_AHEAD_TURNS));
++        }
+         let threads = std::thread::available_parallelism().map_or(0, std::num::NonZeroUsize::get);
+         let turns = turns_for(threads);
+         Arc::new(Budget::new(turns, turns - 1))

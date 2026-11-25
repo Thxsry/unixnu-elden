@@ -29,6 +29,8 @@ typedef struct {
     uint32_t config;
     uint32_t failed_register;
     uint32_t irq_status;
+    uint32_t slot_status;
+    uint32_t initial_command_status;
     uint32_t command_status;
     uint32_t response;
     unsigned triggered;
@@ -54,5 +56,27 @@ typedef struct {
  * acknowledgments as physical rail-voltage telemetry. */
 Sm8750RpmhReadStatus Sm8750RpmhHoldGpuRails(const Sm8750RpmhReadIo *io,
     const void *cmd_db, size_t bytes, Sm8750RpmhGpuRailResult *result);
+
+/* Same ownership contract. Select only when the board has qualified
+ * masked TCS completion polling on the live DRV. */
+Sm8750RpmhReadStatus Sm8750RpmhHoldGpuRailsPolled(const Sm8750RpmhReadIo *io,
+    const void *cmd_db, size_t bytes, Sm8750RpmhGpuRailResult *result);
+
+enum { Sm8750RpmhGpuBcmCount = 4 };
+
+typedef struct {
+    Sm8750RpmhReadResult transport;
+    uint32_t address[Sm8750RpmhGpuBcmCount];
+    uint32_t data[Sm8750RpmhGpuBcmCount];
+    uint32_t before[Sm8750RpmhGpuBcmCount];
+    uint32_t after[Sm8750RpmhGpuBcmCount];
+    uint32_t wait_mask;
+} Sm8750RpmhGpuBcmResult;
+
+/* One boot interconnect vote after the GPU SCM initialization. Caller owns
+ * the AP boot interconnect vote and the same masked ACTIVE TCS1 lease as
+ * the rail probe. Retain all votes until reset, including after a timeout. */
+Sm8750RpmhReadStatus Sm8750RpmhHoldGpuBootInterconnect(const Sm8750RpmhReadIo *io,
+    const void *cmd_db, size_t bytes, Sm8750RpmhGpuBcmResult *result);
 
 #endif

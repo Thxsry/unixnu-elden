@@ -159,6 +159,7 @@ struct A830PowerConfig {
      * (screenBlocked; the recovery takes the GPU back as for any power failure). Off: the screen state is not looked at. */
     uint8_t screenSlumber=A830SlumberOff;
     uint32_t screenIdleMs=1000;
+    uint32_t ifpcBurstMs=0;           /* Active-burst OOB_GPU lease (ms) under P2 IFPC; 0 keeps raw 300 us IFPC */
 };
 
 struct A830PowerStats {
@@ -265,6 +266,8 @@ private:
     uint32_t rd(uint8_t window,uint32_t offset) const {return io_.read32(io_.context,window,offset);}
     void wr(uint8_t window,uint32_t offset,uint32_t value) const {io_.write32(io_.context,window,offset,value);}
     void publishSlumber(uint64_t now);
+    void touchBurstOob(uint64_t nowNs);
+    void releaseBurstOob(bool force);
 
     A830PowerConfig config_{};
     A830PowerIo io_{};
@@ -274,8 +277,8 @@ private:
     void (*sink_)(void *,uint8_t,uint64_t)=nullptr;
     void *sinkContext_=nullptr;
     uint8_t phase_=A830PowerDown;
-    uint32_t refs_=0,access_=0,gxAccess_=0;
-    uint64_t lastActivity_=0,sleptAt_=0,idleSince_=0,nextSlumberRow_=0;
+    uint32_t refs_=0,access_=0,gxAccess_=0,burstOobState_=0;
+    uint64_t lastActivity_=0,sleptAt_=0,idleSince_=0,nextSlumberRow_=0,burstUntilNs_=0;
     uint32_t seenSubmitted_=0;
     uint8_t targetLevel_=2,targetBus_=2,submitLevel_=0,submitBus_=0,touchLevel_=0,touchBus_=0;
     uint8_t votedLevel_=0,votedBus_=0,slumberMode_=A830SlumberOff;

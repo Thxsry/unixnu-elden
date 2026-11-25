@@ -367,12 +367,29 @@ IOReturn NativeAdrenoMemory::allocateSystem(size_t bytes,unsigned bits,bool writ
     if(status!=kIOReturnSuccess) {descriptor_->release();descriptor_=nullptr;return status;}
     prepared_=true;system_=true;bytes_=bytes;write_combined_=write_combined;mapping_=nullptr;
     status=kIOReturnUnsupported;
+    size_t run_count=0;
+    addr64_t prev_end=0;
     if(descriptor_->getLength()!=bytes)goto failed;
-    span_capacity_=bytes/4096;
+    /* Pass 1: count merged physically contiguous runs before allocating spans_ (avoids allocating
+     * up to bytes/4096 * 24 B = 384 KiB..6 MiB of kernel heap for large pooled/dynamic BOs). */
+    for(size_t offset=0;offset<bytes;) {
+        IOByteCount length=0;
+        addr64_t physical=descriptor_->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
+        if(!physical || (physical&4095) || length<4096 || physical>=limit)
+            {status=kIOReturnUnsupported;goto failed;}
+        if(length>bytes-offset)length=bytes-offset;
+        length&=~IOByteCount(4095);
+        if(length>limit-physical)
+            {status=kIOReturnUnsupported;goto failed;}
+        if(!run_count || physical!=prev_end)++run_count;
+        prev_end=physical+length;
+        offset+=length;
+    }
+    if(!run_count) {status=kIOReturnUnsupported;goto failed;}
+    span_capacity_=run_count;
     spans_=IONewData(NativeAdrenoPhysicalSpan,span_capacity_);
     if(!spans_) {status=kIOReturnNoMemory;goto failed;}
-    /* One getPhysicalSegment call per physically contiguous run, not per 4 KiB page (a 1 GiB BO was 262144 calls under the driver's lock):
-     * the call reports the run's length, and adjacent runs merge into one span as before. */
+    /* Pass 2: populate merged physical spans. */
     for(size_t offset=0;offset<bytes;) {
         IOByteCount length=0;
         addr64_t physical=descriptor_->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
@@ -384,7 +401,9 @@ IOReturn NativeAdrenoMemory::allocateSystem(size_t bytes,unsigned bits,bool writ
             {status=kIOReturnUnsupported;goto failed;}
         if(span_count_ && physical==spans_[span_count_-1].physical+spans_[span_count_-1].bytes)
             spans_[span_count_-1].bytes+=length;
-        else spans_[span_count_++]={offset,physical,length};
+        else if(span_count_<span_capacity_)
+            spans_[span_count_++]={offset,physical,length};
+        else {status=kIOReturnNoMemory;goto failed;}
         offset+=length;
     }
     if(!write_combined && !skip_clean) {

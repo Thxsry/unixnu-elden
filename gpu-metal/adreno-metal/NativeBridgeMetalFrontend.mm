@@ -1066,6 +1066,16 @@ static NSString *compileArguments(MTLCompileOptions *options) {
  }
  if(options.preserveInvariance)[arguments addObject:@"-fpreserve-invariance"];
  if(options.optimizationLevel==MTLLibraryOptimizationLevelSize)[arguments addObject:@"-Os"];
+ if(options && options.libraryType==MTLLibraryTypeDynamic) {
+  [arguments addObject:@"-dynamiclib"];
+  if(options.installName.length) {
+   [arguments addObject:@"-install_name"];
+   [arguments addObject:compileArgument(options.installName)];
+  }
+ }
+ if(options && [options respondsToSelector:@selector(compileSymbolVisibility)] &&
+    options.compileSymbolVisibility==MTLCompileSymbolVisibilityHidden)
+  [arguments addObject:@"-fvisibility=hidden"];
  [options.preprocessorMacros enumerateKeysAndObjectsUsingBlock:^(NSString *name,NSObject *value,BOOL *) {
   [arguments addObject:compileArgument([NSString stringWithFormat:@"-D%@=%@",name,value])];
  }];
@@ -2059,6 +2069,19 @@ static void nbHeapTrack(id heap,id resource);
 @property(nonatomic,strong) NSData *bitCodeHashData;
 @property(nonatomic,strong) MTLFunctionConstantValues *constantValues;   // specialized with (nil: none), for the zero-rest rebuild of a refused pipeline
 @end
+@interface NBDynamicLibrary : NBObject
+@property(nonatomic) NmbDynamicLibrary *handle;
+@end
+@interface NBFunctionHandle : NBObject
+@property(nonatomic) NmbFunctionHandle *handle;
+@property(nonatomic) MTLFunctionType functionType;
+@end
+@interface NBVisibleFunctionTable : NBObject
+@property(nonatomic) NmbVisibleFunctionTable *handle;
+@end
+@interface NBRasterizationRateMap : NBObject
+@property(nonatomic) NmbRateMap *handle;
+@end
 @interface NBFunctionConstant : NSObject
 @property(nonatomic,copy) NSString *name;
 @property(nonatomic) MTLDataType type;
@@ -2120,6 +2143,7 @@ static void libraryAirBytes(NBLibrary *library,const void *bytes,size_t length) 
  return result;
 }
 - (void)dealloc {DetailSpan timing(8,(uintptr_t)_handle);if(_handle)nmb_function_release(_handle);}
+- (MTLFunctionOptions)options {return _handle?(MTLFunctionOptions)nmb_function_options(_handle):MTLFunctionOptionNone;}
 // _MTLFunction's bitCodeHash (32 bytes), read by the stitched-library path (createStitchingScriptHash): a digest naming this function
 // object, its name and a serial no other function in the process has.
 - (const void *)bitCodeHash {
@@ -2134,7 +2158,6 @@ static void libraryAirBytes(NBLibrary *library,const void *bytes,size_t length) 
   return _bitCodeHashData.bytes;
  }
 }
-- (MTLFunctionOptions)options {return MTLFunctionOptionNone;}
 - (MTLPatchType)patchType {return _handle?(MTLPatchType)nmb_function_patch_type(_handle):MTLPatchTypeNone;}
 - (NSInteger)patchControlPointCount {return _handle?(NSInteger)nmb_function_patch_control_point_count(_handle):0;}
 @end
@@ -2276,21 +2299,54 @@ static NSError *functionLookupError(NBLibrary *library, NSString *name, NSString
   if(cb)cb(function,error);
  });
 }
-- (MTLLibraryType)type {return MTLLibraryTypeExecutable;}
+- (MTLLibraryType)type {return (MTLLibraryType)nmb_library_type(_handle);}
+- (NSString *)installName {
+ char buf[4096];const size_t n=nmb_library_install_name(_handle,buf,sizeof buf);
+ return n?[NSString stringWithUTF8String:buf]:nil;
+}
 // A specialized name is the exported link symbol; sourceName keeps library lookup exact.
 - (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d error:(NSError **)error {
- if(!d.name){if(error)*error=nbError(@"a function name is required");return nil;}
- NBFunction *function=(NBFunction *)(d.constantValues?[self newFunctionWithName:d.name constantValues:d.constantValues error:error]:[self newFunctionWithName:d.name]);
- if(!function){
-  if(error && !d.constantValues)*error=functionLookupError(self,d.name,[NSString stringWithFormat:@"function %@: %@",d.name,lastError()]);
+ if(!d || !d.name){if(error)*error=nbError(@"a function name is required");return nil;}
+ if(!d.constantValues && !d.options && !d.specializedName) {
+  if(NBFunction *kernel=ciKernelFunction(self,d.name)){if(error)*error=nil;return (id<MTLFunction>)kernel;}
+ }
+ MTLFunctionConstantValues *snapshot=nil;NSArray *indexed=nil,*named=nil;
+ std::vector<NmbConstant> constants;std::string text;
+ if(d.constantValues) {
+  if(!methodABI(d.constantValues,@selector(newIndexedConstantArray),"@16@0:8") ||
+     !methodABI(d.constantValues,@selector(newNamedConstantArray),"@16@0:8")) {
+   if(error)*error=nbError(@"unqualified function constant values");return nil;
+  }
+  snapshot=[d.constantValues copy];
+  indexed=[snapshot newIndexedConstantArray];named=[snapshot newNamedConstantArray];
+  for(unsigned group=0;group<2;group++)for(id value in (group?named:indexed)) {
+   if(!methodABI(value,@selector(dataType),"Q16@0:8") || !methodABI(value,@selector(data),"^v16@0:8") ||
+      !methodABI(value,group?@selector(name):@selector(index),group?"@16@0:8":"Q16@0:8")) {
+    if(error)*error=nbError(@"unqualified constant value ABI");return nil;
+   }
+   id<NBOriginalConstantValue> v=value;
+   const uint64_t bytes=constantBytes(v.dataType);
+   if(!bytes || !v.data){if(error)*error=nbError([NSString stringWithFormat:@"constant type %lu is not qualified",(unsigned long)v.dataType]);return nil;}
+   constants.push_back({v.dataType,group?0:v.index,group?v.name.UTF8String:nullptr,v.data,bytes});
+  }
+  for(const NmbConstant &c:constants) {
+   char head[32];if(!c.name)snprintf(head,sizeof head,"#%llu",(unsigned long long)c.index);
+   text+=text.empty()?"":" ";text+=c.name?c.name:head;snprintf(head,sizeof head,":%llu:",(unsigned long long)c.type);text+=head;
+   for(uint64_t i=0;i<c.length;i++){snprintf(head,sizeof head,"%02x",((const uint8_t *)c.bytes)[i]);text+=head;}
+  }
+ }
+ const uint64_t functionBegan=nowUs();
+ NmbFunction *handle=nmb_function_new_with_descriptor(_handle,d.name.UTF8String,
+     d.specializedName?d.specializedName.UTF8String:nullptr,constants.data(),(uint32_t)constants.size(),
+     d.constantValues!=nil,(uint64_t)d.options);
+ gTimeFunction.add(functionBegan);
+ if(!handle) {
+  if(error)*error=functionLookupError(self,d.name,[NSString stringWithFormat:@"function %@: %@",d.name,lastError()]);
   return nil;
  }
- if(d.specializedName) {
-  if(function.handle && !nmb_function_set_specialized_name(function.handle,d.specializedName.UTF8String)) {
-   if(error)*error=nbError(lastError());return nil;
-  }
-  function.name=d.specializedName;
- }
+ NBFunction *function=[NBFunction new];function.handle=handle;function.name=d.specializedName?:d.name;function.sourceName=d.name;
+ function.functionType=(MTLFunctionType)nmb_function_type(handle);function.constantsText=text;
+ function.library=self;function.constantValues=snapshot;
  if(error)*error=nil;return (id<MTLFunction>)function;
 }
 - (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d completionHandler:(void (^)(id<MTLFunction>,NSError *))handler {
@@ -2422,6 +2478,117 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
  });
  return found;
 }
+static bool linkedHandles(NSArray<id<MTLFunction>> *functions,std::vector<NmbFunction *> &out);
+static bool fillRateMapDescriptor(MTLRasterizationRateMapDescriptor *d,NmbRateMapDescriptor &out,std::vector<NmbRateMapLayer> &layers) {
+ if(!d)return false;
+ out={};layers.clear();
+ out.screen_width=(uint32_t)d.screenSize.width;
+ out.screen_height=(uint32_t)d.screenSize.height;
+ out.label=d.label?d.label.UTF8String:nullptr;
+ if([d respondsToSelector:sel_registerName("mutability")])
+  out.mutability=((NSUInteger (*)(id,SEL))objc_msgSend)(d,sel_registerName("mutability"));
+ const NSUInteger count=d.layerCount;
+ layers.reserve(count);
+ for(NSUInteger i=0;i<count;i++) {
+  MTLRasterizationRateLayerDescriptor *layer=[d layerAtIndex:i];
+  if(!layer)return false;
+  const MTLSize sc=layer.sampleCount;
+  layers.push_back({layer.horizontalSampleStorage,sc.width,layer.verticalSampleStorage,sc.height});
+ }
+ out.layers=layers.empty()?nullptr:layers.data();
+ out.layer_count=layers.size();
+ return true;
+}
+@implementation NBDynamicLibrary
+- (void)dealloc {if(_handle)nmb_dynamic_library_release(_handle);}
+- (NSString *)installName {
+ char buf[4096];const size_t n=nmb_dynamic_library_install_name(_handle,buf,sizeof buf);
+ return n?[NSString stringWithUTF8String:buf]:@"";
+}
+- (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {
+ if(!url.isFileURL) {
+  if(error)*error=[NSError errorWithDomain:MTLDynamicLibraryDomain code:MTLDynamicLibraryErrorInvalidFile
+                                  userInfo:@{NSLocalizedDescriptionKey:@"a file URL is required"}];
+  return NO;
+ }
+ if(!nmb_dynamic_library_serialize(_handle,url.fileSystemRepresentation)) {
+  if(error)*error=[NSError errorWithDomain:MTLDynamicLibraryDomain code:MTLDynamicLibraryErrorInvalidFile
+                                  userInfo:@{NSLocalizedDescriptionKey:lastError()}];
+  return NO;
+ }
+ if(error)*error=nil;return YES;
+}
+@end
+@implementation NBFunctionHandle
+- (void)dealloc {if(_handle)nmb_function_handle_release(_handle);}
+- (NSString *)name {
+ char buf[1024];const size_t n=nmb_function_handle_name(_handle,buf,sizeof buf);
+ return n?[NSString stringWithUTF8String:buf]:@"";
+}
+- (MTLResourceID)gpuResourceID {MTLResourceID r={};return r;}
+- (BOOL)isEqual:(id)other {
+ if(self==other)return YES;
+ if(![other isKindOfClass:[NBFunctionHandle class]])return NO;
+ return nmb_function_handle_equal(_handle,[(NBFunctionHandle *)other handle]);
+}
+- (NSUInteger)hash {return [self.name hash];}
+@end
+@implementation NBVisibleFunctionTable
+- (void)dealloc {if(_handle)nmb_vft_release(_handle);}
+- (MTLResourceID)gpuResourceID {uint64_t v[2]={};nmb_vft_info(_handle,v);MTLResourceID r;r._impl=v[0];return r;}
+- (NSUInteger)allocatedSize {uint64_t v[2]={};nmb_vft_info(_handle,v);return (NSUInteger)v[1];}
+- (void)setFunction:(id<MTLFunctionHandle>)function atIndex:(NSUInteger)index {
+ if(function && ![(id)function isKindOfClass:[NBFunctionHandle class]]){NBLOG(@"native-metal: VFT setFunction: foreign handle");return;}
+ if(!nmb_vft_set_function(_handle,function?[(NBFunctionHandle *)function handle]:nullptr,(uint32_t)index))
+  NBLOG(@"native-metal: VFT setFunction: %@",lastError());
+}
+- (void)setFunctions:(const id<MTLFunctionHandle> __unsafe_unretained [])functions withRange:(NSRange)range {
+ if(!range.length || !functions)return;
+ std::vector<const NmbFunctionHandle *> handles(range.length,nullptr);
+ for(NSUInteger k=0;k<range.length;k++) {
+  id f=functions[k];
+  if(f && ![f isKindOfClass:[NBFunctionHandle class]]){NBLOG(@"native-metal: VFT setFunctions: foreign handle");return;}
+  handles[k]=f?[(NBFunctionHandle *)f handle]:nullptr;
+ }
+ if(!nmb_vft_set_functions(_handle,handles.data(),handles.size(),(uint32_t)range.location))
+  NBLOG(@"native-metal: VFT setFunctions: %@",lastError());
+}
+- (MTLStorageMode)storageMode {return MTLStorageModePrivate;}
+- (MTLCPUCacheMode)cpuCacheMode {return MTLCPUCacheModeDefaultCache;}
+- (MTLHazardTrackingMode)hazardTrackingMode {return MTLHazardTrackingModeTracked;}
+- (MTLResourceOptions)resourceOptions {return MTLResourceStorageModePrivate|MTLResourceHazardTrackingModeTracked;}
+- (id<MTLHeap>)heap {return nil;}
+- (NSUInteger)heapOffset {return 0;}
+- (BOOL)isAliasable {return NO;}
+- (void)makeAliasable {}
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {(void)state;return MTLPurgeableStateNonVolatile;}
+- (uint64_t)protectionOptions {return 0;}
+@end
+@implementation NBRasterizationRateMap
+- (void)dealloc {if(_handle)nmb_rate_map_release(_handle);}
+- (MTLSize)screenSize {uint64_t v[9]={};nmb_rate_map_info(_handle,v);return MTLSizeMake(v[0],v[1],v[2]);}
+- (MTLSize)physicalGranularity {uint64_t v[9]={};nmb_rate_map_info(_handle,v);return MTLSizeMake(v[3],v[4],v[5]);}
+- (NSUInteger)layerCount {uint64_t v[9]={};nmb_rate_map_info(_handle,v);return (NSUInteger)v[6];}
+- (MTLSizeAndAlign)parameterBufferSizeAndAlign {uint64_t v[9]={};nmb_rate_map_info(_handle,v);return MTLSizeAndAlign{(NSUInteger)v[7],(NSUInteger)v[8]};}
+- (MTLSize)physicalSizeForLayer:(NSUInteger)layerIndex {uint64_t v[3]={};nmb_rate_map_physical_size(_handle,layerIndex,v);return MTLSizeMake(v[0],v[1],v[2]);}
+- (MTLCoordinate2D)mapScreenToPhysicalCoordinates:(MTLCoordinate2D)c forLayer:(NSUInteger)layerIndex {
+ float out[2]={};nmb_rate_map_screen_to_physical(_handle,c.x,c.y,layerIndex,out);return MTLCoordinate2DMake(out[0],out[1]);
+}
+- (MTLCoordinate2D)mapPhysicalToScreenCoordinates:(MTLCoordinate2D)c forLayer:(NSUInteger)layerIndex {
+ float out[2]={};nmb_rate_map_physical_to_screen(_handle,c.x,c.y,layerIndex,out);return MTLCoordinate2DMake(out[0],out[1]);
+}
+- (void)copyParameterDataToBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset {
+ if(![(id)buffer isKindOfClass:[NBBuffer class]]){NBLOG(@"native-metal: rate map copyParameterDataToBuffer: foreign buffer");return;}
+ if(!nmb_rate_map_copy_parameters(_handle,[(NBBuffer *)buffer handle],offset))
+  NBLOG(@"native-metal: rate map copyParameterDataToBuffer: %@",lastError());
+}
+- (void)resetUsingDescriptor:(MTLRasterizationRateMapDescriptor *)d {
+ NmbRateMapDescriptor desc={};std::vector<NmbRateMapLayer> layers;
+ if(!fillRateMapDescriptor(d,desc,layers))return;
+ if(!nmb_rate_map_reset(_handle,&desc))NBLOG(@"native-metal: rate map reset: %@",lastError());
+ else self.label=d.label;
+}
+@end
 @interface NBComputePipeline : NBObject
 @property(nonatomic) NmbComputePipeline *handle;
 @end
@@ -2433,6 +2600,27 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
 - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)dimensions {
  const std::array<uint64_t,3> d={dimensions.width,dimensions.height,dimensions.depth};
  return nmb_compute_pipeline_imageblock_memory_length(_handle,d.data());
+}
+- (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function {
+ if(!function || ![(id)function isKindOfClass:[NBFunction class]] || ![(NBFunction *)function handle])return nil;
+ NmbFunctionHandle *h=nmb_compute_pipeline_function_handle(_handle,[(NBFunction *)function handle]);
+ if(!h)return nil;
+ NBFunctionHandle *fh=[NBFunctionHandle new];fh.handle=h;fh.functionType=function.functionType;
+ return (id<MTLFunctionHandle>)fh;
+}
+- (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)d {
+ if(!d)return nil;
+ NmbVisibleFunctionTable *h=nmb_compute_pipeline_new_vft(_handle,d.functionCount);
+ if(!h){NBLOG(@"native-metal: compute newVisibleFunctionTableWithDescriptor: %@",lastError());return nil;}
+ NBVisibleFunctionTable *t=[NBVisibleFunctionTable new];t.handle=h;return (id<MTLVisibleFunctionTable>)t;
+}
+- (id<MTLComputePipelineState>)newComputePipelineStateWithAdditionalBinaryFunctions:(NSArray<id<MTLFunction>> *)functions error:(NSError **)error {
+ std::vector<NmbFunction *> handles;
+ if(!linkedHandles(functions,handles)){if(error)*error=nbError(@"foreign binary function");return nil;}
+ NmbComputePipeline *h=nmb_compute_pipeline_add_binary_functions(_handle,handles.data(),handles.size());
+ if(!h){if(error)*error=nbError([NSString stringWithFormat:@"add compute binary functions: %@",lastError()]);return nil;}
+ NBComputePipeline *state=[NBComputePipeline new];state.handle=h;state.label=self.label;gPipelines++;
+ if(error)*error=nil;return (id<MTLComputePipelineState>)state;
 }
 @end
 @interface NBRenderPipeline : NBObject
@@ -2452,6 +2640,32 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
 - (NSUInteger)maxTotalThreadsPerThreadgroup {
  uint64_t s[3]={};if(!nmb_device_max_threads_per_threadgroup(gDevice,s))return 0;
  return s[0];
+}
+- (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function stage:(MTLRenderStages)stage {
+ if(!function || ![(id)function isKindOfClass:[NBFunction class]] || ![(NBFunction *)function handle])return nil;
+ NmbFunctionHandle *h=nmb_render_pipeline_function_handle(_handle,[(NBFunction *)function handle],(uint64_t)stage);
+ if(!h)return nil;
+ NBFunctionHandle *fh=[NBFunctionHandle new];fh.handle=h;fh.functionType=function.functionType;
+ return (id<MTLFunctionHandle>)fh;
+}
+- (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)d stage:(MTLRenderStages)stage {
+ if(!d)return nil;
+ NmbVisibleFunctionTable *h=nmb_render_pipeline_new_vft(_handle,d.functionCount,(uint64_t)stage);
+ if(!h){NBLOG(@"native-metal: render newVisibleFunctionTableWithDescriptor: %@",lastError());return nil;}
+ NBVisibleFunctionTable *t=[NBVisibleFunctionTable new];t.handle=h;return (id<MTLVisibleFunctionTable>)t;
+}
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithAdditionalBinaryFunctions:(MTLRenderPipelineFunctionsDescriptor *)d error:(NSError **)error {
+ if(!d){if(error)*error=nbError(@"nil additional binary functions descriptor");return nil;}
+ std::vector<NmbFunction *> v,f,t;
+ if(!linkedHandles(d.vertexAdditionalBinaryFunctions,v) || !linkedHandles(d.fragmentAdditionalBinaryFunctions,f) ||
+    !linkedHandles(d.tileAdditionalBinaryFunctions,t)) {
+  if(error)*error=nbError(@"foreign binary function");return nil;
+ }
+ NmbRenderPipeline *h=nmb_render_pipeline_add_binary_functions(_handle,v.data(),v.size(),f.data(),f.size(),t.data(),t.size());
+ if(!h){if(error)*error=nbError([NSString stringWithFormat:@"add render binary functions: %@",lastError()]);return nil;}
+ NBRenderPipeline *state=[NBRenderPipeline new];state.handle=h;state.label=self.label;state.stateFormat=self.stateFormat;
+ state.glClip=self.glClip;state.traceInfo=self.traceInfo;state.traceStrides=self.traceStrides;state.dumpInfo=self.dumpInfo;
+ gPipelines++;if(error)*error=nil;return (id<MTLRenderPipelineState>)state;
 }
 @end
 @interface NBSampler : NBObject
@@ -2557,6 +2771,88 @@ static void notified(void *context,uint64_t value);
  return [[cls alloc] initWithSharedEvent:self];
 }
 @end
+// Apple's MTLSharedEventHandle rejects non-NSXPCCoder archives ("This object may only be encoded by an NSXPCCoder.").
+// Swizzle encodeWithCoder:/initWithCoder: so NSXPCCoder still goes untouched to Apple's IMP for cross-process XPC,
+// while same-process NSKeyedArchiver/NSKeyedUnarchiver NSSecureCoding round-trips cleanly via initWithSharedEvent:.
+@interface NBSharedEventProxy : NSObject
+@property(nonatomic) mach_port_t eventPort;
+@property(nonatomic,copy) NSString *label;
+@property(nonatomic) uint64_t labelTraceID;
+@end
+@implementation NBSharedEventProxy
+@end
+@interface NBSharedEventHandleCoding : NSObject
+- (mach_port_t)eventPort;
+- (NSString *)label;
+- (uint64_t)labelTraceID;
+- (instancetype)initWithSharedEvent:(id)event;
+- (void)nb_encodeWithCoder:(NSCoder *)coder;
+- (instancetype)nb_initWithCoder:(NSCoder *)coder __attribute__((objc_method_family(init)));
+@end
+@implementation NBSharedEventHandleCoding
+- (mach_port_t)eventPort {return MACH_PORT_NULL;}
+- (NSString *)label {return nil;}
+- (uint64_t)labelTraceID {return 0;}
+- (instancetype)initWithSharedEvent:(id)event {(void)event;return nil;}
+- (void)nb_encodeWithCoder:(NSCoder *)coder {
+ Class xpcCls=NSClassFromString(@"NSXPCCoder");
+ if(xpcCls && [coder isKindOfClass:xpcCls]) {
+  [self nb_encodeWithCoder:coder];
+  return;
+ }
+ const mach_port_t port=[self eventPort];
+ [coder encodeInt32:(int32_t)getpid() forKey:@"nb_pid"];
+ [coder encodeInt32:(int32_t)port forKey:@"nb_port"];
+ uint64_t traceID=0;
+ if([self respondsToSelector:@selector(labelTraceID)])traceID=[self labelTraceID];
+ [coder encodeInt64:(int64_t)traceID forKey:@"nb_trace_id"];
+ NSString *lbl=[self label];
+ if(lbl)[coder encodeObject:lbl forKey:@"nb_label"];
+}
+- (instancetype)nb_initWithCoder:(NSCoder *)coder {
+ Class xpcCls=NSClassFromString(@"NSXPCCoder");
+ if(xpcCls && [coder isKindOfClass:xpcCls]) {
+  self=[self nb_initWithCoder:coder];
+  return self;
+ }
+ const int32_t pid=[coder decodeInt32ForKey:@"nb_pid"];
+ const mach_port_t port=(mach_port_t)(uint32_t)[coder decodeInt32ForKey:@"nb_port"];
+ const uint64_t traceID=(uint64_t)[coder decodeInt64ForKey:@"nb_trace_id"];
+ NSString *lbl=[coder decodeObjectOfClass:[NSString class] forKey:@"nb_label"];
+ mach_port_type_t ptype=0;
+ if(pid!=getpid() || !MACH_PORT_VALID(port) ||
+    mach_port_type(mach_task_self(),port,&ptype)!=KERN_SUCCESS ||
+    !(ptype & MACH_PORT_TYPE_SEND)) {
+  return nil;
+ }
+ NBSharedEventProxy *proxy=[NBSharedEventProxy new];
+ proxy.eventPort=port;proxy.label=lbl;proxy.labelTraceID=traceID;
+ self=[self initWithSharedEvent:proxy];
+ return self;
+}
+@end
+static void installSharedEventHandleCoding() {
+ static dispatch_once_t once;
+ dispatch_once(&once,^{
+  Class cls=NSClassFromString(@"MTLSharedEventHandle");
+  Class src=[NBSharedEventHandleCoding class];
+  if(!cls || ![cls instancesRespondToSelector:@selector(initWithSharedEvent:)])return;
+  if(Method orig=class_getInstanceMethod(cls,@selector(encodeWithCoder:)),
+            mine=class_getInstanceMethod(src,@selector(nb_encodeWithCoder:)); orig && mine) {
+   if(class_addMethod(cls,@selector(nb_encodeWithCoder:),method_getImplementation(mine),method_getTypeEncoding(mine))) {
+    if(Method added=class_getInstanceMethod(cls,@selector(nb_encodeWithCoder:)))
+     method_exchangeImplementations(orig,added);
+   }
+  }
+  if(Method orig=class_getInstanceMethod(cls,@selector(initWithCoder:)),
+            mine=class_getInstanceMethod(src,@selector(nb_initWithCoder:)); orig && mine) {
+   if(class_addMethod(cls,@selector(nb_initWithCoder:),method_getImplementation(mine),method_getTypeEncoding(mine))) {
+    if(Method added=class_getInstanceMethod(cls,@selector(nb_initWithCoder:)))
+     method_exchangeImplementations(orig,added);
+   }
+  }
+ });
+}
 static void notified(void *context,uint64_t value) {
  NSArray *job=(__bridge_transfer NSArray *)context;
  id<MTLSharedEvent> event=job[0];MTLSharedEventNotificationBlock block=job[2];
@@ -3210,6 +3506,11 @@ static uint64_t encodeCommandOf(id object) {
  if([bound isKindOfClass:[NSArray class]])[self dumpBind:@[bound[0],@(offset)] index:index stage:stage];
  ENCODE([self check:nmb_encoder_set_buffer_offset(self->_handle,stage,offset,(uint32_t)index) what:"setBufferOffset"]);
 }
+- (void)vft:(id<MTLVisibleFunctionTable>)table index:(NSUInteger)index stage:(uint32_t)stage {
+ if(table && ![(id)table isKindOfClass:[NBVisibleFunctionTable class]]){[_commandBuffer refuse:@"foreign visible function table"];return;}
+ if(table)[_commandBuffer own:table];
+ ENCODE([self check:nmb_encoder_set_vft(self->_handle,stage,table?[(NBVisibleFunctionTable *)table handle]:nullptr,(uint32_t)index) what:"setVisibleFunctionTable"]);
+}
 @end
 
 // useResource, useHeap and executeCommandsInBuffer for both encoders (defined with the heaps, argument encoders and ICBs below).
@@ -3242,6 +3543,10 @@ static void nbRenderMemoryBarrierResources(NBEncoder *encoder,const id<MTLResour
 }
 - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s lodMinClamps:(const float [])a lodMaxClamps:(const float [])b withRange:(NSRange)r {
  for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] lodMin:a[k] max:b[k] index:r.location+k stage:0];
+}
+- (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atBufferIndex:(NSUInteger)i {[self vft:t index:i stage:0];}
+- (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])ts withBufferRange:(NSRange)r {
+ for(NSUInteger k=0;k<r.length;k++)[self vft:ts[k] index:r.location+k stage:0];
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i {
  ENCODE([self check:nmb_compute_set_threadgroup_memory(self.handle,(uint32_t)n,(uint32_t)i) what:"setThreadgroupMemoryLength"]);
@@ -3531,6 +3836,14 @@ static void scanoutCoverRows(const std::function<void(const char *)> &emit) {
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s lodMinClamps:(const float [])a lodMaxClamps:(const float [])b withRange:(NSRange)r {
  for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] lodMin:a[k] max:b[k] index:r.location+k stage:2];
 }
+- (void)setVertexVisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atBufferIndex:(NSUInteger)i {[self vft:t index:i stage:1];}
+- (void)setVertexVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])ts withBufferRange:(NSRange)r {
+ for(NSUInteger k=0;k<r.length;k++)[self vft:ts[k] index:r.location+k stage:1];
+}
+- (void)setFragmentVisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atBufferIndex:(NSUInteger)i {[self vft:t index:i stage:2];}
+- (void)setFragmentVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])ts withBufferRange:(NSRange)r {
+ for(NSUInteger k=0;k<r.length;k++)[self vft:ts[k] index:r.location+k stage:2];
+}
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)state {
  if(state && ![(id)state isKindOfClass:[NBDepthStencil class]]){[self.commandBuffer refuse:@"foreign depth/stencil state"];return;}
  if(dumpRange().first)self.dumpDepth=state;
@@ -3677,6 +3990,10 @@ static void glDepthRange(double &n,double &f) {
 }
 - (void)setTileSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s lodMinClamps:(const float [])a lodMaxClamps:(const float [])b withRange:(NSRange)r {
  for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] lodMin:a[k] max:b[k] index:r.location+k stage:3];
+}
+- (void)setTileVisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atBufferIndex:(NSUInteger)i {[self vft:t index:i stage:3];}
+- (void)setTileVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])ts withBufferRange:(NSRange)r {
+ for(NSUInteger k=0;k<r.length;k++)[self vft:ts[k] index:r.location+k stage:3];
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index {
  ENCODE([self check:nmb_render_set_threadgroup_memory_length(self.handle,length,offset,(uint32_t)index) what:"setThreadgroupMemoryLength"]);
@@ -4687,6 +5004,11 @@ static char kUserDictionaryKey;
   [self own:d.visibilityResultBuffer];
   pass.visibility=[(NBBuffer *)d.visibilityResultBuffer handle];
  }
+ if(d.rasterizationRateMap) {
+  if(![(id)d.rasterizationRateMap isKindOfClass:[NBRasterizationRateMap class]]){[self refuse:@"foreign rasterization rate map"];return nil;}
+  [self own:d.rasterizationRateMap];
+  pass.rate_map=[(NBRasterizationRateMap *)d.rasterizationRateMap handle];
+ }
  NmbCommandBuffer *handle=_handle;
  id<MTLRenderCommandEncoder> made=[self encoder:[NBRenderEncoder new] make:^{return nmb_render_encoder_new(handle,&pass);} what:@"renderCommandEncoder"];
  if(made) {
@@ -5249,9 +5571,19 @@ static void journalRenderPipeline(MTLRenderPipelineDescriptor *d,uint64_t began,
  journal(line);
 }
 // A render pipeline descriptor in the bridge's form; false, with the error, for a function of another device.
-// A render descriptor with the storage its linked-function arrays point into (it outlives every call that reads the descriptor).
-struct NBRenderDescriptor : NmbRenderPipelineDescriptor {std::vector<NmbFunction *> linked[4];};
-static bool linkedHandles(NSArray<id<MTLFunction>> *functions,std::vector<NmbFunction *> &out);
+// A render descriptor with the storage its linked-function and preloaded-library arrays point into (it outlives every call that reads the descriptor).
+struct NBRenderDescriptor : NmbRenderPipelineDescriptor {
+ std::vector<NmbFunction *> linked[6];
+ std::vector<NmbDynamicLibrary *> preloaded[2];
+};
+static bool dynamicLibraryHandles(NSArray<id<MTLDynamicLibrary>> *libraries,std::vector<NmbDynamicLibrary *> &out) {
+ out.clear();
+ for(id lib in libraries) {
+  if(![lib isKindOfClass:[NBDynamicLibrary class]] || ![(NBDynamicLibrary *)lib handle])return false;
+  out.push_back([(NBDynamicLibrary *)lib handle]);
+ }
+ return true;
+}
 // The OpenGL ES renderer's private pipeline-descriptor properties (Apple SPI on _MTLRenderPipelineDescriptor: alpha test, logic operation,
 // sample mask/coverage, OpenGL mode), read by key where the descriptor answers (a bool's getter is `name` or `isName`); nil where not.
 static NSNumber *privateDescriptorValue(id d,const char *name) {
@@ -5296,17 +5628,27 @@ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,NBRenderDescriptor *
  MTLLinkedFunctions *stages[2]={d.vertexLinkedFunctions,d.fragmentLinkedFunctions};
  for(unsigned stage=0;stage<2;++stage) {
   MTLLinkedFunctions *linked=stages[stage];
-  if(linked.binaryFunctions.count || linked.groups.count) {
-   if(error)*error=nbError(@"render binary/grouped linked functions are not implemented");return false;
-  }
-  if(!linkedHandles(linked.functions,p->linked[stage*2]) || !linkedHandles(linked.privateFunctions,p->linked[stage*2+1])) {
+  if(!linkedHandles(linked.functions,p->linked[stage*3]) || !linkedHandles(linked.privateFunctions,p->linked[stage*3+1]) ||
+     !linkedHandles(linked.binaryFunctions,p->linked[stage*3+2])) {
    if(error)*error=nbError(@"foreign linked function");return false;
   }
  }
+ if(!dynamicLibraryHandles(d.vertexPreloadedLibraries,p->preloaded[0]) ||
+    !dynamicLibraryHandles(d.fragmentPreloadedLibraries,p->preloaded[1])) {
+  if(error)*error=nbError(@"foreign dynamic library");return false;
+ }
  p->vertex_linked=p->linked[0].data();p->vertex_linked_count=p->linked[0].size();
  p->vertex_private_linked=p->linked[1].data();p->vertex_private_linked_count=p->linked[1].size();
- p->fragment_linked=p->linked[2].data();p->fragment_linked_count=p->linked[2].size();
- p->fragment_private_linked=p->linked[3].data();p->fragment_private_linked_count=p->linked[3].size();
+ p->vertex_binary_linked=p->linked[2].data();p->vertex_binary_linked_count=p->linked[2].size();
+ p->fragment_linked=p->linked[3].data();p->fragment_linked_count=p->linked[3].size();
+ p->fragment_private_linked=p->linked[4].data();p->fragment_private_linked_count=p->linked[4].size();
+ p->fragment_binary_linked=p->linked[5].data();p->fragment_binary_linked_count=p->linked[5].size();
+ p->vertex_preloaded=p->preloaded[0].data();p->vertex_preloaded_count=p->preloaded[0].size();
+ p->fragment_preloaded=p->preloaded[1].data();p->fragment_preloaded_count=p->preloaded[1].size();
+ p->support_adding_vertex_binary_functions=d.supportAddingVertexBinaryFunctions;
+ p->support_adding_fragment_binary_functions=d.supportAddingFragmentBinaryFunctions;
+ p->max_vertex_call_stack_depth=d.maxVertexCallStackDepth;
+ p->max_fragment_call_stack_depth=d.maxFragmentCallStackDepth;
  for(unsigned i=0;i<8;i++) {
   MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];
   p->colors[i]={(uint64_t)a.pixelFormat,(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,
@@ -5837,9 +6179,12 @@ static NBFunction *zeroRestFunction(NBFunction *f) {
  }
  return rebuilt;
 }
-// The handles `p` points at live in `linked` and `privateLinked`, which outlive its use.
-static bool computeDescriptor(MTLComputePipelineDescriptor *d,NmbComputePipelineDescriptor *p,std::vector<NmbFunction *> &linkedStore,
-                              std::vector<NmbFunction *> &privateStore,NSError **error) {
+// A compute descriptor with the storage its linked-function and preloaded-library arrays point into.
+struct NBComputeDescriptor : NmbComputePipelineDescriptor {
+ std::vector<NmbFunction *> linkedStore,privateStore,binaryStore;
+ std::vector<NmbDynamicLibrary *> preloadedStore;
+};
+static bool computeDescriptor(MTLComputePipelineDescriptor *d,NBComputeDescriptor *p,NSError **error) {
  if(!d || ![(id)d.computeFunction isKindOfClass:[NBFunction class]] || ![(NBFunction *)d.computeFunction handle]){if(error)*error=nbError(@"foreign compute function");return false;}
  // Metal may materialize empty stage/linked descriptors on access. Preserve the
  // default meaning while refusing state this frontend cannot yet represent.
@@ -5852,14 +6197,18 @@ static bool computeDescriptor(MTLComputePipelineDescriptor *d,NmbComputePipeline
  }
  if(!empty){if(error)*error=nbError(@"compute stage inputs are not implemented");return false;}
  MTLLinkedFunctions *linked=d.linkedFunctions;
- if(linked.binaryFunctions.count || linked.groups.count || d.preloadedLibraries.count || d.insertLibraries.count) {
-  if(error)*error=nbError(@"compute binary/grouped linked functions and dynamic libraries are not implemented");return false;
- }
- if(!linkedHandles(linked.functions,linkedStore) || !linkedHandles(linked.privateFunctions,privateStore)) {
+ if(!linkedHandles(linked.functions,p->linkedStore) || !linkedHandles(linked.privateFunctions,p->privateStore) ||
+    !linkedHandles(linked.binaryFunctions,p->binaryStore)) {
   if(error)*error=nbError(@"foreign linked function");return false;
  }
- p->linked=linkedStore.data();p->linked_count=linkedStore.size();
- p->private_linked=privateStore.data();p->private_linked_count=privateStore.size();
+ NSArray<id<MTLDynamicLibrary>> *preloaded=d.preloadedLibraries.count?d.preloadedLibraries:d.insertLibraries;
+ if(!dynamicLibraryHandles(preloaded,p->preloadedStore)) {
+  if(error)*error=nbError(@"foreign dynamic library");return false;
+ }
+ p->linked=p->linkedStore.data();p->linked_count=p->linkedStore.size();
+ p->private_linked=p->privateStore.data();p->private_linked_count=p->privateStore.size();
+ p->binary_linked=p->binaryStore.data();p->binary_linked_count=p->binaryStore.size();
+ p->preloaded=p->preloadedStore.data();p->preloaded_count=p->preloadedStore.size();
  p->function=[(NBFunction *)d.computeFunction handle];p->max_threads=d.maxTotalThreadsPerThreadgroup;
  p->multiple_of_execution_width=d.threadGroupSizeIsMultipleOfThreadExecutionWidth;p->indirect=d.supportIndirectCommandBuffers;
  p->max_call_stack_depth=d.maxCallStackDepth;p->adding_binary_functions=d.supportAddingBinaryFunctions;
@@ -5881,8 +6230,8 @@ static bool computeDescriptor(MTLComputePipelineDescriptor *d,NmbComputePipeline
  if(error)*error=nil;return YES;
 }
 - (BOOL)addComputePipelineFunctionsWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)error {
- NmbComputePipelineDescriptor p={};std::vector<NmbFunction *> linked,privateLinked;
- if(!computeDescriptor(d,&p,linked,privateLinked,error))return NO;
+ NBComputeDescriptor p{};
+ if(!computeDescriptor(d,&p,error))return NO;
  if(!nmb_binary_archive_add_compute_descriptor(_handle,&p))return failWith<BOOL>(error,@"archive compute pipeline",NO);
  if(error)*error=nil;return YES;
 }
@@ -6223,15 +6572,77 @@ static void reportUnreadableLibrary(NSString *path) {
  return [(id<MTLDevice>)self newLibraryWithURL:url error:error];
 }
 - (id<MTLLibrary>)newDefaultLibrary {return [(id<MTLDevice>)self newDefaultLibraryWithBundle:[NSBundle mainBundle] error:nil];}
-- (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error {
- if(!source){if(error)*error=nbError(@"no source");return nil;}
- if(options && options.libraryType==MTLLibraryTypeDynamic) {
-  if(error)*error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported
-                                  userInfo:@{NSLocalizedDescriptionKey:@"dynamic libraries are not supported"}];
+- (id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)library error:(NSError **)error {
+ if(![(id)library isKindOfClass:[NBLibrary class]] || ![(NBLibrary *)library handle]) {
+  if(error)*error=[NSError errorWithDomain:MTLDynamicLibraryDomain code:MTLDynamicLibraryErrorInvalidFile
+                                  userInfo:@{NSLocalizedDescriptionKey:@"foreign or nil library"}];
   return nil;
  }
+ NmbDynamicLibrary *handle=nmb_dynamic_library_new(gDevice,[(NBLibrary *)library handle]);
+ if(!handle) {
+  if(error)*error=[NSError errorWithDomain:MTLDynamicLibraryDomain code:MTLDynamicLibraryErrorCompilationFailure
+                                  userInfo:@{NSLocalizedDescriptionKey:lastError()}];
+  return nil;
+ }
+ NBDynamicLibrary *dyn=[NBDynamicLibrary new];dyn.handle=handle;
+ if(error)*error=nil;return (id<MTLDynamicLibrary>)dyn;
+}
+- (id<MTLDynamicLibrary>)newDynamicLibraryWithURL:(NSURL *)url error:(NSError **)error {
+ if(!url.isFileURL) {
+  if(error)*error=[NSError errorWithDomain:MTLDynamicLibraryDomain code:MTLDynamicLibraryErrorInvalidFile
+                                  userInfo:@{NSLocalizedDescriptionKey:@"a file URL is required"}];
+  return nil;
+ }
+ NmbDynamicLibrary *handle=nmb_dynamic_library_new_with_url(gDevice,url.fileSystemRepresentation);
+ if(!handle) {
+  if(error)*error=[NSError errorWithDomain:MTLDynamicLibraryDomain code:MTLDynamicLibraryErrorInvalidFile
+                                  userInfo:@{NSLocalizedDescriptionKey:lastError()}];
+  return nil;
+ }
+ NBDynamicLibrary *dyn=[NBDynamicLibrary new];dyn.handle=handle;
+ if(error)*error=nil;return (id<MTLDynamicLibrary>)dyn;
+}
+- (id<MTLRasterizationRateMap>)newRasterizationRateMapWithDescriptor:(MTLRasterizationRateMapDescriptor *)d {
+ NmbRateMapDescriptor desc={};std::vector<NmbRateMapLayer> layers;
+ if(!fillRateMapDescriptor(d,desc,layers))return nil;
+ NmbRateMap *handle=nmb_rate_map_new(gDevice,&desc);
+ if(!handle){NBLOG(@"native-metal: newRasterizationRateMapWithDescriptor: %@",lastError());return nil;}
+ NBRasterizationRateMap *map=[NBRasterizationRateMap new];map.handle=handle;map.label=d.label;
+ return (id<MTLRasterizationRateMap>)map;
+}
+- (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error {
+ if(!source){if(error)*error=nbError(@"no source");return nil;}
+ if(options && options.libraryType==MTLLibraryTypeDynamic && !options.installName.length) {
+  if(error)*error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure
+                                  userInfo:@{NSLocalizedDescriptionKey:@"installName is required for dynamic libraries"}];
+  return nil;
+ }
+ NSString *args=compileArguments(options);
+ NSMutableArray<NSString *> *tempDynLibs=nil;
+ if(options && options.libraries.count) {
+  static std::atomic<uint64_t> dynSerial{0};
+  tempDynLibs=[NSMutableArray arrayWithCapacity:options.libraries.count];
+  NSMutableString *extra=[NSMutableString stringWithString:args];
+  for(id lib in options.libraries) {
+   if(![lib isKindOfClass:[NBDynamicLibrary class]]) {
+    for(NSString *p in tempDynLibs)unlink(p.fileSystemRepresentation);
+    if(error)*error=nbError(@"foreign dynamic library in compile options");return nil;
+   }
+   NSString *tmpPath=[NSTemporaryDirectory() stringByAppendingPathComponent:
+       [NSString stringWithFormat:@"m2v-dyn-%d-%llu.metallib",getpid(),(unsigned long long)++dynSerial]];
+   NSError *serErr=nil;
+   if(![(NBDynamicLibrary *)lib serializeToURL:[NSURL fileURLWithPath:tmpPath] error:&serErr]) {
+    for(NSString *p in tempDynLibs)unlink(p.fileSystemRepresentation);
+    if(error)*error=serErr?:nbError(@"failed to serialize dynamic library dependency");return nil;
+   }
+   [tempDynLibs addObject:tmpPath];
+   [extra appendFormat:@" -x none %@ -x metal",compileArgument(tmpPath)];
+  }
+  args=extra;
+ }
  NSString *warnings=nil,*failure=nil;
- NSData *metallib=compileMetalSource(source,compileArguments(options),&warnings,&failure);
+ NSData *metallib=compileMetalSource(source,args,&warnings,&failure);
+ for(NSString *p in tempDynLibs)unlink(p.fileSystemRepresentation);
  if(!metallib) {
   NBLOG(@"native-metal: newLibraryWithSource: %@ | compiler %s",[failure substringToIndex:MIN(failure.length,(NSUInteger)300)],gCompilerLoaded);
   if(error)*error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:@{NSLocalizedDescriptionKey:failure}];
@@ -6406,8 +6817,8 @@ static NSData *stitchBitcode(NBFunction *function,NSString **why) {
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)options
                                                        reflection:(MTLAutoreleasedComputePipelineReflection *)reflection error:(NSError **)error {
  if(reflection)*reflection=nil;
- NmbComputePipelineDescriptor p={};std::vector<NmbFunction *> linked,privateLinked;
- if(!computeDescriptor(d,&p,linked,privateLinked,error))return nil;
+ NBComputeDescriptor p{};
+ if(!computeDescriptor(d,&p,error))return nil;
  std::vector<NmbBinaryArchive *> archives;
  if(!pipelineArchives(d.binaryArchives,archives,error))return nil;
  const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
@@ -6536,12 +6947,20 @@ static NSData *stitchBitcode(NBFunction *function,NSString **why) {
  p.max_call_stack_depth=d.maxCallStackDepth;
  p.adding_binary_functions=d.supportAddingBinaryFunctions;
  for(unsigned i=0;i<31;i++)p.mutability[i]=d.tileBuffers[i].mutability;
- std::vector<NmbFunction *> linkedStore,privateStore;
+ std::vector<NmbFunction *> linkedStore,privateStore,binaryStore;
+ std::vector<NmbDynamicLibrary *> preloadedStore;
  MTLLinkedFunctions *linked=d.linkedFunctions;
- if(!linkedHandles(linked.functions,linkedStore) || !linkedHandles(linked.privateFunctions,privateStore)) {
+ if(!linkedHandles(linked.functions,linkedStore) || !linkedHandles(linked.privateFunctions,privateStore) ||
+    !linkedHandles(linked.binaryFunctions,binaryStore)) {
   if(error)*error=nbError(@"tile pipeline: foreign linked function");return nil;
  }
- p.linked=linkedStore.data();p.linked_count=linkedStore.size();p.private_linked=privateStore.data();p.private_linked_count=privateStore.size();
+ if(!dynamicLibraryHandles(d.preloadedLibraries,preloadedStore)) {
+  if(error)*error=nbError(@"tile pipeline: foreign dynamic library");return nil;
+ }
+ p.linked=linkedStore.data();p.linked_count=linkedStore.size();
+ p.private_linked=privateStore.data();p.private_linked_count=privateStore.size();
+ p.binary_linked=binaryStore.data();p.binary_linked_count=binaryStore.size();
+ p.preloaded=preloadedStore.data();p.preloaded_count=preloadedStore.size();
  std::vector<NmbBinaryArchive *> archives;
  if(!pipelineArchives(d.binaryArchives,archives,error))return nil;
  const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
@@ -6747,10 +7166,10 @@ static void installAnswers(Class cls) {
   }
  }
  // Answers the runtime does not give. maxFramebufferStorageBits: the bits one pixel of all colour attachments may take (Metal's
- // feature table: 256 for the Apple1-3 families this device reports). AppleMetalGLRenderer's GLDFramebufferRec::updateState refuses a
- // framebuffer whose attachments need more; unanswered, the base class read 0 from its limits and every OpenGL ES framebuffer was
- // GL_FRAMEBUFFER_UNSUPPORTED. fillBaseLimits writes it into the base class's limits as well (other readers go there directly).
- static const std::pair<const char *,uint64_t> frontendCounts[]={{"maxFramebufferStorageBits",256}};
+ // feature table: 512 for Apple4/Apple5 families; raised from 256 in v30 Tier 1). AppleMetalGLRenderer's GLDFramebufferRec::updateState
+ // refuses a framebuffer whose attachments need more; unanswered, the base class read 0 from its limits and every OpenGL ES framebuffer
+ // was GL_FRAMEBUFFER_UNSUPPORTED. fillBaseLimits writes it into the base class's limits as well (other readers go there directly).
+ static const std::pair<const char *,uint64_t> frontendCounts[]={{"maxFramebufferStorageBits",512}};
  for(const auto &[name,value]:frontendCounts) {
   SEL sel=sel_registerName(name);
   if(gAnswers.count(sel))continue;
@@ -6969,9 +7388,12 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
    {"NBDepthStencil","MTLDepthStencilState"},{"NBEvent","MTLEvent"},{"NBSharedEvent","MTLSharedEvent"},{"NBFence","MTLFence"},
    {"NBQueue","MTLCommandQueue"},{"NBArgumentEncoder","MTLArgumentEncoder"},{"NBIcb","MTLIndirectCommandBuffer"},{"NBIcbRenderCommand","MTLIndirectRenderCommand"},{"NBIcbComputeCommand","MTLIndirectComputeCommand"},{"NBCommandBuffer","MTLCommandBuffer"},{"NBEncoder","MTLCommandEncoder"},
    {"NBComputeEncoder","MTLComputeCommandEncoder"},{"NBRenderEncoder","MTLRenderCommandEncoder"},{"NBBlitEncoder","MTLBlitCommandEncoder"},
-   {"NBHeap","MTLHeap"},{"NBBinaryArchive","MTLBinaryArchive"}};
+   {"NBHeap","MTLHeap"},{"NBBinaryArchive","MTLBinaryArchive"},{"NBDynamicLibrary","MTLDynamicLibrary"},
+   {"NBFunctionHandle","MTLFunctionHandle"},{"NBVisibleFunctionTable","MTLVisibleFunctionTable"},
+   {"NBRasterizationRateMap","MTLRasterizationRateMap"}};
   for(const auto &c:conformances){Class k=objc_getClass(c[0]);Protocol *pr=objc_getProtocol(c[1]);if(k&&pr)class_addProtocol(k,pr);}}
  objc_registerClassPair(cls);
+ installSharedEventHandleCoding();
  gDeviceObject=[cls new];
  if(gDeviceObject && iconMetalTrace()) {
   char text[88];
@@ -7616,6 +8038,13 @@ static NmbTexture *nbTextureHandle(id t) {return [(id)t isKindOfClass:[NBTexture
 }
 - (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer> __unsafe_unretained [])icbs withRange:(NSRange)r {
  for(NSUInteger k=0;k<r.length;k++)[self setIndirectCommandBuffer:icbs[k] atIndex:r.location+k];
+}
+- (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atIndex:(NSUInteger)i {
+ const NmbVisibleFunctionTable *h=[(id)t isKindOfClass:[NBVisibleFunctionTable class]]?[(NBVisibleFunctionTable *)t handle]:nullptr;
+ [self note:nmb_argument_encoder_set_vft(_handle,h,(uint32_t)i) what:"setVisibleFunctionTable"];
+}
+- (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])ts withRange:(NSRange)r {
+ for(NSUInteger k=0;k<r.length;k++)[self setVisibleFunctionTable:ts[k] atIndex:r.location+k];
 }
 - (void *)constantDataAtIndex:(NSUInteger)i {
  void *p=nmb_argument_encoder_constant_data(_handle,(uint32_t)i);

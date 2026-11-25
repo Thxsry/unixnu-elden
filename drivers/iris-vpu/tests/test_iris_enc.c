@@ -102,7 +102,7 @@ static void test_vpu35_buffer_sizes(void)
                 CHECK(sz.bitstream_count == 4u);
                 CHECK((sz.bitstream & 4095u) == 0u);
                 CHECK((sz.nv12_size & 4095u) == 0u);
-                CHECK(sz.nv12_stride == ref_align(w, 128u));
+                CHECK(sz.nv12_stride == ref_align(w, 256u));
                 CHECK(sz.nv12_scan_y == ref_align(h, 32u));
                 CHECK(sz.nv12_scan_uv == sz.nv12_scan_y / 2u);
 
@@ -242,14 +242,16 @@ static void test_hfi_packets(void)
     cfg.fullRange = 0u;
 
     uint32_t n = elden_iris_enc_hfi_build_port_none(&hfi, 7u, &cfg, pkt, sizeof(pkt));
-    CHECK(n == sizeof(IrisHfiHeader) + 2u * (sizeof(IrisHfiPacket) + 4u));
+    CHECK(n == sizeof(IrisHfiHeader) + 3u * (sizeof(IrisHfiPacket) + 4u));
     IrisHfiHeader hdr;
     memcpy(&hdr, pkt, sizeof(hdr));
-    CHECK(hdr.session_id == 7u && hdr.num_packets == 2u);
+    CHECK(hdr.session_id == 7u && hdr.num_packets == 3u);
     FoundProp fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_CODEC);
     CHECK(fp.found && fp.port == IRIS_HFI_PORT_NONE && fp.pinfo == IRIS_HFI_PAYLOAD_U32_ENUM && fp.u0 == IRIS_HFI_CODEC_ENC_AVC);
     fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_STAGE);
     CHECK(fp.found && fp.port == IRIS_HFI_PORT_NONE && fp.pinfo == IRIS_HFI_PAYLOAD_U32 && fp.u0 == IRIS_HFI_STAGE_2);
+    fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_PIPE);
+    CHECK(fp.found && fp.port == IRIS_HFI_PORT_NONE && fp.pinfo == IRIS_HFI_PAYLOAD_U32 && fp.u0 == 4u);
 
     n = elden_iris_enc_hfi_build_port_raw(&hfi, 7u, &cfg, 2048u, 1088u, pkt, sizeof(pkt));
     CHECK(n > 0u);
@@ -268,12 +270,19 @@ static void test_hfi_packets(void)
     CHECK(fp.u0 == (1u | (1u << 8) | (1u << 16) | (1u << 24) | (5u << 26) | (1u << 29)));
     fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_BUF_HOST_MAX_COUNT);
     CHECK(fp.found && fp.port == IRIS_HFI_PORT_RAW && fp.u0 == 64u);
+
+    n = elden_iris_enc_hfi_build_rc_caps(&hfi, 7u, &cfg, pkt, sizeof(pkt));
+    CHECK(n > 0u);
     fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_TOTAL_BITRATE);
     CHECK(fp.found && fp.port == IRIS_HFI_PORT_RAW && fp.u0 == 8000000u);
     fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_TOTAL_PEAK_BITRATE);
     CHECK(fp.found && fp.port == IRIS_HFI_PORT_RAW && fp.u0 == 12000000u);
     fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_MAX_GOP_FRAMES);
     CHECK(fp.found && fp.port == IRIS_HFI_PORT_RAW && fp.u0 == 120u);
+    fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_MIN_QP_PACKED);
+    CHECK(fp.found && fp.port == IRIS_HFI_PORT_BITSTREAM && fp.u0 == (1u | (1u << 8) | (1u << 16) | (7u << 24)));
+    fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_MAX_QP_PACKED);
+    CHECK(fp.found && fp.port == IRIS_HFI_PORT_BITSTREAM && fp.u0 == (51u | (51u << 8) | (51u << 16) | (7u << 24)));
 
     n = elden_iris_enc_hfi_build_port_bitstream(&hfi, 7u, &cfg, pkt, sizeof(pkt));
     CHECK(n > 0u);
@@ -321,10 +330,14 @@ static void test_hfi_packets(void)
     CHECK(fp.found && fp.u0 == IRIS_HFI_STAGE_1);
 
     n = elden_iris_enc_hfi_build_port_raw(&hfi, 9u, &cfg, 1280u, 736u, pkt, sizeof(pkt));
-    fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_TOTAL_PEAK_BITRATE);
-    CHECK(fp.found && fp.u0 == 3000000u); /* CBR auto peak >= bitrate */
     fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_SIGNAL_COLOR_INFO);
     CHECK(fp.found && ((fp.u0 >> 25) & 1u) == 1u && ((fp.u0 >> 29) & 1u) == 1u);
+
+    n = elden_iris_enc_hfi_build_rc_caps(&hfi, 9u, &cfg, pkt, sizeof(pkt));
+    fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_TOTAL_PEAK_BITRATE);
+    CHECK(fp.found && fp.u0 == 3000000u); /* CBR auto peak >= bitrate */
+    fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_CABAC_SESSION);
+    CHECK(!fp.found); /* H.264 only! */
 
     n = elden_iris_enc_hfi_build_port_bitstream(&hfi, 9u, &cfg, pkt, sizeof(pkt));
     fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_BITSTREAM_RES);
@@ -378,7 +391,7 @@ static void test_annexb_and_config_boxes(void)
         h264_annex + ni.sps_off, ni.sps_len,
         h264_annex + ni.pps_off, ni.pps_len,
         avcc_box, sizeof(avcc_box));
-    CHECK(avcc_box_len == 11u + 7u + 5u);
+    CHECK(avcc_box_len == 11u + 7u + 5u + 4u); /* High profile (0x64) includes 4B ISO 14496-15 chroma/bitdepth ext */
     CHECK(avcc_box[0] == 1u && avcc_box[1] == 0x64u && avcc_box[2] == 0x00u && avcc_box[3] == 0x28u);
     CHECK(avcc_box[4] == 0xffu && avcc_box[5] == 0xe1u);
     CHECK(rd_be16(avcc_box + 6u) == 7u);

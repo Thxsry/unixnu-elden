@@ -197,7 +197,10 @@ extern "C" int elden_touch_hid_deliver(IOService *device, const struct elden_tou
     return self ? self->deliver(frame) : (int)kIOReturnBadArgument;
 }
 extern "C" int elden_touch_hid_buttons(IOService *device, uint8_t mask) {
-    if (mask) __atomic_fetch_add(&pagani_input_touch_events, 1u, __ATOMIC_RELAXED);
+    if (mask) {
+        __atomic_fetch_add(&pagani_input_touch_events, 1u, __ATOMIC_RELAXED);
+        adreno830_dcvs_touch();
+    }
     auto *self = OSDynamicCast(EldenTouchHid, device);
     return self ? self->deliver(nullptr, mask) : (int)kIOReturnBadArgument;
 }

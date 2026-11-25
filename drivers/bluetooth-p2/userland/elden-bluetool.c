@@ -7,7 +7,9 @@
 
 #include <dispatch/dispatch.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <os/log.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>
@@ -18,6 +20,24 @@ extern xpc_connection_t elden_xpc_create_mach_service(const char *, dispatch_que
     __asm__("_xpc_connection_create_mach_service");
 
 static os_log_t gLog;
+
+static void console_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void console_log(const char *fmt, ...)
+{
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+    int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+    if (fd >= 0) {
+        (void)write(fd, buf, len);
+        if (buf[len - 1] != '\n') (void)write(fd, "\n", 1);
+        close(fd);
+    }
+}
 
 static int read_bootstrap_sysctl(void *ctx, EldenBtBootStatus *out, size_t *bytes)
 {
@@ -72,6 +92,9 @@ static void handle_message(xpc_object_t message)
 
     os_log(gLog, "script=%{public}s state=%u err=%d patch=0x%04x",
            script ? script : "-", (unsigned)status.state, res.error, (unsigned)status.patch_version);
+    console_log("ELDEN-BLUETOOL: msg=%s script=%s state=%u err=%d patch=0x%04x",
+                msg_id ? msg_id : "-", script ? script : "-",
+                (unsigned)status.state, res.error, (unsigned)status.patch_version);
 
     xpc_connection_t peer = xpc_dictionary_get_remote_connection(message);
     if (peer) xpc_connection_send_message(peer, reply);
@@ -84,7 +107,11 @@ int main(void)
     dispatch_queue_t q = dispatch_queue_create("org.unixnu.elden.bluetool", DISPATCH_QUEUE_SERIAL);
     xpc_connection_t listener = elden_xpc_create_mach_service(
         "com.apple.BlueTool", q, XPC_CONNECTION_MACH_SERVICE_LISTENER);
-    if (!listener) return 1;
+    if (!listener) {
+        console_log("ELDEN-BLUETOOL: mach service listener failed");
+        return 1;
+    }
+    console_log("ELDEN-BLUETOOL: listening com.apple.BlueTool pid=%d", (int)getpid());
 
     xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
         if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) return;

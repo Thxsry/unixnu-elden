@@ -153,6 +153,7 @@ struct Adreno830Device {
     A830Dcvs dcvs;
     Sm8750TsensIo tsens_io;
     void *power_mutex;
+    void *oob_mutex;
     char power_event;
     bool power_bound;
 };
@@ -2233,8 +2234,20 @@ IOReturn opRsccSleep(void *)
     TraceScope scope("rsccSleep");
     return scope.end(g830.gmu.rsccSleep());
 }
-IOReturn opOobSet(void *) {uint32_t ack=0;return g830.gmu.oobSet(&ack);}
-void opOobClear(void *) {g830.gmu.oobClear();}
+IOReturn opOobSet(void *)
+{
+    if(g830.oob_mutex)os().mutex_lock(g830.oob_mutex);
+    uint32_t ack=0;
+    const IOReturn r=g830.gmu.oobSet(&ack);
+    if(g830.oob_mutex)os().mutex_unlock(g830.oob_mutex);
+    return r;
+}
+void opOobClear(void *)
+{
+    if(g830.oob_mutex)os().mutex_lock(g830.oob_mutex);
+    g830.gmu.oobClear();
+    if(g830.oob_mutex)os().mutex_unlock(g830.oob_mutex);
+}
 IOReturn opHfiSend(void *,uint8_t id,const uint32_t *payload,uint8_t dwords)
 {
     TraceScope scope("hfiSend");
@@ -2280,7 +2293,7 @@ IOReturn opSecureResume(void *,uint16_t *step)
         return scope.end(r);
     }
     /* As S7: Design (0) and Native (2) clear OOB_GPU after secureResume so GMU IFPC/slumber engages cleanly. */
-    if(!adreno830_bringup_lite())g830.gmu.oobClear();
+    if(!adreno830_bringup_lite())opOobClear(nullptr);
     return scope.end(kIOReturnSuccess);
 }
 void opIrqEnable(void *,uint32_t lines,bool enable)
@@ -2341,6 +2354,7 @@ void bindPower(Adreno830Device *d)
     if(d->power_bound)return;
     d->power_bound=true;
     d->power_mutex=os().mutex_alloc?os().mutex_alloc():nullptr;
+    d->oob_mutex=os().mutex_alloc?os().mutex_alloc():nullptr;
     d->power_win={nullptr,powerWinRead,powerWinWrite,powerWinBarrier};
     d->power_env={nullptr,envNowNs,envSleepUs,envDelayUs,envLock,envUnlock,envWait,envWake,envStartThread};
     d->power_ops={nullptr,opCxPowerOn,opCxPowerOff,opSmmuRestore,opCxTimerSeed,opGmuStart,opGmuForceOff,opRsccSleep,opOobSet,
@@ -2354,6 +2368,7 @@ void bindPower(Adreno830Device *d)
     /* Block A830SlumberFull (CX collapse) until SMMU TLB power guards & SPI 710/712 mask are implemented. */
     power.slumber=knobs.slumber==2?A830SlumberCxKeep:A830SlumberOff;
     power.ifpc=knobs.ifpc!=0;power.ahbTimeout=knobs.ahbto!=0;power.defaultLevel=d->level;power.defaultBus=d->bus;
+    power.ifpcBurstMs=power.ifpc?40u:0u;
     /* pagani-screenoff bit 1 / elden-a830-pwr bit 1: CxKeep slumber while the display is off (Full CX collapse blocked). */
     power.screenSlumber=(knobs.screenoff&2u)?A830SlumberCxKeep:A830SlumberOff;
     d->power_state.init(power,d->power_win,d->power_env,d->power_ops);
@@ -2603,7 +2618,8 @@ Adreno830Device *adreno830_device_for_test(void) {return ensureG830();}
 extern "C" bool elden_a830_metal_fence_range(uint32_t *submitted, uint32_t *retired)
 {
     if (!g830Ptr || adreno830_status.stage != A830SRunning || !submitted || !retired) return false;
-    *submitted = g830.ring.lastSubmitted();
+    const uint32_t hi = g830.submit.lastHighSubmitted();
+    *submitted = hi ? hi : g830.ring.lastSubmitted();
     *retired = g830.fence.completed();
     return *submitted && *retired;
 }

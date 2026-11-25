@@ -58,7 +58,8 @@ IOReturn A830PowerState::init(const A830PowerConfig &config,const A830PowerIo &i
        (!ops.cxPowerOn || !ops.cxPowerOff || !ops.smmuRestore || !ops.cxTimerSeed))
         return kIOReturnBadArgument;
     config_=config;io_=io;env_=env;ops_=ops;stats_={};
-    phase_=A830PowerDown;refs_=access_=gxAccess_=0;
+    phase_=A830PowerDown;refs_=access_=gxAccess_=burstOobState_=0;
+    burstUntilNs_=0;
     cxOn_=true;cxLost_=cxRestored_=false;rsccSlept_=false;ifpcActive_=false;ifpcWanted_=config.ifpc;touchPending_=false;
     screenOff_=screenSlept_=screenEntering_=false;screenOffAt_=0;
     targetLevel_=votedLevel_=config.defaultLevel;targetBus_=votedBus_=config.defaultBus;
@@ -86,13 +87,52 @@ void A830PowerState::unlock() {env_.unlock(env_.context);}
 
 void A830PowerState::setFaultSink(void (*sink)(void *,uint8_t,uint64_t),void *context) {sink_=sink;sinkContext_=context;}
 
+/* ---- active-burst OOB_GPU lease (IFPC WPTR retry elimination) ------------------------------------------------------ */
+
+void A830PowerState::touchBurstOob(uint64_t nowNs)
+{
+    if(!config_.ifpcBurstMs || !ifpcActive())return;
+    __atomic_store_n(&burstUntilNs_,nowNs+uint64_t(config_.ifpcBurstMs)*NsPerMs,__ATOMIC_RELEASE);
+    uint32_t expected=0u;
+    if(__atomic_compare_exchange_n(&burstOobState_,&expected,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {
+        if(ops_.oobSet(ops_.context)==kIOReturnSuccess) {
+            __atomic_store_n(&burstOobState_,2u,__ATOMIC_RELEASE);
+            if(env_.wake)env_.wake(env_.context);
+        } else {
+            __atomic_fetch_add(&elden_a830_pwr_ifpc_fail,1u,__ATOMIC_RELAXED);
+            __atomic_store_n(&burstOobState_,0u,__ATOMIC_RELEASE);
+        }
+    }
+}
+
+void A830PowerState::releaseBurstOob(bool force)
+{
+    for(;;) {
+        uint32_t st=__atomic_load_n(&burstOobState_,__ATOMIC_ACQUIRE);
+        if(st==0u)return;
+        if(st==1u) {
+            if(!force)return;
+            env_.sleepUs(env_.context,50);
+            continue;
+        }
+        if(__atomic_compare_exchange_n(&burstOobState_,&st,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {
+            ops_.oobClear(ops_.context);
+            __atomic_store_n(&burstOobState_,0u,__ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+
 /* ---- holders ---------------------------------------------------------------------------------------------------- */
 
 IOReturn A830PowerState::acquire()
 {
     /* Fast path: increment, then look at the phase (a transition stores its phase, then looks at the count). */
     __atomic_fetch_add(&refs_,1u,__ATOMIC_SEQ_CST);
-    if(__atomic_load_n(&phase_,__ATOMIC_SEQ_CST)==A830PowerActive)return kIOReturnSuccess;
+    if(__atomic_load_n(&phase_,__ATOMIC_SEQ_CST)==A830PowerActive) {
+        touchBurstOob(now());
+        return kIOReturnSuccess;
+    }
     __atomic_fetch_sub(&refs_,1u,__ATOMIC_SEQ_CST);
     lock();
     IOReturn result=kIOReturnSuccess;
@@ -103,12 +143,16 @@ IOReturn A830PowerState::acquire()
     }
     if(result==kIOReturnSuccess)__atomic_fetch_add(&refs_,1u,__ATOMIC_SEQ_CST);
     unlock();
+    if(result==kIOReturnSuccess)touchBurstOob(now());
     return result;
 }
 
 void A830PowerState::release()
 {
-    __atomic_store_n(&lastActivity_,now(),__ATOMIC_RELEASE);
+    const uint64_t t=now();
+    __atomic_store_n(&lastActivity_,t,__ATOMIC_RELEASE);
+    if(config_.ifpcBurstMs && ifpcActive())
+        __atomic_store_n(&burstUntilNs_,t+uint64_t(config_.ifpcBurstMs)*NsPerMs,__ATOMIC_RELEASE);
     if(__atomic_load_n(&refs_,__ATOMIC_SEQ_CST))__atomic_fetch_sub(&refs_,1u,__ATOMIC_SEQ_CST);
 }
 
@@ -156,8 +200,11 @@ void A830PowerState::noteTouch()
 {
     /* The screen rule: a touch on the dark display (a pocket, a sleeve) is no activity and no reason to wake the GPU. */
     if(config_.screenSlumber!=A830SlumberOff && screenOff())return;
-    __atomic_store_n(&lastActivity_,now(),__ATOMIC_RELEASE);
+    const uint64_t t=now();
+    __atomic_store_n(&lastActivity_,t,__ATOMIC_RELEASE);
     touchPending_=true;
+    /* Proactively wake GX out of IFPC before the finger's first frame submission hits CP_RB_WPTR. */
+    if(phase()==A830PowerActive)touchBurstOob(t);
 }
 
 void A830PowerState::setScreenOff(bool off,uint64_t now)
@@ -194,7 +241,20 @@ uint64_t A830PowerState::tick(uint64_t now)
     const uint32_t submitted=ops_.lastSubmitted(ops_.context);
     if(submitted!=seenSubmitted_) {seenSubmitted_=submitted;__atomic_store_n(&lastActivity_,now,__ATOMIC_RELEASE);}
     const bool quiet=!holders() && ops_.retired(ops_.context)==submitted;
-    if(!quiet) {idleSince_=0;return now+idleNs;}
+    /* Release the active-burst OOB_GPU lease once the GPU has been quiet past burstUntilNs_ so IFPC saves full idle power. */
+    uint64_t burstWake=0;
+    if(config_.ifpcBurstMs && ifpcActive() && __atomic_load_n(&burstOobState_,__ATOMIC_ACQUIRE)==2u) {
+        const uint64_t until=__atomic_load_n(&burstUntilNs_,__ATOMIC_ACQUIRE);
+        if(quiet && now>=until) {
+            releaseBurstOob(false);
+        } else {
+            burstWake=until>now?until:now+NsPerMs;
+        }
+    }
+    auto clampNext=[&](uint64_t cand)->uint64_t {
+        return (burstWake && burstWake<cand)?burstWake:cand;
+    };
+    if(!quiet) {idleSince_=0;return clampNext(now+idleNs);}
     if(!idleSince_)idleSince_=now;
     const uint64_t last=lastActivityNs();
     const uint64_t since=last>idleSince_?last:idleSince_;
@@ -212,7 +272,7 @@ uint64_t A830PowerState::tick(uint64_t now)
             }
         }
         unlock();
-        return now+idleNs;
+        return clampNext(now+idleNs);
     }
     /* The screen rule (config.screenSlumber) where P1 is not configured: its mode once the display has been off and the GPU
      * quiet for screenIdleMs, counted from the later of the two. */
@@ -224,14 +284,14 @@ uint64_t A830PowerState::tick(uint64_t now)
         wait=uint64_t(config_.screenIdleMs)*NsPerMs;
         if(screenOffAt_>from)from=screenOffAt_;
     }
-    if(mode==A830SlumberOff)return now+NsPerS;
+    if(mode==A830SlumberOff)return clampNext(now+NsPerS);
     /* `now` is the service thread's reading from before this tick: a holder that released (or a wake that ended) since then
      * stamped its activity later. The quiet time counts from that stamp; an unsigned now - from would wrap and slumber at once. */
-    if(from>now || now-from<wait)return from+wait;
+    if(from>now || now-from<wait)return clampNext(from+wait);
     screenEntering_=screen;
     if(enterSlumber(mode)==kIOReturnSuccess && screen)++stats_.screenEntries;
     screenEntering_=false;
-    return now+idleNs;
+    return clampNext(now+idleNs);
 }
 
 IOReturn A830PowerState::wake(A830WakeReason reason)
@@ -306,6 +366,8 @@ IOReturn A830PowerState::enterLocked(uint8_t mode,uint64_t now)
         __atomic_store_n(&phase_,uint8_t(A830PowerActive),__ATOMIC_SEQ_CST);
         return kIOReturnBusy;
     }
+    /* Drop any held active-burst OOB_GPU lease now that all submitters/readers have drained (S3 requires GX_OFF). */
+    releaseBurstOob(true);
     const uint64_t begin=env_.nowNs(env_.context);
     /* S2: GX up under OOB_GPU; give up if an enabled interrupt is pending or the GPU is still busy. */
     IOReturn result=ops_.oobSet(ops_.context);
@@ -508,7 +570,9 @@ IOReturn A830PowerState::beginRecovery()
 {
     __atomic_store_n(&phase_,uint8_t(A830PowerRecovering),__ATOMIC_SEQ_CST);
     /* A holder that does not leave within drainUs is stuck behind the hang itself; the recovery goes on. */
-    return drain(config_.drainUs)?kIOReturnSuccess:kIOReturnTimeout;
+    const IOReturn r=drain(config_.drainUs)?kIOReturnSuccess:kIOReturnTimeout;
+    __atomic_store_n(&burstOobState_,0u,__ATOMIC_RELEASE);
+    return r;
 }
 
 void A830PowerState::endRecovery(bool ok,uint8_t level,uint8_t bus)

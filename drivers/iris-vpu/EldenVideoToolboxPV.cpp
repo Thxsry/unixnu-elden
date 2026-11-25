@@ -19,6 +19,7 @@
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/task.h>
+#include <kern/thread.h>
 #include <libkern/OSByteOrder.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
@@ -42,7 +43,7 @@ namespace {
 
 constexpr uint64_t kMinG2HBytes = 0x4000ULL;
 constexpr uint64_t kMaxG2HBytes = 64ULL * 1024ULL * 1024ULL;
-constexpr uint32_t kH2GQueueBytes = 0x40000U; /* 256 KiB ring; each entry <= 0x4000 */
+constexpr uint32_t kH2GQueueBytes = 0x100000U; /* 1 MiB ring; fits 4K IDR 'Eemt' bursts without stall */
 constexpr uint32_t kH2GMaxEntryBytes = 0x4000U;
 constexpr uint32_t kMaxFragBytes = 8u * 1024u * 1024u;
 constexpr uint32_t kMaxSessionsPerClient = 8u;
@@ -844,11 +845,24 @@ struct VtpvSession {
     uint32_t outstandingCount = 0u;
 };
 
+constexpr uint32_t kEncPendingCap = 64u;
+constexpr uint32_t kMaxEncDrainReplies = 4u;
+
+struct VtpvEncPending {
+    uint64_t frameId = 0u;
+    EldenIrisCmTime pts = {};
+    EldenIrisCmTime dur = {};
+    bool hasRelUui = false;
+    uint8_t relUui[16] = {};
+    EldenIrisEncFrameIn fin = {}; /* fin.surface is +1 retained OSObject* until encoded/dropped */
+};
+
 struct VtpvEncSession {
     bool inUse = false;
     bool closing = false;
     bool started = false;
     bool sentFdsc = false;
+    AppleVideoToolboxParavirtualizationUserClient *uc = nullptr;
     uint8_t guestUUID[16] = {};
     uint32_t codecFourcc = 0u;
     EldenIrisEncConfig cfg = {};
@@ -856,6 +870,24 @@ struct VtpvEncSession {
     uint64_t encodedCount = 0u;
     uint8_t lastConfig[512] = {};
     uint32_t lastConfigLen = 0u;
+
+    /* Per-session async encode worker queue (runs outside sel3's guest os_unfair_lock so 'Eemt'
+     * G2H replies never deadlock with the guest sender thread). */
+    VtpvEncPending *pending = nullptr;
+    uint32_t pendHead = 0u;
+    uint32_t pendTail = 0u;
+    uint32_t pendCount = 0u;
+    uint64_t drainReplyIds[kMaxEncDrainReplies] = {};
+    uint32_t drainReplyCount = 0u;
+    bool workerStarted = false;
+    bool workerExited = true;
+    volatile uint32_t encAbort = 0u;
+    volatile uint32_t workerEv = 0u;
+    volatile uint32_t exitEv = 0u;
+    uint8_t *avccBuf = nullptr;
+    uint32_t avccCap = 0u;
+    uint8_t *sbufBuf = nullptr;
+    uint32_t sbufCap = 0u;
 };
 
 static bool strContains(const char *hay, const char *needle)
@@ -1070,8 +1102,10 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     bool sendH2GEemt(const uint8_t guestUUID[16], uint64_t frameId,
                      int32_t err, uint32_t encodeInfoFlags,
                      const uint8_t *releaseUuid,
-                     const uint8_t *sbuf, uint32_t sbufLen);
+                     const uint8_t *sbuf, uint32_t sbufLen,
+                     const VtpvEncSession *abortEs = nullptr);
     void abortSessionWaits(VtpvSession *sess);
+    void abortEncSessionWaits(VtpvEncSession *es);
     void completeWaiter(uint64_t replyId, int32_t err, const uint8_t *uui, uint32_t surfId);
 
     VtpvSession *findSessionLocked(const uint8_t uuid[16]);
@@ -1080,6 +1114,8 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     void closeAndFreeSession(VtpvSession *sess);
     void closeAndFreeEncSession(VtpvEncSession *es);
     bool ensureEncIrisOpen(VtpvEncSession *es);
+    void encWorkerLoop(VtpvEncSession *es);
+    static void encWorkerEntry(void *arg, wait_result_t);
     void answerDfrm(VtpvSession *sess, uint64_t replyId, int32_t err, bool async);
     void answerSyncFrame(VtpvSession *sess, uint64_t frameId, int32_t err);
     void releaseAsyncReplies(VtpvSession *sess, int32_t err, bool all);
@@ -1553,6 +1589,165 @@ VtpvEncSession *AppleVideoToolboxParavirtualizationUserClient::allocEncSessionLo
     return nullptr;
 }
 
+void AppleVideoToolboxParavirtualizationUserClient::abortEncSessionWaits(VtpvEncSession *es)
+{
+    if (!es || !mWaitLock) return;
+    __atomic_store_n(&es->encAbort, 1u, __ATOMIC_RELEASE);
+    IOLockLock(mWaitLock);
+    for (uint32_t i = 0u; i < kMaxPendingWaiters; ++i)
+        if (mWaiters[i].inUse && !mWaiters[i].done) thread_wakeup((event_t)&mWaiters[i].ev);
+    IOLockUnlock(mWaitLock);
+}
+
+void AppleVideoToolboxParavirtualizationUserClient::encWorkerEntry(void *arg, wait_result_t)
+{
+    auto *es = static_cast<VtpvEncSession *>(arg);
+    if (es && es->uc)
+        es->uc->encWorkerLoop(es);
+    thread_terminate(current_thread());
+}
+
+void AppleVideoToolboxParavirtualizationUserClient::encWorkerLoop(VtpvEncSession *es)
+{
+    uint8_t cfgBox[512];
+    for (;;) {
+        VtpvEncPending item = {};
+        bool haveItem = false;
+        uint64_t drainRid = 0u;
+        bool haveDrain = false;
+        EldenIrisEncSession *iris = nullptr;
+        EldenIrisEncConfig cfgSnap = {};
+        uint8_t uuidSnap[16] = {};
+        uint8_t *avccBuf = nullptr;
+        uint32_t avccCap = 0u;
+        uint8_t *sbufBuf = nullptr;
+        uint32_t sbufCap = 0u;
+
+        IOLockLock(mSessLock);
+        for (;;) {
+            if (es->closing || __atomic_load_n(&mClosing, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&es->encAbort, __ATOMIC_ACQUIRE)) {
+                es->workerExited = true;
+                thread_wakeup((event_t)&es->exitEv);
+                IOLockUnlock(mSessLock);
+                return;
+            }
+            if (es->pendCount > 0u && es->pending) {
+                item = es->pending[es->pendHead];
+                memset(&es->pending[es->pendHead], 0, sizeof(VtpvEncPending));
+                es->pendHead = (es->pendHead + 1u) % kEncPendingCap;
+                es->pendCount--;
+                haveItem = true;
+                iris = es->iris;
+                cfgSnap = es->cfg;
+                memcpy(uuidSnap, es->guestUUID, 16u);
+                avccBuf = es->avccBuf;
+                avccCap = es->avccCap;
+                sbufBuf = es->sbufBuf;
+                sbufCap = es->sbufCap;
+                break;
+            }
+            if (es->drainReplyCount > 0u) {
+                drainRid = es->drainReplyIds[0];
+                for (uint32_t k = 1u; k < es->drainReplyCount; ++k)
+                    es->drainReplyIds[k - 1u] = es->drainReplyIds[k];
+                es->drainReplyCount--;
+                haveDrain = true;
+                iris = es->iris;
+                memcpy(uuidSnap, es->guestUUID, 16u);
+                break;
+            }
+            assert_wait_timeout((event_t)&es->workerEv, THREAD_UNINT, 50u, 1000u * NSEC_PER_USEC);
+            IOLockUnlock(mSessLock);
+            thread_block(THREAD_CONTINUE_NULL);
+            IOLockLock(mSessLock);
+        }
+        IOLockUnlock(mSessLock);
+
+        if (haveItem) {
+            const uint8_t *relUui = item.hasRelUui ? item.relUui : nullptr;
+            int erc = -19;
+            EldenIrisEncFrameOut fout = {};
+            if (iris && avccBuf && sbufBuf) {
+                fout.outBuf = avccBuf;
+                fout.outCap = avccCap;
+                fout.configBuf = cfgBox;
+                fout.configCap = sizeof(cfgBox);
+                erc = elden_iris_encode_frame(iris, &item.fin, &fout);
+            }
+            if (item.fin.surface) {
+                static_cast<OSObject *>(item.fin.surface)->release();
+                item.fin.surface = nullptr;
+            }
+            if (erc == 0 && fout.outLen > 0u) {
+                bool includeFdsc = false;
+                const uint8_t *useCfg = nullptr;
+                uint32_t useCfgLen = 0u;
+
+                IOLockLock(mSessLock);
+                if (fout.configLen > 0u && fout.configLen <= sizeof(es->lastConfig)) {
+                    const bool changed = (fout.configLen != es->lastConfigLen) ||
+                                         (memcmp(es->lastConfig, cfgBox, fout.configLen) != 0);
+                    if (changed) {
+                        memcpy(es->lastConfig, cfgBox, fout.configLen);
+                        es->lastConfigLen = fout.configLen;
+                        includeFdsc = true;
+                    }
+                }
+                if (!es->sentFdsc && es->lastConfigLen > 0u)
+                    includeFdsc = true;
+                if (includeFdsc && es->lastConfigLen > 0u) {
+                    memcpy(cfgBox, es->lastConfig, es->lastConfigLen);
+                    useCfg = cfgBox;
+                    useCfgLen = es->lastConfigLen;
+                    es->sentFdsc = true;
+                }
+                es->encodedCount++;
+                IOLockUnlock(mSessLock);
+
+                EldenIrisSbufParams sp = {};
+                sp.codec = cfgSnap.codec;
+                sp.width = cfgSnap.width;
+                sp.height = cfgSnap.height;
+                sp.include_fdsc = includeFdsc ? 1u : 0u;
+                sp.is_keyframe = fout.isKeyframe;
+                sp.config_box = useCfg;
+                sp.config_len = useCfgLen;
+                sp.sdat = avccBuf;
+                sp.sdat_len = fout.outLen;
+                sp.timing.duration = item.dur;
+                sp.timing.pts = item.pts;
+                sp.timing.dts = item.pts; /* 0 B-frames -> DTS == PTS */
+
+                const uint32_t sbufLen = elden_iris_enc_build_sbuf(&sp, sbufBuf, sbufCap);
+                if (sbufLen > 0u) {
+                    (void)sendH2GEemt(uuidSnap, item.frameId, 0, 1u /* kVTEncodeInfo_Asynchronous */,
+                                      relUui, sbufBuf, sbufLen, es);
+                } else {
+                    (void)sendH2GEemt(uuidSnap, item.frameId, kVTVideoEncoderMalfunctionErr,
+                                      3u /* async|dropped */, relUui, nullptr, 0u, es);
+                }
+            } else {
+                (void)sendH2GEemt(uuidSnap, item.frameId, kVTVideoEncoderMalfunctionErr,
+                                  3u /* async|dropped */, relUui, nullptr, 0u, es);
+            }
+            continue;
+        }
+
+        if (haveDrain) {
+            if (iris) (void)elden_iris_encode_drain(iris);
+            if (!__atomic_load_n(&mClosing, __ATOMIC_ACQUIRE) &&
+                !__atomic_load_n(&es->encAbort, __ATOMIC_ACQUIRE)) {
+                uint8_t pkt[128];
+                VtpvWriter dwr = { pkt, sizeof(pkt), 0u };
+                dwr.begin(kMsgEcfr, kFlagH2GIsReply, uuidSnap, drainRid);
+                dwr.addS32(kKeyErr, 0);
+                (void)enqueueH2G(pkt, static_cast<uint32_t>(dwr.pos));
+            }
+        }
+    }
+}
+
 void AppleVideoToolboxParavirtualizationUserClient::closeAndFreeEncSession(VtpvEncSession *es)
 {
     if (!es || !mSessLock) return;
@@ -1562,14 +1757,73 @@ void AppleVideoToolboxParavirtualizationUserClient::closeAndFreeEncSession(VtpvE
         return;
     }
     es->closing = true;
-    EldenIrisEncSession *iris = es->iris;
-    es->iris = nullptr;
+    __atomic_store_n(&es->encAbort, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&es->workerEv);
     IOLockUnlock(mSessLock);
 
+    abortEncSessionWaits(es);
+
+    const uint64_t deadline = nowUs() + 5000000ULL;
+    IOLockLock(mSessLock);
+    while (!es->workerExited && nowUs() < deadline) {
+        assert_wait_timeout((event_t)&es->exitEv, THREAD_UNINT, 20u, 1000u * NSEC_PER_USEC);
+        IOLockUnlock(mSessLock);
+        thread_block(THREAD_CONTINUE_NULL);
+        IOLockLock(mSessLock);
+    }
+    EldenIrisEncSession *iris = es->iris;
+    es->iris = nullptr;
+    VtpvEncPending *pend = es->pending;
+    uint32_t pHead = es->pendHead;
+    uint32_t pCount = es->pendCount;
+    es->pending = nullptr;
+    es->pendHead = 0u;
+    es->pendTail = 0u;
+    es->pendCount = 0u;
+    uint8_t *avccBuf = es->avccBuf;
+    uint32_t avccCap = es->avccCap;
+    uint8_t *sbufBuf = es->sbufBuf;
+    uint32_t sbufCap = es->sbufCap;
+    es->avccBuf = nullptr;
+    es->avccCap = 0u;
+    es->sbufBuf = nullptr;
+    es->sbufCap = 0u;
+    uint64_t remDrains[kMaxEncDrainReplies] = {};
+    uint32_t remDrainCnt = es->drainReplyCount;
+    for (uint32_t k = 0u; k < remDrainCnt && k < kMaxEncDrainReplies; ++k)
+        remDrains[k] = es->drainReplyIds[k];
+    es->drainReplyCount = 0u;
+    uint8_t uuidSnap[16] = {};
+    memcpy(uuidSnap, es->guestUUID, 16u);
+    IOLockUnlock(mSessLock);
+
+    if (pend) {
+        for (uint32_t k = 0u; k < pCount; ++k) {
+            VtpvEncPending &it = pend[(pHead + k) % kEncPendingCap];
+            if (it.fin.surface) {
+                static_cast<OSObject *>(it.fin.surface)->release();
+                it.fin.surface = nullptr;
+            }
+        }
+        IOFreeData(pend, sizeof(VtpvEncPending) * kEncPendingCap);
+    }
+    if (sbufBuf) IOFreeData(sbufBuf, sbufCap);
+    if (avccBuf) IOFreeData(avccBuf, avccCap);
     if (iris) elden_iris_encode_close(iris);
+
+    if (!__atomic_load_n(&mClosing, __ATOMIC_ACQUIRE)) {
+        for (uint32_t k = 0u; k < remDrainCnt && k < kMaxEncDrainReplies; ++k) {
+            uint8_t pkt[128];
+            VtpvWriter dwr = { pkt, sizeof(pkt), 0u };
+            dwr.begin(kMsgEcfr, kFlagH2GIsReply, uuidSnap, remDrains[k]);
+            dwr.addS32(kKeyErr, 0);
+            (void)enqueueH2G(pkt, static_cast<uint32_t>(dwr.pos));
+        }
+    }
 
     IOLockLock(mSessLock);
     memset(es, 0, sizeof(*es));
+    es->workerExited = true;
     IOLockUnlock(mSessLock);
 }
 
@@ -1577,7 +1831,7 @@ bool AppleVideoToolboxParavirtualizationUserClient::ensureEncIrisOpen(VtpvEncSes
 {
     if (!es || !mSessLock) return false;
     IOLockLock(mSessLock);
-    if (es->iris) {
+    if (es->iris && es->workerStarted) {
         IOLockUnlock(mSessLock);
         return true;
     }
@@ -1585,29 +1839,89 @@ bool AppleVideoToolboxParavirtualizationUserClient::ensureEncIrisOpen(VtpvEncSes
     IOLockUnlock(mSessLock);
 
     if (cfg.width < 64u || cfg.height < 64u) return false;
-    EldenIrisEncSession *iris = nullptr;
-    if (elden_iris_encode_open(&cfg, &iris) != 0 || !iris)
+
+    const uint32_t avccCap = (cfg.width > 1920u || cfg.height > 1088u)
+        ? (4u * 1024u * 1024u) : (2u * 1024u * 1024u);
+    const uint32_t sbufCap = avccCap + 4096u;
+    VtpvEncPending *pend = static_cast<VtpvEncPending *>(
+        IOMallocData(sizeof(VtpvEncPending) * kEncPendingCap));
+    uint8_t *avccBuf = static_cast<uint8_t *>(IOMallocData(avccCap));
+    uint8_t *sbufBuf = static_cast<uint8_t *>(IOMallocData(sbufCap));
+    if (!pend || !avccBuf || !sbufBuf) {
+        if (sbufBuf) IOFreeData(sbufBuf, sbufCap);
+        if (avccBuf) IOFreeData(avccBuf, avccCap);
+        if (pend) IOFreeData(pend, sizeof(VtpvEncPending) * kEncPendingCap);
         return false;
+    }
+    memset(pend, 0, sizeof(VtpvEncPending) * kEncPendingCap);
+
+    EldenIrisEncSession *iris = nullptr;
+    if (elden_iris_encode_open(&cfg, &iris) != 0 || !iris) {
+        IOFreeData(sbufBuf, sbufCap);
+        IOFreeData(avccBuf, avccCap);
+        IOFreeData(pend, sizeof(VtpvEncPending) * kEncPendingCap);
+        return false;
+    }
 
     IOLockLock(mSessLock);
     if (es->closing || !es->inUse || es->iris) {
+        const bool alreadyOk = (es->iris != nullptr && es->workerStarted);
         IOLockUnlock(mSessLock);
         elden_iris_encode_close(iris);
-        return es->iris != nullptr;
+        IOFreeData(sbufBuf, sbufCap);
+        IOFreeData(avccBuf, avccCap);
+        IOFreeData(pend, sizeof(VtpvEncPending) * kEncPendingCap);
+        return alreadyOk;
     }
+    es->uc = this;
     es->iris = iris;
+    es->pending = pend;
+    es->pendHead = 0u;
+    es->pendTail = 0u;
+    es->pendCount = 0u;
+    es->avccBuf = avccBuf;
+    es->avccCap = avccCap;
+    es->sbufBuf = sbufBuf;
+    es->sbufCap = sbufCap;
     es->started = true;
+    es->workerStarted = true;
+    es->workerExited = false;
+    __atomic_store_n(&es->encAbort, 0u, __ATOMIC_RELEASE);
     IOLockUnlock(mSessLock);
-    return true;
+
+    thread_t wthr = THREAD_NULL;
+    const kern_return_t kr = kernel_thread_start(encWorkerEntry, es, &wthr);
+    if (kr == KERN_SUCCESS && wthr != THREAD_NULL) {
+        thread_deallocate(wthr);
+        return true;
+    }
+
+    IOLockLock(mSessLock);
+    es->workerStarted = false;
+    es->workerExited = true;
+    es->iris = nullptr;
+    es->pending = nullptr;
+    es->avccBuf = nullptr;
+    es->avccCap = 0u;
+    es->sbufBuf = nullptr;
+    es->sbufCap = 0u;
+    IOLockUnlock(mSessLock);
+    elden_iris_encode_close(iris);
+    IOFreeData(sbufBuf, sbufCap);
+    IOFreeData(avccBuf, avccCap);
+    IOFreeData(pend, sizeof(VtpvEncPending) * kEncPendingCap);
+    return false;
 }
 
 bool AppleVideoToolboxParavirtualizationUserClient::sendH2GEemt(
     const uint8_t guestUUID[16], uint64_t frameId,
     int32_t err, uint32_t encodeInfoFlags,
     const uint8_t *releaseUuid,
-    const uint8_t *sbuf, uint32_t sbufLen)
+    const uint8_t *sbuf, uint32_t sbufLen,
+    const VtpvEncSession *abortEs)
 {
     if (__atomic_load_n(&mClosing, __ATOMIC_ACQUIRE) || !mWaitLock) return false;
+    if (abortEs && __atomic_load_n(&abortEs->encAbort, __ATOMIC_ACQUIRE)) return false;
     EldenIrisEemtChunker ch;
     if (elden_iris_enc_eemt_init(&ch, guestUUID, frameId, err, encodeInfoFlags,
                                  releaseUuid, sbuf, sbufLen) != 0)
@@ -1618,6 +1932,11 @@ bool AppleVideoToolboxParavirtualizationUserClient::sendH2GEemt(
 
     bool ok = true;
     while (!ch.done) {
+        if (__atomic_load_n(&mClosing, __ATOMIC_ACQUIRE) ||
+            (abortEs && __atomic_load_n(&abortEs->encAbort, __ATOMIC_ACQUIRE))) {
+            ok = false;
+            break;
+        }
         uint8_t isFinal = 0u;
         const uint32_t pktLen = elden_iris_enc_eemt_next(
             &ch, 0u, pkt, ELDEN_IRIS_EEMT_MAX_ENTRY, &isFinal);
@@ -1658,7 +1977,9 @@ bool AppleVideoToolboxParavirtualizationUserClient::sendH2GEemt(
 
         const uint64_t deadline = nowUs() + 2000000ULL;
         IOLockLock(mWaitLock);
-        while (!w.done && !__atomic_load_n(&mClosing, __ATOMIC_ACQUIRE) && nowUs() < deadline) {
+        while (!w.done && !__atomic_load_n(&mClosing, __ATOMIC_ACQUIRE) &&
+               !(abortEs && __atomic_load_n(&abortEs->encAbort, __ATOMIC_ACQUIRE)) &&
+               nowUs() < deadline) {
             assert_wait_timeout((event_t)&w.ev, THREAD_UNINT, 20u, 1000u * NSEC_PER_USEC);
             IOLockUnlock(mWaitLock);
             thread_block(THREAD_CONTINUE_NULL);
@@ -2190,10 +2511,13 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::handleUuid(
 
 static const char kXmlHead[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">";
 static const char kXmlTail[] = "</plist>";
-static const char kXmlEmptyArr[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><array/></plist>";
-static const char kXmlEmptyDict[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict/></plist>";
-static const char kXmlTrue[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><true/></plist>";
-static const char kXmlFalse[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><false/></plist>";
+
+static bool addPlsBody(VtpvWriter &wr, uint32_t key, const char *body)
+{
+    char tmp[384];
+    const int n = snprintf(tmp, sizeof(tmp), "%s%s%s", kXmlHead, body, kXmlTail);
+    return (n > 0 && static_cast<size_t>(n) < sizeof(tmp)) ? wr.addPls(key, tmp) : false;
+}
 
 static void formatNv12PbaXml(char *buf, size_t cap, uint32_t fw, uint32_t fh)
 {
@@ -2293,7 +2617,7 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
             wr.addPls(kKeyEnc, encsXml);
             IOLog("ELDEN-VTPV: 'encs' -> avc1+hvc1 proc=%s\n", mProcName);
         } else {
-            wr.addPls(kKeyEnc, kXmlEmptyArr);
+            addPlsBody(wr, kKeyEnc, "<array/>");
         }
         (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
         return;
@@ -2302,7 +2626,7 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
     case kMsgMeps: {
         wr.begin(kMsgMeps, kFlagH2GIsReply, guestUUID, replyId);
         wr.addU32(kKeyVer, 6u);
-        wr.addPls(kKeyMep, kXmlEmptyArr);
+        addPlsBody(wr, kKeyMep, "<array/>");
         (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
         return;
     }
@@ -2386,7 +2710,7 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
         wr.begin(kMsgAddDec, kFlagH2GIsReply, guestUUID, replyId);
         wr.addS32(kKeyErr, err);
         wr.addU32(kKeyVer, 6u);
-        wr.addPls(kKeyHin, kXmlEmptyDict);
+        addPlsBody(wr, kKeyHin, "<dict/>");
         (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
         char cstr[5]; formatFourCC(ucodec, cstr);
         IOLog("ELDEN-VTPV: '+dec' proc=%s codec='%s' err=%d\n", mProcName, cstr, err);
@@ -2396,7 +2720,11 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
     case kMsgDsup: {
         wr.begin(kMsgDsup, kFlagH2GIsReply, guestUUID, replyId);
         wr.addS32(kKeyErr, 0);
-        wr.addPls(kKeySup, kXmlEmptyDict);
+        addPlsBody(wr, kKeySup,
+            "<dict><key>UsingHardwareAcceleratedVideoDecoder</key>"
+            "<dict><key>PropertyType</key><string>Boolean</string>"
+            "<key>ReadWriteStatus</key><string>ReadOnly</string></dict>"
+            "<key>PixelBufferPoolIsShared</key><dict/></dict>");
         (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
         return;
     }
@@ -2409,10 +2737,10 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
         wr.begin(kMsgDcop, kFlagH2GIsReply, guestUUID, replyId);
         if (strcmp(keyStr, "UsingHardwareAcceleratedVideoDecoder") == 0) {
             wr.addS32(kKeyErr, 0);
-            wr.addPls(kKeyVal, kXmlTrue);
+            addPlsBody(wr, kKeyVal, "<true/>");
         } else if (strcmp(keyStr, "PixelBufferPoolIsShared") == 0) {
             wr.addS32(kKeyErr, 0);
-            wr.addPls(kKeyVal, kXmlFalse);
+            addPlsBody(wr, kKeyVal, "<false/>");
         } else {
             wr.addS32(kKeyErr, kVTPropertyNotSupportedErr);
         }
@@ -2451,7 +2779,7 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
     case kMsgDsav: {
         wr.begin(kMsgDsav, kFlagH2GIsReply, guestUUID, replyId);
         wr.addS32(kKeyErr, 0);
-        wr.addPls(kKeyPro, kXmlEmptyDict);
+        addPlsBody(wr, kKeyPro, "<dict/>");
         (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
         return;
     }
@@ -2739,6 +3067,8 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
             if (es) {
                 memset(es, 0, sizeof(*es));
                 es->inUse = true;
+                es->uc = this;
+                es->workerExited = true;
                 memcpy(es->guestUUID, guestUUID, 16u);
                 es->codecFourcc = ucodec;
                 es->cfg.codec = (ucodec == kCodecHvc1)
@@ -2749,7 +3079,7 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
                 es->cfg.gopFrames = 60u;
                 es->cfg.profile = (ucodec == kCodecHvc1)
                     ? ELDEN_IRIS_ENC_HEVC_PROF_MAIN : ELDEN_IRIS_ENC_H264_PROF_HIGH;
-                es->cfg.rcMode = ELDEN_IRIS_ENC_RC_VBR_CFR;
+                es->cfg.rcMode = ELDEN_IRIS_ENC_RC_CBR_CFR;
                 es->cfg.colorPrimaries = 2u;
                 es->cfg.transferFn = 2u;
                 es->cfg.ycbcrMatrix = 2u;
@@ -2761,7 +3091,7 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
         wr.begin(kMsgAddEnc, kFlagH2GIsReply, guestUUID, replyId);
         wr.addS32(kKeyErr, err);
         wr.addU32(kKeyVer, 6u);
-        wr.addPls(kKeyHin, kXmlEmptyDict);
+        addPlsBody(wr, kKeyHin, "<dict/>");
         (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
         char cstr[5]; formatFourCC(ucodec, cstr);
         IOLog("ELDEN-VTPV: '+enc' proc=%s codec='%s' err=%d\n", mProcName, cstr, err);
@@ -2770,15 +3100,14 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
 
     case kMsgEsup: {
         char supXml[768];
-        static const char *const kKeys[] = {
-            "AverageBitRate", "ExpectedFrameRate", "MaxKeyFrameInterval",
-            "MaxKeyFrameIntervalDuration", "ProfileLevel", "AllowFrameReordering",
-            "RealTime", "ConstantBitRate", "DataRateLimits", "ColorPrimaries",
-            "TransferFunction", "YCbCrMatrix", "UsingHardwareAcceleratedVideoEncoder",
-        };
+        static const char kEncSupKeys[] =
+            "AverageBitRate\0ExpectedFrameRate\0MaxKeyFrameInterval\0"
+            "MaxKeyFrameIntervalDuration\0ProfileLevel\0AllowFrameReordering\0"
+            "RealTime\0ConstantBitRate\0DataRateLimits\0ColorPrimaries\0"
+            "TransferFunction\0YCbCrMatrix\0UsingHardwareAcceleratedVideoEncoder\0";
         int n = snprintf(supXml, sizeof(supXml), "%s<dict>", kXmlHead);
-        for (size_t i = 0; i < sizeof(kKeys) / sizeof(kKeys[0]); ++i)
-            n += snprintf(supXml + n, sizeof(supXml) - (size_t)n, "<key>%s</key><dict/>", kKeys[i]);
+        for (const char *p = kEncSupKeys; *p; p += strlen(p) + 1u)
+            n += snprintf(supXml + n, sizeof(supXml) - (size_t)n, "<key>%s</key><dict/>", p);
         snprintf(supXml + n, sizeof(supXml) - (size_t)n, "</dict>%s", kXmlTail);
         wr.begin(kMsgEsup, kFlagH2GIsReply, guestUUID, replyId);
         wr.addS32(kKeyErr, 0);
@@ -2802,10 +3131,10 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
         char valXml[160] = {};
         if (strcmp(keyStr, "UsingHardwareAcceleratedVideoEncoder") == 0) {
             wr.addS32(kKeyErr, 0);
-            wr.addPls(kKeyVal, kXmlTrue);
+            addPlsBody(wr, kKeyVal, "<true/>");
         } else if (strcmp(keyStr, "AllowFrameReordering") == 0) {
             wr.addS32(kKeyErr, 0);
-            wr.addPls(kKeyVal, kXmlFalse);
+            addPlsBody(wr, kKeyVal, "<false/>");
         } else if (es && strcmp(keyStr, "AverageBitRate") == 0) {
             snprintf(valXml, sizeof(valXml), "%s<integer>%u</integer>%s", kXmlHead, cfg.bitrate, kXmlTail);
             wr.addS32(kKeyErr, 0);
@@ -2820,12 +3149,12 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
             wr.addPls(kKeyVal, valXml);
         } else if (es && strcmp(keyStr, "RealTime") == 0) {
             wr.addS32(kKeyErr, 0);
-            wr.addPls(kKeyVal, cfg.realTime ? kXmlTrue : kXmlFalse);
+            addPlsBody(wr, kKeyVal, cfg.realTime ? "<true/>" : "<false/>");
         } else if (es && strcmp(keyStr, "ConstantBitRate") == 0) {
             const bool cbr = (cfg.rcMode == ELDEN_IRIS_ENC_RC_CBR_CFR ||
                               cfg.rcMode == ELDEN_IRIS_ENC_RC_CBR_VFR);
             wr.addS32(kKeyErr, 0);
-            wr.addPls(kKeyVal, cbr ? kXmlTrue : kXmlFalse);
+            addPlsBody(wr, kKeyVal, cbr ? "<true/>" : "<false/>");
         } else {
             wr.addS32(kKeyErr, kVTPropertyNotSupportedErr);
         }
@@ -2937,7 +3266,7 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
     case kMsgEsav: {
         wr.begin(kMsgEsav, kFlagH2GIsReply, guestUUID, replyId);
         wr.addS32(kKeyErr, 0);
-        wr.addPls(kKeyPro, kXmlEmptyDict);
+        addPlsBody(wr, kKeyPro, "<dict/>");
         (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
         return;
     }
@@ -2958,28 +3287,24 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
             IOLockUnlock(mSessLock);
 
             if (found) {
-                /* Send synchronous H2G 'Epba' requesting NV12 IOSurface-backed pixel buffers. */
+                /* Send fire-and-forget H2G 'Epba' BEFORE replying to 'esta' (matches 'Dpba' and
+                 * avoids deadlocking on guest's sel3 os_unfair_lock!). */
                 char *pbaXml = static_cast<char *>(IOMallocData(1024u));
-                uint8_t *paraBuf = static_cast<uint8_t *>(IOMallocData(1152u));
-                if (pbaXml && paraBuf) {
+                uint8_t *pktBuf = static_cast<uint8_t *>(IOMallocData(2048u));
+                if (pbaXml && pktBuf) {
                     const uint32_t extBottom = ((fh + 31u) & ~31u) - fh;
                     formatNv12PbaXml(pbaXml, 1024u, fw, fh);
-                    const size_t xlen = strlen(pbaXml);
-                    wrBe32(paraBuf + 0u, static_cast<uint32_t>(16u + xlen));
-                    wrBe32(paraBuf + 4u, kBoxPara);
-                    wrBe32(paraBuf + 8u, kKeyPba);
-                    wrBe32(paraBuf + 12u, kTypPls);
-                    memcpy(paraBuf + 16u, pbaXml, xlen);
-                    int32_t epbaErr = 0;
-                    (void)sendH2GSync(kMsgEpba, guestUUID, paraBuf, 16u + xlen,
-                                      &epbaErr, nullptr, nullptr);
+                    VtpvWriter pwr = { pktBuf, 2048u, 0u };
+                    pwr.begin(kMsgEpba, 0u, guestUUID, 0u);
+                    pwr.addPls(kKeyPba, pbaXml);
+                    (void)enqueueH2G(pktBuf, static_cast<uint32_t>(pwr.pos));
                     err = 0;
-                    IOLog("ELDEN-VTPV: 'esta' OK proc=%s %ux%u extB=%u epbaErr=%d\n",
-                          mProcName, fw, fh, extBottom, epbaErr);
+                    IOLog("ELDEN-VTPV: 'esta' OK proc=%s %ux%u extB=%u\n",
+                          mProcName, fw, fh, extBottom);
                 } else {
                     err = kVTVideoEncoderMalfunctionErr;
                 }
-                if (paraBuf) IOFreeData(paraBuf, 1152u);
+                if (pktBuf) IOFreeData(pktBuf, 2048u);
                 if (pbaXml) IOFreeData(pbaXml, 1024u);
             }
         }
@@ -3010,8 +3335,13 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
 
         bool forceKey = false;
         const uint8_t *fpr = nullptr; size_t fprLen = 0u;
-        if (findPara(msg, msgLen, kKeyFpr, &fpr, &fprLen))
-            (void)extractPlistDictBool(fpr, fprLen, "ForceKeyFrame", &forceKey);
+        uint32_t fprTyp = 0u;
+        if (findPara(msg, msgLen, kKeyFpr, &fpr, &fprLen, &fprTyp)) {
+            /* Apple VideoToolbox kVTEncodeFrameOptionKey_ForceKeyFrame string value is
+             * "EncoderForceKeyframe" (verified on iOS/macOS 27.x), with "ForceKeyFrame" fallback. */
+            if (!extractPlistDictBool(fpr, fprLen, "EncoderForceKeyframe", &forceKey))
+                (void)extractPlistDictBool(fpr, fprLen, "ForceKeyFrame", &forceKey);
+        }
 
         const uint8_t *relUui = nullptr; size_t relUuiLen = 0u;
         if (!findPara(msg, msgLen, kKeyUui, &relUui, &relUuiLen) || relUuiLen < 16u)
@@ -3022,120 +3352,75 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
         IOLockUnlock(mSessLock);
 
         int32_t err = kVTVideoEncoderMalfunctionErr;
+        uint32_t infoFlags = 0u;
         if (es && ensureEncIrisOpen(es) && surf0 != 0u && mOwner) {
             OSObject *root = mOwner->getSurfaceRoot();
             OSObject *surf = root ? native_legacy_surface_lookup(root, surf0, mTask) : nullptr;
             IOMemoryDescriptor *mem = surf ? native_legacy_surface_descriptor(surf) : nullptr;
             if (surf && mem) {
-                EldenIrisEncFrameIn fin = {};
-                fin.surfaceId = surf0;
-                fin.surface = surf;
-                fin.memDesc = mem;
-                fin.planes = native_legacy_surface_planes(surf);
-                fin.p0Offset = native_legacy_surface_plane_offset(surf, 0u);
-                fin.p0Stride = native_legacy_surface_plane_stride(surf, 0u);
-                fin.p1Offset = (fin.planes >= 2u) ? native_legacy_surface_plane_offset(surf, 1u) : 0u;
-                fin.p1Stride = (fin.planes >= 2u) ? native_legacy_surface_plane_stride(surf, 1u) : 0u;
-                fin.totalBytes = mem->getLength();
+                VtpvEncPending item = {};
+                item.frameId = frameId;
+                item.pts = pts;
+                item.dur = dur;
+                if (relUui) {
+                    item.hasRelUui = true;
+                    memcpy(item.relUui, relUui, 16u);
+                }
+                item.fin.surfaceId = surf0;
+                item.fin.surface = surf; /* ownership transferred on enqueue */
+                item.fin.memDesc = mem;
+                item.fin.planes = native_legacy_surface_planes(surf);
+                item.fin.p0Offset = native_legacy_surface_plane_offset(surf, 0u);
+                item.fin.p0Stride = native_legacy_surface_plane_stride(surf, 0u);
+                item.fin.p1Offset = (item.fin.planes >= 2u) ? native_legacy_surface_plane_offset(surf, 1u) : 0u;
+                item.fin.p1Stride = (item.fin.planes >= 2u) ? native_legacy_surface_plane_stride(surf, 1u) : 0u;
+                item.fin.totalBytes = mem->getLength();
                 if ((pts.flags & 1u) && pts.timescale > 0 && pts.value >= 0)
-                    fin.ptsNs = (static_cast<uint64_t>(pts.value) * 1000000000ULL) /
-                                static_cast<uint64_t>(pts.timescale);
+                    item.fin.ptsNs = (static_cast<uint64_t>(pts.value) * 1000000000ULL) /
+                                     static_cast<uint64_t>(pts.timescale);
                 else
-                    fin.ptsNs = frameId * 33333333ULL;
-                fin.forceKeyframe = forceKey ? 1u : 0u;
+                    item.fin.ptsNs = frameId * 33333333ULL;
+                item.fin.forceKeyframe = forceKey ? 1u : 0u;
 
+                bool queued = false;
                 IOLockLock(mSessLock);
-                EldenIrisEncSession *iris = es->iris;
-                const EldenIrisEncConfig cfgSnap = es->cfg;
+                if (es->inUse && !es->closing && es->workerStarted && es->pending &&
+                    es->pendCount < kEncPendingCap) {
+                    es->pending[es->pendTail] = item;
+                    es->pendTail = (es->pendTail + 1u) % kEncPendingCap;
+                    es->pendCount++;
+                    thread_wakeup((event_t)&es->workerEv);
+                    queued = true;
+                }
                 IOLockUnlock(mSessLock);
 
-                const uint32_t avccCap = (cfgSnap.width > 1920u || cfgSnap.height > 1088u)
-                    ? (4u * 1024u * 1024u) : (2u * 1024u * 1024u);
-                const uint32_t sbufCap = avccCap + 4096u;
-                uint8_t *avccBuf = static_cast<uint8_t *>(IOMallocData(avccCap));
-                uint8_t *sbufBuf = static_cast<uint8_t *>(IOMallocData(sbufCap));
-                uint8_t cfgBox[512];
-
-                if (avccBuf && sbufBuf) {
-                    EldenIrisEncFrameOut fout = {};
-                    fout.outBuf = avccBuf;
-                    fout.outCap = avccCap;
-                    fout.configBuf = cfgBox;
-                    fout.configCap = sizeof(cfgBox);
-
-                    const int erc = iris ? elden_iris_encode_frame(iris, &fin, &fout) : -19;
-                    surf->release();
-                    surf = nullptr;
-
-                    if (erc == 0 && fout.outLen > 0u) {
-                        bool includeFdsc = false;
-                        const uint8_t *useCfg = nullptr;
-                        uint32_t useCfgLen = 0u;
-
-                        IOLockLock(mSessLock);
-                        if (fout.configLen > 0u && fout.configLen <= sizeof(es->lastConfig)) {
-                            const bool changed = (fout.configLen != es->lastConfigLen) ||
-                                                 (memcmp(es->lastConfig, cfgBox, fout.configLen) != 0);
-                            if (changed) {
-                                memcpy(es->lastConfig, cfgBox, fout.configLen);
-                                es->lastConfigLen = fout.configLen;
-                                includeFdsc = true;
-                            }
-                        }
-                        if (!es->sentFdsc && es->lastConfigLen > 0u)
-                            includeFdsc = true;
-                        if (includeFdsc && es->lastConfigLen > 0u) {
-                            memcpy(cfgBox, es->lastConfig, es->lastConfigLen);
-                            useCfg = cfgBox;
-                            useCfgLen = es->lastConfigLen;
-                            es->sentFdsc = true;
-                        }
-                        es->encodedCount++;
-                        IOLockUnlock(mSessLock);
-
-                        EldenIrisSbufParams sp = {};
-                        sp.codec = cfgSnap.codec;
-                        sp.width = cfgSnap.width;
-                        sp.height = cfgSnap.height;
-                        sp.include_fdsc = includeFdsc ? 1u : 0u;
-                        sp.is_keyframe = fout.isKeyframe;
-                        sp.config_box = useCfg;
-                        sp.config_len = useCfgLen;
-                        sp.sdat = avccBuf;
-                        sp.sdat_len = fout.outLen;
-                        sp.timing.duration = dur;
-                        sp.timing.pts = pts;
-                        sp.timing.dts = pts; /* 0 B-frames -> DTS == PTS */
-
-                        const uint32_t sbufLen = elden_iris_enc_build_sbuf(&sp, sbufBuf, sbufCap);
-                        if (sbufLen > 0u &&
-                            sendH2GEemt(guestUUID, frameId, 0, 0u, relUui, sbufBuf, sbufLen)) {
-                            err = 0;
-                        }
-                    } else if (relUui) {
-                        (void)sendH2GEemt(guestUUID, frameId, kVTVideoEncoderMalfunctionErr,
-                                          2u /* dropped */, relUui, nullptr, 0u);
-                    }
+                if (queued) {
+                    surf = nullptr; /* worker owns release */
+                    err = 0;
+                    infoFlags = 1u; /* kVTEncodeInfo_Asynchronous */
                 }
-                if (sbufBuf) IOFreeData(sbufBuf, sbufCap);
-                if (avccBuf) IOFreeData(avccBuf, avccCap);
             }
             if (surf) surf->release();
         }
 
         wr.begin(kMsgEfrm, kFlagH2GIsReply, guestUUID, replyId);
         wr.addS32(kKeyErr, err);
-        wr.addU32(kKeyInf, 0u);
+        wr.addU32(kKeyInf, infoFlags);
         (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
         return;
     }
 
     case kMsgEcfr: {
+        bool deferred = false;
         IOLockLock(mSessLock);
         VtpvEncSession *es = findEncSessionLocked(guestUUID);
-        EldenIrisEncSession *iris = es ? es->iris : nullptr;
+        if (es && es->workerStarted && !es->closing && es->drainReplyCount < kMaxEncDrainReplies) {
+            es->drainReplyIds[es->drainReplyCount++] = replyId;
+            thread_wakeup((event_t)&es->workerEv);
+            deferred = true;
+        }
         IOLockUnlock(mSessLock);
-        if (iris) (void)elden_iris_encode_drain(iris);
+        if (deferred) return;
         wr.begin(kMsgEcfr, kFlagH2GIsReply, guestUUID, replyId);
         wr.addS32(kKeyErr, 0);
         (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
