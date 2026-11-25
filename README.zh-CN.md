@@ -1,0 +1,171 @@
+# UniXNU-Elden — 联想拯救者 Y700 四代（`TB322FC` / `SM8750P`）原生运行 iPadOS 27.2.1（`24B156`）
+
+<p align="center">
+  <strong>高通骁龙 8 至尊版（SM8750P）原生 ARM64e iPadOS 27.2.1 开源板级、驱动、图形栈与工具链仓库</strong>
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> | <strong>简体中文</strong>
+</p>
+
+<p align="center">
+  <a href="#项目简介">项目简介</a> ·
+  <a href="#硬件点亮与实测状态矩阵">硬件矩阵</a> ·
+  <a href="#系统架构与启动链">架构图</a> ·
+  <a href="#核心技术亮点">技术亮点</a> ·
+  <a href="#快速开始固件提取与构建">构建指南</a> ·
+  <a href="#致谢">致谢</a> ·
+  <a href="#许可证">许可证</a>
+</p>
+
+---
+
+## 项目简介
+
+**UniXNU-Elden** 是面向 **联想拯救者 Y700 四代（`TB322FC` / 代号 `elden` / 骁龙 8 至尊版 `SM8750P` / Pakala）** 原生引导并运行 **iPadOS 27.2.1（`24B156`，`arm64e` PAC，4 KiB 原生 XNU + 预链接 `MH_FILESET`）** 的**纯源码**开源仓库。
+
+- **目标硬件平台**：联想拯救者 Y700 四代（`TB322FC`），SM8750P（2× Prime + 6× Performance Oryon 核心），16 GiB LPDDR5X，8.8 英寸 CSOT `1904×3040` 120 Hz 10-bit 双 DSI LCD，Adreno 830 GPU（Gen8），UFS 4.0 + microSD（SDHC2），高通 WCN7861 Wi-Fi 7 与蓝牙，双艾为 AW88461 立体声功放 + WCD9395 双模拟麦克风，双艾为 AW86937 X 轴线性马达，高通 Iris VPU35，Hexagon ADSP/SSC 传感器中枢，联咏 Novatek NT36536 TDDI 触控芯片。
+- **当前里程碑**：已在 `24B156` 达到日常可用主机级点亮，涵盖 **125/125** 全量 GPU 一致性测试零失败（Metal / Vulkan / OpenGL ES / MPSGraph）、**81.9%** 120 Hz 手势流畅度（Apple4 协同 Compute Imageblock 减少 `53%` 渲染 Pass + Adreno IFPC 省电 `-302 mW`）、**6/6** 次锁屏双 DSI + TDDI 触控唤醒恢复、CoreWiFi Wi-Fi 7、CoreAudio 立体声扬声器 + 双模拟麦克风全双工、6 路原生 `IOHIDEventService` 传感器、双 X 轴线性马达、Iris VPU35 H.264/HEVC 硬件解码、AppSync 应用侧载、`EldenBoot` 脱机一键重启至 Fastboot 桌面 App，以及小于 96 MiB `boot_a` 分区限制的精简 `RELEASE_ARM64_BCM2837` 脱机镜像架构。
+
+## ⚠️ 合规声明与严格纯源码政策
+
+**本仓库不包含任何专有二进制文件或闭源固件。**
+
+- **不含任何 Apple 软件**：不包含 IPSW、`kernelcache`、`dyld_shared_cache`、OS/SystemOS/AppOS 镜像、Apple 系统框架/Mach-O 可执行文件，也不包含 APSL 原文 XNU 源码文件（`xnu-patches/` 仅包含统一差异 `.patch` 补丁）。
+- **不含任何高通/联想/艾为/联咏私有固件**：不包含 `gen80000_*`、`aw882xx_acf.bin`、`novatek_ts_csot_3k_fw.bin`、`vpu35_4v.mbn`、`pack.bin`、厂商 UEFI PMIC DXE 二进制或预生成的 `EldenAdreno830MetalFirmware.h`。
+- 构建可启动镜像前，**开发者必须自备官方 Apple iPadOS 27.2.1（`24B156`）IPSW，并从自己拥有的 Lenovo TB322FC 平板提取原厂固件**；构建脚本会在本地通过 [`manifests/firmware-hashes.json`](manifests/firmware-hashes.json) 对全部输入做 SHA-256 完整性校验。
+- **设备端零提取只读加载**：WCN7861 Wi-Fi（`image/peach/*`）、WCN7861 蓝牙（`image/brh*`、`tmel_peach_20.elf`）和 Hexagon ADSP 固件在开机时直接以**只读方式**从平板自身 UFS LUN 4 `modem_a` / `bluetooth_a` 分区读取并校验 SHA-256。
+- **刷机安全提示**：任何实验前请先完整备份原厂 `boot_a`、`vbmeta_a` 与 GPT 分区表，新编译镜像务必先通过无损 `fastboot boot ram.img`（内存启动）验证。
+
+---
+
+## 硬件点亮与实测状态矩阵
+
+| 子系统 | 硬件 / 芯片 | 状态 | 实测成果与关键参数 |
+| --- | --- | --- | --- |
+| **显示与背光** | CSOT `1904×3040` 120 Hz LCD + AW99706 + 双 DSI | ✅ 已实测验证 | 原生 120 Hz 10-bit Display P3（`fb-half=2`、`elden-scanout-10bit=2`），GPU Direct-Flip 零拷贝直扫（`elden-direct-flip=2`），DPU12 硬件 VBlank 中断，AW99706 背光实时调节，双 DSI 真息屏/亮屏（`0x28`/`0x10` ↔ `0x11`/`0x29`，`elden-dsi-sleep=2`） |
+| **GPU 与图形栈** | 高通 Adreno 830（Gen8） | ✅ 已实测验证 | Metal / Vulkan（Turnip）/ OpenGL ES（GLIR）/ MPSGraph 全栈加速；**`EldenGpuSuite` 125/125 通过**，120 Hz 桌面手势流畅度 **81.9%**（卡顿帧历史最低 **252**），Apple4 协同 Imageblock（Liquid Glass 渲染 Pass `-53%`），IFPC 省电（`-302 mW`）+ `ScreenSlumber` CxKeep（`elden-a830-pwr=3`），快升频 DCVS，按进程 4K Stage-1 SMMU 隔离 |
+| **触控屏** | 联咏 Novatek NT36536 TDDI（SPI4 + GSI/SE-DMA） | ✅ 已实测验证 | 原生 `IOHIDEventService` 多点触控，固件 SHA-256 校验，已实现与双 DSI 同步的 TDDI 休眠/唤醒恢复（亮屏 ~220 ms SE-DMA 重传固件），实机连续 **6/6** 次锁屏/唤醒 `errors=0`、`storms=0` |
+| **Wi-Fi 7** | 高通 WCN7861（`ath12k` / Peach PCIe） | ✅ 已实测验证 | SM8750P PCIe Gen3×2 + MHI + QRTR + 4K SMMU + `wpa_supplicant 2.12` + 原生 CoreWiFi 集成（`wifi=3`），自动连接与满格信号图标，直接只读加载 UFS LUN 4 `modem_a` 固件 |
+| **音频输出与录音** | 双艾为 AW88461 功放 + WCD9395 双模拟麦克风 | ✅ 已实测验证 | 原生 CoreAudio `IOAudio2Device`（197/197 PAC 虚表审计通过），AudioReach SPF + SoundWire2 v2.1，精确 `+4800` 帧 ZeroTimeStamp 节拍，日间校准音量曲线（`-36..0 dB`，`elden-audio=3`），AMIC1+AMIC4 双麦录音（`audiomxd` 零用户态补丁原生同时映射输出 `id=1` 与输入 `id=2`） |
+| **全套传感器** | Hexagon ADSP/SSC FastRPC（6 轴 IMU、光感、霍尔、指南针、距离） | ✅ 已实测验证 | 6 路原生 `IOHIDEventService`（100 Hz 加速度计/陀螺仪、环境光 ALS、皮套霍尔、50 Hz `QMC6308` 指南针、门控 `mn78xxx` 距离传感器，`elden-sns=2`），219/219 PAC 虚表审计通过 |
+| **双 X 轴线性马达** | 双艾为 AW86937 X 轴 LRA（左 `0x5A` / 右 `0x5B`） | ✅ 已实测验证 | 双通道 GENI I2C6 触觉引擎实机点亮（实测声学信噪比 `+23.6~29.1 dB`，7.0 V 升压上限与强制两步 STOP 保护，7/7 主机 ASan/UBSan 单测通过） |
+| **硬件视频解码** | 高通 Iris VPU35（`vpu35_4v.mbn`） | ✅ 已实测验证 | 零拷贝 H.264 & HEVC 硬件解码，通过 `EldenIris24B156` + `EldenVideoToolboxPV`（`iris=2`）原生接入 VideoToolbox |
+| **存储与 microSD** | UFS 4.0 LUN 0 + SDHC2 microSD + `com.apple.filesystems.lifs` | ✅ UFS / 🟡 SD | UFS 4.0 校验只读 OS/SystemOS/AppOS + 持久化 APFS Data（`data-persist=2`、`data-fua=1`）已实机稳定运行；`EldenSdBlockDevice`（190/190 PAC，6/6 主机单测）+ 原生 `lifs` 已预链接（待实卡测试） |
+| **按键、电池与功耗** | PMIC PON / 音量键 / GLINK 电池 / RTC SDAM / CPU DVFS | ✅ 已实测验证 | 实体电源/音量±键（`elden-btns=2`，支持 5 秒三键组合进 Fastboot），PMIC GLINK 双电芯电量/电流遥测（`batt=3`），PMIC RTC SDAM 时间持久化，分簇温控调频（`cpugov=3`） |
+| **用户态与脱机启动** | AppSync + `EldenBoot` + 精简 `RELEASE` XNU | ✅ DEV / 🟡 REL | 动态按 CDHash 信任侧载应用（`appsync`）已实测；纯本地回环 `EldenBoot` 一键重启 Fastboot App（飞行模式/断网可用）+ UEFI `"Reboot to Fastboot"` 菜单 + 精简 `RELEASE_ARM64_BCM2837` 脱机镜像（`94.22 MiB < 96 MiB` `boot_a`）已完成本地编译与二进制审计（待现场实机验收刷入） |
+| **蓝牙** | 高通 WCN7861（GENI UART14 8 Mbps + H4/TLV） | 🟡 Phase 1 | UFS LUN 4 5/5 固件只读 SHA-256 校验 + 与 Wi-Fi 共享电源共存 + 8 Mbps 外设/TME-L 激活已实机通过；Phase 2（`com.apple.uart.sk.bluetooth` + `bluetoothd` 桥接）开发中 |
+| **硬编 / USB Host / 相机** | Iris VPU35 编码 / DWC3 Host + DP Alt-Mode / `GC08A8` + `S5KJNS` | 🔜 规划/开发中 | Iris VPU35 H.264/HEVC 硬件编码（`'encs'` VTPV）、USB-C Host OTG/DP 视频输出与 CAMSS RDI 摄像头正在推进中 |
+
+更详细的寄存器地址、boot-args 与 `/chosen` 属性说明请参见 [`docs/HARDWARE-MATRIX.md`](docs/HARDWARE-MATRIX.md)。
+
+---
+
+## 系统架构与启动链
+
+```text
+原厂高通 ABL (boot_a / fastboot boot)
+  └─▶ BootShim + SILICIUM_UEFI (EDK2 / Project Mu / PakalaPkg)
+        ├─▶ EldenPayloadDxe（挂载内嵌 FAT32 载荷，无需 Android ramdisk）
+        ├─▶ UniXNU 启动菜单（5 秒倒计时，内置原生 "Reboot to Fastboot" 选项）
+        └─▶ DarwinBoot（校验 Mach-O、ADT、TrustCache 并退出 BootServices）
+              └─▶ 4 KiB ARM64e XNU 内核 + 预链接 24B156 MH_FILESET（39 个原厂 kext）
+                    ├─▶ ShengUfs (UFS 4.0 LUN 0) -> 校验只读 OS / SystemOS / AppOS + 持久化 APFS Data
+                    ├─▶ Adreno 830 内核 + Metal2Vulkan (GLIR + Apple4) + Mesa Turnip（120 Hz P3 直扫）
+                    ├─▶ NT36536 TDDI 触控（SPI4 SE-DMA + 双 DSI 休眠唤醒）与 PMIC 实体按键（三键 Fastboot）
+                    ├─▶ WCN7861 Wi-Fi 7（PCIe/MHI/ath12k + CoreWiFi）与蓝牙（UART14，LUN 4 只读固件）
+                    ├─▶ AudioReach + 双 AW88461 扬声器 + WCD9395 双麦（CoreAudio IOAudio2Device）
+                    ├─▶ Hexagon ADSP/SSC FastRPC（6 路 IOHIDEventService 传感器）+ 双 AW86937 马达
+                    ├─▶ 高通 Iris VPU35 硬件视频（EldenVideoToolboxPV）+ SDHC2 microSD / LIFS
+                    └─▶ AppSync 动态 TrustCache + 本地回环 appinstd + EldenBoot.app
+```
+
+---
+
+## 核心技术亮点
+
+1. **零白名单 Adreno 830 全栈图形加速**：按进程 4K Stage-1 SMMU TTBR0 隔离、硬件 I/O 一致性、快升频 DCVS、防共振低优先级 GPU 限流、Apple4 协同 Compute Imageblock（iPadOS 27 Liquid Glass 渲染 Pass 减少 53%）、GLIR OpenGL ES 转译以及 Adreno IFPC GX 断电折叠（实测省电 `-302 mW`）。
+2. **双 DSI 与 TDDI 触控同步电源管理**：`EldenLcd24B156` 与 `EldenTouchProbe` 在 `DSI 0x28/0x10` ↔ `0x11/0x29` 期间严格同步——息屏前屏蔽 GPIO 162 中断并安全停靠 SPI4 轮询线程，亮屏后经 SE-DMA 在 ~220 ms 内重传经 SHA-256 校验的 NT36536 固件并校验首帧，实现连续 `6/6` 次息屏/亮屏 `0` 错误、`0` 中断风暴。
+3. **原生 CoreAudio 全双工音频（扬声器 + 双麦克风）**：精确 `+4800` 帧 ZeroTimeStamp 节拍完全契合 `HALS_IORawClock::Update`，I2C9 双 AW88461 功放 + AudioReach 播放通路，配合 SoundWire2 v2.1 WCD9395 AMIC1+AMIC4 + AudioReach 录音通路，`audiomxd` 无需任何用户态补丁即可原生同时打开输出 `id=1` 与输入 `id=2`。
+4. **三重脱机返回 Fastboot 安全兜底**：
+   - **桌面一键 App（`apps/EldenBoot/`）**：纯 POSIX 本地回环 `127.0.0.1:8080`（飞行模式/断网可用）调用 `unixnu-appinstd` → root 专属 `kern.elden_reboot_action` sysctl → 先执行 APFS 同步卸载 `reboot_kernel()`，再经 PSCI `SYSTEM_RESET2` 写入 bootloader cookie 重启至 Fastboot。
+   - **硬件组合键兜底**：`EldenButtonsProbe` 支持连续长按 `电源 + 音量+ + 音量-` 5 秒直接触发 APFS 同步重启至 Fastboot。
+   - **UEFI 菜单兜底**：开机 5 秒 UniXNU 菜单内置 `"Reboot to Fastboot"` 原生动作（`uefi/patches/`）。
+
+---
+
+## 仓库目录结构
+
+| 路径 | 内容说明 |
+| --- | --- |
+| [`xnu-patches/`](xnu-patches/) | 精简后的 100 个活跃 `arm64e-console-series` XNU 补丁 + 2 个脱机 `release/` 补丁（仅统一差异，不含任何苹果源码文件） |
+| [`drivers/`](drivers/) | 原生内核驱动：`adreno830`、`audio`、`backlight-lcd`、`battery`、`bluetooth`、`buttons`、`haptics`、`iris-vpu`、`sdcard`、`sensors`、`touch`、`usb`、`wifi` |
+| [`gpu-metal/`](gpu-metal/) | `adreno-metal/` 本地增量源码 + `metal2vulkan` 补丁 `0065..0092`（GLIR + v28 Apple4 Imageblock），以及 `mesa-patches/`（37 个 Turnip Darwin 补丁） |
+| [`uefi/`](uefi/) | `EldenPayloadDxe`、`EldenPayloadLoader`、`EldenRamDiskDxe`、`EldenUfsStage2`、UEFI `"Reboot to Fastboot"` 菜单补丁与纯文本覆盖层 |
+| [`apps/`](apps/) | `EldenBoot`（原生 UIKit 脱机一键重启 Fastboot 工具）与 `AppSync`（`unixnu-appinst`、`unixnu-appinstd` 与构建脚本） |
+| [`soc/sm8750/`](soc/sm8750/) & [`dts/`](dts/) | SM8750P SoC 头文件、RPMh/CmdDB/SMMU/GPU 功耗辅助模块与 TB322FC 设备树 |
+| [`configs/`](configs/) | 脱敏后的 `elden-ufs_ipados27_display_defconfig` 与脱机 `unixnu.toml.release.example` |
+| [`manifests/`](manifests/) | `firmware-hashes.json` — 全部必需 Apple IPSW 与 TB322FC 厂商固件的精确字节数与 SHA-256 清单 |
+| [`tools/`](tools/) | `extract-vendor-fw.py`、`gen-firmware-headers.py`、`ci-audit.py`、`build-release.sh` 与主机控制/抓图工具 |
+| [`docs/`](docs/) | `HARDWARE-MATRIX.md`、`BUILD-GUIDE.md` 与 `ARCHITECTURE.md` |
+| [`LICENSES/`](LICENSES/) | 完整 SPDX 许可证全文、`APSL-2.0-BOUNDARY.md` 与 `SUBSYSTEM-LICENSES.md` 分目录许可证溯源矩阵 |
+
+---
+
+## 快速开始：固件提取与构建
+
+1. **复制并填写本地配置模板**（`local.toml` 已被 `.gitignore` 忽略）：
+   ```bash
+   cp local.toml.example local.toml
+   # 填写本地 UniXNU 仓库路径、官方 24B156 IPSW 路径、固件目录以及你自己的 APFS Data 分区 UUID
+   ```
+
+2. **从你自己的 TB322FC 平板提取并校验原厂固件**：
+   ```bash
+   # 查看只读 adb 提取命令
+   python3 tools/extract-vendor-fw.py --print-commands
+
+   # 从本地固件转储目录校验并整理到 ./local-inputs/firmware
+   python3 tools/extract-vendor-fw.py --dump-dir /path/to/your/tb322fc-dump --out-dir ./local-inputs/firmware
+   ```
+
+3. **在本地生成构建期固件头文件**（自动对照 `manifests/firmware-hashes.json` 校验 SHA-256）：
+   ```bash
+   export ELDEN_FW_DIR="$PWD/local-inputs/firmware"
+   python3 tools/gen-firmware-headers.py \
+     --fw-dir "$ELDEN_FW_DIR" \
+     --out drivers/adreno830/EldenAdreno830MetalFirmware.h \
+     --check-vendor
+   ```
+
+4. **提交或发布前运行仓库脱敏与安全自检**：
+   ```bash
+   python3 tools/ci-audit.py
+   ```
+
+5. **编译与无损内存启动测试**：详细构建与打包步骤请查阅 [`docs/BUILD-GUIDE.md`](docs/BUILD-GUIDE.md) 与 [`tools/build-release.sh`](tools/build-release.sh)，务必优先使用 `fastboot boot ram.img` 验证。
+
+---
+
+## 致谢
+
+本项目站在众多卓越开源项目、工程师与逆向社区的肩膀之上，在此向所有上游项目与贡献者致以最诚挚的感谢：
+
+- **[UniXNU](https://github.com/UniXNU) / DarwinBoot / [TAY0123/UNIXNU_elden](https://github.com/TAY0123/UNIXNU_elden)** — 提供核心 4 KiB ARM64e XNU 引导架构、`XnuPrelink` `MH_FILESET` 预链接器、`DarwinBoot` UEFI 加载器、`ShengUfs` 存储架构、`AdrenoMetal` / `NativeBridgeMetalFrontend` 图形桥接框架、`PaganiBt` 以及早期 Elden 板级适配基础。
+- **[Project Silicium](https://github.com/Project-Silicium) / `mu_wide_platforms` / [Project Mu](https://microsoft.github.io/mu/) / [TianoCore EDK2](https://github.com/tianocore/edk2)** — 提供高通骁龙 / Pakala（`SM8750`）UEFI 固件底层框架（`SILICIUM_UEFI`）。
+- **[Mesa3D](https://mesa3d.org/) / Freedreno 与 Turnip 贡献者** — 提供高通 Adreno 8xx（`Gen8` / Adreno 830）开源 Vulkan 驱动。
+- **`metal2vulkan` 与着色器编译生态** — 提供 Metal 到 Vulkan 的核心转译管线，支撑 Adreno 上的 Metal、OpenGL ES（GLIR）与 MPSGraph 运行。
+- **[Asahi Linux (`m1n1`)](https://github.com/AsahiLinux/m1n1)** — 提供早期轮询式 DWC3 USB CDC 串口控制台实现（`MIT`，许可文件保留在 `xnu-patches/elden-24b156-usb-console.LICENSE.m1n1` 与 `drivers/usb/LICENSE.m1n1`）。
+- **[Linux Kernel](https://kernel.org/) 与高通开源维护者** — 提供 `ath12k` / `mac80211` / `mhi` / `qrtr`（WCN7861 Wi-Fi 7）、`drivers/media/platform/qcom/iris`（VPU35 HFIv2）、`drivers/bluetooth/btqca.c`（WCN7861 蓝牙）、`drivers/gpu/drm/msm`（Adreno 830 / GMU / DPU12 / DSI）、`sound/soc/qcom`（AudioReach / WCD9395 / SoundWire）、`Awinic`（`aw88461` / `aw86937` / `aw99706`）和 `Novatek`（`NT36536`）的硬件文档与驱动参考。
+- **Armada TB322FC / 拯救者 Y700 四代开源社区（`GEEKiDoS`、`h0cheung` 及各位贡献者）** — 提供 TB322FC 设备树、板级适配及 WCN7861 外设初始化等关键参考。
+- **[`hexagonrpc`](https://github.com/Linux-for-Qualcomm-Mobile/hexagonrpc) 与 PostmarketOS / Qualcomm Linux Mobile 社区** — 提供 Hexagon ADSP FastRPC 与 SSC 传感器注册表协议参考。
+- **`wpa_supplicant`（Jouni Malinen / hostap）**、**`ldid`（Saurik / Procursus）**、**`libplist`（libimobiledevice）** 与 **OpenSSL** — 提供用户态 Wi-Fi 认证与本地代码签名工具链基础。
+- **Apple Open Source（XNU / APSL-2.0）** — 开源 Darwin XNU 内核。
+
+---
+
+## 许可证
+
+本仓库顶层代码、构建工具、文档与原创 Elden 板级/驱动代码采用 **BSD-2-Clause-Patent** 许可证（见 [`LICENSE`](LICENSE)）。各独立子系统保留其各自的上游 SPDX 许可证（`MIT`、`GPL-2.0-only`、`GPL-3.0-only`、`GPL-3.0-or-later`、`LGPL-3.0-or-later`，以及 `xnu-patches/` 中针对 XNU 统一差异补丁的 `APSL-2.0` 边界）。
+
+完整的分目录许可证与代码溯源清单请参见 [`LICENSES/SUBSYSTEM-LICENSES.md`](LICENSES/SUBSYSTEM-LICENSES.md) 与 [`LICENSES/APSL-2.0-BOUNDARY.md`](LICENSES/APSL-2.0-BOUNDARY.md)。

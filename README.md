@@ -1,34 +1,33 @@
 # UniXNU-Elden — iPadOS 27.2.1 (`24B156`) on Lenovo Legion Y700 Gen 4 (`TB322FC` / `SM8750P`)
 
 <p align="center">
-  <strong>Native ARM64e iPadOS 27.2.1 Bring-Up on Qualcomm Snapdragon 8 Elite (SM8750P)</strong><br>
-  <strong>联想拯救者 Y700 四代（TB322FC / 骁龙 8 至尊版 SM8750P）原生运行 iPadOS 27.2.1 开源源码仓库</strong>
+  <strong>Native ARM64e iPadOS 27.2.1 Bring-Up on Qualcomm Snapdragon 8 Elite (SM8750P)</strong>
 </p>
 
 <p align="center">
-  <a href="#english">English</a> ·
-  <a href="#简体中文">简体中文</a> ·
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+<p align="center">
+  <a href="#overview">Overview</a> ·
   <a href="#hardware-bring-up-status-matrix">Hardware Matrix</a> ·
   <a href="#architecture--boot-chain">Architecture</a> ·
+  <a href="#key-technical-highlights">Highlights</a> ·
   <a href="#quick-start-firmware-extraction--build">Build Guide</a> ·
-  <a href="#acknowledgments">Acknowledgments / 致谢</a> ·
+  <a href="#acknowledgments">Acknowledgments</a> ·
   <a href="#licensing">Licensing</a>
 </p>
 
 ---
 
-<a id="english"></a>
+## Overview
 
-## English
+**UniXNU-Elden** is a **source-only** open-source board, kernel-driver, graphics-stack, and tooling repository for booting **iPadOS 27.2.1 (`24B156`, `arm64e` PAC, 4 KiB native XNU + prelinked `MH_FILESET`)** natively on the **Lenovo Legion Y700 Gen 4 (`TB322FC` / codename `elden`)**, powered by the **Qualcomm Snapdragon 8 Elite (`SM8750P` / Pakala)** SoC.
 
-### Overview
+- **Target Hardware:** Lenovo Legion Y700 Gen 4 (`TB322FC`), SM8750P (2× Prime + 6× Performance Oryon cores), 16 GiB LPDDR5X, 8.8" CSOT `1904×3040` 120 Hz 10-bit LCD (Dual-DSI), Adreno 830 GPU (Gen8), UFS 4.0 + microSD (SDHC2), Qualcomm WCN7861 Wi-Fi 7 & Bluetooth, Dual Awinic AW88461 Smart PAs + WCD9395 Dual Analog Mics, Dual Awinic AW86937 X-Axis LRA Haptics, Qualcomm Iris VPU35, Hexagon ADSP/SSC sensor hub, and Novatek NT36536 TDDI touchscreen.
+- **Current Milestone:** Daily-usable tablet bring-up on `24B156` achieving **125/125** GPU conformance pass rate (Metal / Vulkan / OpenGL ES / MPSGraph), **81.9%** 120 Hz gesture smoothness with Apple4 cooperative compute imageblock (`-53%` render passes) and Adreno IFPC power folding (`-302 mW`), **6/6** lock/sleep/wake Dual-DSI + TDDI touch recovery cycles, live CoreWiFi Wi-Fi 7, live CoreAudio stereo speaker output & dual analog mic input, 6 native `IOHIDEventService` sensor providers, dual X-axis haptics, Iris VPU35 H.264/HEVC hardware video decoding, AppSync user-app sideloading, one-tap offline `EldenBoot` fastboot reboot app, and a stripped `RELEASE_ARM64_BCM2837` offline image fitting under the 96 MiB `boot_a` partition limit.
 
-**UniXNU-Elden** is a **source-only** open-source board, driver, graphics-stack, and tooling repository for booting **iPadOS 27.2.1 (`24B156`, `arm64e` PAC, 4 KiB native XNU + prelinked `MH_FILESET`)** natively on the **Lenovo Legion Y700 Gen 4 (`TB322FC` / codename `elden`)**, powered by the **Qualcomm Snapdragon 8 Elite (`SM8750P` / Pakala)** SoC:
-
-- **Target Hardware:** Lenovo Legion Y700 Gen 4 (`TB322FC`), SM8750P (2× Prime + 6× Performance Oryon cores), 16 GiB LPDDR5X, 8.8" CSOT `1904×3040` 120 Hz 10-bit LCD (Dual-DSI), Adreno 830 GPU (Gen8), UFS 4.0 + microSD (SDHC2), Qualcomm WCN7861 Wi-Fi 7 & Bluetooth, Dual Awinic AW88461 Smart PAs + WCD9395 Dual Analog Mics, Dual Awinic AW86937 X-Axis LRA Haptics, Qualcomm Iris VPU35, Hexagon ADSP/SSC sensor hub, Novatek NT36536 TDDI touchscreen.
-- **Current Milestone:** Daily-usable tablet bring-up on `24B156` with **125/125** GPU conformance pass rate (Metal / Vulkan / OpenGL ES / MPSGraph), **81.9%** 120 Hz gesture smoothness with Apple4 cooperative compute imageblock (`-53%` render passes) and Adreno IFPC power folding (`-302 mW`), **6/6** lock/sleep/wake Dual-DSI + TDDI touch recovery cycles, live CoreWiFi Wi-Fi 7, live CoreAudio stereo speaker output & dual analog mic input, 6 native `IOHIDEventService` sensor providers, dual X-axis haptics, Iris VPU35 H.264/HEVC hardware video decoding, AppSync user-app sideloading, one-tap offline `EldenBoot` fastboot reboot app, and a stripped `RELEASE_ARM64_BCM2837` offline image fitting under the 96 MiB `boot_a` partition limit.
-
-### ⚠️ Legal Disclaimer & Strict Source-Only Policy
+## ⚠️ Legal Disclaimer & Strict Source-Only Policy
 
 **ZERO proprietary binaries or firmware blobs are included in this repository.**
 
@@ -40,7 +39,7 @@
 
 ---
 
-### Hardware Bring-Up Status Matrix
+## Hardware Bring-Up Status Matrix
 
 | Subsystem | Hardware / IC | Status | Highlights & Verified Evidence |
 | --- | --- | --- | --- |
@@ -62,7 +61,7 @@ See [`docs/HARDWARE-MATRIX.md`](docs/HARDWARE-MATRIX.md) for register addresses,
 
 ---
 
-### Architecture & Boot Chain
+## Architecture & Boot Chain
 
 ```text
 Stock Qualcomm ABL (boot_a / fastboot boot)
@@ -83,7 +82,19 @@ Stock Qualcomm ABL (boot_a / fastboot boot)
 
 ---
 
-### Repository Layout
+## Key Technical Highlights
+
+1. **Zero-Whitelist Adreno 830 Metal/Vulkan/GLES/MPSGraph Stack:** Per-process 4K Stage-1 SMMU TTBR0 isolation, hardware I/O coherency, fast-ramp DCVS, anti-resonance low-priority GPU pacing, Apple4 cooperative compute imageblock (`-53%` render passes on iPadOS 27 Liquid Glass), GLIR OpenGL ES translation, and Adreno IFPC GX power-folding (`-302 mW`).
+2. **Synchronized Dual-DSI & TDDI Touch Power Management:** `EldenLcd24B156` and `EldenTouchProbe` coordinate synchronously around `DSI 0x28/0x10` ↔ `0x11/0x29`: masking GPIO 162 IRQ and parking the SPI4 poll thread before Sleep In, then re-uploading the SHA-256 verified NT36536 firmware (~220 ms over SE-DMA) and verifying a sanity frame after Sleep Out (`6/6` cycles, `0` errors, `0` IRQ storms).
+3. **Native CoreAudio Full-Duplex (Speakers + Dual Mics):** Exact `+4800`-frame ZeroTimeStamp pacing satisfying `HALS_IORawClock::Update`, dual AW88461 Smart PAs over I2C9 + AudioReach RX, and WCD9395 AMIC1+AMIC4 over SoundWire2 v2.1 + AudioReach TX (`audiomxd` natively opens both output `id=1` and input `id=2` with zero userspace patches).
+4. **Offline Fastboot Safety Net (3 Independent Paths):**
+   - One-tap Home Screen UIKit app (`apps/EldenBoot/`) talking over pure POSIX loopback `127.0.0.1:8080` (works in Airplane Mode / Wi-Fi OFF) to `unixnu-appinstd` → root-only `kern.elden_reboot_action` sysctl → APFS-synced `reboot_kernel()` + PSCI `SYSTEM_RESET2` bootloader cookie.
+   - Hardware 5-second continuous `Power + Vol+ + Vol-` hold fallback directly in `EldenButtonsProbe`.
+   - Native `"Reboot to Fastboot"` entry inside the 5-second UEFI boot menu (`uefi/patches/`).
+
+---
+
+## Repository Layout
 
 | Path | Contents |
 | --- | --- |
@@ -101,7 +112,7 @@ Stock Qualcomm ABL (boot_a / fastboot boot)
 
 ---
 
-### Quick Start: Firmware Extraction & Build
+## Quick Start: Firmware Extraction & Build
 
 1. **Copy and edit the local configuration template** (`local.toml` is gitignored):
    ```bash
@@ -136,91 +147,24 @@ Stock Qualcomm ABL (boot_a / fastboot boot)
 
 ---
 
-<a id="简体中文"></a>
-
-## 简体中文
-
-### 项目简介
-
-**UniXNU-Elden** 是 **联想拯救者 Y700 四代（`TB322FC` / 代号 `elden` / 骁龙 8 至尊版 `SM8750P`）** 原生运行 **iPadOS 27.2.1（`24B156`，`arm64e` PAC，4 KiB 原生 XNU + 预链接 `MH_FILESET`）** 的**纯源码**开源仓库。
-
-- **当前已完成的核心能力**：
-  - **120 Hz 10-bit Display P3 显示与电源管理**：GPU Direct-Flip 零拷贝直扫、DPU12 硬件 VBlank 中断、AW99706 背光无极调光、锁屏双 DSI 真正休眠/唤醒（`0x28`/`0x10` ↔ `0x11`/`0x29`）。
-  - **Adreno 830 全栈硬件加速**：Metal / Vulkan（Turnip）/ OpenGL ES（GLIR）/ MPSGraph 全打通，**`EldenGpuSuite` 125/125 零失败通过**，120 Hz 桌面手势流畅度达 **81.9%**（卡顿帧降至历史最低 **252**），支持 Apple4 协同 Compute Imageblock（Liquid Glass 毛玻璃渲染 Pass 减少 **53%**）、硬件 IFPC 省电（实测省电 **-302 mW**）与快升频 DCVS。
-  - **Novatek NT36536 TDDI 触控**：原生 `IOHIDEventService` 多点触控 + SPI4 SE-DMA，已修复锁屏双 DSI 休眠后的 TDDI 断电恢复问题（息屏屏蔽中断、亮屏 ~220 ms 自动重传固件，实机连续 **6/6** 次锁屏/亮屏 `0` 错误、`0` 中断风暴）。
-  - **WCN7861 Wi-Fi 7 与音频/录音**：PCIe + MHI + `ath12k` + `wpa_supplicant 2.12` 原生接入 CoreWiFi；双 AW88461 立体声扬声器 + WCD9395 SoundWire2 双模拟麦克风原生接入 CoreAudio `IOAudio2Device`（`audiomxd` 零用户态补丁原生同时打开输出 `id=1` 与输入 `id=2`）。
-  - **全套传感器、双 X 轴线性马达与硬解**：Hexagon ADSP/SSC FastRPC 驱动 6 路原生 `IOHIDEventService`（100 Hz 加速度计/陀螺仪、环境光 ALS、皮套霍尔、50 Hz 指南针、门控距离传感器）；双 AW86937 X 轴线性马达（实测声学信噪比 `+23.6~29.1 dB`）；Qualcomm Iris VPU35 H.264/HEVC 硬件视频解码；`EldenSdBlockDevice` microSD + `com.apple.filesystems.lifs` 预链接；WCN7861 蓝牙 Phase 1（UFS LUN 4 5/5 只读固件校验 + 8 Mbps UART14 激活）。
-  - **AppSync、一键重启 Fastboot 与脱机 `RELEASE` 架构**：支持动态按 CDHash 信任侧载应用；提供纯本地回环 `EldenBoot` 桌面 App（飞行模式/断网可用）+ 5 秒三键硬件组合 + UEFI 菜单 `"Reboot to Fastboot"` 三重脱机回刷兜底；精简版 `RELEASE_ARM64_BCM2837` 镜像已控制在 `94.22 MiB`（低于 `96 MiB` `boot_a` 分区上限 `1.78 MiB`）。
-
-### ⚠️ 合规声明与自备固件原则
-
-**本仓库不包含任何专有二进制文件或闭源固件。**
-
-- **不含任何 Apple 文件**：不包含 IPSW、`kernelcache`、`dyld_shared_cache`、OS/SystemOS/AppOS 镜像、Apple 系统框架/可执行文件或 APSL 完整 XNU 源码文件（`xnu-patches/` 仅存放统一差异 `.patch` 补丁）。
-- **不含任何高通/厂商私有固件**：不包含 `gen80000_*`、`aw882xx_acf.bin`、`novatek_ts_csot_3k_fw.bin`、`vpu35_4v.mbn`、`pack.bin`、厂商 UEFI PMIC DXE 二进制或预生成的 `EldenAdreno830MetalFirmware.h`。
-- 构建可启动镜像前，**开发者必须自备官方 iPadOS 27.2.1 (`24B156`) IPSW，并从自己拥有的 Lenovo TB322FC 平板提取原厂固件**；所有本地输入均通过 [`manifests/firmware-hashes.json`](manifests/firmware-hashes.json) 进行 SHA-256 完整性校验。
-- **零提取设备端固件加载**：WCN7861 Wi-Fi、WCN7861 蓝牙和 ADSP 固件在开机时直接以**只读方式**从平板自身 UFS LUN 4 `modem_a` / `bluetooth_a` 分区读取并校验 SHA-256。
-- **刷机安全提示**：任何实验前请先完整备份原厂 `boot_a`、`vbmeta_a` 与 GPT 分区表，新编译镜像务必先通过无损 `fastboot boot ram.img` 验证。
-
-### 快速开始（中文步骤）
-
-1. 复制并填写本地配置模板（`local.toml` 已被 `.gitignore` 忽略）：
-   ```bash
-   cp local.toml.example local.toml
-   ```
-2. 从自有 TB322FC 平板提取并校验原厂固件：
-   ```bash
-   python3 tools/extract-vendor-fw.py --print-commands
-   python3 tools/extract-vendor-fw.py --dump-dir /path/to/your/tb322fc-dump --out-dir ./local-inputs/firmware
-   ```
-3. 在本地生成构建期固件头文件（自动对照 `manifests/firmware-hashes.json` 校验 SHA-256）：
-   ```bash
-   export ELDEN_FW_DIR="$PWD/local-inputs/firmware"
-   python3 tools/gen-firmware-headers.py \
-     --fw-dir "$ELDEN_FW_DIR" \
-     --out drivers/adreno830/EldenAdreno830MetalFirmware.h \
-     --check-vendor
-   ```
-4. 运行开源脱敏自检（提交任何改动前推荐执行）：
-   ```bash
-   python3 tools/ci-audit.py
-   ```
-5. 完整编译、预链接与打包流程请见 [`docs/BUILD-GUIDE.md`](docs/BUILD-GUIDE.md) 和 [`tools/build-release.sh`](tools/build-release.sh)。
-
----
-
-<a id="acknowledgments"></a>
-
-## Acknowledgments / 致谢
+## Acknowledgments
 
 This project stands on the shoulders of many outstanding open-source projects, engineers, and reverse-engineering communities. Deep thanks to all of them:
-本项目离不开众多优秀开源项目与社区开发者的长期贡献，在此致以诚挚感谢：
 
 - **[UniXNU](https://github.com/UniXNU) & DarwinBoot & [TAY0123/UNIXNU_elden](https://github.com/TAY0123/UNIXNU_elden)** — Foundational 4 KiB ARM64e XNU bootstrap, `XnuPrelink` `MH_FILESET` re-linker, `DarwinBoot` UEFI loader, `ShengUfs` source storage, `AdrenoMetal` / `NativeBridgeMetalFrontend` architecture, `PaganiBt`, and the initial Elden board bring-up.
-  提供核心 4K ARM64e XNU 引导框架、`XnuPrelink` 预链接器、`DarwinBoot`、`ShengUfs` 存储架构、`AdrenoMetal` 桥接框架、`PaganiBt` 及早期 Elden 板级基础。
 - **[Project Silicium](https://github.com/Project-Silicium) / `mu_wide_platforms` / [Project Mu](https://microsoft.github.io/mu/) / [TianoCore EDK2](https://github.com/tianocore/edk2)** — Qualcomm Snapdragon / Pakala (`SM8750`) UEFI firmware base (`SILICIUM_UEFI`).
-  提供骁龙平台 UEFI 固件框架与 Pakala/SM8750 底层 UEFI 支持。
 - **[Mesa3D](https://mesa3d.org/) / Freedreno & Turnip Contributors** — Open-source Vulkan driver for Qualcomm Adreno 8xx (`Gen8` / Adreno 830).
-  提供开源高通 Adreno 830（Gen8）Vulkan 驱动 Turnip。
 - **`metal2vulkan` & Shader Compiler Ecosystem** — Metal-to-Vulkan translation pipeline powering Metal, OpenGL ES (GLIR), and MPSGraph execution on Adreno.
-  提供 Metal 到 Vulkan 的核心转译与着色器编译管线。
 - **[Asahi Linux (`m1n1`)](https://github.com/AsahiLinux/m1n1)** — Polled DWC3 USB CDC early console code (`MIT`, preserved in `xnu-patches/elden-24b156-usb-console.LICENSE.m1n1` and `drivers/usb/LICENSE.m1n1`).
-  提供早期轮询式 DWC3 USB CDC 串口控制台实现。
 - **[Linux Kernel](https://kernel.org/) & Qualcomm Open-Source Maintainers** — Hardware documentation and reference implementations across `ath12k` / `mac80211` / `mhi` / `qrtr` (WCN7861 Wi-Fi 7), `drivers/media/platform/qcom/iris` (VPU35 HFIv2), `drivers/bluetooth/btqca.c` (WCN7861 Bluetooth), `drivers/gpu/drm/msm` (Adreno 830 / GMU / DPU12 / DSI), `sound/soc/qcom` (AudioReach / WCD9395 / SoundWire), `Awinic` (`aw88461` / `aw86937` / `aw99706`), and `Novatek` (`NT36536`).
-  提供高通 Wi-Fi 7、Iris VPU35、蓝牙、显示/GPU、AudioReach 音频与外设驱动的开源参考。
 - **Armada TB322FC / Legion Y700 Gen 4 Community (`GEEKiDoS`, `h0cheung`, and contributors)** — TB322FC device-tree, board bring-up, and WCN7861 peripheral initialization references.
-  提供拯救者 Y700 四代设备树与 WCN7861 外设初始化等宝贵参考。
 - **[`hexagonrpc`](https://github.com/Linux-for-Qualcomm-Mobile/hexagonrpc) & PostmarketOS / Qualcomm Linux Mobile Community** — Hexagon ADSP FastRPC / SSC sensor registry protocol documentation.
-  提供 Hexagon ADSP FastRPC 与 SSC 传感器协议参考。
 - **`wpa_supplicant` (Jouni Malinen / hostap)**, **`ldid` (Saurik / Procursus)**, **`libplist` (libimobiledevice)**, and **OpenSSL** — Userspace networking and ad-hoc code-signing foundations.
-  提供用户态 Wi-Fi 认证与本地代码签名工具链基础。
 - **Apple Open Source (XNU / APSL-2.0)** — Open-source Darwin XNU kernel.
 
 ---
 
-<a id="licensing"></a>
-
-## Licensing / 许可证
+## Licensing
 
 The top-level repository, build tooling, documentation, and original Elden board/driver code are licensed under **BSD-2-Clause-Patent** (see [`LICENSE`](LICENSE)). Individual subsystems retain their original upstream SPDX licenses (`MIT`, `GPL-2.0-only`, `GPL-3.0-only`, `GPL-3.0-or-later`, `LGPL-3.0-or-later`, and `APSL-2.0` patch boundary for unified diffs under `xnu-patches/`).
 
