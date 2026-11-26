@@ -1,0 +1,362 @@
+--- a/bsd/sys/mount_internal.h
++++ b/bsd/sys/mount_internal.h
+@@ -474,6 +474,11 @@
+ void mount_iterdrop(mount_t);
+ void mount_iterdrain(mount_t);
+ void mount_iterreset(mount_t);
++#if !XNU_TARGET_OS_OSX
++mount_t vfs_ios_union_root_mount(mount_t);
++mount_t vfs_ios_union_root_upper(void);
++bool vfs_ios_union_root_fsids(fsid_t *, fsid_t *);
++#endif
+ 
+ /* These flags are used as flag bits in the `internal_flags` argument to mount_common */
+ /* Private NFS spi */
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -5048,7 +5048,11 @@
+ 			sfs->f_bavail = (user64_long_t)sp->f_bavail;
+ 			sfs->f_files = (user64_long_t)sp->f_files;
+ 			sfs->f_ffree = (user64_long_t)sp->f_ffree;
++#if !XNU_TARGET_OS_OSX
++			sfs->f_fsid = vfs_ios_union_root_mount(mp)->mnt_vfsstat.f_fsid;
++#else
+ 			sfs->f_fsid = sp->f_fsid;
++#endif
+ 			sfs->f_owner = sp->f_owner;
+ 			vfs_getfstypename(mp, sfs->f_fstypename, MFSNAMELEN);
+ 			strlcpy(sfs->f_mntonname, sp->f_mntonname, MNAMELEN);
+@@ -5110,7 +5114,11 @@
+ 			}
+ 			sfs->f_files = (user32_long_t)sp->f_files;
+ 			sfs->f_ffree = (user32_long_t)sp->f_ffree;
++#if !XNU_TARGET_OS_OSX
++			sfs->f_fsid = vfs_ios_union_root_mount(mp)->mnt_vfsstat.f_fsid;
++#else
+ 			sfs->f_fsid = sp->f_fsid;
++#endif
+ 			sfs->f_owner = sp->f_owner;
+ 
+ 			vfs_getfstypename(mp, sfs->f_fstypename, MFSNAMELEN);
+@@ -13504,3 +13512,66 @@
+ {
+ 	return os_atomic_load(&vp->v_ext_flag, relaxed) & VE_APPENDONLY;
+ }
++
++#if !XNU_TARGET_OS_OSX
++/*
++ * Companion to native-union-statfs-fsid.patch: when SystemOS is mounted with
++ * MNT_UNION directly over the MNT_ROOTFS root vnode, report the covered root
++ * mount's fsid/devid/vol-UUID consistently across stat, getattrlist,
++ * getattrlistbulk, statfs, and volfs lookups so LaunchServices/FSNode see "/"
++ * and lower OS bundles (/System/Library/CoreServices, /Applications) on one
++ * volume.
++ */
++mount_t
++vfs_ios_union_root_mount(mount_t mp)
++{
++	if (mp != NULL && mp != dead_mountp && (mp->mnt_flag & MNT_UNION) &&
++	    mp->mnt_vnodecovered != NULLVP &&
++	    (mp->mnt_vnodecovered->v_flag & VROOT) &&
++	    mp->mnt_vnodecovered->v_mount != NULL &&
++	    (mp->mnt_vnodecovered->v_mount->mnt_flag & MNT_ROOTFS)) {
++		return mp->mnt_vnodecovered->v_mount;
++	}
++	return mp;
++}
++
++mount_t
++vfs_ios_union_root_upper(void)
++{
++	vnode_t rvp = rootvnode;
++	mount_t mp;
++
++	if (rvp == NULLVP) {
++		return NULL;
++	}
++	mp = rvp->v_mount;
++	if (mp != NULL && mp != dead_mountp && !(mp->mnt_lflag & MNT_LDEAD) &&
++	    vfs_ios_union_root_mount(mp) != mp) {
++		return mp;
++	}
++	mp = rvp->v_mountedhere;
++	if (mp != NULL && mp != dead_mountp && !(mp->mnt_lflag & MNT_LDEAD) &&
++	    vfs_ios_union_root_mount(mp) != mp) {
++		return mp;
++	}
++	return NULL;
++}
++
++bool
++vfs_ios_union_root_fsids(fsid_t *upper_fsid, fsid_t *lower_fsid)
++{
++	mount_t upper_mp = vfs_ios_union_root_upper();
++	mount_t lower_mp;
++
++	if (upper_mp == NULL) {
++		return false;
++	}
++	lower_mp = vfs_ios_union_root_mount(upper_mp);
++	if (lower_mp == NULL || lower_mp == upper_mp) {
++		return false;
++	}
++	*upper_fsid = upper_mp->mnt_vfsstat.f_fsid;
++	*lower_fsid = lower_mp->mnt_vfsstat.f_fsid;
++	return true;
++}
++#endif
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -1585,11 +1585,20 @@
+ 	/*
+ 	 * Copy from vattr table
+ 	 */
++	dev_t st_dev = (dev_t)va.va_fsid;
++#if !XNU_TARGET_OS_OSX
++	if (!needsrealdev && vp->v_mount != NULL) {
++		mount_t id_mp = vfs_ios_union_root_mount(vp->v_mount);
++		if (id_mp != vp->v_mount) {
++			st_dev = (dev_t)id_mp->mnt_vfsstat.f_fsid.val[0];
++		}
++	}
++#endif
+ 	if (isstat64 != 0) {
+-		sb64->st_dev = va.va_fsid;
++		sb64->st_dev = st_dev;
+ 		sb64->st_ino = (ino64_t)va.va_fileid;
+ 	} else {
+-		sb->st_dev = va.va_fsid;
++		sb->st_dev = st_dev;
+ 		sb->st_ino = (ino_t)va.va_fileid;
+ 	}
+ 	mode = va.va_mode;
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -1002,6 +1002,7 @@
+ 	ssize_t         cnl = 0;        /* protected by ATTR_CMN_NAME */
+ 	int             release_str = 0;
+ 	mount_t         mnt;
++	mount_t         id_mnt;
+ 	int             return_valid;
+ 	int             pack_invalid;
+ 	vnode_t         root_vp = NULL;
+@@ -1024,6 +1025,12 @@
+ 		VFS_DEBUG(ctx, vp, "ATTRLIST - ERROR: volume attributes requested on dead mount.");
+ 		goto out;
+ 	}
++	id_mnt = mnt;
++#if !XNU_TARGET_OS_OSX
++	if (!(options & FSOPT_RETURN_REALDEV)) {
++		id_mnt = vfs_ios_union_root_mount(mnt);
++	}
++#endif
+ 
+ 	/* Check for special packing semantics */
+ 	return_valid = (alp->commonattr & ATTR_CMN_RETURNED_ATTRS);
+@@ -1108,6 +1115,18 @@
+ 			VFS_DEBUG(ctx, vp, "ATTRLIST - ERROR: filesystem returned %d", error);
+ 			goto out;
+ 		}
++#if !XNU_TARGET_OS_OSX
++		if (id_mnt != mnt && VFSATTR_IS_ACTIVE(&vs, f_uuid)) {
++			struct vfs_attr root_vs = {};
++			VFSATTR_INIT(&root_vs);
++			VFSATTR_WANTED(&root_vs, f_uuid);
++			if (vfs_getattr(id_mnt, &root_vs, ctx) == 0 &&
++			    VFSATTR_IS_SUPPORTED(&root_vs, f_uuid)) {
++				bcopy(root_vs.f_uuid, vs.f_uuid, sizeof(vs.f_uuid));
++				VFSATTR_SET_SUPPORTED(&vs, f_uuid);
++			}
++		}
++#endif
+ #if CONFIG_MACF
+ 		error = mac_mount_check_getattr(ctx, mnt, &vs);
+ 		if (error != 0) {
+@@ -1348,11 +1367,11 @@
+ 		ab.actual.commonattr |= ATTR_CMN_NAME;
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_DEVID) {
+-		ATTR_PACK4(ab, mnt->mnt_vfsstat.f_fsid.val[0]);
++		ATTR_PACK4(ab, id_mnt->mnt_vfsstat.f_fsid.val[0]);
+ 		ab.actual.commonattr |= ATTR_CMN_DEVID;
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_FSID) {
+-		ATTR_PACK8(ab, mnt->mnt_vfsstat.f_fsid);
++		ATTR_PACK8(ab, id_mnt->mnt_vfsstat.f_fsid);
+ 		ab.actual.commonattr |= ATTR_CMN_FSID;
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_OBJTYPE) {
+@@ -1769,36 +1788,76 @@
+ 		if (mp) { /* caller needs real devid */
+ 			ATTR_PACK4((*abp),
+ 			    mp->mnt_vfsstat.f_fsid.val[0]);
+ 			abp->actual.commonattr |= ATTR_CMN_DEVID;
+-		} else if (VATTR_IS_ACTIVE(vap, va_fsid) && VATTR_IS_SUPPORTED(vap, va_fsid)) {
+-			ATTR_PACK4((*abp), vap->va_fsid);
+-			abp->actual.commonattr |= ATTR_CMN_DEVID;
+-		} else if (vp) {
+-			ATTR_PACK4((*abp),
+-			    vp->v_mount->mnt_vfsstat.f_fsid.val[0]);
+-			abp->actual.commonattr |= ATTR_CMN_DEVID;
+-		} else if (VATTR_IS_SUPPORTED(vap, va_devid)) {
+-			ATTR_PACK4((*abp), vap->va_devid);
+-			abp->actual.commonattr |= ATTR_CMN_DEVID;
+-		} else if (!return_valid || pack_invalid) {
+-			ATTR_PACK4((*abp), 0);
++		} else {
++			bool have_devid = false;
++			dev_t devid = 0;
++			if (VATTR_IS_ACTIVE(vap, va_fsid) && VATTR_IS_SUPPORTED(vap, va_fsid)) {
++				devid = (dev_t)vap->va_fsid;
++				have_devid = true;
++			} else if (vp) {
++				devid = (dev_t)vp->v_mount->mnt_vfsstat.f_fsid.val[0];
++				have_devid = true;
++			} else if (VATTR_IS_SUPPORTED(vap, va_devid)) {
++				devid = (dev_t)vap->va_devid;
++				have_devid = true;
++			}
++			if (have_devid) {
++#if !XNU_TARGET_OS_OSX
++				mount_t id_mp = (vp != NULL && vp->v_mount != NULL) ?
++				    vfs_ios_union_root_mount(vp->v_mount) : NULL;
++				if (id_mp != NULL && id_mp != vp->v_mount) {
++					devid = (dev_t)id_mp->mnt_vfsstat.f_fsid.val[0];
++				} else {
++					fsid_t upper_fsid, lower_fsid;
++					if (vfs_ios_union_root_fsids(&upper_fsid, &lower_fsid) &&
++					    devid == (dev_t)upper_fsid.val[0]) {
++						devid = (dev_t)lower_fsid.val[0];
++					}
++				}
++#endif
++				ATTR_PACK4((*abp), devid);
++				abp->actual.commonattr |= ATTR_CMN_DEVID;
++			} else if (!return_valid || pack_invalid) {
++				ATTR_PACK4((*abp), 0);
++			}
+ 		}
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_FSID) {
+ 		if (mp) { /* caller needs real fsid */
+ 			ATTR_PACK8((*abp),
+ 			    mp->mnt_vfsstat.f_fsid);
+ 			abp->actual.commonattr |= ATTR_CMN_FSID;
+-		} else if (VATTR_IS_SUPPORTED(vap, va_fsid64)) {
+-			ATTR_PACK8((*abp), vap->va_fsid64);
+-			abp->actual.commonattr |= ATTR_CMN_FSID;
+-		} else if (vp) {
+-			ATTR_PACK8((*abp),
+-			    vp->v_mount->mnt_vfsstat.f_fsid);
+-			abp->actual.commonattr |= ATTR_CMN_FSID;
+-		} else if (!return_valid || pack_invalid) {
++		} else {
++			bool have_fsid = false;
+ 			fsid_t fsid = {{0}};
+-			ATTR_PACK8((*abp), fsid);
++			if (VATTR_IS_SUPPORTED(vap, va_fsid64)) {
++				fsid = vap->va_fsid64;
++				have_fsid = true;
++			} else if (vp) {
++				fsid = vp->v_mount->mnt_vfsstat.f_fsid;
++				have_fsid = true;
++			}
++			if (have_fsid) {
++#if !XNU_TARGET_OS_OSX
++				mount_t id_mp = (vp != NULL && vp->v_mount != NULL) ?
++				    vfs_ios_union_root_mount(vp->v_mount) : NULL;
++				if (id_mp != NULL && id_mp != vp->v_mount) {
++					fsid = id_mp->mnt_vfsstat.f_fsid;
++				} else {
++					fsid_t upper_fsid, lower_fsid;
++					if (vfs_ios_union_root_fsids(&upper_fsid, &lower_fsid) &&
++					    fsid.val[0] == upper_fsid.val[0] &&
++					    fsid.val[1] == upper_fsid.val[1]) {
++						fsid = lower_fsid;
++					}
++				}
++#endif
++				ATTR_PACK8((*abp), fsid);
++				abp->actual.commonattr |= ATTR_CMN_FSID;
++			} else if (!return_valid || pack_invalid) {
++				ATTR_PACK8((*abp), fsid);
++			}
+ 		}
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_OBJTYPE) {
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -4287,6 +4287,9 @@
+ 	int error = 0;
+ 	vnode_t vp = NULLVP;
+ 	struct mount *mp = NULL;
++#if CONFIG_UNION_MOUNTS
++	int union_fallback = 0;
++#endif
+ 
+ 	if ((mp = mount_lookupby_volfsid(volfs_id, 1)) == NULL) {
+ 		error = ENOTSUP; /* unexpected failure */
+@@ -4321,18 +4324,38 @@
+ 	}
+ 
+ #if CONFIG_UNION_MOUNTS
+-	if (error == ENOENT && (mp->mnt_flag & MNT_UNION)) {
++	if (error == ENOENT && !union_fallback && (mp->mnt_flag & MNT_UNION)) {
+ 		/*
+ 		 * If the fileid isn't found and we're in a union
+ 		 * mount volume, then see if the fileid is in the
+ 		 * mounted-on volume.
+ 		 */
+ 		struct mount *tmp = mp;
++		union_fallback = 1;
+ 		mp = vnode_mount(tmp->mnt_vnodecovered);
+ 		vfs_unbusy(tmp);
+ 		if (vfs_busy(mp, LK_NOWAIT) == 0) {
+ 			goto unionget;
+ 		}
++#if !XNU_TARGET_OS_OSX
++	} else if (error == ENOENT && !realfsid && !union_fallback &&
++	    (mp->mnt_flag & MNT_ROOTFS)) {
++		/*
++		 * Unified iOS root volume reports the lower root fsid for both
++		 * layers; fall back once to the upper SystemOS union layer.
++		 */
++		struct mount *upper = vfs_ios_union_root_upper();
++		if (upper != NULL && vfs_ios_union_root_mount(upper) == mp) {
++			union_fallback = 1;
++			vfs_unbusy(mp);
++			if (vfs_busy(upper, LK_NOWAIT) == 0) {
++				mp = upper;
++				goto unionget;
++			}
++		} else {
++			vfs_unbusy(mp);
++		}
++#endif
+ 	} else {
+ 		vfs_unbusy(mp);
+ 	}
+@@ -14674,7 +14694,11 @@
+ 		sfs.f_bavail = (user64_long_t)sfsp->f_bavail;
+ 		sfs.f_files = (user64_long_t)sfsp->f_files;
+ 		sfs.f_ffree = (user64_long_t)sfsp->f_ffree;
++#if !XNU_TARGET_OS_OSX
++		sfs.f_fsid = vfs_ios_union_root_mount(mp)->mnt_vfsstat.f_fsid;
++#else
+ 		sfs.f_fsid = sfsp->f_fsid;
++#endif
+ 		sfs.f_owner = sfsp->f_owner;
+ 		vfs_getfstypename(mp, sfs.f_fstypename, MFSNAMELEN);
+ 		strlcpy(&sfs.f_mntonname[0], &sfsp->f_mntonname[0], MNAMELEN);
+@@ -14748,7 +14772,11 @@
+ 		}
+ 		sfs.f_files = (user32_long_t)sfsp->f_files;
+ 		sfs.f_ffree = (user32_long_t)sfsp->f_ffree;
++#if !XNU_TARGET_OS_OSX
++		sfs.f_fsid = vfs_ios_union_root_mount(mp)->mnt_vfsstat.f_fsid;
++#else
+ 		sfs.f_fsid = sfsp->f_fsid;
++#endif
+ 		sfs.f_owner = sfsp->f_owner;
+ 		vfs_getfstypename(mp, sfs.f_fstypename, MFSNAMELEN);
+ 		strlcpy(&sfs.f_mntonname[0], &sfsp->f_mntonname[0], MNAMELEN);

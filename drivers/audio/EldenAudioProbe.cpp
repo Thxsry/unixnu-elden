@@ -123,6 +123,7 @@ struct AudioState {
 };
 
 static volatile uint32_t gStarted;
+static volatile uint32_t gMicProbePending;
 
 static unsigned readConfigU32(const char *key, unsigned fallback)
 {
@@ -673,12 +674,16 @@ static int startTxGraphs(AudioState *st, bool &beOpen, bool &feOpen, bool &beSta
     feStarted = true;
     if (settleMs) IOSleep(settleMs);
     (void)elden_wcd_set_mute(&st->wcd, false);
+    /* Drop TX Macro HPF from 150 Hz DC-settle down to 4 Hz normal capture (matches lpass-tx-macro.c). */
+    (void)elden_wcd_set_hpf(&st->wcd, 0u);
     return 0;
 }
 
 static void stopTxGraphs(AudioState *st, bool &beOpen, bool &feOpen, bool &beStarted, bool &feStarted)
 {
     (void)elden_wcd_set_mute(&st->wcd, true);
+    /* Restore 150 Hz HPF so the next startTxGraphs() unmutes cleanly without DC thump. */
+    (void)elden_wcd_set_hpf(&st->wcd, 2u);
     if (feStarted) {
         uint32_t tok = ++st->nextToken;
         (void)sendCmdExpectOk(st, elden_ar_graph_cmd(st->pktBuf, sizeof(st->pktBuf), tok, ELDEN_AR_OP_GRAPH_STOP, ELDEN_AR_SG_CAPTURE), tok, 1000u, "tx-fe-stop");
@@ -701,7 +706,7 @@ static void stopTxGraphs(AudioState *st, bool &beOpen, bool &feOpen, bool &beSta
     }
 }
 
-static bool bringUpAndProbeMic(AudioState *st)
+static bool bringUpAndProbeMicInner(AudioState *st)
 {
     if (st->micMode == 0u || !st->adspReady) return false;
     if (!mapWcdWindows(st)) {
@@ -817,6 +822,13 @@ static bool bringUpAndProbeMic(AudioState *st)
         unmapWcdWindows(st);
     }
     return st->micReady;
+}
+
+static bool bringUpAndProbeMic(AudioState *st)
+{
+    bool ok = bringUpAndProbeMicInner(st);
+    __atomic_store_n(&gMicProbePending, 0u, __ATOMIC_RELEASE);
+    return ok;
 }
 
 /* ---------------- Phase 1B: Boot Tone Test ---------------- */
@@ -1481,6 +1493,7 @@ static void audioThread(void *arg, wait_result_t)
 
     unmapWindows(st);
 out:
+    __atomic_store_n(&gMicProbePending, 0u, __ATOMIC_RELEASE);
     /* If st->chan was registered on AdspProbe, keep AudioState & its lock alive so late callbacks cannot UAF. */
     if (!st->chan) {
         if (st->lock) { IOLockFree(st->lock); st->lock = nullptr; }
@@ -1491,15 +1504,24 @@ out:
 
 } // namespace
 
+extern "C" bool elden_audio_mic_probe_pending(void)
+{
+    return __atomic_load_n(&gMicProbePending, __ATOMIC_ACQUIRE) != 0u;
+}
+
 extern "C" void elden_audio_probe(void)
 {
     unsigned mode = readConfigU32("elden-audio", 0u);
     unsigned micMode = readConfigU32("elden-mic", 0u);
     if (mode == 0u && micMode == 0u) return;
     if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    if (micMode >= 1u) {
+        __atomic_store_n(&gMicProbePending, 1u, __ATOMIC_RELEASE);
+    }
 
     auto *st = static_cast<AudioState *>(IOMallocZeroData(sizeof(AudioState)));
     if (!st) {
+        __atomic_store_n(&gMicProbePending, 0u, __ATOMIC_RELEASE);
         printf("ELDEN-AUDIO: alloc failed\n");
         return;
     }
@@ -1514,6 +1536,7 @@ extern "C" void elden_audio_probe(void)
     if (st->micChannels != 1u && st->micChannels != 2u) st->micChannels = 2u;
     st->lock        = IOLockAlloc();
     if (!st->lock) {
+        __atomic_store_n(&gMicProbePending, 0u, __ATOMIC_RELEASE);
         IOFreeData(st, sizeof(*st));
         return;
     }
@@ -1523,6 +1546,7 @@ extern "C" void elden_audio_probe(void)
     if (kr == KERN_SUCCESS && thr != THREAD_NULL) {
         thread_deallocate(thr);
     } else {
+        __atomic_store_n(&gMicProbePending, 0u, __ATOMIC_RELEASE);
         printf("ELDEN-AUDIO: thread start failed kr=%d\n", (int)kr);
         IOLockFree(st->lock);
         IOFreeData(st, sizeof(*st));

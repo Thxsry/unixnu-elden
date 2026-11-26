@@ -304,7 +304,7 @@
  void
 --- a/bsd/kern/EldenSystemGpuStart.inc
 +++ b/bsd/kern/EldenSystemGpuStart.inc
-@@ -429,6 +429,63 @@
+@@ -429,6 +429,96 @@
  	}
  	printf("ELDEN-APPSYNC: lib=%d/%d libexec=%d/%d helper=%d/%d coreservices=%d/%d ls=%d\n",
  	    s_lib, e_lib, s_exec, e_exec, s_hlp, e_hlp, s_cs, e_cs, ls_removed);
@@ -328,7 +328,7 @@
 +		struct mkdir_args md = {.path = scratch + 0xc00, .mode = 0755};
 +		int e = mkdir(p, &md, &res);
 +		if (e && e != EEXIST) { derr = e; break; }
-+		if (i >= 3) {
++		if (i >= 2) {
 +			struct open_args op = {.path = scratch + 0xc00, .flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW, .mode = 0};
 +			if (!open(p, &op, &res)) {
 +				int dfd = res;
@@ -339,6 +339,39 @@
 +				struct close_args cl = {.fd = dfd};
 +				(void)sys_close(p, &cl, &res);
 +			}
++		}
++	}
++	/* Pre-create persistent per-client shader cache dirs with exact DAC ownership (e.g. UID 276 _iconservices). */
++	static const struct {
++		const char *path;
++		int uid;
++		int gid;
++		int mode;
++	} client_dirs[] = {
++		{"/private/var/mobile/Library/Caches/com.apple.iconservicesagent", 276, 276, 0700},
++		{"/private/var/mobile/Library/Caches/com.apple.metal", 0, 0, 01777},
++		{"/private/var/mobile/Library/Caches/com.apple.springboard", 501, 501, 0755},
++		{"/private/var/mobile/Library/Caches/com.apple.SpringBoard", 501, 501, 0755},
++		{"/private/var/mobile/Library/Caches/com.apple.cameracaptured", 501, 501, 0755},
++	};
++	int cerr = 0;
++	for (unsigned i = 0; i < sizeof(client_dirs) / sizeof(client_dirs[0]); ++i) {
++		size_t n = strlen(client_dirs[i].path) + 1;
++		if (copyout(client_dirs[i].path, scratch + 0xc00, n)) { cerr++; continue; }
++		struct mkdir_args md = {.path = scratch + 0xc00, .mode = client_dirs[i].mode};
++		int e = mkdir(p, &md, &res);
++		if (e && e != EEXIST) { cerr++; continue; }
++		struct open_args op = {.path = scratch + 0xc00, .flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW, .mode = 0};
++		if (!open(p, &op, &res)) {
++			int dfd = res;
++			struct fchown_args ow = {.fd = dfd, .uid = client_dirs[i].uid, .gid = client_dirs[i].gid};
++			struct fchmod_args cm = {.fd = dfd, .mode = client_dirs[i].mode};
++			(void)fchown(p, &ow, &res);
++			(void)fchmod(p, &cm, &res);
++			struct close_args cl = {.fd = dfd};
++			(void)sys_close(p, &cl, &res);
++		} else {
++			cerr++;
 +		}
 +	}
 +	/* Create mountpoint directory inside the backing addons tree (visible via /System/Library/Extensions bindfs union). */
@@ -364,11 +397,11 @@
 +			native_bindfs_boot_mount = 0;
 +		}
 +	}
-+	printf("ELDEN-SHADER-CACHE: dir=%d mount=%d\n", derr, merr);
++	printf("ELDEN-SHADER-CACHE: dir=%d mount=%d client=%d\n", derr, merr, cerr);
  }
  
  static void
-@@ -544,5 +601,6 @@
+@@ -544,5 +634,6 @@
  	elden_cryptex_safari_prepare(p, scratch);
  	elden_home_gesture_policy(p, scratch);
  	elden_canvas_scale_policy(p, scratch);

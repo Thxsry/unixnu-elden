@@ -118,7 +118,7 @@ extern "C" {
 #define ELDEN_WCD_MICBIAS_2P0V_CTL       0x14u  /* (2000 - 1000) / 50 = 20 */
 #define ELDEN_WCD_ADC_MODE_LP            0x05u  /* Matches HiFi.conf TX0/1 MODE = ADC_LP */
 #define ELDEN_WCD_SWR_RATE_4P8M          0x11u  /* 4.8 MHz both banks for ADC_MODE_LP */
-#define ELDEN_WCD_DEFAULT_ADC_GAIN       20u    /* 1..20 (30 dB, matches TB322FC HiFi.conf) */
+#define ELDEN_WCD_DEFAULT_ADC_GAIN       12u    /* 1..20 (+18 dB, matches TB322FC Android mixer_paths & Linux HiFi.conf) */
 
 enum EldenWcdWin {
     EldenWcdWinCmdDb = 0,
@@ -194,6 +194,9 @@ int elden_wcd_codec_configure(EldenWcd9395 *w, uint8_t channels, uint8_t adc_gai
 
 /* Step 5: Unmute (muted=false) or mute (muted=true) TX Macro DEC0 (+ DEC1 when stereo). */
 int elden_wcd_set_mute(EldenWcd9395 *w, bool muted);
+
+/* Step 6: Switch TX Macro HPF cutoff (0 = 4 Hz normal capture, 2 = 150 Hz DC-settle on start). */
+int elden_wcd_set_hpf(EldenWcd9395 *w, uint8_t hpf_sel);
 
 /* Polled SoundWire2 slave register access helpers (exposed for unit tests / diagnostics). */
 int elden_wcd_swr_write(EldenWcd9395 *w, uint8_t dev, uint16_t reg, uint8_t val);

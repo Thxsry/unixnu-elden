@@ -29,9 +29,12 @@ inline std::string sharedShaderCacheDirectory() {
         struct stat st = {};
         if (lstat(root.c_str(), &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0022)) return {};
         // A sandboxed process (sandbox_check with no operation answers 1) asks for the write first: SANDBOX_FILTER_PATH (1) |
-        // SANDBOX_CHECK_NO_REPORT (0x40000000), nonzero is a refusal.
+        // SANDBOX_CHECK_NO_REPORT (0x40000000), nonzero is a refusal. Pass the existing canonical directory itself (never a
+        // non-existent ".write-probe" child, which Darwin sandbox_check(SANDBOX_FILTER_PATH) always rejects with rc=1!).
+        std::string canon = root;
+        if (canon.rfind("/var/", 0) == 0) canon = "/private" + canon;
         if (sandbox_check(getpid(), nullptr, 0) == 1 &&
-            sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, (root + "/.write-probe").c_str()) != 0) return {};
+            sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, canon.c_str()) != 0) return {};
         std::string probe = root + "/.write-XXXXXX";
         int fd = mkstemp(probe.data());
         if (fd < 0) return {};
@@ -80,5 +83,5 @@ inline void configureShaderDiskCache(const std::string &root) {
         if (!lstat(ir3.c_str(), &ist) && S_ISDIR(ist.st_mode) && ist.st_uid == getuid() && (ist.st_mode & 0777) != 0755)
             chmod(ir3.c_str(), 0755);
     }
-    if (access(ir3.c_str(), W_OK) == 0) setenv("MESA_SHADER_CACHE_DIR", ir3.c_str(), 0);
+    if (access(ir3.c_str(), W_OK) == 0) setenv("MESA_SHADER_CACHE_DIR", ir3.c_str(), 1);
 }

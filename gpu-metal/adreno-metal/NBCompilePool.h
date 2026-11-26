@@ -16,6 +16,7 @@
 #include <pthread/qos.h>
 #include <stdlib.h>
 #include <string.h>
+#include "NativeRenderServer.h"
 
 namespace nbcompile {
 
@@ -30,6 +31,7 @@ class Pool {
     static constexpr size_t kMslStackBytes = 16u << 20;   // 16 MiB for MTLCompiler/LLVM recursion
     static constexpr size_t kPipeStackBytes = 8u << 20;   // 8 MiB (>= 2 MiB for 0041 direct compile)
     static constexpr unsigned kPipeWorkers = 4;
+    static constexpr unsigned kPipeWorkersClient = 2;
 
     struct Lane {
         std::mutex lock;
@@ -42,18 +44,21 @@ class Pool {
         size_t stackBytes = 0;
         const char *name = "nb-compile";
 
-        void ensureStartedLocked() {
-            if (started) return;
-            started = true;
+        bool ensureStartedLocked() {
+            if (started) return true;
             pthread_attr_t attr;
-            if (pthread_attr_init(&attr) != 0) return;
+            if (pthread_attr_init(&attr) != 0) return false;
             (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
             (void)pthread_attr_setstacksize(&attr, stackBytes);
+            unsigned created = 0;
             for (unsigned i = 0; i < workerCount; ++i) {
                 pthread_t tid;
                 if (pthread_create(&tid, &attr, &Lane::entry, this) != 0) break;
+                ++created;
             }
             pthread_attr_destroy(&attr);
+            if (created > 0) started = true;
+            return started;
         }
 
         static void *entry(void *arg) {
@@ -106,12 +111,19 @@ class Pool {
             if (!body) return;
             const unsigned idx = prio < kPriorityCount ? unsigned(prio) : unsigned(kPriorityAsync);
             void (^copied)(void) = [body copy];
+            bool ok = false;
             {
                 std::lock_guard<std::mutex> guard(lock);
-                ensureStartedLocked();
-                queues[idx].push_back(copied);
+                ok = ensureStartedLocked();
+                if (ok) queues[idx].push_back(copied);
             }
-            cv.notify_one();
+            if (ok) {
+                cv.notify_one();
+            } else {
+                @autoreleasepool {
+                    copied();
+                }
+            }
         }
     };
 
@@ -126,7 +138,7 @@ public:
         mslLane_.maxActivePrime = 1;
         mslLane_.stackBytes = kMslStackBytes;
         mslLane_.name = "nb-msl-worker";
-        pipeLane_.workerCount = kPipeWorkers;
+        pipeLane_.workerCount = nativeIsRenderServer() ? kPipeWorkers : kPipeWorkersClient;
         pipeLane_.maxActivePrime = 2;
         pipeLane_.stackBytes = kPipeStackBytes;
         pipeLane_.name = "nb-pipe-worker";

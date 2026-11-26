@@ -184,3 +184,5 @@ elden-24b156-v31-drop-vm-param-validation-test.patch
 elden-24b156-v32-rtc-auto-reanchor.patch
 # DEV v32: 6-worker parallel cs_native4k_prepare + cooler unattended boot cap + SCMI limits-get gate + silence DYLD unnest log.
 elden-24b156-v32-fast-boot-and-cool.patch
+# DEV v32: unify iOS MNT_UNION "/" fsid/devid/vol-UUID with covered MNT_ROOTFS across stat/getattrlist/statfs/volfs (fixes LS -9499 & MobileCoreTypes/IconServices cache purge).
+elden-24b156-v32-union-root-fsid.patch

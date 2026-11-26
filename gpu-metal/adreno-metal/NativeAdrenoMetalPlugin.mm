@@ -251,25 +251,99 @@ static id clientDevice(unsigned port) {
         return native_bridge_metal_open(turnip, root.c_str(), registryID, nullptr);
     }
 #endif
-    char candidates[5][512] = {};
-    if (!confstr(_CS_DARWIN_USER_CACHE_DIR, candidates[0], sizeof candidates[0] - 16)) candidates[0][0] = 0;
-    if (!confstr(_CS_DARWIN_USER_TEMP_DIR, candidates[1], sizeof candidates[1] - 16)) candidates[1][0] = 0;
+    auto mkdirP = [](const char *path, mode_t mode) {
+        if (!path || path[0] != '/') return;
+        char buf[512];
+        size_t len = strlcpy(buf, path, sizeof buf);
+        if (len == 0 || len >= sizeof buf) return;
+        while (len > 1 && buf[len - 1] == '/') buf[--len] = '\0';
+        for (char *p = buf + 1; *p; ++p) {
+            if (*p == '/') {
+                *p = '\0';
+                mkdir(buf, mode);
+                *p = '/';
+            }
+        }
+        mkdir(buf, mode);
+    };
+    auto sanitizeProg = [](char *dst, size_t dstSize, bool lower) {
+        const char *raw = getprogname();
+        if (!raw || !raw[0]) raw = "client";
+        size_t o = 0;
+        for (size_t k = 0; raw[k] && o + 1 < dstSize && o < 48; ++k) {
+            unsigned char c = static_cast<unsigned char>(raw[k]);
+            if (lower && c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+            bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+            dst[o++] = ok ? static_cast<char>(c) : '_';
+        }
+        if (o == 0) strlcpy(dst, "client", dstSize);
+        else dst[o] = '\0';
+    };
+    // Canonicalize leading /var/ -> /private/var/ before Seatbelt sandbox_check(SANDBOX_FILTER_PATH):
+    // iPadOS sandbox profiles match canonical /private/var/... and deny uncanonicalized /var/... paths.
+    auto canonVar = [](const char *in, char *out, size_t outSize) -> bool {
+        if (!in || in[0] != '/') return false;
+        if (strncmp(in, "/var/", 5) == 0) {
+            int n = snprintf(out, outSize, "/private%s", in);
+            return n > 0 && static_cast<size_t>(n) < outSize;
+        }
+        size_t n = strlcpy(out, in, outSize);
+        return n > 0 && n < outSize;
+    };
+    // Darwin sandbox_check(SANDBOX_FILTER_PATH) ALWAYS returns 1 (denied) for any path that does not exist yet
+    // on disk (such as a synthetic "/.m2v-probe" child). Check the deepest existing directory component of `dir`
+    // (stopping above shared system roots like /private/var/mobile/Library/Caches so we never over-broaden a probe).
+    auto canWriteProbe = [&](const char *dir) -> bool {
+        char canon[512] = {};
+        if (!canonVar(dir, canon, sizeof canon)) return false;
+        size_t n = strlen(canon);
+        while (n > 1 && canon[n - 1] == '/') canon[--n] = '\0';
+        if (sandbox_check(getpid(), nullptr, 0) != 1) return true;
+        // Walk up to deepest existing directory (at most 2 levels up, e.g. .../com.apple.metal/<prog>-<uid> -> .../com.apple.metal
+        // or <container>/Library/Caches/com.apple.metal -> <container>/Library/Caches -> <container>/Library).
+        char cur[512] = {};
+        strlcpy(cur, canon, sizeof cur);
+        for (int up = 0; up < 3; ++up) {
+            if (strcmp(cur, "/") == 0 ||
+                strcmp(cur, "/private") == 0 ||
+                strcmp(cur, "/private/var") == 0 ||
+                strcmp(cur, "/private/var/mobile") == 0 ||
+                strcmp(cur, "/private/var/mobile/Library") == 0 ||
+                strcmp(cur, "/private/var/mobile/Library/Caches") == 0 ||
+                strcmp(cur, "/private/var/containers") == 0) {
+                return false;
+            }
+            struct stat st = {};
+            if (stat(cur, &st) == 0 && S_ISDIR(st.st_mode)) {
+                return sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, cur) == 0;
+            }
+            char *slash = strrchr(cur, '/');
+            if (!slash || slash == cur) break;
+            *slash = '\0';
+        }
+        return false;
+    };
+    char progSafe[64] = {};
+    char progLower[64] = {};
+    sanitizeProg(progSafe, sizeof progSafe, false);
+    sanitizeProg(progLower, sizeof progLower, true);
+    // Candidate slots:
+    //  0: _CS_DARWIN_USER_CACHE_DIR/com.apple.metal/m2v
+    //  1: _CS_DARWIN_USER_TEMP_DIR/m2v  (last resort -> marker 0x6821)
+    //  2: sharedShaderCacheDirectory()  (marker 0x6822)
+    //  3: MTLGetShaderCachePath()/m2v   (queried lazily if earlier persistent slots fail; marker 0x6823)
+    //  4: /private/var/mobile/Library/Caches/com.apple.metal/<prog>-<uid>/m2v (marker 0x6824)
+    //  5: /private/var/mobile/Library/Caches/com.apple.<prog>/m2v             (marker 0x6825)
+    //  6: $HOME (or NSCachesDirectory)/Library/Caches/com.apple.metal/m2v     (marker 0x6826)
+    //  7: /private/var/mobile/Library/Caches/com.apple.<progLower>/m2v        (marker 0x6827)
+    //  8: UID-276 systemgroup iconscache persistent dir                       (marker 0x6828)
+    char candidates[9][512] = {};
+    char rejectCode[9] = {'-', '-', '-', '-', '-', '-', '-', '-', '-'};
+    if (!confstr(_CS_DARWIN_USER_CACHE_DIR, candidates[0], sizeof candidates[0] - 48)) candidates[0][0] = 0;
+    if (!confstr(_CS_DARWIN_USER_TEMP_DIR, candidates[1], sizeof candidates[1] - 48)) candidates[1][0] = 0;
     strlcpy(candidates[2], sharedShaderCacheDirectory().c_str(), sizeof candidates[2]);
 #if !TARGET_OS_OSX
-    // Service daemons (e.g. iconservicesagent, UID 276, pw_dir=/var/empty) configure Metal's persistent
-    // shader cache path via MTLSetShaderCachePath() and have sandbox entitlements for com.apple.metal.
-    // Try Metal's configured cache directory before falling back to dirs_cleaner-wiped temp storage.
-    if (auto getPath = (NSString *(*)(void))dlsym(RTLD_DEFAULT, "MTLGetShaderCachePath")) {
-        @try {
-            NSString *metalPath = getPath();
-            if ([metalPath isKindOfClass:[NSString class]] && metalPath.length > 0 && metalPath.length < sizeof(candidates[3]) - 16) {
-                const char *utf8 = metalPath.UTF8String;
-                if (utf8 && utf8[0] == '/') strlcpy(candidates[3], utf8, sizeof candidates[3] - 16);
-            }
-        } @catch (NSException *) {
-            candidates[3][0] = 0;
-        }
-    }
     if (!bootArgSet("gpu-prime-system=0")) {
         static const char kIPadSystemCache[] = "/System/Library/Extensions/NativeAdrenoMetal.cache";
         static const uint32_t kIPadOwners[] = {0, 501};
@@ -278,34 +352,101 @@ static id clientDevice(unsigned port) {
             native_bridge_metal_system_cache(kIPadSystemCache, kIPadOwners, 2, false);
         }
     }
-    if (sandbox_check(getpid(), nullptr, 0) != 1 ||
-        sandbox_check(getpid(), "file-write-create", 1 | 0x40000000,
-                      "/private/var/mobile/Library/Caches/com.apple.metal/.m2v-probe") == 0) {
-        strlcpy(candidates[4], "/private/var/mobile/Library/Caches/com.apple.metal/", sizeof candidates[4] - 16);
+    {
+        // App containers, extensions (MercuryPosterExtension), and mobile daemons set HOME to their container or /var/mobile.
+        const char *home = getenv("HOME");
+        if (!home || !home[0] || strcmp(home, "/") == 0 || strcmp(home, "/var/empty") == 0) {
+            if (const passwd *pw = getpwuid(geteuid()); pw && pw->pw_dir && pw->pw_dir[0] &&
+                strcmp(pw->pw_dir, "/") != 0 && strcmp(pw->pw_dir, "/var/empty") != 0) {
+                home = pw->pw_dir;
+            } else {
+                home = nullptr;
+            }
+        }
+        char homeCanon[512] = {};
+        if (home && canonVar(home, homeCanon, sizeof homeCanon - 48)) {
+            char dir[512] = {};
+            if (strcmp(homeCanon, "/private/var/mobile") == 0) {
+                snprintf(dir, sizeof dir - 16, "%s/Library/Caches/com.apple.metal/%s-%u/",
+                         homeCanon, progSafe, static_cast<unsigned>(geteuid()));
+            } else {
+                snprintf(dir, sizeof dir - 16, "%s/Library/Caches/com.apple.metal/", homeCanon);
+            }
+            if (canWriteProbe(dir)) strlcpy(candidates[6], dir, sizeof candidates[6] - 16);
+            else rejectCode[6] = 's';
+        }
+    }
+    {
+        char dir[512] = {};
+        snprintf(dir, sizeof dir - 16, "/private/var/mobile/Library/Caches/com.apple.%s/", progSafe);
+        if (canWriteProbe(dir)) strlcpy(candidates[5], dir, sizeof candidates[5] - 16);
+        else rejectCode[5] = 's';
+    }
+    if (strcmp(progLower, progSafe) != 0) {
+        char dir[512] = {};
+        snprintf(dir, sizeof dir - 16, "/private/var/mobile/Library/Caches/com.apple.%s/", progLower);
+        if (canWriteProbe(dir)) strlcpy(candidates[7], dir, sizeof candidates[7] - 16);
+        else rejectCode[7] = 's';
+    }
+    {
+        char dir[512] = {};
+        snprintf(dir, sizeof dir - 16, "/private/var/mobile/Library/Caches/com.apple.metal/%s-%u/",
+                 progSafe, static_cast<unsigned>(geteuid()));
+        if (canWriteProbe(dir)) strlcpy(candidates[4], dir, sizeof candidates[4] - 16);
+        else rejectCode[4] = 's';
+    }
+    {
+        static const char kIconsCacheDir[] =
+            "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache/";
+        if (canWriteProbe(kIconsCacheDir)) strlcpy(candidates[8], kIconsCacheDir, sizeof candidates[8] - 16);
+        else rejectCode[8] = 's';
     }
 #endif
     id device = nil;
     const char *lastError = "";
     unsigned usable = 0;
     unsigned chosen = 9u;
-    for (unsigned i : {2u, 3u, 0u, 4u, 1u}) {
+    for (unsigned i : {2u, 6u, 5u, 7u, 4u, 0u, 3u, 8u, 1u}) {
         if (device) break;
+#if !TARGET_OS_OSX
+        // Query MTLGetShaderCachePath() lazily only if earlier persistent slots failed, because Metal.framework
+        // latches a one-way lock bit on first call that ignores subsequent MTLSetShaderCachePath() calls.
+        if (i == 3 && !candidates[3][0]) {
+            if (auto getPath = (NSString *(*)(void))dlsym(RTLD_DEFAULT, "MTLGetShaderCachePath")) {
+                @try {
+                    NSString *metalPath = getPath();
+                    if ([metalPath isKindOfClass:[NSString class]] && metalPath.length > 0 && metalPath.length < sizeof(candidates[3]) - 48) {
+                        const char *utf8 = metalPath.UTF8String;
+                        if (utf8 && utf8[0] == '/') canonVar(utf8, candidates[3], sizeof candidates[3] - 48);
+                    }
+                } @catch (NSException *) {
+                    candidates[3][0] = 0;
+                }
+            }
+        }
+#endif
         if (!candidates[i][0]) continue;
-        // In the user cache directory the cache sits inside Metal's own shader cache directory (com.apple.metal): a sandboxed process may
-        // write there whenever its profile lets Metal cache shaders at all (macOS iconservicesagent: its profile allows METAL_CACHE_PATH
-        // and denied every write to <cache>/m2v, so each of its launches compiled every pipeline again and it was killed at its memory
-        // limit within seconds).
-        if (i == 0) {strlcat(candidates[i], "com.apple.metal", sizeof candidates[i]); mkdir(candidates[i], 0700); strlcat(candidates[i], "/", sizeof candidates[i]);}
-        if (i == 3) {
-            if (sandbox_check(getpid(), nullptr, 0) == 1 &&
-                sandbox_check(getpid(), "file-write-create", 1 | 0x40000000,
-                              (std::string(candidates[i]) + "/m2v/.write-probe").c_str()) != 0) continue;
-            mkdir(candidates[i], 0700);
-            strlcat(candidates[i], "/", sizeof candidates[i]);
+        if (i == 0) {
+            char c0[512] = {};
+            if (canonVar(candidates[0], c0, sizeof c0 - 48)) strlcpy(candidates[0], c0, sizeof candidates[0] - 48);
+            if (!canWriteProbe(candidates[0])) { rejectCode[0] = 's'; continue; }
+            mkdirP(candidates[0], 0700);
+            if (candidates[0][strlen(candidates[0]) - 1] != '/') strlcat(candidates[0], "/", sizeof candidates[0]);
+            strlcat(candidates[0], "com.apple.metal/", sizeof candidates[0]);
+            mkdirP(candidates[0], 0700);
+        } else if (i == 3) {
+            if (!canWriteProbe(candidates[3])) { rejectCode[3] = 's'; continue; }
+            mkdirP(candidates[3], 0700);
+            if (candidates[3][strlen(candidates[3]) - 1] != '/') strlcat(candidates[3], "/", sizeof candidates[3]);
+        } else if (i == 4) {
+            mkdirP("/private/var/mobile/Library/Caches/com.apple.metal", 0755);
+            mkdirP(candidates[4], 0700);
+        } else if (i >= 5u && i <= 8u) {
+            mkdirP(candidates[i], 0700);
         }
         if (i != 2) strlcat(candidates[i], "m2v", sizeof candidates[i]);
-        mkdir(candidates[i], 0700);
-        if (access(candidates[i], W_OK) != 0) continue;
+        mkdirP(candidates[i], 0700);
+        if (access(candidates[i], W_OK) != 0) { rejectCode[i] = 'a'; continue; }
         ++usable;
         @try {
             device = native_bridge_metal_open(turnip, candidates[i], registryID, nullptr);
@@ -314,6 +455,7 @@ static id clientDevice(unsigned port) {
             lastError = "exception";
         }
         if (device) chosen = i;
+        else rejectCode[i] = 'o';
         if (!device && !lastError[0]) lastError = nmb_last_error();
     }
     if (!device && !usable) {
@@ -335,6 +477,18 @@ static id clientDevice(unsigned port) {
     if (device) {
         if (Gpu *gpu = makeGpu(port)) {
             gpu->mark(0x6820u + chosen);
+            char cmsg[96];
+            const char *cpath = (chosen < 9 && candidates[chosen][0]) ? candidates[chosen] : "none";
+            size_t clen = strlen(cpath);
+            const char *ctail = clen > 40 ? cpath + (clen - 40) : cpath;
+            if (chosen == 1 || chosen == 9) {
+                snprintf(cmsg, sizeof cmsg, "cache=%u f=6%c5%c7%c4%c0%c3%c8%c ..%s\n", chosen,
+                         rejectCode[6], rejectCode[5], rejectCode[7], rejectCode[4],
+                         rejectCode[0], rejectCode[3], rejectCode[8], ctail);
+            } else {
+                snprintf(cmsg, sizeof cmsg, "cache=%u ..%s\n", chosen, ctail);
+            }
+            streamText(*gpu, cmsg);
         }
         gClientPort = port;
 #if !TARGET_OS_OSX

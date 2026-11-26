@@ -606,11 +606,14 @@ int elden_wcd_codec_configure(EldenWcd9395 *w, uint8_t channels, uint8_t adc_gai
     w->swr_bank = (uint8_t)(rd(w, EldenWcdWinSwr2, ELDEN_SWRM_MCP_STATUS) & 1u);
 
     /* 5. LPASS TX Macro (0x06ae0000): DEC0 <- SWR_MIC0 (ADC1/AMIC1), DEC1 <- SWR_MIC1 (ADC2/AMIC4).
-     *    Exact lpass-tx-macro.c order: MUX + CFG0 -> 48 kHz + MUTE + CLK_EN -> HPF SEC2 latch (6 ms)
-     *    -> TX_VOL_CTL AFTER CLK_EN (signed S8, 0x00 = 0 dB). */
+     *    Exact lpass-tx-macro.c order: probe defaults (SEC7 / SWR_AMIC0..1) -> MUX + CFG0 (ADC_DMIC_SEL=0)
+     *    -> 48 kHz + MUTE + CLK_EN -> HPF SEC2 latch (6 ms) -> TX_VOL_CTL AFTER CLK_EN (signed S8, 0x00 = 0 dB). */
+    reg_rmw(w, EldenWcdWinTx, 0x42cu, 0x3fu, 0x0au); /* CDC_TX0_TX_PATH_SEC7 = 0x0a (lpass-tx-macro probe) */
+    wr(w, EldenWcdWinTx, 0xd0u, 0x00u);              /* CDC_TX_TOP_CSR_SWR_AMIC0_CTL = 0 */
+    wr(w, EldenWcdWinTx, 0xd4u, 0x00u);              /* CDC_TX_TOP_CSR_SWR_AMIC1_CTL = 0 */
     reg_rmw(w, EldenWcdWinTx, 0x100u, 0x0fu, 1u);   /* ADC_MUX0_CFG0 = SWR_MIC0 (idx 1) */
     reg_rmw(w, EldenWcdWinTx, 0x104u, 0x03u, 1u);   /* ADC_MUX0_CFG1 = SWR_MIC  (idx 1) */
-    reg_rmw(w, EldenWcdWinTx, 0x404u, (3u << 5) | (3u << 1), 2u << 5); /* 150 Hz HPF, ADC_DEFAULT */
+    reg_rmw(w, EldenWcdWinTx, 0x404u, 0x80u | (3u << 5) | (3u << 1), 2u << 5); /* AMIC, 150 Hz HPF, ADC_DEFAULT */
     reg_rmw(w, EldenWcdWinTx, 0x400u, 0x3fu, 4u | 0x10u); /* 48 kHz + PGA_MUTE */
     reg_rmw(w, EldenWcdWinTx, 0x400u, 0x20u, 0x20u);      /* CLK_EN */
     reg_rmw(w, EldenWcdWinTx, 0x418u, 0x03u, 0x02u);      /* TX0_TX_PATH_SEC2 HPF_F_CHANGE */
@@ -619,7 +622,7 @@ int elden_wcd_codec_configure(EldenWcd9395 *w, uint8_t channels, uint8_t adc_gai
     if (channels == 2u) {
         reg_rmw(w, EldenWcdWinTx, 0x108u, 0x0fu, 2u); /* ADC_MUX1_CFG0 = SWR_MIC1 (idx 2) */
         reg_rmw(w, EldenWcdWinTx, 0x10cu, 0x03u, 1u); /* ADC_MUX1_CFG1 = SWR_MIC  (idx 1) */
-        reg_rmw(w, EldenWcdWinTx, 0x484u, (3u << 5) | (3u << 1), 2u << 5);
+        reg_rmw(w, EldenWcdWinTx, 0x484u, 0x80u | (3u << 5) | (3u << 1), 2u << 5);
         reg_rmw(w, EldenWcdWinTx, 0x480u, 0x3fu, 4u | 0x10u);
         reg_rmw(w, EldenWcdWinTx, 0x480u, 0x20u, 0x20u);
         reg_rmw(w, EldenWcdWinTx, 0x498u, 0x03u, 0x02u);  /* TX1_TX_PATH_SEC2 HPF_F_CHANGE */
@@ -647,5 +650,21 @@ int elden_wcd_set_mute(EldenWcd9395 *w, bool muted)
         reg_rmw(w, EldenWcdWinTx, 0x480u, 0x10u, mbit);
     }
     w->tx_muted = muted;
+    return 0;
+}
+
+int elden_wcd_set_hpf(EldenWcd9395 *w, uint8_t hpf_sel)
+{
+    if (!w || !w->codec_ready) return -19;
+    const uint32_t val = ((uint32_t)(hpf_sel & 3u)) << 5;
+    reg_rmw(w, EldenWcdWinTx, 0x404u, 3u << 5, val);
+    reg_rmw(w, EldenWcdWinTx, 0x418u, 0x03u, 0x02u);
+    reg_rmw(w, EldenWcdWinTx, 0x418u, 0x03u, 0x01u);
+    if (w->ch_mask & 0x02u) {
+        reg_rmw(w, EldenWcdWinTx, 0x484u, 3u << 5, val);
+        reg_rmw(w, EldenWcdWinTx, 0x498u, 0x03u, 0x02u);
+        reg_rmw(w, EldenWcdWinTx, 0x498u, 0x03u, 0x01u);
+    }
+    udelay(w, 6000u);
     return 0;
 }

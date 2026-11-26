@@ -22,6 +22,7 @@
 
 extern "C" {
 __attribute__((weak)) volatile uint32_t sm8750_gcc_vote_owner;
+__attribute__((weak)) bool elden_audio_mic_probe_pending(void);
 void elden_bind_ncc0(unsigned core);
 }
 
@@ -249,8 +250,11 @@ static int runTapLocked(HapticsState *st, unsigned mask, unsigned gain, bool log
 
 static void runSelfTest(HapticsState *st)
 {
-    /* Wait t+3s after probe so audio/boot logs settle and MacBook mic capture is clear. */
+    /* Wait t+3s after probe, and serialize after ELDEN-MIC boot probe so LRA vibration never clips mic capture. */
     IOSleep(3000);
+    for (unsigned waited = 0u; waited < 8000u && elden_audio_mic_probe_pending && elden_audio_mic_probe_pending(); waited += 50u) {
+        IOSleep(50);
+    }
     printf("ELDEN-HAPTICS: self-test start (L 2x -> 300ms -> R 2x -> 300ms -> Dual L+R)\n");
 
     IOLockLock(st->lock);

@@ -32,6 +32,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <dirent.h>
 #include <sys/mman.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
@@ -818,25 +819,30 @@ static NSString *shaderCacheName(const unsigned char uuid[16],uint32_t type,cons
  return @(name);
 }
 static NSString *shaderCachePath(NSString *name) {
+ static std::mutex dirLock;
  static NSString *directory;
- static dispatch_once_t once;
- dispatch_once(&once,^{
-  if(getenv("NATIVE_METAL_NO_SHADER_CACHE"))return;
-  const std::string shared=sharedShaderCacheDirectory();
-  NSMutableArray<NSString *> *roots=[NSMutableArray array];
-  // The process that fills the system cache keeps its replies there, where every process reads them.
-  if(gSystemCacheState==2 && !gCacheRoot.empty())[roots addObject:@(gCacheRoot.c_str())];
-  if(!shared.empty())[roots addObject:@(shared.c_str())];
-  if(!gCacheRoot.empty())[roots addObject:@(gCacheRoot.c_str())];
-  if(NSString *caches=NSSearchPathForDirectoriesInDomains(NSCachesDirectory,NSUserDomainMask,YES).firstObject)[roots addObject:caches];
-  for(NSString *root in roots) {
-   NSString *path=[root stringByAppendingPathComponent:@"native-metal-shaders"];
-   if([[NSFileManager defaultManager] createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil] &&
-      access(path.fileSystemRepresentation,W_OK)==0){directory=path;break;}
+ if(getenv("NATIVE_METAL_NO_SHADER_CACHE"))return nil;
+ NSString *dir=nil;
+ {
+  std::lock_guard<std::mutex> guard(dirLock);
+  if(!directory) {
+   const std::string shared=sharedShaderCacheDirectory();
+   NSMutableArray<NSString *> *roots=[NSMutableArray array];
+   // The process that fills the system cache keeps its replies there, where every process reads them.
+   if(gSystemCacheState==2 && !gCacheRoot.empty())[roots addObject:@(gCacheRoot.c_str())];
+   if(!shared.empty())[roots addObject:@(shared.c_str())];
+   if(!gCacheRoot.empty())[roots addObject:@(gCacheRoot.c_str())];
+   if(NSString *caches=NSSearchPathForDirectoriesInDomains(NSCachesDirectory,NSUserDomainMask,YES).firstObject)[roots addObject:caches];
+   for(NSString *root in roots) {
+    NSString *path=[root stringByAppendingPathComponent:@"native-metal-shaders"];
+    if([[NSFileManager defaultManager] createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil] &&
+       access(path.fileSystemRepresentation,W_OK)==0){directory=path;break;}
+   }
   }
- });
- if(!directory)return nil;
- return [directory stringByAppendingPathComponent:name];
+  dir=directory;
+ }
+ if(!dir)return nil;
+ return [dir stringByAppendingPathComponent:name];
 }
 static bool shaderCacheDecode(NSData *file,NSData **metallib,NSString **warnings) {
  NBShaderCacheHeader header;
@@ -992,11 +998,20 @@ static NSData *codeGenRequest(uint32_t type,const std::vector<uint8_t> &request,
  if(!service){*failure=@"the system's Metal compiler (MTLCompiler.framework) is not available";return nil;}
  __block NSData *metallib=nil;
  __block NSString *warned=nil,*message=nil;
- __block bool called=false;
- {
+ __block bool called=false,hitInsideLock=false;
+ // Never hold `lock` across onLargeStack() (which waits on nb-msl-worker): async stitched compiles run
+ // on nb-msl-worker and call codeGenRequest(), so locking outside onLargeStack() caused an AB-BA deadlock.
+ // Re-checking shaderCacheRead() inside `lock` and writing before unlock also eliminates N-way duplicate
+ // compiles when concurrent GCD workers (e.g. iconservicesagent) miss on the same CoreImage DAG.
+ onLargeStack(^{
   std::lock_guard<std::mutex> guard(lock);
+  NSData *rechecked=nil;NSString *recheckedWarnings=nil;
+  if(shaderCacheRead(cached,cachedName,&rechecked,&recheckedWarnings)) {
+   metallib=rechecked;warned=recheckedWarnings;called=true;hitInsideLock=true;
+   return;
+  }
   const uint64_t compileBegan=nowUs();
-  onLargeStack(^{build(service,nullptr,type,request.data(),request.size(),^(int32_t status,const void *reply,size_t length,const char *why) {
+  build(service,nullptr,type,request.data(),request.size(),^(int32_t status,const void *reply,size_t length,const char *why) {
    called=true;
    uint32_t header=0,warning=0;
    if(reply && length>=16){memcpy(&header,(const uint8_t *)reply+8,4);memcpy(&warning,(const uint8_t *)reply+12,4);}
@@ -1006,12 +1021,17 @@ static NSData *codeGenRequest(uint32_t type,const std::vector<uint8_t> &request,
    }
    if(warning)warned=[[NSString alloc] initWithBytes:(const uint8_t *)reply+header length:warning encoding:NSUTF8StringEncoding];
    metallib=[NSData dataWithBytes:(const uint8_t *)reply+header+warning length:length-header-warning];
-  });});
+  });
   gTimeCompile.add(compileBegan);
+  if(called && !message)shaderCacheWrite(cached,metallib,warned);
+ });
+ if(hitInsideLock) {
+  gCompileCached++;
+  *warnings=warned;*failure=nil;
+  return metallib;
  }
  if(!called)message=@"the Metal compiler did not answer";
  *warnings=warned;*failure=message;
- if(!message)shaderCacheWrite(cached,metallib,warned);
  return message?nil:metallib;
 }
 // Metal source, request 13: two little-endian u64 lengths, the source NUL-padded to a multiple of 4 bytes and the arguments
@@ -5788,7 +5808,7 @@ static char kUserDictionaryKey;
  const uint64_t flushed=flushSurfaces(_surfaces);
  frontStage(traceNumber,self.commitIndex,9,flushed,(uint32_t)_surfaces.count);
  if(scanoutSeedBumpOn() && !self.failedLocally && _surfaces.count)scanoutSeedBump(_surfaces);
- if(!isRenderServer() && !self.failedLocally && _surfaces.count) {   // bili black video: what the GL draw wrote, after completion
+ if(diagOn() && !isRenderServer() && !self.failedLocally && _surfaces.count) {   // bili black video: what the GL draw wrote, after completion
   bool video=false;
   for(NBTexture *texture in _surfaces)if(texture.surface && nbVideoFormat(IOSurfaceGetPixelFormat(texture.surface)))video=true;
   static std::atomic<uint32_t> shown{0},anyShown{0};
@@ -7322,11 +7342,11 @@ static uint64_t sandboxSafePhysicalMemory() {
  NBTexture *texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
  if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}
  if(gLogTextures)logTexture("iosurface",d,surface,plane,base,start-(uintptr_t)base,row,texture!=nil);
- if(!isRenderServer() && nbVideoFormat(IOSurfaceGetPixelFormat(surface))) {   // bili black video: what a video plane import sees
+ if(diagOn() && !isRenderServer() && nbVideoFormat(IOSurfaceGetPixelFormat(surface))) {   // bili black video: what a video plane import sees
   static std::atomic<uint32_t> imports{0};
   const uint32_t n=++imports;gDrawTraceArmed=true;
   if(n<=24 || n%500==0){char tag[24];snprintf(tag,sizeof tag,"vtex#%u",n);kernelPlane(tag,surface,plane,(uint32_t)d.pixelFormat);}
- } else if(!isRenderServer() && IOSurfaceGetWidth(surface)*IOSurfaceGetHeight(surface)>=300000) {   // a video frame VT converted to RGB, a drawable
+ } else if(diagOn() && !isRenderServer() && IOSurfaceGetWidth(surface)*IOSurfaceGetHeight(surface)>=300000) {   // a video frame VT converted to RGB, a drawable
   static std::atomic<uint32_t> others{0};
   const uint32_t n=++others;
   if(n<=8){char tag[24];snprintf(tag,sizeof tag,"otex#%u",n);kernelPlane(tag,surface,plane,(uint32_t)d.pixelFormat);}

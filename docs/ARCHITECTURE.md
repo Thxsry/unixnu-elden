@@ -20,7 +20,7 @@ Qualcomm ABL (Fastboot / boot_a <= 96 MiB)
 
 ## 2. XNU arm64e 4 KiB Kernel & Patch Architecture (`xnu-patches/`)
 
-The kernel runs Apple's `xnu-12377` base patched with the curated 100-patch `arm64e-console-series` plus 2 release patches (`release/0001-release-xnu-compat.patch`, `release/0002-offline-reboot-and-keepalive.patch`):
+The kernel runs Apple's `xnu-12377` base patched with the curated 106-patch `arm64e-console-series` plus 2 release patches (`release/0001-release-xnu-compat.patch`, `release/0002-offline-reboot-and-keepalive.patch`):
 
 - **47-bit User VA on 4 KiB pages:** Keeps PAC signature bits above iOS/iPadOS 27 Objective-C `ISA_MASK`.
 - **16 GiB DRAM Adoption:** 48-page bootstrap tables + `/chosen/darwinboot-memory-excluded` holes + `/chosen/darwinboot-memory-outside` adoption + 16 GiB zone map VA budget.
