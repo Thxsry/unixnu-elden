@@ -233,15 +233,38 @@ fn record_hash(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
+/// Maximum distinct pipeline records retained per process so background system-wide priming or
+/// unbounded churn cannot trigger multi-second warm-up storms on subsequent boots.
+const MAX_PIPELINE_RECORDS: usize = 2048;
+
+std::thread_local! {
+    /// Suppresses recording of newly created pipelines on the current thread (used by the
+    /// background whole-system shader primer so its ~19k system libraries never pollute
+    /// `backboardd`'s per-process warm-up list).
+    static SUPPRESS_PIPELINE_RECORDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_set_suppress_pipeline_records(suppress: bool) {
+    SUPPRESS_PIPELINE_RECORDS.with(|flag| flag.set(suppress));
+}
+
 impl PipelineRecords {
     /// `None` where the directory takes no file (a sandbox's read-only cache) or the program has no name.
     fn open(cache: &str) -> Option<PipelineRecords> {
         let name = std::env::current_exe().ok()?.file_stem()?.to_string_lossy().into_owned();
-        let path = PathBuf::from(cache).join(format!("pipeline-records-{name}.bin"));
+        let legacy = PathBuf::from(cache).join(format!("pipeline-records-{name}.bin"));
+        if legacy.exists() {
+            let _ = std::fs::remove_file(&legacy);
+        }
+        let path = PathBuf::from(cache).join(format!("pipeline-records-v2-{name}.bin"));
         let kept = std::fs::read(&path).unwrap_or_default();
         let (mut seen, mut earlier) = (std::collections::HashSet::new(), Vec::new());
         let mut rest = kept.as_slice();
-        while let Some((length, after)) = rest.split_first_chunk::<4>() {
+        while earlier.len() < MAX_PIPELINE_RECORDS {
+            let Some((length, after)) = rest.split_first_chunk::<4>() else {
+                break;
+            };
             let Some((bytes, after)) = after.split_at_checked(u32::from_le_bytes(*length) as usize) else {
                 break;
             };
@@ -260,13 +283,18 @@ impl PipelineRecords {
 
     fn keep(&self, record: &metal2vulkan_runtime::PipelineRecord) {
         use std::io::Write;
+        if SUPPRESS_PIPELINE_RECORDS.with(|flag| flag.get()) {
+            return;
+        }
         let bytes = record.to_bytes();
         let Ok(length) = u32::try_from(bytes.len()) else {
             return;
         };
-        if !self.0.seen.lock().unwrap_or_else(|e| e.into_inner()).insert(record_hash(&bytes)) {
+        let mut seen = self.0.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= MAX_PIPELINE_RECORDS || !seen.insert(record_hash(&bytes)) {
             return;
         }
+        drop(seen);
         let mut frame = Vec::with_capacity(bytes.len() + 4);
         frame.extend_from_slice(&length.to_le_bytes());
         frame.extend_from_slice(&bytes);
@@ -321,6 +349,7 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         let mut options = DeviceOptions::default();
         options.loader = Some(PathBuf::from(loader.to_string_lossy().into_owned()));
         let mut shader_cache = metal2vulkan_runtime::ShaderCacheOptions::in_directory(cache.to_string_lossy().into_owned());
+        shader_cache.capacity = 2 << 30;
         shader_cache.memory_capacity = if render_server { 64 << 20 } else { 24 << 20 };
         options.shader_cache = shader_cache;
         options.messages = Some(MessageSink::new(observe_message));

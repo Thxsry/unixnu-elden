@@ -66,6 +66,7 @@ uint8_t *nmb_system_cache_read(const char *relative, uint64_t limit, size_t *len
 void nmb_system_cache_verdict(bool accepted, uint64_t bytes);
 /* The translator source the runtime was built from, which keys the shader cache (build-native-metal-bridge.py). */
 const char *nmb_runtime_build(void);
+void nmb_set_suppress_pipeline_records(bool suppress);
 // Linear images made/refused/refused again, shadowed textures, shadow copies, texels copied back, linear passes in place/through copies.
 bool nmb_device_texture_counts(const NmbDevice *, uint64_t out[8]);
 // Records warmed, failed and unread, driver bytes the warm pass added; scheduler passes and batches submitted on the committing thread;

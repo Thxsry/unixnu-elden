@@ -614,15 +614,15 @@ IOReturn A830Gmu::writeCounters()
     };
     const uint32_t busy_mask=gmuReg(A8XX_GMUAO_GPU_CX_BUSY_MASK);
     if(!wr(A830GmuWindowGmu,busy_mask,A830_GMU_CX_BUSY_MASK_VALUE))return access(busy_mask,A830_GMU_CX_BUSY_MASK_VALUE);
-    /* XOCLK_0 [7:0] |= 0x20 (GPU busy, DCVS counter), XOCLK_1 ([15:8] of SELECT_XOCLK_0) = 0x04 (IFPC residency),
-     * and XOCLK_4 ([7:0] of SELECT_XOCLK_1) = 0x04; the upper selectors (BCL) are kept. */
+    /* XOCLK_0 [7:0] |= 0x20 (GPU busy, DCVS counter), XOCLK_1 ([15:8] of SELECT_XOCLK_0) = 0x03 (IFPC power-off cycles),
+     * and XOCLK_4 ([7:0] of SELECT_XOCLK_1) = 0x05 (IFPC collapse count); the upper selectors (BCL) are kept. */
     const uint32_t select0=gmuReg(A8XX_GMUCX_POWER_COUNTER_SELECT_XOCLK_0),select1=gmuReg(A8XX_GMUCX_POWER_COUNTER_SELECT_XOCLK_1);
     uint32_t value=0;
     if(!rd(A830GmuWindowGmu,select0,&value))return access(select0,value);
     value=(value&~(A830_GMU_PWRCNT_SELECT_MASK<<8))|A830_GMU_PWRCNT_XOCLK0_GPU_BUSY|(A830_GMU_PWRCNT_XOCLK1_IFPC<<8);
     if(!wr(A830GmuWindowGmu,select0,value))return access(select0,value);
     if(!rd(A830GmuWindowGmu,select1,&value))return access(select1,value);
-    value=(value&~A830_GMU_PWRCNT_SELECT_MASK)|A830_GMU_PWRCNT_XOCLK1_IFPC;
+    value=(value&~A830_GMU_PWRCNT_SELECT_MASK)|A830_GMU_PWRCNT_XOCLK4_COLLAPSED;
     if(!wr(A830GmuWindowGmu,select1,value))return access(select1,value);
     const struct {uint32_t offset,value;} writes[]={
         {gmuReg(A8XX_GMUCX_POWER_COUNTER_ENABLE),A830_GMU_POWER_COUNTER_ENABLE_VALUE},

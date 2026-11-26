@@ -592,6 +592,15 @@ static void handlePmRequest(unsigned lcdMode, unsigned dsiMode, EldenLcdPm::Requ
                     if (diag.settled_attempted)
                         logBacklightRegisters("pm-wake-settled", diag.settled, diag.settled_result);
                 }
+                if (rc != 0) {
+                    const EldenBacklightRegisters &last =
+                        diag.settled.valid ? diag.settled : diag.initial;
+                    if ((last.valid & (EldenBlValidHigh | EldenBlValidLow | EldenBlValidConfig)) ==
+                        (EldenBlValidHigh | EldenBlValidLow | EldenBlValidConfig)) {
+                        reading.level = static_cast<uint16_t>((unsigned(last.hi & 0x0fu) << 8) | last.lo);
+                        reading.enabled = (last.config & 0x80u) != 0;
+                    }
+                }
                 IOLog("ELDEN_LCD mode=%u source=pm-wake op=on result=%d target=%u level=%u enabled=%u settled=%u\n",
                       lcdMode, rc, unsigned(savedLevel), unsigned(reading.level), unsigned(reading.enabled),
                       unsigned(diag.settled_attempted));
@@ -691,6 +700,15 @@ static void runWorker(thread_call_param_t, thread_call_param_t)
                     logBacklightRegisters("set-settled", diag.settled, diag.settled_result);
             }
             if (rc != 0 || diag.settled_attempted || n <= 8u || (n % 20u) == 0u) {
+                if (rc != 0) {
+                    const EldenBacklightRegisters &last =
+                        diag.settled.valid ? diag.settled : diag.initial;
+                    if ((last.valid & (EldenBlValidHigh | EldenBlValidLow | EldenBlValidConfig)) ==
+                        (EldenBlValidHigh | EldenBlValidLow | EldenBlValidConfig)) {
+                        reading.level = static_cast<uint16_t>((unsigned(last.hi & 0x0fu) << 8) | last.lo);
+                        reading.enabled = (last.config & 0x80u) != 0;
+                    }
+                }
                 IOLog("ELDEN_LCD set_level #%u target=%u result=%d level=%u enabled=%u settled=%u\n",
                       n, unsigned(target), rc, unsigned(reading.level), unsigned(reading.enabled),
                       unsigned(diag.settled_attempted));

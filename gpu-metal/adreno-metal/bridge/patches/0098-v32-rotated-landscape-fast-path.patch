@@ -1,0 +1,1607 @@
+From: Elden v32 GPU Performance <elden@localhost>
+Subject: [PATCH 0098] Direct UBWC rotated image <-> plane compute path and dirty-rect cropping
+
+Eliminate the 3x 14.8 MB staging copies, 3x Barrier::everything stalls, and
+16x DRAM-thrashing untiled 1D RotateTexels dispatch (~5 ms/turn, 39 ms mean
+landscape GPU latency) on rotated IOSurface framebuffers by dispatching a
+single (16, 8, 1) push-descriptor compute shader directly between the pass
+image's compatible unsigned-integer WordView (UBWC-preserved on Adreno 830)
+and the linear IOSurface storage buffer, with pass-frame scissor cropping,
+unzeroed twin allocation, exact COMPUTE_SHADER barrier tracking, and
+left_untouched fast skip for empty passes.
+---
+diff --git a/crates/metal2vulkan-runtime/src/buffer_texture.rs b/crates/metal2vulkan-runtime/src/buffer_texture.rs
+index 3b97c80..f0cc7f4 100644
+--- a/crates/metal2vulkan-runtime/src/buffer_texture.rs
++++ b/crates/metal2vulkan-runtime/src/buffer_texture.rs
+@@ -2027,10 +2027,10 @@ impl Texels {
+         identity: Identity,
+         rotation: u8,
+         extent: [u32; 2],
++        words: Option<WordView>,
+     ) -> Result<ShadowCopies, Error> {
+         let layout = &self.layout;
+         let (buffer, at) = self.buffer.at_for(layout.offset, ReadApart::Texture);
+-        let staging = self.staging(layout, at)?;
+         let frame = Frame {
+             rotation,
+             extent,
+@@ -2038,13 +2038,22 @@ impl Texels {
+             row_pitch: layout.row_pitch,
+             span: layout.end() - layout.offset,
+         };
+-        let hazard = self.options.hazard_tracking_mode()?;
+-        let turn = Box::new(RotatedCopies::new(
+-            self.buffer.generation(),
+-            &staging,
+-            frame,
+-            hazard,
+-        )?);
++        let (staging, turn) = match words.and_then(|words| {
++            RotatedCopies::try_direct(self.buffer.generation(), frame, at, words)
++        }) {
++            Some(direct) => (None, Box::new(direct)),
++            None => {
++                let staging = self.staging(layout, at)?;
++                let hazard = self.options.hazard_tracking_mode()?;
++                let turn = Box::new(RotatedCopies::new(
++                    self.buffer.generation(),
++                    &staging,
++                    frame,
++                    hazard,
++                )?);
++                (Some(staging), turn)
++            }
++        };
+         let (bytes, tracked) = self.buffer.tracked(layout.offset..layout.end());
+         Ok(ShadowCopies {
+             source: ShadowSource::Bytes {
+diff --git a/crates/metal2vulkan-runtime/src/owned_kernel.rs b/crates/metal2vulkan-runtime/src/owned_kernel.rs
+index 60d13e7..dfa1128 100644
+--- a/crates/metal2vulkan-runtime/src/owned_kernel.rs
++++ b/crates/metal2vulkan-runtime/src/owned_kernel.rs
+@@ -168,6 +168,12 @@ pub(super) enum OwnedModule {
+     /// `bind::rotate_texels_module`: a rotated texture's texels moved between its pass's frame
+     /// and its bytes (`rotated.rs`).
+     RotateTexels,
++    /// `bind::rotate_image_store_module`: a rotated texture's pass image fetched through its
++    /// unsigned-integer view and stored directly into the plane's linear bytes (`rotated.rs`).
++    RotateImageStore(ShadowTexelView),
++    /// `bind::rotate_image_load_module`: a rotated texture's plane's linear bytes loaded directly
++    /// into its pass image through its unsigned-integer storage view (`rotated.rs`).
++    RotateImageLoad(ShadowTexelView),
+     /// `bind::ycbcr_convert_module` of one conversion (`YCbCrConversion`: the layout of a
+     /// texture's codes, their range and their matrix): a YCbCr texture's texels converted from
+     /// its surface's two planes into its image (`ycbcr.rs`), which it binds as a storage image:
+@@ -232,7 +238,9 @@ impl OwnedModule {
+     fn images(self) -> u32 {
+         match self {
+             OwnedModule::MipmapFilter(kernel) => u32::from(kernel.fetches()),
+-            OwnedModule::ShadowCopyBack(_) | OwnedModule::ShadowMergeImage(..) => 1,
++            OwnedModule::ShadowCopyBack(_)
++            | OwnedModule::ShadowMergeImage(..)
++            | OwnedModule::RotateImageStore(_) => 1,
+             OwnedModule::ShadowMergeKeptImage(..) => 2,
+             // The combined image sampler of the planes' (or pairs') image.
+             OwnedModule::YCbCrSample(..) | OwnedModule::ChromaSample(_) => 1,
+@@ -258,6 +266,8 @@ impl OwnedModule {
+                 | OwnedModule::ShadowMerge(_)
+                 | OwnedModule::ShadowMergeImage(..)
+                 | OwnedModule::ShadowMergeKeptImage(..)
++                | OwnedModule::RotateImageStore(_)
++                | OwnedModule::RotateImageLoad(_)
+         ) && device.shared().vk().push_descriptor().is_some()
+             && crate::pipeline::objects::pushed_sets_hold_lengths(device)
+     }
+@@ -281,7 +291,8 @@ impl OwnedModule {
+             | OwnedModule::YCbCrSample(..)
+             | OwnedModule::ChromaConvert(_)
+             | OwnedModule::YCbCrWrite
+-            | OwnedModule::ShadowCopyIn(_) => 1,
++            | OwnedModule::ShadowCopyIn(_)
++            | OwnedModule::RotateImageLoad(_) => 1,
+             OwnedModule::ExtendedShadowLoad(_) => 2,
+             _ => 0,
+         }
+@@ -517,6 +528,26 @@ impl OwnedModule {
+                     .map_err(Error::Compile)?;
+                 Ok((module.spirv.to_vec(), 3, 0))
+             }
++            OwnedModule::RotateImageStore(view) => {
++                let module =
++                    metal2vulkan::bind::rotate_image_store_module(device.compile_device(), view)
++                        .map_err(Error::Compile)?;
++                Ok((
++                    module.spirv.to_vec(),
++                    1,
++                    metal2vulkan::bind::RotateImageModule::PUSH_BYTES,
++                ))
++            }
++            OwnedModule::RotateImageLoad(view) => {
++                let module =
++                    metal2vulkan::bind::rotate_image_load_module(device.compile_device(), view)
++                        .map_err(Error::Compile)?;
++                Ok((
++                    module.spirv.to_vec(),
++                    1,
++                    metal2vulkan::bind::RotateImageModule::PUSH_BYTES,
++                ))
++            }
+             OwnedModule::YCbCrRefresh => {
+                 let module = metal2vulkan::bind::ycbcr_refresh_module(device.compile_device())
+                     .map_err(Error::Compile)?;
+@@ -651,6 +682,8 @@ pub(super) struct OwnedKernels {
+     index_rewrites: HashMap<(RewriteProgram, RewritePhase), OwnedKernel>,
+     index_rewrite_runs: HashMap<RewriteProgram, OwnedKernel>,
+     rotate_texels: Option<OwnedKernel>,
++    rotate_image_stores: HashMap<ShadowTexelView, OwnedKernel>,
++    rotate_image_loads: HashMap<ShadowTexelView, OwnedKernel>,
+     rows_copy: Option<OwnedKernel>,
+     icb_reset: Option<OwnedKernel>,
+     pages_gather: Option<OwnedKernel>,
+@@ -750,6 +783,8 @@ impl OwnedKernels {
+         .chain(self.extended_shadow_loads.values().copied())
+         .chain(self.twin_decodes.values().copied())
+         .chain(self.tessellation_scans.values().copied())
++        .chain(self.rotate_image_stores.values().copied())
++        .chain(self.rotate_image_loads.values().copied())
+         {
+             kernel.destroy(raw);
+         }
+@@ -804,6 +839,8 @@ impl OwnedKernels {
+             OwnedModule::ExtendedShadowLoad(form) => self.extended_shadow_loads.get(&form).copied(),
+             OwnedModule::TwinDecode(decode) => self.twin_decodes.get(&decode).copied(),
+             OwnedModule::TessellationScan(kernel) => self.tessellation_scans.get(&kernel).copied(),
++            OwnedModule::RotateImageStore(view) => self.rotate_image_stores.get(&view).copied(),
++            OwnedModule::RotateImageLoad(view) => self.rotate_image_loads.get(&view).copied(),
+             _ => self.slot(which).and_then(|slot| *slot),
+         }
+     }
+@@ -853,6 +890,12 @@ impl OwnedKernels {
+             OwnedModule::TessellationScan(key) => {
+                 self.tessellation_scans.insert(key, kernel);
+             }
++            OwnedModule::RotateImageStore(view) => {
++                self.rotate_image_stores.insert(view, kernel);
++            }
++            OwnedModule::RotateImageLoad(view) => {
++                self.rotate_image_loads.insert(view, kernel);
++            }
+             _ => {
+                 if let Some(slot) = self.slot(which) {
+                     *slot = Some(kernel);
+@@ -898,7 +941,9 @@ impl OwnedKernels {
+             | OwnedModule::ChromaConvert(_)
+             | OwnedModule::ExtendedShadowLoad(_)
+             | OwnedModule::TwinDecode(_)
+-            | OwnedModule::TessellationScan(_) => return None,
++            | OwnedModule::TessellationScan(_)
++            | OwnedModule::RotateImageStore(_)
++            | OwnedModule::RotateImageLoad(_) => return None,
+             OwnedModule::MeshScan => &mut self.mesh_scan,
+             OwnedModule::MeshObjectArguments => &mut self.mesh_object_arguments,
+             OwnedModule::MeshArguments(metal2vulkan::bind::MeshArgumentsForm::Mesh) => {
+diff --git a/crates/metal2vulkan-runtime/src/rotated.rs b/crates/metal2vulkan-runtime/src/rotated.rs
+index 1af34aa..8093942 100644
+--- a/crates/metal2vulkan-runtime/src/rotated.rs
++++ b/crates/metal2vulkan-runtime/src/rotated.rs
+@@ -41,17 +41,19 @@
+ //!   bind only them, so a plane over host pages a rebind moves keeps them: the copies read its
+ //!   `VkBuffer` as they are recorded.
+ 
++use super::binding::{self, Info, SetWrite};
+ use super::buffer::Buffer;
+ use super::error::{internal, Error, RuntimeGap};
+ use super::owned_kernel::{OwnedKernel, OwnedModule, OwnedSets};
+ use super::row_copies::RowCopies;
+ use super::shadow::{self, ShadowStaging};
++use super::shadow_copy_back::WordView;
+ use super::tracker::Barrier;
+ use super::values::{CpuCacheMode, HazardTrackingMode, ResourceOptions, StorageMode};
+ use super::Device;
+ use crate::device::functions::Vk;
+ use ash::vk;
+-use metal2vulkan::bind::RotateTexelsModule;
++use metal2vulkan::bind::{RotateImageModule, RotateTexelsModule};
+ 
+ /// Where a shape lies in the shape buffer, per direction: a multiple of every
+ /// `minStorageBufferOffsetAlignment`.
+@@ -112,6 +114,36 @@ pub(super) fn loads_apart(rotation: u8, extent: [u32; 2]) -> bool {
+     source_map(rotation, extent, Turn::Load) != source_map(rotation, extent, Turn::Keep)
+ }
+ 
++/// The axis-aligned rectangle `[sx0, sy0, sx1, sy1)` in the stored plane that corresponds to the
++/// pass-frame rectangle `[x0, y0, x1, y1)` of a `[width, height]` frame at `rotation` and `turn`.
++pub(super) fn stored_rect(
++    rotation: u8,
++    [width, height]: [u32; 2],
++    [x0, y0, x1, y1]: [u32; 4],
++    turn: Turn,
++) -> [u32; 4] {
++    match (rotation, turn) {
++        (4, Turn::Load) => [y0, x0, y1, x1],
++        (1 | 4, _) => [height - y1, x0, height - y0, x1],
++        (2, _) => [width - x1, height - y1, width - x0, height - y0],
++        (3, _) => [y0, width - x1, y1, width - x0],
++        _ => [x0, y0, x1, y1],
++    }
++}
++
++/// The affine map from a stored-plane texel `(sx, sy)` to the pass-frame texel `(px, py)` for a
++/// `[width, height]` frame at `rotation` and `turn`, as [`RotateImageModule::shape`] takes it.
++pub(super) fn pass_map(rotation: u8, [width, height]: [u32; 2], turn: Turn) -> [i32; 6] {
++    let (w, h) = (width as i32 - 1, height as i32 - 1);
++    match (rotation, turn) {
++        (4, Turn::Load) => [0, 1, 0, 1, 0, 0],
++        (1 | 4, _) => [0, 1, 0, -1, 0, h],
++        (2, _) => [-1, 0, w, 0, -1, h],
++        (3, _) => [0, -1, w, 1, 0, 0],
++        _ => [1, 0, 0, 0, 1, 0],
++    }
++}
++
+ /// The frame a rotated texture's copies turn: its pass's `extent`, its `rotation`, its texels'
+ /// bytes, and the rows of its plane, `row_pitch` apart, which span `span` bytes from the first
+ /// texel to the last.
+@@ -124,41 +156,136 @@ pub(super) struct Frame {
+     pub(super) span: u64,
+ }
+ 
+-/// One direction of the kernel's moves: its shape, where it lies in the shape buffer, and the
+-/// dispatch's workgroups.
+-struct Move {
++/// One direction of the staged kernel's moves: its shape, where it lies in the shape buffer, and
++/// the dispatch's workgroups.
++pub(super) struct Move {
+     shape: [u8; 52],
+     at: u64,
+     groups: [u32; 2],
+ }
+ 
+ /// A rotated texture's turns between its pass's frame and its plane's bytes (the module docs):
+-/// the tight buffer, the shapes, and the kernel's two sets (into the frame, then back).
+-pub(super) struct RotatedCopies {
+-    /// The frame's texels, tight; held for the texture's life. No command's uses name it: every
+-    /// copy writes the frame's image or the plane's bytes, so the tracker orders it after every
+-    /// other copy of the texture, and each records a full barrier first.
+-    _tight: Buffer,
+-    tight_raw: vk::Buffer,
+-    /// The tight buffer's copies to and from the frame's image.
+-    regions: [vk::BufferImageCopy; 1],
+-    /// The two shapes; held for the texture's life.
+-    _shapes: Buffer,
+-    shapes_raw: vk::Buffer,
+-    /// Into the frame by Metal's load ([`Turn::Load`]), then back ([`Turn::Store`]).
+-    moves: [Move; 2],
+-    /// The shape of the move into the frame by the inverse of the store ([`Turn::Keep`]): the
+-    /// first move's, with its slot, set and workgroups.
+-    keep: [u8; 52],
+-    /// Whether the load and the keep differ ([`loads_apart`]).
+-    apart: bool,
+-    kernel: OwnedKernel,
+-    sets: OwnedSets,
++/// either one direct 2D compute dispatch between the pass image's UBWC/optimal unsigned-integer
++/// view and the plane's linear storage buffer (push descriptors, zero staging buffers, full
++/// dirty-rect scissor cropping), or the staged fallback through tight and staging buffers.
++pub(super) enum RotatedCopies {
++    Direct {
++        rotation: u8,
++        extent: [u32; 2],
++        plane_offset: u64,
++        apart: bool,
++        bind_offset: u64,
++        bind_range: u64,
++        first_word: u32,
++        row_words: u32,
++        view: vk::ImageView,
++        store_kernel: OwnedKernel,
++        load_kernel: OwnedKernel,
++        store_map: [i32; 6],
++        load_map: [i32; 6],
++        keep_map: [i32; 6],
++    },
++    Staged {
++        extent: [u32; 2],
++        plane_offset: u64,
++        apart: bool,
++        _tight: Buffer,
++        tight_raw: vk::Buffer,
++        regions: [vk::BufferImageCopy; 1],
++        _shapes: Buffer,
++        shapes_raw: vk::Buffer,
++        moves: [Move; 2],
++        keep: [u8; 52],
++        kernel: OwnedKernel,
++        sets: OwnedSets,
++    },
+ }
+ 
++// SAFETY: every field (`Buffer`, `OwnedKernel`, `OwnedSets`, Vulkan handles, and plain data) is
++// `Send + Sync`; the explicit impl avoids auto-trait recursion overflow across `ShadowTarget`.
++unsafe impl Send for RotatedCopies {}
++// SAFETY: as above.
++unsafe impl Sync for RotatedCopies {}
++
+ impl RotatedCopies {
+-    /// The turns of `frame` through `staging`, the staging buffer of its plane's bytes (at least
+-    /// `span` rounded up to 4 bytes long), of the texture's `hazard` tracking. Refused as
++    /// Try the direct image <-> plane compute path on `device` through the pass image's storage
++    /// and sampled [`WordView`]; returns `None` when the device, format, alignment, or limits
++    /// require the staged fallback.
++    pub(super) fn try_direct(
++        device: &Device,
++        frame: Frame,
++        plane_offset: u64,
++        words: WordView,
++    ) -> Option<RotatedCopies> {
++        if !words.stores
++            || device.shared().vk().push_descriptor().is_none()
++            || !crate::pipeline::objects::pushed_sets_hold_lengths(device)
++        {
++            return None;
++        }
++        let Frame {
++            rotation,
++            extent: [width, height],
++            texel_bytes,
++            row_pitch,
++            span,
++        } = frame;
++        let expected = 4 * u64::from(words.texel.words());
++        if width == 0
++            || height == 0
++            || texel_bytes != expected
++            || !plane_offset.is_multiple_of(4)
++            || !row_pitch.is_multiple_of(4)
++            || !span.is_multiple_of(4)
++        {
++            return None;
++        }
++        let limits = &device.properties().description.limits;
++        let align = limits.min_storage_buffer_offset_alignment.max(4);
++        let bind_offset = plane_offset - plane_offset % align;
++        let bind_range = plane_offset.checked_add(span)?.checked_sub(bind_offset)?;
++        if bind_range == 0 || bind_range > u64::from(limits.max_storage_buffer_range) {
++            return None;
++        }
++        let [sw, sh] = stored_extent(rotation, [width, height]);
++        let groups = RotateImageModule::groups([sw, sh]);
++        if groups[0] > limits.max_compute_work_group_count[0]
++            || groups[1] > limits.max_compute_work_group_count[1]
++        {
++            return None;
++        }
++        let first_word = u32::try_from((plane_offset - bind_offset) / 4).ok()?;
++        let row_words = u32::try_from(row_pitch / 4).ok()?;
++        let store_kernel = device
++            .owned_kernel(OwnedModule::RotateImageStore(words.texel))
++            .ok()?;
++        let load_kernel = device
++            .owned_kernel(OwnedModule::RotateImageLoad(words.texel))
++            .ok()?;
++        if !store_kernel.pushed || !load_kernel.pushed {
++            return None;
++        }
++        let extent = [width, height];
++        Some(RotatedCopies::Direct {
++            rotation,
++            extent,
++            plane_offset,
++            apart: loads_apart(rotation, extent),
++            bind_offset,
++            bind_range,
++            first_word,
++            row_words,
++            view: words.view,
++            store_kernel,
++            load_kernel,
++            store_map: pass_map(rotation, extent, Turn::Store),
++            load_map: pass_map(rotation, extent, Turn::Load),
++            keep_map: pass_map(rotation, extent, Turn::Keep),
++        })
++    }
++
++    /// The staged turns of `frame` through `staging`, the staging buffer of its plane's bytes (at
++    /// least `span` rounded up to 4 bytes long), of the texture's `hazard` tracking. Refused as
+     /// `new_buffer` refuses the tight and shape buffers, and (`NotImplemented(RotatedTexture)`)
+     /// where a buffer runs past the device's `maxStorageBufferRange` or a dispatch past its
+     /// `maxComputeWorkGroupCount`.
+@@ -276,7 +403,10 @@ impl RotatedCopies {
+                 depth: 1,
+             },
+         }];
+-        Ok(RotatedCopies {
++        Ok(RotatedCopies::Staged {
++            extent: [width, height],
++            plane_offset: staging.into.src_offset,
++            apart: loads_apart(rotation, [width, height]),
+             _tight: tight,
+             tight_raw,
+             regions,
+@@ -284,7 +414,6 @@ impl RotatedCopies {
+             shapes_raw,
+             moves,
+             keep,
+-            apart: loads_apart(rotation, [width, height]),
+             kernel,
+             sets,
+         })
+@@ -293,11 +422,38 @@ impl RotatedCopies {
+     /// Whether a pass that draws loads the frame other than by the inverse of its store
+     /// ([`loads_apart`]).
+     pub(super) fn loads_apart(&self) -> bool {
+-        self.apart
++        match self {
++            RotatedCopies::Direct { apart, .. } | RotatedCopies::Staged { apart, .. } => *apart,
++        }
+     }
+ 
+-    /// Record the `turn` of the frame's `image` from `bytes` (the plane's `VkBuffer`) through
+-    /// `staging`, into the frame or back, its rows back by `back` (`shadow::record_back`).
++    /// Whether these turns use the direct image <-> plane compute path (no staging buffers).
++    pub(super) fn is_direct(&self) -> bool {
++        matches!(self, RotatedCopies::Direct { .. })
++    }
++
++    /// Whether copies in and back may be cropped to a pass-frame scissor rectangle.
++    pub(super) fn cuts(&self) -> bool {
++        self.is_direct() && !self.loads_apart()
++    }
++
++    /// The pass-frame extent `[width, height]`.
++    pub(super) fn extent(&self) -> [u32; 2] {
++        match self {
++            RotatedCopies::Direct { extent, .. } | RotatedCopies::Staged { extent, .. } => *extent,
++        }
++    }
++
++    /// Byte offset of the plane's first texel in its backing `VkBuffer`.
++    pub(super) fn first_byte(&self) -> u64 {
++        match self {
++            RotatedCopies::Direct { plane_offset, .. }
++            | RotatedCopies::Staged { plane_offset, .. } => *plane_offset,
++        }
++    }
++
++    /// Record the `turn` of the frame's `image` from/to `bytes` (the plane's `VkBuffer`),
++    /// cropped to `area` where direct and supported. Returns whether any work was recorded.
+     ///
+     /// # Safety
+     ///
+@@ -309,60 +465,162 @@ impl RotatedCopies {
+         device: &Vk,
+         command_buffer: vk::CommandBuffer,
+         image: vk::Image,
+-        (bytes, staging): (vk::Buffer, &ShadowStaging),
++        (bytes, staging): (vk::Buffer, Option<&ShadowStaging>),
+         turn: Turn,
++        area: Option<[u32; 4]>,
+         back: Option<&RowCopies>,
+-    ) {
+-        let into = turn != Turn::Store;
+-        let (step, shape, set) = match turn {
+-            Turn::Load => (&self.moves[0], &self.moves[0].shape, self.sets.sets[0]),
+-            Turn::Keep => (&self.moves[0], &self.keep, self.sets.sets[0]),
+-            Turn::Store => (&self.moves[1], &self.moves[1].shape, self.sets.sets[1]),
+-        };
+-        let general = vk::ImageLayout::GENERAL;
+-        // SAFETY: the caller's contract; the copies lie in the buffers and the image (planned
+-        // when the texture was made), the shape's 52 bytes fit its slot, and the sets bind the
+-        // texture's own buffers.
+-        unsafe {
+-            Barrier::everything().record(device, command_buffer);
+-            if into {
+-                device.cmd_copy_buffer(command_buffer, bytes, staging.raw(), &[staging.into]);
+-            } else {
+-                device.cmd_copy_image_to_buffer(
+-                    command_buffer,
+-                    image,
+-                    general,
+-                    self.tight_raw,
+-                    &self.regions,
+-                );
++    ) -> bool {
++        match self {
++            RotatedCopies::Direct {
++                rotation,
++                extent,
++                apart,
++                bind_offset,
++                bind_range,
++                first_word,
++                row_words,
++                view,
++                store_kernel,
++                load_kernel,
++                store_map,
++                load_map,
++                keep_map,
++                ..
++            } => {
++                if bytes == vk::Buffer::null() {
++                    return false;
++                }
++                let Some(push) = device.push_descriptor() else {
++                    return false;
++                };
++                let [w, h] = *extent;
++                let rect = match area.filter(|_| !*apart) {
++                    Some([x0, y0, x1, y1]) => [x0, y0, x1.min(w), y1.min(h)],
++                    None => [0, 0, w, h],
++                };
++                if rect[0] >= rect[2] || rect[1] >= rect[3] {
++                    return false;
++                }
++                let [sx0, sy0, sx1, sy1] = stored_rect(*rotation, *extent, rect, turn);
++                let [rw, rh] = [sx1 - sx0, sy1 - sy0];
++                let (kernel, map, image_ty) = match turn {
++                    Turn::Store => (store_kernel, *store_map, vk::DescriptorType::SAMPLED_IMAGE),
++                    Turn::Load => (load_kernel, *load_map, vk::DescriptorType::STORAGE_IMAGE),
++                    Turn::Keep => (load_kernel, *keep_map, vk::DescriptorType::STORAGE_IMAGE),
++                };
++                let writes = [
++                    SetWrite {
++                        binding: RotateImageModule::IMAGE_BINDING,
++                        element: 0,
++                        ty: image_ty,
++                        info: Info::Image(vk::DescriptorImageInfo {
++                            sampler: vk::Sampler::null(),
++                            image_view: *view,
++                            image_layout: vk::ImageLayout::GENERAL,
++                        }),
++                    },
++                    SetWrite {
++                        binding: RotateImageModule::BYTES_BINDING,
++                        element: 0,
++                        ty: vk::DescriptorType::STORAGE_BUFFER,
++                        info: Info::Buffer(vk::DescriptorBufferInfo {
++                            buffer: bytes,
++                            offset: *bind_offset,
++                            range: *bind_range,
++                        }),
++                    },
++                ];
++                let shape =
++                    RotateImageModule::shape([sx0, sy0], [rw, rh], *row_words, *first_word, map);
++                let groups = RotateImageModule::groups([rw, rh]);
++                let point = vk::PipelineBindPoint::COMPUTE;
++                // SAFETY: the caller's contract; descriptors and push constants lie within the
++                // image and buffer bounds checked in `try_direct`.
++                unsafe {
++                    device.cmd_bind_pipeline(command_buffer, point, kernel.pipeline);
++                    binding::push_set(push, command_buffer, point, kernel.layout, &writes);
++                    device.cmd_push_constants(
++                        command_buffer,
++                        kernel.layout,
++                        vk::ShaderStageFlags::COMPUTE,
++                        0,
++                        &shape,
++                    );
++                    device.cmd_dispatch(command_buffer, groups[0], groups[1], 1);
++                }
++                true
+             }
+-            device.cmd_update_buffer(command_buffer, self.shapes_raw, step.at, shape);
+-            Barrier::everything().record(device, command_buffer);
+-            device.cmd_bind_pipeline(
+-                command_buffer,
+-                vk::PipelineBindPoint::COMPUTE,
+-                self.kernel.pipeline,
+-            );
+-            device.cmd_bind_descriptor_sets(
+-                command_buffer,
+-                vk::PipelineBindPoint::COMPUTE,
+-                self.kernel.layout,
+-                0,
+-                &[set],
+-                &[],
+-            );
+-            device.cmd_dispatch(command_buffer, step.groups[0], step.groups[1], 1);
+-            Barrier::everything().record(device, command_buffer);
+-            if into {
+-                device.cmd_copy_buffer_to_image(
+-                    command_buffer,
+-                    self.tight_raw,
+-                    image,
+-                    general,
+-                    &self.regions,
+-                );
+-            } else {
+-                shadow::record_back(device, command_buffer, (staging, bytes), back);
++            RotatedCopies::Staged {
++                tight_raw,
++                regions,
++                shapes_raw,
++                moves,
++                keep,
++                kernel,
++                sets,
++                ..
++            } => {
++                let Some(staging) = staging else {
++                    return false;
++                };
++                let into = turn != Turn::Store;
++                let (step, shape, set) = match turn {
++                    Turn::Load => (&moves[0], &moves[0].shape, sets.sets[0]),
++                    Turn::Keep => (&moves[0], keep, sets.sets[0]),
++                    Turn::Store => (&moves[1], &moves[1].shape, sets.sets[1]),
++                };
++                let general = vk::ImageLayout::GENERAL;
++                // SAFETY: the caller's contract; the copies lie in the buffers and the image
++                // (planned when the texture was made), the shape's 52 bytes fit its slot, and the
++                // sets bind the texture's own buffers.
++                unsafe {
++                    Barrier::everything().record(device, command_buffer);
++                    if into {
++                        device.cmd_copy_buffer(
++                            command_buffer,
++                            bytes,
++                            staging.raw(),
++                            &[staging.into],
++                        );
++                    } else {
++                        device.cmd_copy_image_to_buffer(
++                            command_buffer,
++                            image,
++                            general,
++                            *tight_raw,
++                            regions,
++                        );
++                    }
++                    device.cmd_update_buffer(command_buffer, *shapes_raw, step.at, shape);
++                    Barrier::everything().record(device, command_buffer);
++                    device.cmd_bind_pipeline(
++                        command_buffer,
++                        vk::PipelineBindPoint::COMPUTE,
++                        kernel.pipeline,
++                    );
++                    device.cmd_bind_descriptor_sets(
++                        command_buffer,
++                        vk::PipelineBindPoint::COMPUTE,
++                        kernel.layout,
++                        0,
++                        &[set],
++                        &[],
++                    );
++                    device.cmd_dispatch(command_buffer, step.groups[0], step.groups[1], 1);
++                    Barrier::everything().record(device, command_buffer);
++                    if into {
++                        device.cmd_copy_buffer_to_image(
++                            command_buffer,
++                            *tight_raw,
++                            image,
++                            general,
++                            regions,
++                        );
++                    } else {
++                        shadow::record_back(device, command_buffer, (staging, bytes), back);
++                    }
++                }
++                true
+             }
+         }
+     }
+diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
+index 0ae61e1..5232577 100644
+--- a/crates/metal2vulkan-runtime/src/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/shadow.rs
+@@ -826,11 +826,12 @@ pub(super) enum ShadowTarget {
+     },
+     /// A texture buffer's staging buffer, which its bindings view.
+     Buffer(ShadowStaging),
+-    /// A rotated texture's image of its pass's frame: `staging` holds the bytes as laid out, and
+-    /// `turn` moves them to and from the image, turned (`rotated.rs`).
++    /// A rotated texture's image of its pass's frame: `turn` moves texels between the image and
++    /// the plane's bytes directly where supported, or through `staging` on the staged fallback
++    /// (`rotated.rs`).
+     Rotated {
+         image: vk::Image,
+-        staging: ShadowStaging,
++        staging: Option<ShadowStaging>,
+         turn: Box<RotatedCopies>,
+     },
+     /// A heap's two-plane extended-range texture's image: `staging` holds its two planes as
+@@ -1040,6 +1041,10 @@ impl ShadowCopies {
+                     },
+                 ..
+             } => regions.len() == 1,
++            ShadowSource::Bytes {
++                target: ShadowTarget::Rotated { turn, .. },
++                ..
++            } => turn.cuts(),
+             ShadowSource::Image {
+                 regions,
+                 through: None,
+@@ -1234,7 +1239,9 @@ impl ShadowCopies {
+     pub(super) fn left_untouched(&self) -> bool {
+         match &self.source {
+             ShadowSource::Bytes { target, .. } => {
+-                matches!(target, ShadowTarget::Image { .. }) && self.writes_reach_truth()
++                (matches!(target, ShadowTarget::Image { .. })
++                    || matches!(target, ShadowTarget::Rotated { turn, .. } if !turn.loads_apart()))
++                    && self.writes_reach_truth()
+             }
+             ShadowSource::YCbCrWrite { write_back, .. } => write_back.loads(),
+             ShadowSource::Image { .. } | ShadowSource::Converted { .. } => false,
+@@ -1270,6 +1277,10 @@ impl ShadowCopies {
+         let Some([x0, y0, x1, y1]) = area else {
+             return true;
+         };
++        if let Some(ShadowTarget::Rotated { turn, .. }) = self.target() {
++            let [width, height] = turn.extent();
++            return x0 == 0 && y0 == 0 && x1 >= width && y1 >= height;
++        }
+         let regions = (self.target()).and_then(|target| target.image_regions(true));
+         let Some([region]) = regions else {
+             return false;
+@@ -1285,6 +1296,10 @@ impl ShadowCopies {
+     /// Every texel of a one-region 2D texture's image over a buffer's bytes, `[x0, y0, x1, y1)`, as
+     /// [`covers`](Self::covers) takes a rectangle; `None` for any other shadow.
+     pub(super) fn whole_area(&self) -> Option<[u32; 4]> {
++        if let Some(ShadowTarget::Rotated { turn, .. }) = self.target() {
++            let [width, height] = turn.extent();
++            return Some([0, 0, width, height]);
++        }
+         let [region] = (self.target())?.image_regions(true)? else {
+             return None;
+         };
+@@ -1449,9 +1464,9 @@ impl ShadowCopies {
+                 ..
+             }
+             | ShadowTarget::Buffer(staging)
+-            | ShadowTarget::Rotated { staging, .. }
+             | ShadowTarget::Planes { staging, .. }
+             | ShadowTarget::Tiled { staging, .. } => Some(staging.into.src_offset),
++            ShadowTarget::Rotated { turn, .. } => Some(turn.first_byte()),
+             // Slice 0's region starts at the first texel.
+             ShadowTarget::Image { regions, .. } => {
+                 Some(regions.first().map_or(0, |region| region.buffer_offset))
+@@ -2331,10 +2346,14 @@ impl ShadowCopy {
+                 ..
+             }
+             | ShadowTarget::Buffer(staging)
+-            | ShadowTarget::Rotated { staging, .. }
++            | ShadowTarget::Rotated {
++                staging: Some(staging),
++                ..
++            }
+             | ShadowTarget::Planes { staging, .. }
+             | ShadowTarget::Tiled { staging, .. } => staging,
+-            ShadowTarget::Image { staging: None, .. } => return None,
++            ShadowTarget::Image { staging: None, .. }
++            | ShadowTarget::Rotated { staging: None, .. } => return None,
+         };
+         let back = staging.back.clone();
+         Some(RowCopies::new(device, staging.raw(), buffer.raw(), back))
+@@ -2418,6 +2437,10 @@ impl ShadowCopy {
+     /// (`ShadowMerge::dispatches`) that kernel, and a converted texture's copy in its refresh and
+     /// its conversion, dispatched through indirect arguments.
+     pub(super) fn stages(&self) -> vk::PipelineStageFlags2 {
++        let direct_rotated = matches!(
++            self.copies.target(),
++            Some(ShadowTarget::Rotated { turn, .. }) if turn.is_direct()
++        );
+         let tiled = matches!(self.copies.target(), Some(ShadowTarget::Tiled { .. }));
+         let rotated = tiled
+             || matches!(
+@@ -2438,6 +2461,7 @@ impl ShadowCopy {
+             Step::Merge(_) => {
+                 vk::PipelineStageFlags2::TRANSFER | vk::PipelineStageFlags2::COMPUTE_SHADER
+             }
++            Step::Into | Step::Back if direct_rotated => vk::PipelineStageFlags2::COMPUTE_SHADER,
+             Step::Into | Step::Back if rotated => {
+                 vk::PipelineStageFlags2::TRANSFER | vk::PipelineStageFlags2::COMPUTE_SHADER
+             }
+@@ -2532,6 +2556,55 @@ impl ShadowCopy {
+                 Step::Keep(_) | Step::Merge(_) => Vec::new(),
+             };
+         }
++        if matches!(
++            c.target(),
++            Some(ShadowTarget::Rotated { turn, .. }) if turn.is_direct()
++        ) {
++            return match &self.step {
++                Step::Into => vec![
++                    Use::reads(
++                        truth,
++                        c.tracked,
++                        range,
++                        Access::new(
++                            vk::PipelineStageFlags2::COMPUTE_SHADER,
++                            vk::AccessFlags2::SHADER_STORAGE_READ,
++                        ),
++                    ),
++                    Use::writes(
++                        c.shadow_key,
++                        c.tracked,
++                        c.shadow_range.clone(),
++                        Access::new(
++                            vk::PipelineStageFlags2::COMPUTE_SHADER,
++                            vk::AccessFlags2::SHADER_STORAGE_WRITE,
++                        ),
++                    ),
++                ],
++                Step::Back => vec![
++                    Use::reads(
++                        c.shadow_key,
++                        c.tracked,
++                        c.shadow_range.clone(),
++                        Access::new(
++                            vk::PipelineStageFlags2::COMPUTE_SHADER,
++                            vk::AccessFlags2::SHADER_SAMPLED_READ,
++                        ),
++                    ),
++                    Use::writes(
++                        truth,
++                        c.tracked,
++                        range,
++                        Access::new(
++                            vk::PipelineStageFlags2::COMPUTE_SHADER,
++                            vk::AccessFlags2::SHADER_STORAGE_WRITE,
++                        ),
++                    ),
++                ],
++                Step::Keep(merge) => merge.keep_uses(c),
++                Step::Merge(merge) => merge.merge_uses(c),
++            };
++        }
+         match &self.step {
+             Step::Into => vec![
+                 Use::reads(truth, c.tracked, range, read),
+@@ -2840,17 +2913,17 @@ impl ShadowCopy {
+                     (false, _) => Turn::Store,
+                 };
+                 // SAFETY: the caller's contract, which the turn's record takes.
+-                unsafe {
++                return unsafe {
+                     turn.record(
+                         device,
+                         command_buffer,
+                         *image,
+-                        (buffer, staging),
++                        (buffer, staging.as_ref()),
+                         turned,
++                        self.area,
+                         back,
+-                    );
+-                }
+-                return true;
++                    )
++                };
+             }
+             ShadowTarget::Planes {
+                 image,
+diff --git a/crates/metal2vulkan-runtime/src/tests/rotated.rs b/crates/metal2vulkan-runtime/src/tests/rotated.rs
+index 93135d2..ddbaef1 100644
+--- a/crates/metal2vulkan-runtime/src/tests/rotated.rs
++++ b/crates/metal2vulkan-runtime/src/tests/rotated.rs
+@@ -1,7 +1,9 @@
+ //! `rotated`: where a rotated texture's turns put each texel, against Metal's measured rule
+ //! (the loads).
+ 
+-use super::super::rotated::{loads_apart, quarter, source_map, stored_extent, Turn};
++use super::super::rotated::{
++    loads_apart, pass_map, quarter, source_map, stored_extent, stored_rect, Turn,
++};
+ 
+ /// Where Metal stores a pass's texel `(x, y)` of a `w x h` frame at `rotation` (measured).
+ fn metal_stores(rotation: u8, (w, h): (i32, i32), (x, y): (i32, i32)) -> (i32, i32) {
+@@ -108,3 +110,43 @@ fn a_loaded_and_stored_frame_lands_where_metal_puts_it() {
+     assert_eq!(apply(load, apply(back, (0, 0))), (31, 0));
+     assert_eq!(apply(load, apply(back, (20, 30))), (11, 30));
+ }
++
++#[test]
++fn stored_rect_and_pass_map_match_metal_for_every_rotation_and_subrect() {
++    for rotation in 0..=4u8 {
++        let (w, h) = (32u32, 20u32);
++        let [sw, sh] = stored_extent(rotation, [w, h]);
++        let rect = [5u32, 3, 27, 17];
++        for turn in [Turn::Load, Turn::Keep, Turn::Store] {
++            let [sx0, sy0, sx1, sy1] = stored_rect(rotation, [w, h], rect, turn);
++            assert!(sx0 < sx1 && sx1 <= sw && sy0 < sy1 && sy1 <= sh);
++            assert_eq!(
++                (sx1 - sx0) * (sy1 - sy0),
++                (rect[2] - rect[0]) * (rect[3] - rect[1])
++            );
++            let pm = pass_map(rotation, [w, h], turn);
++            let mut visited = 0u32;
++            for sy in sy0..sy1 {
++                for sx in sx0..sx1 {
++                    let (px, py) = apply(pm, (sx as i32, sy as i32));
++                    assert!(
++                        px >= rect[0] as i32
++                            && px < rect[2] as i32
++                            && py >= rect[1] as i32
++                            && py < rect[3] as i32,
++                        "r={rotation} {turn:?} ({sx},{sy}) -> ({px},{py}) outside {rect:?}"
++                    );
++                    let expected_stored = match turn {
++                        Turn::Load => metal_loads(rotation, (w as i32, h as i32), (px, py)),
++                        Turn::Keep | Turn::Store => {
++                            metal_stores(rotation, (w as i32, h as i32), (px, py))
++                        }
++                    };
++                    assert_eq!(expected_stored, (sx as i32, sy as i32));
++                    visited += 1;
++                }
++            }
++            assert_eq!(visited, (rect[2] - rect[0]) * (rect[3] - rect[1]));
++        }
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/texture/rotation.rs b/crates/metal2vulkan-runtime/src/texture/rotation.rs
+index 6b3bb78..09ec27f 100644
+--- a/crates/metal2vulkan-runtime/src/texture/rotation.rs
++++ b/crates/metal2vulkan-runtime/src/texture/rotation.rs
+@@ -44,15 +44,17 @@ use super::super::buffer_texture::Texels;
+ use super::super::degradation::Degradation;
+ use super::super::error::{internal, Error, RuntimeGap};
+ use super::super::image_plan::plan_image;
++use super::super::resource::Identity;
+ use super::super::rotated;
++use super::super::shadow_copy_back::{with_word_view, WordView};
+ use super::super::texture_descriptor::{texture_usage, TextureDescriptor, TextureLayout};
+ use super::super::values::ResourceOptions;
+ use super::super::view_plan::{ViewRecord, ViewRequest};
+ use super::super::Device;
+-use super::{image_error, texture_aspects, IdUse, Image, Storage, Texture};
++use super::{image_error, texture_aspects, IdUse, Image, Storage, Texture, VkView};
+ use metal2vulkan::metal::format::is_depth_stencil;
+ use metal2vulkan::metal::{PixelFormat, TextureType};
+-use metal2vulkan::vk::ImageUsageFlags;
++use metal2vulkan::vk::{ComponentMapping, ImageAspectFlags, ImageUsageFlags, ImageViewType};
+ use std::sync::Arc;
+ 
+ /// The formats a rotated texture is measured to take views between (the module docs): the
+@@ -280,10 +282,15 @@ impl Device {
+         layout: &TextureLayout,
+         rotation: u8,
+     ) -> Result<Storage, Error> {
+-        let image = self.copied_image(call, layout, descriptor, turned.options())?;
++        let (image, words) = self.copied_image_with_words(call, layout, descriptor, turned.options())?;
+         let [width, height, _] = layout.extent;
+-        let copies =
+-            turned.rotated_copies(image.raw.get(), image.identity, rotation, [width, height])?;
++        let copies = turned.rotated_copies(
++            image.raw.get(),
++            image.identity,
++            rotation,
++            [width, height],
++            words,
++        )?;
+         let reason = || {
+             let [stored_width, stored_height] = rotated::stored_extent(rotation, [width, height]);
+             format!(
+@@ -310,6 +317,69 @@ impl Device {
+         })
+     }
+ 
++    /// Like [`copied_image`](Self::copied_image), for a rotated texture's render twin: requests a
++    /// compatible unsigned-integer sampled+storage [`WordView`] when the device supports push
++    /// descriptors so [`RotatedCopies::try_direct`] can turn texels directly between the UBWC
++    /// pass image and the plane's linear buffer, and starts the shadow image unzeroed.
++    fn copied_image_with_words(
++        &self,
++        call: &'static str,
++        layout: &TextureLayout,
++        descriptor: &TextureDescriptor,
++        options: ResourceOptions,
++    ) -> Result<(Image, Option<WordView>), Error> {
++        let facts = self
++            .shared()
++            .textures
++            .facts(self.compile_device().profile());
++        let usage = texture_usage(descriptor.usage, descriptor.swizzle);
++        let plan = plan_image(layout, usage, false, &facts)
++            .map_err(|refusal| image_error(call, refusal))?;
++        let plan = self.with_undeclared_usage(plan, layout, usage, &facts)?;
++        if !plan
++            .usage
++            .contains(ImageUsageFlags::TRANSFER_SRC | ImageUsageFlags::TRANSFER_DST)
++        {
++            return Err(Error::NotImplemented(RuntimeGap::RotatedTexture));
++        }
++        let can_push = self.shared().vk().push_descriptor().is_some()
++            && crate::pipeline::objects::pushed_sets_hold_lengths(self);
++        let (plan, word) = match can_push {
++            true => with_word_view(plan, &facts, true),
++            false => (plan, None),
++        };
++        let hazard = options.hazard_tracking_mode()?;
++        let private = TextureDescriptor {
++            resource_options: ResourceOptions::private(),
++            ..*descriptor
++        };
++        let identity = Identity::new(hazard, false);
++        let image =
++            self.new_image_as_it_lies(plan, layout, &private, identity, Device::runtime_owner)?;
++        let words = word.and_then(|(format, texel, stores)| {
++            if !stores {
++                return None;
++            }
++            let view = image.own_view(&VkView {
++                view_type: ImageViewType::TYPE_2D,
++                format,
++                components: ComponentMapping::IDENTITY,
++                aspect: ImageAspectFlags::COLOR,
++                base_level: 0,
++                level_count: 1,
++                base_layer: 0,
++                layer_count: 1,
++                usage: ImageUsageFlags::SAMPLED | ImageUsageFlags::STORAGE,
++            });
++            view.ok().map(|view| WordView {
++                view,
++                texel,
++                stores: true,
++            })
++        });
++        Ok((image, words))
++    }
++
+     /// A private image of `layout` for `descriptor`'s usage, of the hazard tracking of `options`,
+     /// that copies take texels into and out of: a rotated texture's or its twin's. Refused as
+     /// `new_texture` refuses the image, and (`NotImplemented(RotatedTexture)`) where the device
+diff --git a/crates/metal2vulkan/src/bind/mod.rs b/crates/metal2vulkan/src/bind/mod.rs
+index 99a9c62..3c59056 100644
+--- a/crates/metal2vulkan/src/bind/mod.rs
++++ b/crates/metal2vulkan/src/bind/mod.rs
+@@ -323,7 +323,10 @@ pub use plane_bytes_copy::{
+ pub use plane_copy::{plane_copy_module, PlaneCopyModule, PlaneRows};
+ pub use plane_words::{plane_words_module, PlaneWordsModule};
+ pub use pvrtc_decode::{pvrtc_decode_module, PvrtcDecode};
+-pub use rotate_texels::{rotate_texels_module, RotateTexelsModule};
++pub use rotate_texels::{
++    rotate_image_load_module, rotate_image_store_module, rotate_texels_module, RotateImageModule,
++    RotateTexelsModule,
++};
+ pub use rows_copy::{rows_copy_module, RowsCopyModule};
+ pub use sample_interleave::{
+     interleave_merge_modules, interleave_split_module, InterleaveMergeModules,
+diff --git a/crates/metal2vulkan/src/bind/rotate_texels.rs b/crates/metal2vulkan/src/bind/rotate_texels.rs
+index 8db5185..22a6ebf 100644
+--- a/crates/metal2vulkan/src/bind/rotate_texels.rs
++++ b/crates/metal2vulkan/src/bind/rotate_texels.rs
+@@ -42,18 +42,19 @@
+ 
+ use std::sync::Arc;
+ 
++use super::shadow_copy_back::{fetched_words, stored_texel, ShadowTexelView};
+ use crate::budget::{Budget, Meter};
+ use crate::device::requirements::Requirements;
+ use crate::device::Device;
+-use crate::error::{Error, InternalError, InternalKind};
+-use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage, Symbol};
++use crate::error::{Error, Feature, InternalError, InternalKind, Unsupported};
++use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, Stage, Symbol};
+ use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
+ use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
+ use crate::spirv::error::BResult;
+ use crate::spirv::ids::{GlobalId, TypeId, Value};
+ use crate::spirv::ir::{
+-    natural_layout, BinOp, ExecMode, ExecModel, IoDir, LayoutRule, MemAccess, StorageClass, Type,
+-    TypedModule,
++    natural_layout, BinOp, Dim, ExecMode, ExecModel, ImageOperands, ImageType, ImageUsage, IoDir,
++    LayoutRule, MemAccess, StorageClass, TexelMemory, Type, TypedModule,
+ };
+ 
+ /// The crate-owned texel rotation module of one device, validated like any output.
+@@ -335,12 +336,514 @@ pub fn rotate_texels_module(device: &Device) -> Result<RotateTexelsModule, Error
+     })
+ }
+ 
++/// A crate-owned direct image-to-buffer or buffer-to-image rotated transfer module of one texel
++/// view on one device, validated like any output.
++///
++/// Both directions iterate over the linear stored-plane rectangle `[sx0, sx0 + rect_w)` x
++/// `[sy0, sy0 + rect_h)` with a `(16, 8, 1)` workgroup so consecutive invocations access
++/// consecutive words of the plane buffer (coalesced linear memory traffic) while mapping to an
++/// 8x16 or 16x8 2D tile in the pass frame's optimal image.
++#[non_exhaustive]
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct RotateImageModule {
++    /// SPIR-V 1.5 words, entry point `main`, bindings numbered as below in set 0.
++    pub spirv: Arc<[u32]>,
++    /// What the module needs from the device.
++    pub requirements: Requirements,
++}
++
++impl RotateImageModule {
++    /// Descriptor set of every binding.
++    pub const SET: u32 = 0;
++    /// The pass image's unsigned-integer view: sampled for store, storage for load.
++    pub const IMAGE_BINDING: u32 = 0;
++    /// The plane's linear bytes: a storage buffer of 4-byte words.
++    pub const BYTES_BINDING: u32 = 1;
++    /// Invocations of one workgroup along x (stored-plane row).
++    pub const LOCAL_X: u32 = 16;
++    /// Invocations of one workgroup along y (stored-plane column).
++    pub const LOCAL_Y: u32 = 8;
++    /// Bytes of the `COMPUTE` push-constant range at offset 0: three `uvec4`s.
++    pub const PUSH_BYTES: u32 = 48;
++
++    /// The 48 push-constant bytes of a direct rotated copy over stored-plane rectangle
++    /// `[sx0, sy0]` + `[rect_w, rect_h]`, rows `row_words` 32-bit words apart from `first_word`
++    /// in the storage buffer, mapping stored texel `(sx, sy)` to pass texel
++    /// `(map[0]*sx + map[1]*sy + map[2], map[3]*sx + map[4]*sy + map[5])`.
++    pub fn shape(
++        [sx0, sy0]: [u32; 2],
++        [rect_w, rect_h]: [u32; 2],
++        row_words: u32,
++        first_word: u32,
++        map: [i32; 6],
++    ) -> [u8; 48] {
++        let words = [
++            sx0,
++            sy0,
++            rect_w,
++            rect_h,
++            row_words,
++            first_word,
++            map[0] as u32,
++            map[1] as u32,
++            map[2] as u32,
++            map[3] as u32,
++            map[4] as u32,
++            map[5] as u32,
++        ];
++        let mut bytes = [0u8; 48];
++        for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
++            chunk.copy_from_slice(&word.to_le_bytes());
++        }
++        bytes
++    }
++
++    /// The workgroup counts for a stored-plane rectangle `[rect_w, rect_h]`.
++    pub fn groups([rect_w, rect_h]: [u32; 2]) -> [u32; 2] {
++        [rect_w.div_ceil(Self::LOCAL_X), rect_h.div_ceil(Self::LOCAL_Y)]
++    }
++}
++
++/// The image view binding symbol in [`RotateImageModule`].
++const ROT_IMAGE: ResourceSlot = ResourceSlot {
++    stage: Stage::Kernel,
++    kind: ResourceKind::Texture,
++    index: 0,
++};
++/// The linear plane buffer binding symbol in [`RotateImageModule`].
++const ROT_BYTES: ResourceSlot = ResourceSlot {
++    stage: Stage::Kernel,
++    kind: ResourceKind::Buffer,
++    index: 0,
++};
++/// The push-constant field of [`RotateImageModule`].
++const ROT_SHAPE: PushField = PushField::DispatchRegion;
++
++fn rotate_image_typed_module(view: ShadowTexelView, store: bool) -> BResult<TypedModule> {
++    let words = view.words();
++    let mut b = ModuleBuilder::new();
++    let u32_ = b.ty(Type::Int {
++        width: 32,
++        signed: false,
++    })?;
++    let uvec2 = b.ty(Type::Vector { elem: u32_, len: 2 })?;
++    let uvec3 = b.ty(Type::Vector { elem: u32_, len: 3 })?;
++    let uvec4 = b.ty(Type::Vector { elem: u32_, len: 4 })?;
++    let m_rect = b.push_member(ROT_SHAPE, uvec4, 0)?;
++    let m_buf = b.push_member(ROT_SHAPE, uvec4, 16)?;
++    let m_map = b.push_member(ROT_SHAPE, uvec4, 32)?;
++    let push = b.push_global()?;
++    let image_type = b.ty(Type::Image(ImageType {
++        sampled_type: u32_,
++        dim: Dim::D2,
++        depth: false,
++        arrayed: false,
++        multisampled: false,
++        usage: if store {
++            ImageUsage::Sampled
++        } else {
++            ImageUsage::Storage
++        },
++        format: if store {
++            crate::spv::ImageFormat::Unknown
++        } else {
++            view.storage_format()
++        },
++    }))?;
++    let image = b.resource(ROT_IMAGE, StorageClass::UniformConstant, image_type)?;
++    let bytes = words_buffer(&mut b, ROT_BYTES, u32_)?;
++    let invocation = b.builtin(crate::spv::BuiltIn::GlobalInvocationId, IoDir::Input, uvec3)?;
++    let void = b.ty(Type::Void)?;
++    let mut f = b.function(void)?;
++    let zero = u32_value(&mut f, 0)?;
++    let n = u32_value(&mut f, words)?;
++    let mut lanes = Vec::with_capacity(words as usize);
++    for lane in 0..words {
++        lanes.push(u32_value(&mut f, lane)?);
++    }
++    let mask = match view.word_mask() {
++        u32::MAX => None,
++        mask => Some(u32_value(&mut f, mask)?),
++    };
++    let invocation = f.module().global_value(invocation)?;
++    let invocation = f.load(invocation, MemAccess::default())?;
++    let lx = f.composite_extract(invocation, &[0])?;
++    let ly = f.composite_extract(invocation, &[1])?;
++    let image = f.module().global_value(image)?;
++    let bytes = f.module().global_value(bytes)?;
++    let push = f.module().global_value(push)?;
++    let load_push = |f: &mut FunctionBuilder<'_>, index: u32| -> BResult<Value> {
++        let idx = u32_value(f, index)?;
++        let ptr = f.access_chain(push, &[idx])?;
++        f.load(ptr, MemAccess::default())
++    };
++    let p_rect = load_push(&mut f, m_rect.index)?;
++    let p_buf = load_push(&mut f, m_buf.index)?;
++    let p_map = load_push(&mut f, m_map.index)?;
++    let sx0 = f.composite_extract(p_rect, &[0])?;
++    let sy0 = f.composite_extract(p_rect, &[1])?;
++    let rect_w = f.composite_extract(p_rect, &[2])?;
++    let rect_h = f.composite_extract(p_rect, &[3])?;
++    let row_words = f.composite_extract(p_buf, &[0])?;
++    let first_word = f.composite_extract(p_buf, &[1])?;
++    let m00 = f.composite_extract(p_buf, &[2])?;
++    let m01 = f.composite_extract(p_buf, &[3])?;
++    let m02 = f.composite_extract(p_map, &[0])?;
++    let m10 = f.composite_extract(p_map, &[1])?;
++    let m11 = f.composite_extract(p_map, &[2])?;
++    let m12 = f.composite_extract(p_map, &[3])?;
++    let in_x = f.binary(BinOp::ULessThan, lx, rect_w)?;
++    let in_y = f.binary(BinOp::ULessThan, ly, rect_h)?;
++    let inside = f.binary(BinOp::LogicalAnd, in_x, in_y)?;
++    let body: ArmFn<'_, ()> = Box::new(move |f, _| {
++        let sx = f.binary(BinOp::IAdd, sx0, lx)?;
++        let sy = f.binary(BinOp::IAdd, sy0, ly)?;
++        let px0 = f.binary(BinOp::IMul, m00, sx)?;
++        let px1 = f.binary(BinOp::IMul, m01, sy)?;
++        let px = f.binary(BinOp::IAdd, px0, px1)?;
++        let px = f.binary(BinOp::IAdd, px, m02)?;
++        let py0 = f.binary(BinOp::IMul, m10, sx)?;
++        let py1 = f.binary(BinOp::IMul, m11, sy)?;
++        let py = f.binary(BinOp::IAdd, py0, py1)?;
++        let py = f.binary(BinOp::IAdd, py, m12)?;
++        let coord = f.composite_construct(uvec2, &[px, py])?;
++        let row = f.binary(BinOp::IMul, sy, row_words)?;
++        let col = f.binary(BinOp::IMul, sx, n)?;
++        let at = f.binary(BinOp::IAdd, first_word, row)?;
++        let at = f.binary(BinOp::IAdd, at, col)?;
++        let img = f.load(image, MemAccess::default())?;
++        if store {
++            let ops = ImageOperands {
++                lod: Some(zero),
++                ..ImageOperands::default()
++            };
++            let texel = f.fetch(img, coord, &ops)?;
++            let texel = fetched_words(f, texel, view)?;
++            for (&word, &lane) in texel.iter().zip(&lanes) {
++                let place = f.binary(BinOp::IAdd, at, lane)?;
++                let to = f.access_chain(bytes, &[zero, place])?;
++                f.store(to, word, MemAccess::default())?;
++            }
++        } else {
++            let mut texel = Vec::with_capacity(lanes.len());
++            for &lane in &lanes {
++                let place = f.binary(BinOp::IAdd, at, lane)?;
++                let from = f.access_chain(bytes, &[zero, place])?;
++                let word = f.load(from, MemAccess::default())?;
++                let word = match mask {
++                    Some(mask) => f.binary(BinOp::BitwiseAnd, word, mask)?,
++                    None => word,
++                };
++                texel.push(word);
++            }
++            let texel = stored_texel(f, uvec4, view, &texel)?;
++            f.write(
++                img,
++                coord,
++                texel,
++                &ImageOperands::default(),
++                TexelMemory::default(),
++            )?;
++        }
++        Ok(ArmEnd::FallThrough(Vec::new()))
++    });
++    f.if_(&mut (), inside, body, None)?;
++    f.ret(None)?;
++    let id = f.finish()?;
++    b.entry(
++        ExecModel::GLCompute,
++        id,
++        vec![ExecMode::LocalSize {
++            x: RotateImageModule::LOCAL_X,
++            y: RotateImageModule::LOCAL_Y,
++            z: 1,
++        }],
++    )?;
++    b.finalize()
++}
++
++fn rotate_image_binding_of(sym: &Symbol) -> Option<u32> {
++    match sym {
++        Symbol::DescriptorSet(_) => Some(RotateImageModule::SET),
++        Symbol::Binding(s) if *s == ROT_IMAGE => Some(RotateImageModule::IMAGE_BINDING),
++        Symbol::Binding(s) if *s == ROT_BYTES => Some(RotateImageModule::BYTES_BINDING),
++        _ => None,
++    }
++}
++
++fn build_rotate_image_module(
++    device: &Device,
++    view: ShadowTexelView,
++    store: bool,
++) -> Result<RotateImageModule, Error> {
++    let profile = device.profile();
++    let m = rotate_image_typed_module(view, store)?;
++    profile
++        .check(m.requirements())
++        .map_err(|c| Error::Unsupported(Unsupported::needs(Feature::Format, c)))?;
++    let mut meter = Meter::new(&Budget::default());
++    crate::spirv::verify::verify(&m, profile, &mut meter)?;
++    let r = crate::spirv::serialize::serialize(m)?;
++    profile.check(&r.requirements).map_err(|c| {
++        Error::Internal(InternalError::new(
++            InternalKind::RequirementsExceedProfile,
++            format!("the direct rotated image module needs {c:?}"),
++        ))
++    })?;
++    let words = crate::spirv::serialize::relocate(&r, &rotate_image_binding_of)?;
++    Ok(RotateImageModule {
++        spirv: words.into(),
++        requirements: r.requirements,
++    })
++}
++
++/// Direct rotated store module: fetches rotated texels from the pass image's sampled `view`
++/// and writes coalesced linear rows directly into the plane's storage buffer.
++pub fn rotate_image_store_module(
++    device: &Device,
++    view: ShadowTexelView,
++) -> Result<RotateImageModule, Error> {
++    build_rotate_image_module(device, view, true)
++}
++
++/// Direct rotated load module: reads coalesced linear rows from the plane's storage buffer and
++/// writes rotated texels directly into the pass image's storage `view`.
++pub fn rotate_image_load_module(
++    device: &Device,
++    view: ShadowTexelView,
++) -> Result<RotateImageModule, Error> {
++    build_rotate_image_module(device, view, false)
++}
++
+ #[cfg(test)]
+ mod tests {
+-    use super::{typed_module, RotateTexelsModule, DESTINATION, SHAPE, SOURCE};
+-    use crate::spirv::interp::{run, Buffer, Config, Order, Resources};
++    use super::{
++        rotate_image_typed_module, typed_module, RotateImageModule, RotateTexelsModule,
++        ShadowTexelView, DESTINATION, ROT_BYTES, ROT_IMAGE, SHAPE, SOURCE,
++    };
++    use crate::spirv::interp::{
++        run, run_with_images, Buffer, Config, Image, Order, Resources,
++    };
+     use crate::spirv::testing::{assert_valid, committed_profiles};
+ 
++    #[test]
++    fn the_direct_rotated_image_kernels_are_valid_on_every_committed_profile() {
++        let extended = [
++            ShadowTexelView::R32G32Uint,
++            ShadowTexelView::R8Uint,
++            ShadowTexelView::R16Uint,
++        ];
++        for (_, p) in committed_profiles().expect("profiles") {
++            for view in [
++                ShadowTexelView::R8G8B8A8Uint,
++                ShadowTexelView::R32Uint,
++                ShadowTexelView::R32G32Uint,
++                ShadowTexelView::R32G32B32A32Uint,
++            ] {
++                for store in [false, true] {
++                    let m = rotate_image_typed_module(view, store).expect("module");
++                    if !store && extended.contains(&view) && p.check(m.requirements()).is_err() {
++                        continue;
++                    }
++                    assert_valid(m, &p);
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn direct_rotated_image_store_and_load_match_metal_full_and_cropped() {
++        let (w, h) = (19u32, 11u32);
++        let pass_map = |r: u32, load_r4: bool| -> [i32; 6] {
++            let (wi, hi) = (w as i32 - 1, h as i32 - 1);
++            match (r, load_r4) {
++                (4, true) => [0, 1, 0, 1, 0, 0],
++                (1 | 4, false) => [0, 1, 0, -1, 0, hi],
++                (2, _) => [-1, 0, wi, 0, -1, hi],
++                (3, _) => [0, -1, wi, 1, 0, 0],
++                _ => [1, 0, 0, 0, 1, 0],
++            }
++        };
++        let stored_rect = |r: u32, [x0, y0, x1, y1]: [u32; 4], load_r4: bool| -> [u32; 4] {
++            match (r, load_r4) {
++                (4, true) => [y0, x0, y1, x1],
++                (1 | 4, false) => [h - y1, x0, h - y0, x1],
++                (2, _) => [w - x1, h - y1, w - x0, h - y0],
++                (3, _) => [y0, w - x1, y1, w - x0],
++                _ => [x0, y0, x1, y1],
++            }
++        };
++        for view in [
++            ShadowTexelView::R8G8B8A8Uint,
++            ShadowTexelView::R32Uint,
++            ShadowTexelView::R32G32Uint,
++            ShadowTexelView::R32G32B32A32Uint,
++        ] {
++            let words = view.words();
++            let texel_bytes = 4 * words;
++            for r in 1..=4u32 {
++                let (sw, sh) = if r == 2 { (w, h) } else { (h, w) };
++                let row_words = sw * words + 3; // padded pitch
++                let first_word = 5u32; // non-zero offset inside binding
++                let buf_words = first_word + sh * row_words + 4;
++                // Build pass image with unique per-texel words.
++                let mut src_img = Image::new(ROT_IMAGE, [w, h, 1], 1, 1, 1);
++                let texel_words = |x: u32, y: u32| -> [u32; 4] {
++                    let base = (y * 97 + x * 13 + r * 7 + 1) & 0x00ff_ffff;
++                    [
++                        0xaa00_0000 | base,
++                        0xbb00_0000 | (base ^ 0x55aa),
++                        0xcc00_0000 | (base + 3),
++                        0xdd00_0000 | (base + 7),
++                    ]
++                };
++                let to_image_vec = |tw: [u32; 4]| -> [u32; 4] {
++                    if view == ShadowTexelView::R8G8B8A8Uint {
++                        let v = tw[0];
++                        [v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff]
++                    } else {
++                        let mut out = [0u32; 4];
++                        out[..words as usize].copy_from_slice(&tw[..words as usize]);
++                        out
++                    }
++                };
++                for y in 0..h {
++                    for x in 0..w {
++                        src_img.texels[(y * w + x) as usize] = to_image_vec(texel_words(x, y));
++                    }
++                }
++                // Test both full-frame store and dirty-rect store (for r != 4).
++                let rect = if r == 4 { [0, 0, w, h] } else { [3, 2, 15, 9] };
++                let [sx0, sy0, sx1, sy1] = stored_rect(r, rect, false);
++                let [rw, rh] = [sx1 - sx0, sy1 - sy0];
++                let shape = RotateImageModule::shape(
++                    [sx0, sy0],
++                    [rw, rh],
++                    row_words,
++                    first_word,
++                    pass_map(r, false),
++                );
++                let groups = RotateImageModule::groups([rw, rh]);
++                let store_mod = rotate_image_typed_module(view, true).expect("store");
++                let mut plane_bytes = vec![0x5au8; (4 * buf_words) as usize];
++                for order in [Order::Forward, Order::Reverse] {
++                    let res = Resources {
++                        buffers: vec![Buffer {
++                            slot: Some(ROT_BYTES),
++                            address: None,
++                            bytes: vec![0x5au8; (4 * buf_words) as usize],
++                        }],
++                        push: shape.to_vec(),
++                        spec: Default::default(),
++                    };
++                    let cfg = Config {
++                        order,
++                        workgroups: [groups[0], groups[1], 1],
++                        ..Config::default()
++                    };
++                    let out = run_with_images(&store_mod, &cfg, res, vec![src_img.clone()])
++                        .expect("store run");
++                    if order == Order::Forward {
++                        plane_bytes = out.0.buffers[0].clone();
++                    } else {
++                        assert_eq!(plane_bytes, out.0.buffers[0], "store order independent");
++                    }
++                }
++                let read_word = |buf: &[u8], idx: u32| -> u32 {
++                    let at = (4 * idx) as usize;
++                    u32::from_le_bytes(buf[at..at + 4].try_into().unwrap())
++                };
++                // Every pixel inside rect landed at stored(r, (x, y)); outside untouched (0x5a5a5a5a).
++                for sy in 0..sh {
++                    for sx in 0..sw {
++                        let in_rect = sx >= sx0 && sx < sx1 && sy >= sy0 && sy < sy1;
++                        let at = first_word + sy * row_words + sx * words;
++                        if in_rect {
++                            let m = pass_map(r, false);
++                            let px = (m[0] * sx as i32 + m[1] * sy as i32 + m[2]) as u32;
++                            let py = (m[3] * sx as i32 + m[4] * sy as i32 + m[5]) as u32;
++                            let want_stored = stored(if r == 4 { 1 } else { r }, (w, h), (px, py));
++                            assert_eq!(want_stored, (sx, sy));
++                            let want = texel_words(px, py);
++                            for lane in 0..words {
++                                assert_eq!(
++                                    read_word(&plane_bytes, at + lane),
++                                    want[lane as usize],
++                                    "store r={r} view={view:?} ({sx},{sy}) lane={lane}"
++                                );
++                            }
++                        } else {
++                            for lane in 0..words {
++                                assert_eq!(
++                                    read_word(&plane_bytes, at + lane),
++                                    0x5a5a_5a5a,
++                                    "untouched outside rect r={r} ({sx},{sy})"
++                                );
++                            }
++                        }
++                    }
++                }
++                // Now test direct load back into a sentinel-filled pass image.
++                let load_r4 = r == 4;
++                let [lx0, ly0, lx1, ly1] = stored_rect(r, rect, load_r4);
++                let [lrw, lrh] = [lx1 - lx0, ly1 - ly0];
++                let load_shape = RotateImageModule::shape(
++                    [lx0, ly0],
++                    [lrw, lrh],
++                    row_words,
++                    first_word,
++                    pass_map(r, load_r4),
++                );
++                let load_groups = RotateImageModule::groups([lrw, lrh]);
++                let load_mod = rotate_image_typed_module(view, false).expect("load");
++                let mut dst_img = Image::new(ROT_IMAGE, [w, h, 1], 1, 1, 1);
++                dst_img.texels.fill([0x77; 4]);
++                let out_load = run_with_images(
++                    &load_mod,
++                    &Config {
++                        order: Order::Forward,
++                        workgroups: [load_groups[0], load_groups[1], 1],
++                        ..Config::default()
++                    },
++                    Resources {
++                        buffers: vec![Buffer {
++                            slot: Some(ROT_BYTES),
++                            address: None,
++                            bytes: plane_bytes.clone(),
++                        }],
++                        push: load_shape.to_vec(),
++                        spec: Default::default(),
++                    },
++                    vec![dst_img],
++                )
++                .expect("load run");
++                let loaded = &out_load.1[0];
++                for y in 0..h {
++                    for x in 0..w {
++                        let got = loaded.texels[(y * w + x) as usize];
++                        let in_rect = x >= rect[0] && x < rect[2] && y >= rect[1] && y < rect[3];
++                        if !in_rect {
++                            assert_eq!(got, [0x77; 4], "load untouched r={r} ({x},{y})");
++                        } else if r == 4 {
++                            // Rotation 4 Load reads (y, x) from plane, which stored (x, h-1-y).
++                            assert_eq!(
++                                got,
++                                to_image_vec(texel_words(x, h - 1 - y)),
++                                "load r=4 ({x},{y}) bytes={texel_bytes}"
++                            );
++                        } else {
++                            assert_eq!(
++                                got,
++                                to_image_vec(texel_words(x, y)),
++                                "load r={r} view={view:?} ({x},{y})"
++                            );
++                        }
++                    }
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn the_texel_rotation_kernel_is_valid_on_every_committed_profile() {
+         for (_, p) in committed_profiles().expect("profiles") {

@@ -68,6 +68,7 @@ typedef struct {
     EldenBlPlatform platform;
     EldenBacklightReading inherited;
     bool captured;
+    bool post_enable_ovl_pending;
     int release_error;
     EldenBacklightDiagnostics diagnostics;
 } EldenBacklight;

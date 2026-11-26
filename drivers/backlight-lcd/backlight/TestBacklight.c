@@ -813,12 +813,80 @@ static void set_level_post_wake_cor_fault(void)
     check_released(&bl);
 }
 
+static bool wait_clear_on_second(void *context, unsigned ms)
+{
+    Machine *m = context;
+    ++m->waits;
+    m->settle_ms = ms;
+    CHECK(!m->lock);
+    if (m->waits >= 2u) {
+        m->chip[0x10] = 0;
+        m->chip[0x12] = 0;
+    }
+    return true;
+}
+
+static void set_level_post_enable_ovl_softstart(void)
+{
+    /* Bright pm-wake (0x78 -> 0xf8) followed immediately by set_level while boost soft-start
+     * still re-latches OVL (flags=0x08, open=0, short=0): waits 80ms, clears COR, then waits
+     * 20ms for final confirmation (0/0/0) and succeeds. */
+    EldenBacklight bl = {.platform = setup()};
+    EldenBacklightReading reading = {0};
+    machine.allow_level_writes = true;
+    machine.chip[0x0d] = 0x78; /* disabled during panel sleep */
+    CHECK(!elden_24b156_backlight_set_level(&bl, 148u, &reading, wait_for_settle, &machine));
+    CHECK(reading.enabled && reading.level == 148u && bl.post_enable_ovl_pending);
+    check_released(&bl);
+
+    /* Next set_level sees flags=0x08 on inspect #1 and #2, clears on #3. */
+    machine.waits = 0;
+    machine.chip[0x10] = 0x08;
+    machine.chip[0x12] = 0x00;
+    machine.chip[0x13] = 0x00;
+    CHECK(!elden_24b156_backlight_set_level(&bl, 247u, &reading, wait_clear_on_second, &machine));
+    CHECK(machine.waits == 2u && machine.settle_ms == 20u);
+    CHECK(bl.diagnostics.initial_result == EldenBlFault && bl.diagnostics.initial.flags == 0x08);
+    CHECK(bl.diagnostics.settled_attempted && bl.diagnostics.settled_result == 0);
+    CHECK(reading.enabled && reading.level == 247u && !bl.post_enable_ovl_pending);
+    check_released(&bl);
+
+    /* Genuine persistent OVL across both 80ms and 20ms must still fail with EldenBlFault. */
+    bl = (EldenBacklight){.platform = setup()};
+    machine.allow_level_writes = true;
+    machine.chip[0x0d] = 0x78;
+    CHECK(!elden_24b156_backlight_set_level(&bl, 148u, &reading, wait_for_settle, &machine));
+    CHECK(bl.post_enable_ovl_pending);
+    machine.waits = 0;
+    machine.chip_writes = 0;
+    machine.chip[0x10] = 0x08;
+    machine.clear_on_settle = false;
+    reading = (EldenBacklightReading){.level = 99u, .enabled = true};
+    CHECK(elden_24b156_backlight_set_level(&bl, 247u, &reading, wait_for_settle, &machine) == EldenBlFault);
+    CHECK(machine.waits == 2u && machine.settle_ms == 20u);
+    CHECK(machine.chip_writes == 0 && !bl.post_enable_ovl_pending && reading.level == 99u);
+    check_released(&bl);
+
+    /* LED short right after enable must fail immediately with 0 waits and 0 writes. */
+    bl = (EldenBacklight){.platform = setup()};
+    machine.allow_level_writes = true;
+    machine.chip[0x0d] = 0x78;
+    CHECK(!elden_24b156_backlight_set_level(&bl, 148u, &reading, wait_for_settle, &machine));
+    machine.waits = 0;
+    machine.chip_writes = 0;
+    machine.chip[0x10] = 0x08;
+    machine.chip[0x13] = 0x04;
+    CHECK(elden_24b156_backlight_set_level(&bl, 247u, &reading, wait_clear_on_second, &machine) == EldenBlFault);
+    CHECK(machine.waits == 0u && machine.chip_writes == 0);
+    check_released(&bl);
+}
+
 int main(void){
     power_cycle();initially_disabled();chip_refusal();verify_failure();lost_readback();quarantined_lease();
     refusal();failure();shared_clock();lost_vote_readback();secondary_event();
     partial_chip_diagnostics();busy_diagnostics();primary_rx_irq();late_primary_rx_irq();
     release_late_rx_irq();release_rx_irq_guards();release_rx_irq_readback();
     settled_diagnostics();settled_operation();interrupted_diagnostics();
-    set_level_and_pm_race();set_level_post_wake_cor_fault();
+    set_level_and_pm_race();set_level_post_wake_cor_fault();set_level_post_enable_ovl_softstart();
     printf("Elden 24B156 backlight and GENI host model: %u checks passed\n",checks);
 }
