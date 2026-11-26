@@ -1,0 +1,567 @@
+--- a/crates/metal2vulkan/src/bind/mod.rs
++++ b/crates/metal2vulkan/src/bind/mod.rs
+@@ -324,8 +324,8 @@
+ pub use plane_words::{plane_words_module, PlaneWordsModule};
+ pub use pvrtc_decode::{pvrtc_decode_module, PvrtcDecode};
+ pub use rotate_texels::{
+-    rotate_image_load_module, rotate_image_store_module, rotate_texels_module, RotateImageModule,
+-    RotateTexelsModule,
++    rotate_image_load_module, rotate_image_store_module, rotate_image_store_vec4_module,
++    rotate_texels_module, RotateImageModule, RotateTexelsModule,
+ };
+ pub use rows_copy::{rows_copy_module, RowsCopyModule};
+ pub use sample_interleave::{
+--- a/crates/metal2vulkan/src/bind/rotate_texels.rs
++++ b/crates/metal2vulkan/src/bind/rotate_texels.rs
+@@ -142,6 +142,20 @@
+     let rta = b.ty(Type::RuntimeArray {
+         elem: u32_,
+         stride: Some(4),
++    })?;
++    let layout = natural_layout(b.types(), LayoutRule::Std430, true, &[rta])?;
++    let block = b.ty(Type::Struct {
++        members: [rta].into(),
++        layout: Some(layout),
++    })?;
++    b.resource(sym, StorageClass::StorageBuffer, block)
++}
++
++/// A `Block { uvec4 quads[]; }` 16-byte-aligned storage buffer bound at `sym`.
++fn uvec4_buffer(b: &mut ModuleBuilder, sym: ResourceSlot, uvec4: TypeId) -> BResult<GlobalId> {
++    let rta = b.ty(Type::RuntimeArray {
++        elem: uvec4,
++        stride: Some(16),
+     })?;
+     let layout = natural_layout(b.types(), LayoutRule::Std430, true, &[rta])?;
+     let block = b.ty(Type::Struct {
+@@ -368,6 +382,11 @@
+     /// Stored-plane rows processed per invocation (4x ILP texture/buffer latency hiding, 4x fewer
+     /// workgroups, and 16x32 / 32x16 UBWC macrotile coverage).
+     pub const ROWS_PER_THREAD: u32 = 4;
++    /// Vectorized store workgroup width in `uvec4` quads: 8 quads = 32 texels = 128 bytes/row.
++    pub const VEC4_LOCAL_X: u32 = 8;
++    /// Vectorized store workgroup height in rows: 8x16 = 128 threads/workgroup (wave128) covering
++    /// a 32x16 linear tile (= 16x32 rotated UBWC = 1x8 exact 16x4 UBWC macrotiles).
++    pub const VEC4_LOCAL_Y: u32 = 16;
+     /// Bytes of the `COMPUTE` push-constant range at offset 0: three `uvec4`s.
+     pub const PUSH_BYTES: u32 = 48;
+ 
+@@ -410,6 +429,15 @@
+             rect_h.div_ceil(Self::LOCAL_Y * Self::ROWS_PER_THREAD),
+         ]
+     }
++
++    /// The workgroup counts for a 4-texel-aligned stored-plane rectangle `[rect_w, rect_h]`
++    /// dispatched with [`rotate_image_store_vec4_module`].
++    pub fn groups_vec4([rect_w, rect_h]: [u32; 2]) -> [u32; 2] {
++        [
++            rect_w.div_ceil(Self::VEC4_LOCAL_X * 4),
++            rect_h.div_ceil(Self::VEC4_LOCAL_Y),
++        ]
++    }
+ }
+ 
+ /// The image view binding symbol in [`RotateImageModule`].
+@@ -710,6 +738,130 @@
+         spirv: words.into(),
+         requirements: r.requirements,
+     })
++}
++
++/// Direct rotated store module (128-bit `uvec4` vectorized): for 1-word (32-bit) texel views
++/// when `sx0`, `rect_w`, `row_words`, and `first_word` are all multiples of 4 (and the buffer
++/// binding offset is 16-byte aligned). Each thread fetches 4 horizontally contiguous stored-plane
++/// texels (4x ILP, same 16x4 UBWC tile under 90° rotation) and emits one coalesced 128-bit
++/// `uvec4` store (4x fewer SSBO store instructions, 128B cacheline burst writes).
++fn rotate_image_store_vec4_typed_module(view: ShadowTexelView) -> BResult<TypedModule> {
++    debug_assert_eq!(view.words(), 1, "vec4 rotate store requires 1-word texels");
++    let mut b = ModuleBuilder::new();
++    let u32_ = b.ty(Type::Int {
++        width: 32,
++        signed: false,
++    })?;
++    let uvec2 = b.ty(Type::Vector { elem: u32_, len: 2 })?;
++    let uvec3 = b.ty(Type::Vector { elem: u32_, len: 3 })?;
++    let uvec4 = b.ty(Type::Vector { elem: u32_, len: 4 })?;
++    let m_rect = b.push_member(ROT_SHAPE, uvec4, 0)?;
++    let m_buf = b.push_member(ROT_SHAPE, uvec4, 16)?;
++    let m_map = b.push_member(ROT_SHAPE, uvec4, 32)?;
++    let push = b.push_global()?;
++    let image_type = b.ty(Type::Image(ImageType {
++        sampled_type: u32_,
++        dim: Dim::D2,
++        depth: false,
++        arrayed: false,
++        multisampled: false,
++        usage: ImageUsage::Sampled,
++        format: crate::spv::ImageFormat::Unknown,
++    }))?;
++    let image = b.resource(ROT_IMAGE, StorageClass::UniformConstant, image_type)?;
++    let bytes = uvec4_buffer(&mut b, ROT_BYTES, uvec4)?;
++    let invocation = b.builtin(crate::spv::BuiltIn::GlobalInvocationId, IoDir::Input, uvec3)?;
++    let void = b.ty(Type::Void)?;
++    let mut f = b.function(void)?;
++    let zero = u32_value(&mut f, 0)?;
++    let two = u32_value(&mut f, 2)?;
++    let invocation = f.module().global_value(invocation)?;
++    let invocation = f.load(invocation, MemAccess::default())?;
++    let lx = f.composite_extract(invocation, &[0])?;
++    let ly = f.composite_extract(invocation, &[1])?;
++    let image = f.module().global_value(image)?;
++    let bytes = f.module().global_value(bytes)?;
++    let push = f.module().global_value(push)?;
++    let load_push = |f: &mut FunctionBuilder<'_>, index: u32| -> BResult<Value> {
++        let idx = u32_value(f, index)?;
++        let ptr = f.access_chain(push, &[idx])?;
++        f.load(ptr, MemAccess::default())
++    };
++    let p_rect = load_push(&mut f, m_rect.index)?;
++    let p_buf = load_push(&mut f, m_buf.index)?;
++    let p_map = load_push(&mut f, m_map.index)?;
++    let sx0 = f.composite_extract(p_rect, &[0])?;
++    let sy0 = f.composite_extract(p_rect, &[1])?;
++    let rect_w = f.composite_extract(p_rect, &[2])?;
++    let rect_h = f.composite_extract(p_rect, &[3])?;
++    let row_words = f.composite_extract(p_buf, &[0])?;
++    let first_word = f.composite_extract(p_buf, &[1])?;
++    let m00 = f.composite_extract(p_buf, &[2])?;
++    let m01 = f.composite_extract(p_buf, &[3])?;
++    let m02 = f.composite_extract(p_map, &[0])?;
++    let m10 = f.composite_extract(p_map, &[1])?;
++    let m11 = f.composite_extract(p_map, &[2])?;
++    let m12 = f.composite_extract(p_map, &[3])?;
++    let lx_px = f.binary(BinOp::ShiftLeftLogical, lx, two)?;
++    let in_x = f.binary(BinOp::ULessThan, lx_px, rect_w)?;
++    let in_y = f.binary(BinOp::ULessThan, ly, rect_h)?;
++    let inside = f.binary(BinOp::LogicalAnd, in_x, in_y)?;
++    let body: ArmFn<'_, ()> = Box::new(move |f, _| {
++        let sx = f.binary(BinOp::IAdd, sx0, lx_px)?;
++        let sy = f.binary(BinOp::IAdd, sy0, ly)?;
++        let px0 = f.binary(BinOp::IMul, m00, sx)?;
++        let px1 = f.binary(BinOp::IMul, m01, sy)?;
++        let px = f.binary(BinOp::IAdd, px0, px1)?;
++        let px = f.binary(BinOp::IAdd, px, m02)?;
++        let py0 = f.binary(BinOp::IMul, m10, sx)?;
++        let py1 = f.binary(BinOp::IMul, m11, sy)?;
++        let py = f.binary(BinOp::IAdd, py0, py1)?;
++        let py = f.binary(BinOp::IAdd, py, m12)?;
++        let row = f.binary(BinOp::IMul, sy, row_words)?;
++        let at_word = f.binary(BinOp::IAdd, first_word, row)?;
++        let at_word = f.binary(BinOp::IAdd, at_word, sx)?;
++        let quad = f.binary(BinOp::ShiftRightLogical, at_word, two)?;
++        let img = f.load(image, MemAccess::default())?;
++        let ops = ImageOperands {
++            lod: Some(zero),
++            ..ImageOperands::default()
++        };
++        let mut coords = Vec::with_capacity(4);
++        let (mut cpx, mut cpy) = (px, py);
++        for k in 0..4 {
++            if k > 0 {
++                cpx = f.binary(BinOp::IAdd, cpx, m00)?;
++                cpy = f.binary(BinOp::IAdd, cpy, m10)?;
++            }
++            coords.push(f.composite_construct(uvec2, &[cpx, cpy])?);
++        }
++        let mut fetched = Vec::with_capacity(4);
++        for &coord in &coords {
++            fetched.push(f.fetch(img, coord, &ops)?);
++        }
++        let mut packed = [zero; 4];
++        for (dst, raw) in packed.iter_mut().zip(fetched) {
++            let words = fetched_words(f, raw, view)?;
++            *dst = words[0];
++        }
++        let out = f.composite_construct(uvec4, &packed)?;
++        let to = f.access_chain(bytes, &[zero, quad])?;
++        f.store(to, out, MemAccess::default())?;
++        Ok(ArmEnd::FallThrough(Vec::new()))
++    });
++    f.if_(&mut (), inside, body, None)?;
++    f.ret(None)?;
++    let id = f.finish()?;
++    b.entry(
++        ExecModel::GLCompute,
++        id,
++        vec![ExecMode::LocalSize {
++            x: RotateImageModule::VEC4_LOCAL_X,
++            y: RotateImageModule::VEC4_LOCAL_Y,
++            z: 1,
++        }],
++    )?;
++    b.finalize()
+ }
+ 
+ /// Direct rotated store module: fetches rotated texels from the pass image's sampled `view`
+@@ -721,6 +873,33 @@
+     build_rotate_image_module(device, view, true)
+ }
+ 
++/// 128-bit `uvec4` vectorized direct rotated store module for 1-word (32-bit) texel views on
++/// 4-texel-aligned stored-plane rectangles.
++pub fn rotate_image_store_vec4_module(
++    device: &Device,
++    view: ShadowTexelView,
++) -> Result<RotateImageModule, Error> {
++    let profile = device.profile();
++    let m = rotate_image_store_vec4_typed_module(view)?;
++    profile
++        .check(m.requirements())
++        .map_err(|c| Error::Unsupported(Unsupported::needs(Feature::Format, c)))?;
++    let mut meter = Meter::new(&Budget::default());
++    crate::spirv::verify::verify(&m, profile, &mut meter)?;
++    let r = crate::spirv::serialize::serialize(m)?;
++    profile.check(&r.requirements).map_err(|c| {
++        Error::Internal(InternalError::new(
++            InternalKind::RequirementsExceedProfile,
++            format!("the direct vec4 rotated image module needs {c:?}"),
++        ))
++    })?;
++    let words = crate::spirv::serialize::relocate(&r, &rotate_image_binding_of)?;
++    Ok(RotateImageModule {
++        spirv: words.into(),
++        requirements: r.requirements,
++    })
++}
++
+ /// Direct rotated load module: reads coalesced linear rows from the plane's storage buffer and
+ /// writes rotated texels directly into the pass image's storage `view`.
+ pub fn rotate_image_load_module(
+@@ -733,13 +912,124 @@
+ #[cfg(test)]
+ mod tests {
+     use super::{
+-        rotate_image_typed_module, typed_module, RotateImageModule, RotateTexelsModule,
+-        ShadowTexelView, DESTINATION, ROT_BYTES, ROT_IMAGE, SHAPE, SOURCE,
++        rotate_image_store_vec4_typed_module, rotate_image_typed_module, typed_module,
++        RotateImageModule, RotateTexelsModule, ShadowTexelView, DESTINATION, ROT_BYTES, ROT_IMAGE,
++        SHAPE, SOURCE,
+     };
+     use crate::spirv::interp::{
+         run, run_with_images, Buffer, Config, Image, Order, Resources,
+     };
+     use crate::spirv::testing::{assert_valid, committed_profiles};
++
++    #[test]
++    fn the_direct_vec4_rotated_store_kernel_is_valid_and_exact_on_every_rotation() {
++        for (_, p) in committed_profiles().expect("profiles") {
++            for view in [ShadowTexelView::R8G8B8A8Uint, ShadowTexelView::R32Uint] {
++                assert_valid(
++                    rotate_image_store_vec4_typed_module(view).expect("vec4 module"),
++                    &p,
++                );
++            }
++        }
++        let (w, h) = (24u32, 20u32);
++        let pass_map = |r: u32| -> [i32; 6] {
++            let (wi, hi) = (w as i32 - 1, h as i32 - 1);
++            match r {
++                1 | 4 => [0, 1, 0, -1, 0, hi],
++                2 => [-1, 0, wi, 0, -1, hi],
++                3 => [0, -1, wi, 1, 0, 0],
++                _ => [1, 0, 0, 0, 1, 0],
++            }
++        };
++        let stored_rect = |r: u32, [x0, y0, x1, y1]: [u32; 4]| -> [u32; 4] {
++            match r {
++                1 | 4 => [h - y1, x0, h - y0, x1],
++                2 => [w - x1, h - y1, w - x0, h - y0],
++                3 => [y0, w - x1, y1, w - x0],
++                _ => [x0, y0, x1, y1],
++            }
++        };
++        for view in [ShadowTexelView::R8G8B8A8Uint, ShadowTexelView::R32Uint] {
++            let scalar_mod = rotate_image_typed_module(view, true).expect("scalar");
++            let vec4_mod = rotate_image_store_vec4_typed_module(view).expect("vec4");
++            for r in 1..=4u32 {
++                let (sw, sh) = if r == 2 { (w, h) } else { (h, w) };
++                let row_words = (sw + 4).next_multiple_of(4);
++                let first_word = 8u32;
++                let buf_words = first_word + sh * row_words + 8;
++                let mut src_img = Image::new(ROT_IMAGE, [w, h, 1], 1, 1, 1);
++                for y in 0..h {
++                    for x in 0..w {
++                        let v = 0xa000_0000 | ((y * 131 + x * 17 + r * 9 + 1) & 0x00ff_ffff);
++                        src_img.texels[(y * w + x) as usize] =
++                            if view == ShadowTexelView::R8G8B8A8Uint {
++                                [v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff]
++                            } else {
++                                [v, 0, 0, 0]
++                            };
++                    }
++                }
++                for rect in [[0, 0, w, h], [4, 4, 20, 16]] {
++                    let [sx0, sy0, sx1, sy1] = stored_rect(r, rect);
++                    let [rw, rh] = [sx1 - sx0, sy1 - sy0];
++                    assert_eq!(sx0 % 4, 0);
++                    assert_eq!(rw % 4, 0);
++                    let shape = RotateImageModule::shape(
++                        [sx0, sy0],
++                        [rw, rh],
++                        row_words,
++                        first_word,
++                        pass_map(r),
++                    );
++                    let make_res = || Resources {
++                        buffers: vec![Buffer {
++                            slot: Some(ROT_BYTES),
++                            address: None,
++                            bytes: vec![0x5au8; (4 * buf_words) as usize],
++                        }],
++                        push: shape.to_vec(),
++                        spec: Default::default(),
++                    };
++                    let sg = RotateImageModule::groups([rw, rh]);
++                    let scalar_out = run_with_images(
++                        &scalar_mod,
++                        &Config {
++                            order: Order::Forward,
++                            workgroups: [sg[0], sg[1], 1],
++                            ..Config::default()
++                        },
++                        make_res(),
++                        vec![src_img.clone()],
++                    )
++                    .expect("scalar run")
++                    .0
++                    .buffers[0]
++                        .clone();
++                    let vg = RotateImageModule::groups_vec4([rw, rh]);
++                    for order in [Order::Forward, Order::Reverse] {
++                        let vec4_out = run_with_images(
++                            &vec4_mod,
++                            &Config {
++                                order,
++                                workgroups: [vg[0], vg[1], 1],
++                                ..Config::default()
++                            },
++                            make_res(),
++                            vec![src_img.clone()],
++                        )
++                        .expect("vec4 run")
++                        .0
++                        .buffers[0]
++                            .clone();
++                        assert_eq!(
++                            vec4_out, scalar_out,
++                            "vec4 mismatch r={r} view={view:?} rect={rect:?} order={order:?}"
++                        );
++                    }
++                }
++            }
++        }
++    }
+ 
+     #[test]
+     fn the_direct_rotated_image_kernels_are_valid_on_every_committed_profile() {
+--- a/crates/metal2vulkan-runtime/src/owned_kernel.rs
++++ b/crates/metal2vulkan-runtime/src/owned_kernel.rs
+@@ -171,6 +171,9 @@
+     /// `bind::rotate_image_store_module`: a rotated texture's pass image fetched through its
+     /// unsigned-integer view and stored directly into the plane's linear bytes (`rotated.rs`).
+     RotateImageStore(ShadowTexelView),
++    /// `bind::rotate_image_store_vec4_module`: 128-bit `uvec4` vectorized direct rotated store
++    /// for 1-word texel views on 4-texel-aligned stored-plane rectangles (`rotated.rs`).
++    RotateImageStoreVec4(ShadowTexelView),
+     /// `bind::rotate_image_load_module`: a rotated texture's plane's linear bytes loaded directly
+     /// into its pass image through its unsigned-integer storage view (`rotated.rs`).
+     RotateImageLoad(ShadowTexelView),
+@@ -240,7 +243,8 @@
+             OwnedModule::MipmapFilter(kernel) => u32::from(kernel.fetches()),
+             OwnedModule::ShadowCopyBack(_)
+             | OwnedModule::ShadowMergeImage(..)
+-            | OwnedModule::RotateImageStore(_) => 1,
++            | OwnedModule::RotateImageStore(_)
++            | OwnedModule::RotateImageStoreVec4(_) => 1,
+             OwnedModule::ShadowMergeKeptImage(..) => 2,
+             // The combined image sampler of the planes' (or pairs') image.
+             OwnedModule::YCbCrSample(..) | OwnedModule::ChromaSample(_) => 1,
+@@ -267,6 +271,7 @@
+                 | OwnedModule::ShadowMergeImage(..)
+                 | OwnedModule::ShadowMergeKeptImage(..)
+                 | OwnedModule::RotateImageStore(_)
++                | OwnedModule::RotateImageStoreVec4(_)
+                 | OwnedModule::RotateImageLoad(_)
+         ) && device.shared().vk().push_descriptor().is_some()
+             && crate::pipeline::objects::pushed_sets_hold_lengths(device)
+@@ -532,6 +537,18 @@
+                 let module =
+                     metal2vulkan::bind::rotate_image_store_module(device.compile_device(), view)
+                         .map_err(Error::Compile)?;
++                Ok((
++                    module.spirv.to_vec(),
++                    1,
++                    metal2vulkan::bind::RotateImageModule::PUSH_BYTES,
++                ))
++            }
++            OwnedModule::RotateImageStoreVec4(view) => {
++                let module = metal2vulkan::bind::rotate_image_store_vec4_module(
++                    device.compile_device(),
++                    view,
++                )
++                .map_err(Error::Compile)?;
+                 Ok((
+                     module.spirv.to_vec(),
+                     1,
+@@ -683,6 +700,7 @@
+     index_rewrite_runs: HashMap<RewriteProgram, OwnedKernel>,
+     rotate_texels: Option<OwnedKernel>,
+     rotate_image_stores: HashMap<ShadowTexelView, OwnedKernel>,
++    rotate_image_stores_vec4: HashMap<ShadowTexelView, OwnedKernel>,
+     rotate_image_loads: HashMap<ShadowTexelView, OwnedKernel>,
+     rows_copy: Option<OwnedKernel>,
+     icb_reset: Option<OwnedKernel>,
+@@ -784,6 +802,7 @@
+         .chain(self.twin_decodes.values().copied())
+         .chain(self.tessellation_scans.values().copied())
+         .chain(self.rotate_image_stores.values().copied())
++        .chain(self.rotate_image_stores_vec4.values().copied())
+         .chain(self.rotate_image_loads.values().copied())
+         {
+             kernel.destroy(raw);
+@@ -840,6 +859,9 @@
+             OwnedModule::TwinDecode(decode) => self.twin_decodes.get(&decode).copied(),
+             OwnedModule::TessellationScan(kernel) => self.tessellation_scans.get(&kernel).copied(),
+             OwnedModule::RotateImageStore(view) => self.rotate_image_stores.get(&view).copied(),
++            OwnedModule::RotateImageStoreVec4(view) => {
++                self.rotate_image_stores_vec4.get(&view).copied()
++            }
+             OwnedModule::RotateImageLoad(view) => self.rotate_image_loads.get(&view).copied(),
+             _ => self.slot(which).and_then(|slot| *slot),
+         }
+@@ -892,6 +914,9 @@
+             }
+             OwnedModule::RotateImageStore(view) => {
+                 self.rotate_image_stores.insert(view, kernel);
++            }
++            OwnedModule::RotateImageStoreVec4(view) => {
++                self.rotate_image_stores_vec4.insert(view, kernel);
+             }
+             OwnedModule::RotateImageLoad(view) => {
+                 self.rotate_image_loads.insert(view, kernel);
+@@ -943,6 +968,7 @@
+             | OwnedModule::TwinDecode(_)
+             | OwnedModule::TessellationScan(_)
+             | OwnedModule::RotateImageStore(_)
++            | OwnedModule::RotateImageStoreVec4(_)
+             | OwnedModule::RotateImageLoad(_) => return None,
+             OwnedModule::MeshScan => &mut self.mesh_scan,
+             OwnedModule::MeshObjectArguments => &mut self.mesh_object_arguments,
+--- a/crates/metal2vulkan-runtime/src/rotated.rs
++++ b/crates/metal2vulkan-runtime/src/rotated.rs
+@@ -180,6 +180,7 @@
+         row_words: u32,
+         view: vk::ImageView,
+         store_kernel: OwnedKernel,
++        store_vec4_kernel: Option<OwnedKernel>,
+         load_kernel: OwnedKernel,
+         store_map: [i32; 6],
+         load_map: [i32; 6],
+@@ -265,6 +266,20 @@
+         if !store_kernel.pushed || !load_kernel.pushed {
+             return None;
+         }
++        let vec4_groups = RotateImageModule::groups_vec4([sw, sh]);
++        let store_vec4_kernel = (words.texel.words() == 1
++            && bind_offset.is_multiple_of(16)
++            && first_word.is_multiple_of(4)
++            && row_words.is_multiple_of(4)
++            && vec4_groups[0] <= limits.max_compute_work_group_count[0]
++            && vec4_groups[1] <= limits.max_compute_work_group_count[1])
++            .then(|| {
++                device
++                    .owned_kernel(OwnedModule::RotateImageStoreVec4(words.texel))
++                    .ok()
++                    .filter(|kernel| kernel.pushed)
++            })
++            .flatten();
+         let extent = [width, height];
+         Some(RotatedCopies::Direct {
+             rotation,
+@@ -277,6 +292,7 @@
+             row_words,
+             view: words.view,
+             store_kernel,
++            store_vec4_kernel,
+             load_kernel,
+             store_map: pass_map(rotation, extent, Turn::Store),
+             load_map: pass_map(rotation, extent, Turn::Load),
+@@ -481,6 +497,7 @@
+                 row_words,
+                 view,
+                 store_kernel,
++                store_vec4_kernel,
+                 load_kernel,
+                 store_map,
+                 load_map,
+@@ -503,10 +520,35 @@
+                 }
+                 let [sx0, sy0, sx1, sy1] = stored_rect(*rotation, *extent, rect, turn);
+                 let [rw, rh] = [sx1 - sx0, sy1 - sy0];
+-                let (kernel, map, image_ty) = match turn {
+-                    Turn::Store => (store_kernel, *store_map, vk::DescriptorType::SAMPLED_IMAGE),
+-                    Turn::Load => (load_kernel, *load_map, vk::DescriptorType::STORAGE_IMAGE),
+-                    Turn::Keep => (load_kernel, *keep_map, vk::DescriptorType::STORAGE_IMAGE),
++                let use_vec4 = matches!(turn, Turn::Store)
++                    && sx0.is_multiple_of(4)
++                    && rw.is_multiple_of(4)
++                    && store_vec4_kernel.is_some();
++                let (kernel, map, image_ty, groups) = match turn {
++                    Turn::Store if use_vec4 => (
++                        store_vec4_kernel.as_ref().unwrap(),
++                        *store_map,
++                        vk::DescriptorType::SAMPLED_IMAGE,
++                        RotateImageModule::groups_vec4([rw, rh]),
++                    ),
++                    Turn::Store => (
++                        store_kernel,
++                        *store_map,
++                        vk::DescriptorType::SAMPLED_IMAGE,
++                        RotateImageModule::groups([rw, rh]),
++                    ),
++                    Turn::Load => (
++                        load_kernel,
++                        *load_map,
++                        vk::DescriptorType::STORAGE_IMAGE,
++                        RotateImageModule::groups([rw, rh]),
++                    ),
++                    Turn::Keep => (
++                        load_kernel,
++                        *keep_map,
++                        vk::DescriptorType::STORAGE_IMAGE,
++                        RotateImageModule::groups([rw, rh]),
++                    ),
+                 };
+                 let writes = [
+                     SetWrite {
+@@ -532,7 +574,6 @@
+                 ];
+                 let shape =
+                     RotateImageModule::shape([sx0, sy0], [rw, rh], *row_words, *first_word, map);
+-                let groups = RotateImageModule::groups([rw, rh]);
+                 let point = vk::PipelineBindPoint::COMPUTE;
+                 // SAFETY: the caller's contract; descriptors and push constants lie within the
+                 // image and buffer bounds checked in `try_direct`.
+--- a/crates/metal2vulkan-runtime/src/shader_cache/store.rs
++++ b/crates/metal2vulkan-runtime/src/shader_cache/store.rs
+@@ -1179,13 +1179,14 @@
+     newest
+ }
+ 
+-/// When the file of `metadata` was last used: its access time, or where the platform keeps
+-/// none, its modification time.
++/// When the file of `metadata` was last used: the newer of its access time and modification time
++/// so filesystems with lazy or disabled `atime` updates still protect freshly written entries.
+ fn last_use(metadata: &fs::Metadata) -> SystemTime {
+-    metadata
+-        .accessed()
+-        .or_else(|_| metadata.modified())
+-        .unwrap_or(SystemTime::UNIX_EPOCH)
++    match (metadata.accessed().ok(), metadata.modified().ok()) {
++        (Some(a), Some(m)) => a.max(m),
++        (Some(t), None) | (None, Some(t)) => t,
++        (None, None) => SystemTime::UNIX_EPOCH,
++    }
+ }
+ 
+ /// Refresh `file`'s access time: a hit makes its entry the most recently used. Best effort.

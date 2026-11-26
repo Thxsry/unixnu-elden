@@ -349,7 +349,7 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         let mut options = DeviceOptions::default();
         options.loader = Some(PathBuf::from(loader.to_string_lossy().into_owned()));
         let mut shader_cache = metal2vulkan_runtime::ShaderCacheOptions::in_directory(cache.to_string_lossy().into_owned());
-        shader_cache.capacity = 320 << 20;
+        shader_cache.capacity = 512 << 20;
         shader_cache.memory_capacity = if render_server { 64 << 20 } else { 24 << 20 };
         options.shader_cache = shader_cache;
         options.messages = Some(MessageSink::new(observe_message));

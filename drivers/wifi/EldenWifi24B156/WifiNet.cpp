@@ -1010,9 +1010,27 @@ void log_busy() {
   log(6, "%s", line);
 }
 
-// While joined, every 10 s: the address, the packet counts and the kinds of traffic (whoever made the join).
+// Compact 1-line steady-state heartbeat when healthy (avoids 12-line 10s console flooding).
+void log_traffic_brief(const nw_buffer_stats &buffers) {
+  if (!gIf) return;
+  char text[64] = "none"; ifaddr_t *list = nullptr;
+  if (!ifnet_get_address_list_family(gIf, &list, AF_INET) && list) {
+    if (list[0]) { struct sockaddr_in a; memset(&a, 0, sizeof a);
+      if (!ifaddr_address(list[0], reinterpret_cast<struct sockaddr *>(&a), sizeof a)) { const uint8_t *b = reinterpret_cast<const uint8_t *>(&a.sin_addr); snprintf(text, sizeof text, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]); } }
+    ifnet_free_address_list(list); }
+  struct ifnet_stats_param stats; memset(&stats, 0, sizeof stats); ifnet_stat(gIf, &stats);
+  log(6, "wifi-net: en0 %s in=%llu out=%llu rx_err=%u tx_ref=%u nobuf=%u stalls=%u live=%llu fail=%llu",
+      text, static_cast<unsigned long long>(stats.packets_in), static_cast<unsigned long long>(stats.packets_out),
+      gRxErrors, gTxRefused, gRxNoBuffer, gStall.count,
+      static_cast<unsigned long long>(buffers.live_dma), static_cast<unsigned long long>(buffers.allocation_failures));
+}
+
+// While joined, log full stats on initial join or any anomaly, and a compact 1-line heartbeat every 60 s (log-wifi=1 keeps full 10 s output).
 void trafficLog(void *, wait_result_t) {
   uint32_t diagnostics = 0; PE_parse_boot_argn("log-wifi", &diagnostics, sizeof diagnostics);
+  bool firstUpLogged = false;
+  uint32_t lastErr = 0, lastNoBuf = 0, lastTxRef = 0, lastStalls = 0;
+  uint64_t lastAllocFail = 0;
   for (unsigned second = 1;; ++second) {
     IOSleep(1000); nw_wifi_status st; nw_wifi_status_get(&st);
     age_rx_spares();
@@ -1026,8 +1044,24 @@ void trafficLog(void *, wait_result_t) {
       log(6, "wifi-net: control rx %u tx %u accepted %llu dispatched %llu last %u status %u", control.rx_items, control.tx_items,
           static_cast<unsigned long long>(control.accepted), static_cast<unsigned long long>(control.dispatched), control.last_operation, control.last_status);
     }
-    if (st.state != NW_STA_UP) continue;
-    check_input(); if (second % 10 == 0) log_traffic();
+    if (st.state != NW_STA_UP) { firstUpLogged = false; continue; }
+    check_input();
+    if (diagnostics) {
+      if (second % 10 == 0) log_traffic();
+    } else if (second % 10 == 0) {
+      nw_buffer_stats buffers{}; nw_wifi_buffer_stats_get(&buffers);
+      const bool anomaly = (gRxErrors != lastErr) || (gRxNoBuffer != lastNoBuf) ||
+                           (gTxRefused != lastTxRef) || (gStall.count != lastStalls) ||
+                           (buffers.allocation_failures != lastAllocFail);
+      if (!firstUpLogged || anomaly) {
+        firstUpLogged = true;
+        lastErr = gRxErrors; lastNoBuf = gRxNoBuffer; lastTxRef = gTxRefused;
+        lastStalls = gStall.count; lastAllocFail = buffers.allocation_failures;
+        log_traffic();
+      } else if (second % 60 == 0) {
+        log_traffic_brief(buffers);
+      }
+    }
   }
 }
 
