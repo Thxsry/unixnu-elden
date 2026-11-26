@@ -12,7 +12,7 @@ Target OS: **iPadOS 27.2.1 (`24B156`, `arm64e`, 4 KiB native XNU + prelinked `MH
 
 ### 2. Adreno 830 GPU (Metal / Vulkan / OpenGL ES / MPSGraph)
 - **Kernel Driver (`drivers/adreno830/`):** Native SM8750P GMU/HFI boot, 4K Stage-1 SMMU per-process contexts (`elden-a830-va=16`), ZAP shader bring-up, priority submission queues, fast-ramp DCVS (touch-boost + OPP table up to OPP 13), IFPC + ScreenSlumber CxKeep (`elden-a830-pwr=3`).
-- **Userspace Stack (`gpu-metal/`):** `AdrenoMetal` plugin → `metal2vulkan` translator (pinned `46e7cc96` + patches `0065..0095`, including GLIR OpenGL ES decoder, Apple4 cooperative compute imageblock, and `v31` GPU memory/cache budgets) → Mesa `Turnip` Vulkan Darwin KMD (`85fda3b3` + 37 patches).
+- **Userspace Stack (`gpu-metal/`):** `AdrenoMetal` plugin → `metal2vulkan` translator (pinned `46e7cc96` + patches `0065..0096`, including GLIR OpenGL ES decoder, Apple4 cooperative compute imageblock, and `v31` GPU memory/cache budgets) → Mesa `Turnip` Vulkan Darwin KMD (`85fda3b3` + 37 patches).
 - **Verified Benchmarks (`DEV v31`):**
   - GPU & Hardware Conformance Suite (`EldenGpuSuiteV29`, `Root-509`): **137 PASS / 0 FAIL / 0 TIMEOUT** (Metal Tier 1 & Tier 2 `Apple4`–`Apple9`/`Metal3`, `stress/large-buffers` `64/256/512/1024 MB`, `stress/post-spike-map` `4608 MiB`, `stress/alloc-until-fail-then-recover` `4544 MiB`, `display/cametallayer-pacing` `8.33 ms` median / `8.34 ms` p99, `display/webkit-raf-120` `120.0 fps`, WebGPU, Vulkan, GLES, MPSGraph, Iris VPU35 H.264 & HEVC HW Encode, Audio, BT, Haptics)
   - Memory Footprint (`Root-509` / `Root-511`): **0 memory watermarks** (`SpringBoard` `150.9–158.8 MB`, peak `205.9–212.7 MB`; `backboardd` `262.3 MB`; `free_mb` `7.8–8.1 GiB`)

@@ -1,0 +1,135 @@
+diff --git a/crates/metal2vulkan-air/src/glir/insts.rs b/crates/metal2vulkan-air/src/glir/insts.rs
+index a2e9c2c..473a917 100644
+--- a/crates/metal2vulkan-air/src/glir/insts.rs
++++ b/crates/metal2vulkan-air/src/glir/insts.rs
+@@ -622,6 +622,23 @@ impl Replay<'_, '_> {
+         self.name_tail()?;
+         let (val, vt) = self.operand(v)?;
+         let to = self.ty(t)?;
++        // LLVM's IRBuilder::CreateCast (LLVMBuildTrunc/ZExt/SExt/FPTrunc/FPExt/BitCast) returns
++        // the input value unchanged without emitting an instruction when source and destination
++        // types are identical (e.g. Apple's GLSL front end calls LLVMBuildTrunc on an i16 mediump
++        // integer to i16). Alias to `v` directly, matching pointercast/intcast/fpcast below.
++        let from_ir = self.ir_ty(vt)?;
++        let to_ir = self.ir_ty(to)?;
++        if from_ir == to_ir {
++            let same_noop = match op {
++                0x4a..=0x4c => self.parts.types.int_bits(from_ir).is_some(),
++                0x51 | 0x52 => self.parts.types.float_bits(from_ir).is_some(),
++                0x55 => true,
++                _ => false,
++            };
++            if same_noop {
++                return self.alias(to, v);
++            }
++        }
+         let cast = match op {
+             0x4a => CastOp::Trunc,
+             0x4b => CastOp::ZExt,
+diff --git a/crates/metal2vulkan-air/tests/glir_corpus.rs b/crates/metal2vulkan-air/tests/glir_corpus.rs
+index 5935e8c..15b49dc 100644
+--- a/crates/metal2vulkan-air/tests/glir_corpus.rs
++++ b/crates/metal2vulkan-air/tests/glir_corpus.rs
+@@ -254,3 +254,102 @@ fn sampler_argument_phis_take_every_edge() {
+         .collect();
+     assert_eq!(mine, reference_counts(&text));
+ }
++
++/// LLVM's `IRBuilder::CreateCast` (`LLVMBuildTrunc`/`ZExt`/`SExt`/`FPTrunc`/`FPExt`/`BitCast`)
++/// returns the operand unchanged without emitting an instruction when source and destination
++/// types are identical. Apple's GLSL front end emits `LLVMBuildTrunc(i16, i16)` in mediump
++/// shaders (e.g. `int(sigma) + 1`), which must alias rather than fail AIR `Verify(OperandType)`.
++#[test]
++fn same_type_casts_elide_to_aliases() {
++    let mut rec = Vec::new();
++    let mut n_rec = 0u32;
++    let mut n_val = 1u32;
++    let mut n_ty = 1u32;
++    let mut n_blk = 1u32;
++    let push_u32 = |buf: &mut Vec<u8>, v: u32| {
++        // GLIR compact int: values 0..=0x3f encode in 1 byte.
++        assert!(v < 0x40);
++        buf.push(v as u8);
++    };
++    let push_str = |buf: &mut Vec<u8>, s: &[u8]| {
++        buf.extend_from_slice(s);
++        buf.push(0);
++    };
++    // ty 1 = i16 (basic 2), ty 2 = half (basic 6), ty 3 = void (basic 7)
++    for basic in [2u8, 6u8, 7u8] {
++        rec.push(basic);
++        n_rec += 1;
++        n_ty += 1;
++    }
++    // ty 4 = func void (i16, half)
++    rec.push(0x0b);
++    push_u32(&mut rec, 3); // ret void
++    push_u32(&mut rec, 2); // 2 params
++    push_u32(&mut rec, 1); // i16
++    push_u32(&mut rec, 2); // half
++    n_rec += 1;
++    n_ty += 1;
++    // val 1 = add_function("#main", ty 4)
++    rec.push(0x0d);
++    push_str(&mut rec, b"#main");
++    push_u32(&mut rec, 4);
++    n_rec += 1;
++    n_val += 1;
++    // function_begin(0)
++    rec.extend_from_slice(&[0x12, 0]);
++    n_rec += 1;
++    // blk 1 = append_block(val 1, "entry")
++    rec.push(0x14);
++    push_u32(&mut rec, 1);
++    push_str(&mut rec, b"entry");
++    n_rec += 1;
++    n_blk += 1;
++    // position_at_end(blk 1)
++    rec.push(0x17);
++    push_u32(&mut rec, 1);
++    n_rec += 1;
++    // val 2 = param 0 (i16), val 3 = param 1 (half)
++    for idx in 0u32..2 {
++        rec.push(0x11);
++        push_u32(&mut rec, 1);
++        push_u32(&mut rec, idx);
++        n_rec += 1;
++        n_val += 1;
++    }
++    // Same-type integer casts (trunc 0x4a, zext 0x4b, sext 0x4c, bitcast 0x55) on i16 -> i16
++    // and float casts (fptrunc 0x51, fpext 0x52, bitcast 0x55) on half -> half.
++    for &(op, src_val, dst_ty) in &[
++        (0x4au8, 2u32, 1u32),
++        (0x4b, 2, 1),
++        (0x4c, 2, 1),
++        (0x55, 2, 1),
++        (0x51, 3, 2),
++        (0x52, 3, 2),
++        (0x55, 3, 2),
++    ] {
++        rec.push(op);
++        push_u32(&mut rec, src_val);
++        push_u32(&mut rec, dst_ty);
++        n_rec += 1;
++        n_val += 1;
++    }
++    // ret void (val 11)
++    rec.push(0x18);
++    n_rec += 1;
++    n_val += 1;
++    // function_end
++    rec.push(0x13);
++    n_rec += 1;
++
++    let mut blob = Vec::with_capacity(HEADER_LEN + rec.len());
++    for w in [3u32, n_rec, n_val, n_ty, n_blk, 0, 0] {
++        blob.extend_from_slice(&w.to_le_bytes());
++    }
++    blob.extend_from_slice(&rec);
++
++    let module = decode_glir(&blob).expect("same-type casts must elide cleanly");
++    let (_, func) = module.parts().funcs.iter().next().expect("main");
++    let body = func.body.as_ref().expect("body");
++    // Only `ret void` remains; all 7 same-type casts elided to aliases.
++    assert_eq!(body.insts.len(), 1, "expected only ret void, got {}", body.insts.len());
++}

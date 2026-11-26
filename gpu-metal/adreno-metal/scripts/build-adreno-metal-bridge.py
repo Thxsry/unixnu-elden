@@ -58,7 +58,8 @@ PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / name for name in [
     '0092-v28-cooperative-multi-pred-imageblock.patch',
     '0093-v29c-direct-shared-event-wait-order.patch',
     '0094-v30-compile-priority-lane-and-warm-qos.patch',
-    '0095-v31-gpu-memory-and-cache-budgets.patch']]
+    '0095-v31-gpu-memory-and-cache-budgets.patch',
+    '0096-v32-glir-same-type-cast-noop.patch']]
 
 
 def git_tree(*steps):

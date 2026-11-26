@@ -35,7 +35,7 @@ iPadOS Apps / SpringBoard / QuartzCore / CoreAnimation / MPSGraph
   ├── Metal / GLES / CoreAnimation
   │     └── NativeAdrenoMetal.bundle (MIT)
   │           ├── NativeBridgeMetalFrontend (.mm) — Apple4 compute imageblock + IOSurface scanout
-  │           ├── metal2vulkan (Rust, GPL-2.0+/LGPL-3.0+) — AIR/GLIR -> SPIR-V (patches 0065..0095)
+  │           ├── metal2vulkan (Rust, GPL-2.0+/LGPL-3.0+) — AIR/GLIR -> SPIR-V (patches 0065..0096)
   │           └── libvulkan_freedreno.dylib (Mesa Turnip, MIT, 37 Darwin KMD patches)
   ├── IOGPUFamily / NativeAdreno UserClient (PAC-audited vtables, zero-copy IOConnectMapMemory64)
   ├── drivers/adreno830 (MIT) — GMU/HFI, 4K Stage-1 SMMU, ZAP, IFPC, fast-ramp DCVS
