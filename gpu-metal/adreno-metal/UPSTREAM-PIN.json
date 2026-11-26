@@ -1,7 +1,7 @@
 {
   "adreno_metal_upstream_commit": "c9ebd2fb17253996f0a8d835c9ab7c2f740778e1",
   "metal2vulkan_base_commit": "46e7cc96",
-  "metal2vulkan_local_patches": "bridge/patches/0065..0105",
+  "metal2vulkan_local_patches": "bridge/patches/0065..0106",
   "metal2vulkan_uncommitted_delta": "NONE (verified exact git write-tree match)",
   "mesa_base_commit": "85fda3b36405bcaea8bffc64aa4f2651dc90770d",
   "mesa_patch_count": 39,

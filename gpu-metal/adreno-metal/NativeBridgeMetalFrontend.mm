@@ -287,8 +287,10 @@ static void startPassTrace() {
   pthread_setname_np("native-metal-passes");
   uint32_t (*passRead)(uint32_t,PassTraceRec *,uint32_t,uint32_t *)=nullptr;
   uint32_t from=0;
-  static PassTraceRec recs[128];
-  for(;;usleep(15000)) {
+  static PassTraceRec recs[256];
+  bool drained=false;
+  for(;;usleep(drained?5000:15000)) {
+   drained=false;
    if(!passRead) {
     if(gLoaderPath.empty())continue;
     void *turnip=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD);
@@ -297,9 +299,12 @@ static void startPassTrace() {
    }
    for(;;) {
     uint32_t newest=0;
-    const uint32_t n=passRead(from,recs,128,&newest);
+    const uint32_t n=passRead(from,recs,256,&newest);
     if(!n)break;
-    const uint64_t stale=nowUs()-300000;
+    const uint32_t backlog=newest>=from?newest-from:0;
+    const uint64_t staleUs=backlog>256?30000:100000;
+    const uint64_t now=nowUs();
+    const uint64_t stale=now>staleUs?now-staleUs:0;
     uint32_t taken=0;
     std::lock_guard<std::mutex> lock(gPassTraceLock);
     if(from && recs[0].seq>from)gPassLost+=recs[0].seq-from;
@@ -307,6 +312,7 @@ static void startPassTrace() {
      const PassTraceRec &p=recs[taken];
      if(!p.gpuEnd && p.ns/1000>stale)break;   // not run yet: read again at the next turn
      from=p.seq+1;
+     drained=true;
      if(!p.gpuEnd || p.gpuEnd<p.gpuBegin || !p.gpuBegin){gPassUnrun++;continue;}
      const uint64_t ns=p.gpuEnd-p.gpuBegin;
      const unsigned mode=p.mode<3?p.mode:2;
@@ -314,7 +320,7 @@ static void startPassTrace() {
      PassShapeCost &c=gPassShapes[PassShapeKey{p.width,p.height,p.format,p.mode,p.colors,p.samples,(uint8_t)(p.flags&31)}];
      c.passes++;c.gpuNs+=ns;c.draws+=p.draws;if(ns>c.maxNs)c.maxNs=ns;
     }
-    if(taken<n || n<128)break;
+    if(taken<n || n<256)break;
    }
   }
  }).detach();

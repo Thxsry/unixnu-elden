@@ -1084,7 +1084,13 @@ pub extern "C" fn nmb_warning_summary(out: *mut c_char, size: usize) -> usize {
         let summary = items
             .into_iter()
             .take(4)
-            .map(|(k, v)| format!("{k}={v}"))
+            .map(|(k, v)| {
+                let short = k
+                    .strip_prefix("metal2vulkan-degrade-")
+                    .or_else(|| k.strip_prefix("metal2vulkan-"))
+                    .unwrap_or(&k);
+                format!("{short}={v}")
+            })
             .collect::<Vec<_>>()
             .join(" ");
         Ok(copy_out(&summary, out, size))

@@ -216,6 +216,7 @@ struct WifiPlatform {
     bool runtimeMode = false;
     volatile uint32_t scanDoneCount = 0;
     uint32_t rtLogCount = 0;
+    bool logVerbose = false;
     IOLock *dmaLock = nullptr;
     IOLock *fwLock = nullptr;
     struct FwSlot {
@@ -729,6 +730,11 @@ WifiPlatform *ensureWcnPlatform(void)
                 p->wcnShared.supply.io = { p, wcnPreflight, wcnRailRead, wcnRailVote, wcnQmpSend,
                                            wcnBtSet, wcnBtGet, wcnWlanGet, wcnParents, nowUs, delayUs };
                 p->wcnShared.wlan_set = wlanGpioSetCb;
+                {
+                    uint32_t wifiDiag = 0;
+                    PE_parse_boot_argn("log-wifi", &wifiDiag, sizeof(wifiDiag));
+                    p->logVerbose = (wifiDiag != 0u);
+                }
                 gPlat = p;
                 __atomic_store_n(&gWcnInitState, 2u, __ATOMIC_RELEASE);
                 return p;
@@ -1034,15 +1040,16 @@ static bool containsSubstr(const char *hay, const char *needle)
 void rtLog(int level, const char *line)
 {
     if (!gPlat || !line) return;
+    static uint32_t stuckProbed = 0;
+    if (containsSubstr(line, "stuck: wmi credits") && __atomic_exchange_n(&stuckProbed, 1u, __ATOMIC_ACQ_REL) == 0u) {
+        logWifiDiag(gPlat, "stuck", true);
+    }
+    if (level >= 7 && !gPlat->logVerbose) return;
     const uint32_t n = __atomic_fetch_add(&gPlat->rtLogCount, 1u, __ATOMIC_RELAXED);
     if (level <= 4) {
         if (n < 400u) printf("ELDEN-WIFI-RT[%d]: %s\n", level, line);
     } else if (n < 220u) {
         printf("ELDEN-WIFI-RT[%d]: %s\n", level, line);
-    }
-    static uint32_t stuckProbed = 0;
-    if (containsSubstr(line, "stuck: wmi credits") && __atomic_exchange_n(&stuckProbed, 1u, __ATOMIC_ACQ_REL) == 0u) {
-        logWifiDiag(gPlat, "stuck", true);
     }
 }
 void rtHalt(void)

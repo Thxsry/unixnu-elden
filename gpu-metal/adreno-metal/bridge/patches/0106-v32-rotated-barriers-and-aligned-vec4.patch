@@ -1,0 +1,285 @@
+diff --git a/crates/metal2vulkan-runtime/src/tracker.rs b/crates/metal2vulkan-runtime/src/tracker.rs
+--- a/crates/metal2vulkan-runtime/src/tracker.rs
++++ b/crates/metal2vulkan-runtime/src/tracker.rs
+@@ -542,6 +542,44 @@
+             src: Access::new(
+                 vk::PipelineStageFlags2::ALL_COMMANDS,
+                 vk::AccessFlags2::MEMORY_WRITE,
++            ),
++            dst: Access::new(
++                vk::PipelineStageFlags2::ALL_COMMANDS,
++                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
++            ),
++        }
++    }
++
++    /// Before a deferred direct rotated `Step::Back` compute dispatch (`RotateImageStore` /
++    /// `RotateImageStoreVec4`): wait only for prior color-attachment, shader, and transfer writes
++    /// to become visible to compute shader sampled reads and storage writes. Keeps `dst` at
++    /// `COMPUTE_SHADER` (`TU_STAGE_BR`) so Adreno avoids `CP_WAIT_FOR_ME`, `WAIT_FOR_BR`, and
++    /// depth/color CCU invalidates.
++    pub(super) fn before_rotated_back() -> Barrier {
++        Barrier {
++            src: Access::new(
++                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
++                    | vk::PipelineStageFlags2::FRAGMENT_SHADER
++                    | vk::PipelineStageFlags2::COMPUTE_SHADER
++                    | vk::PipelineStageFlags2::ALL_TRANSFER,
++                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
++                    | vk::AccessFlags2::SHADER_WRITE
++                    | vk::AccessFlags2::TRANSFER_WRITE,
++            ),
++            dst: Access::new(
++                vk::PipelineStageFlags2::COMPUTE_SHADER,
++                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
++            ),
++        }
++    }
++
++    /// After a deferred direct rotated `Step::Back` compute dispatch: publish its compute storage
++    /// writes to every later command without triggering redundant color/depth CCU flushes.
++    pub(super) fn after_rotated_back() -> Barrier {
++        Barrier {
++            src: Access::new(
++                vk::PipelineStageFlags2::COMPUTE_SHADER,
++                vk::AccessFlags2::SHADER_WRITE,
+             ),
+             dst: Access::new(
+                 vk::PipelineStageFlags2::ALL_COMMANDS,
+diff --git a/crates/metal2vulkan-runtime/src/pass_runs.rs b/crates/metal2vulkan-runtime/src/pass_runs.rs
+--- a/crates/metal2vulkan-runtime/src/pass_runs.rs
++++ b/crates/metal2vulkan-runtime/src/pass_runs.rs
+@@ -303,6 +303,11 @@
+         unsafe {
+             match &self.work {
+                 RunWork::Linear(merge) => merge.record_alone(device, command_buffer),
++                RunWork::Shadow(copy) if copy.is_direct_rotated_back() => {
++                    Barrier::before_rotated_back().record(device, command_buffer);
++                    copy.record(device, command_buffer, None);
++                    Barrier::after_rotated_back().record(device, command_buffer);
++                }
+                 RunWork::Shadow(copy) => {
+                     Barrier::everything().record(device, command_buffer);
+                     copy.record(device, command_buffer, None);
+diff --git a/crates/metal2vulkan-runtime/src/rotated.rs b/crates/metal2vulkan-runtime/src/rotated.rs
+--- a/crates/metal2vulkan-runtime/src/rotated.rs
++++ b/crates/metal2vulkan-runtime/src/rotated.rs
+@@ -131,6 +131,32 @@
+     }
+ }
+ 
++/// Widen pass-frame rectangle `[x0, y0, x1, y1)` outward along the axis that maps to stored-plane
++/// X so `stored_rect(..., Turn::Store)` starts and ends on 4-texel boundaries (`RotateImageStoreVec4`),
++/// when the stored width is a multiple of 4 and `rotation` supports cropped direct stores.
++/// Callers must only widen when the extra 0..3 border texels in the shadow image are valid and
++/// already match the plane bytes.
++pub(super) fn align_store_vec4_rect(
++    rotation: u8,
++    [width, height]: [u32; 2],
++    [x0, y0, x1, y1]: [u32; 4],
++) -> Option<[u32; 4]> {
++    let (x0, y0, x1, y1) = (x0.min(width), y0.min(height), x1.min(width), y1.min(height));
++    if x0 >= x1 || y0 >= y1 {
++        return None;
++    }
++    let [sw, _] = stored_extent(rotation, [width, height]);
++    if !sw.is_multiple_of(4) || loads_apart(rotation, [width, height]) {
++        return Some([x0, y0, x1, y1]);
++    }
++    let aligned = match rotation {
++        1 | 3 => [x0, y0 & !3, x1, ((y1 + 3) & !3).min(height)],
++        0 | 2 => [x0 & !3, y0, ((x1 + 3) & !3).min(width), y1],
++        _ => [x0, y0, x1, y1],
++    };
++    Some(aligned)
++}
++
+ /// The affine map from a stored-plane texel `(sx, sy)` to the pass-frame texel `(px, py)` for a
+ /// `[width, height]` frame at `rotation` and `turn`, as [`RotateImageModule::shape`] takes it.
+ pub(super) fn pass_map(rotation: u8, [width, height]: [u32; 2], turn: Turn) -> [i32; 6] {
+@@ -451,6 +477,21 @@
+     /// Whether copies in and back may be cropped to a pass-frame scissor rectangle.
+     pub(super) fn cuts(&self) -> bool {
+         self.is_direct() && !self.loads_apart()
++    }
++
++    /// Widen a pass-frame store rectangle to 4-texel stored-X boundaries when this direct rotated
++    /// target has `store_vec4_kernel` available.
++    pub(super) fn align_store_vec4_area(&self, area: [u32; 4]) -> Option<[u32; 4]> {
++        match self {
++            RotatedCopies::Direct {
++                rotation,
++                extent,
++                apart: false,
++                store_vec4_kernel: Some(_),
++                ..
++            } => align_store_vec4_rect(*rotation, *extent, area),
++            _ => Some(area),
++        }
+     }
+ 
+     /// The pass-frame extent `[width, height]`.
+diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
+--- a/crates/metal2vulkan-runtime/src/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/shadow.rs
+@@ -1310,6 +1310,15 @@
+         x0 <= x && y0 <= y && x1 >= x + extent.width && y1 >= y + extent.height
+     }
+ 
++    /// Widen a rotated shadow's pass-frame `Step::Back` rectangle to 4-texel stored-X boundaries
++    /// when direct 128-bit `uvec4` stores are available.
++    pub(super) fn align_rotated_store_area(&self, area: [u32; 4]) -> Option<[u32; 4]> {
++        match self.target() {
++            Some(ShadowTarget::Rotated { turn, .. }) => turn.align_store_vec4_area(area),
++            _ => Some(area),
++        }
++    }
++
+     /// Every texel of a one-region 2D texture's image over a buffer's bytes, `[x0, y0, x1, y1)`, as
+     /// [`covers`](Self::covers) takes a rectangle; `None` for any other shadow.
+     pub(super) fn whole_area(&self) -> Option<[u32; 4]> {
+@@ -1922,6 +1931,16 @@
+         matches!(self.step, Step::Back | Step::Merge(_))
+     }
+ 
++    /// Whether this copy is a direct compute `Step::Back` of a rotated shadow (no staging
++    /// buffers, single `RotateImageStore` / `RotateImageStoreVec4` compute dispatch).
++    pub(super) fn is_direct_rotated_back(&self) -> bool {
++        matches!(self.step, Step::Back)
++            && matches!(
++                self.copies.target(),
++                Some(ShadowTarget::Rotated { turn, .. }) if turn.is_direct()
++            )
++    }
++
+     /// The texels a copy in moves, as `record` cuts it, of a 2D texture's image over a buffer's
+     /// bytes (as [`texels_in`](Self::texels_in) counts them) or of an image's shadow (its every
+     /// region's, or its one region's inside [`area`](Self::area)): 0 for every other copy.
+@@ -4308,7 +4327,25 @@
+             None => Step::Back,
+         };
+         let area = match step {
+-            Step::Back => entry.area,
++            Step::Back => entry.area.map(|rect| {
++                if entry.stale.is_none() && !entry.copies.merges_back() {
++                    if let Some(aligned) = entry.copies.align_rotated_store_area(rect) {
++                        let inside_held = match entry.held {
++                            None => true,
++                            Some(held) => {
++                                aligned[0] >= held[0]
++                                    && aligned[1] >= held[1]
++                                    && aligned[2] <= held[2]
++                                    && aligned[3] <= held[3]
++                            }
++                        };
++                        if inside_held {
++                            return aligned;
++                        }
++                    }
++                }
++                rect
++            }),
+             _ => None,
+         };
+         // Where the buffer's bytes may have changed for the other textures over them.
+diff --git a/crates/metal2vulkan-runtime/src/tests/rotated.rs b/crates/metal2vulkan-runtime/src/tests/rotated.rs
+--- a/crates/metal2vulkan-runtime/src/tests/rotated.rs
++++ b/crates/metal2vulkan-runtime/src/tests/rotated.rs
+@@ -2,8 +2,11 @@
+ //! (the loads).
+ 
+ use super::super::rotated::{
+-    loads_apart, pass_map, quarter, source_map, stored_extent, stored_rect, Turn,
++    align_store_vec4_rect, loads_apart, pass_map, quarter, source_map, stored_extent, stored_rect,
++    Turn,
+ };
++use super::super::tracker::Barrier;
++use ash::vk;
+ 
+ /// Where Metal stores a pass's texel `(x, y)` of a `w x h` frame at `rotation` (measured).
+ fn metal_stores(rotation: u8, (w, h): (i32, i32), (x, y): (i32, i32)) -> (i32, i32) {
+@@ -150,3 +153,84 @@
+         }
+     }
+ }
++
++#[test]
++fn align_store_vec4_rect_aligns_stored_x_for_all_rotations_and_bounds() {
++    for rotation in 0..=4u8 {
++        for (w, h) in [(3040u32, 1904u32), (32, 20), (19, 17)] {
++            let [sw, sh] = stored_extent(rotation, [w, h]);
++            for rect in [
++                [0u32, 0, w, h],
++                [1, 1, 2, 2],
++                [5, 3, 19.min(w), 17.min(h)],
++                [w - 1, h - 1, w, h],
++            ] {
++                let aligned = align_store_vec4_rect(rotation, [w, h], rect).expect("non-empty");
++                assert!(aligned[0] <= rect[0] && aligned[1] <= rect[1]);
++                assert!(aligned[2] >= rect[2] && aligned[3] >= rect[3]);
++                assert!(aligned[2] <= w && aligned[3] <= h);
++                let orig_s = stored_rect(rotation, [w, h], rect, Turn::Store);
++                let align_s = stored_rect(rotation, [w, h], aligned, Turn::Store);
++                assert_eq!(align_s[1], orig_s[1], "stored Y must not widen");
++                assert_eq!(align_s[3], orig_s[3], "stored Y must not widen");
++                assert!(align_s[0] <= orig_s[0] && orig_s[0] - align_s[0] < 4);
++                assert!(align_s[2] >= orig_s[2] && align_s[2] - orig_s[2] < 4);
++                assert!(align_s[2] <= sw && align_s[3] <= sh);
++                if sw.is_multiple_of(4) && !loads_apart(rotation, [w, h]) {
++                    assert_eq!(align_s[0] % 4, 0, "r={rotation} {w}x{h} {rect:?}");
++                    assert_eq!(
++                        (align_s[2] - align_s[0]) % 4,
++                        0,
++                        "r={rotation} {w}x{h} {rect:?}"
++                    );
++                } else {
++                    assert_eq!(aligned, rect, "unalignable case must stay unchanged");
++                }
++            }
++            assert_eq!(align_store_vec4_rect(rotation, [w, h], [5, 5, 5, 10]), None);
++        }
++    }
++}
++
++#[test]
++fn rotated_back_barriers_narrow_stages_and_accesses() {
++    let before = Barrier::before_rotated_back().legacy();
++    assert_eq!(
++        before.dst_stages.as_raw(),
++        vk::PipelineStageFlags::COMPUTE_SHADER.as_raw()
++    );
++    assert_eq!(
++        before.dst_access.as_raw(),
++        (vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE).as_raw()
++    );
++    assert!(!before
++        .src_stages
++        .contains(vk::PipelineStageFlags::ALL_COMMANDS));
++    assert!(before
++        .src_stages
++        .contains(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT));
++    assert!(before
++        .src_access
++        .contains(vk::AccessFlags::COLOR_ATTACHMENT_WRITE));
++    assert!(!before
++        .src_access
++        .contains(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE));
++
++    let after = Barrier::after_rotated_back().legacy();
++    assert_eq!(
++        after.src_stages.as_raw(),
++        vk::PipelineStageFlags::COMPUTE_SHADER.as_raw()
++    );
++    assert_eq!(
++        after.src_access.as_raw(),
++        vk::AccessFlags::SHADER_WRITE.as_raw()
++    );
++    assert_eq!(
++        after.dst_stages.as_raw(),
++        vk::PipelineStageFlags::ALL_COMMANDS.as_raw()
++    );
++    assert_eq!(
++        after.dst_access.as_raw(),
++        (vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE).as_raw()
++    );
++}
