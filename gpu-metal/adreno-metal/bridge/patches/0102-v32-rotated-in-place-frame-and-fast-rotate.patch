@@ -1,0 +1,563 @@
+--- a/crates/metal2vulkan/src/bind/rotate_texels.rs
++++ b/crates/metal2vulkan/src/bind/rotate_texels.rs
+@@ -359,10 +359,15 @@
+     pub const IMAGE_BINDING: u32 = 0;
+     /// The plane's linear bytes: a storage buffer of 4-byte words.
+     pub const BYTES_BINDING: u32 = 1;
+-    /// Invocations of one workgroup along x (stored-plane row).
+-    pub const LOCAL_X: u32 = 16;
+-    /// Invocations of one workgroup along y (stored-plane column).
+-    pub const LOCAL_Y: u32 = 8;
++    /// Invocations of one workgroup along x (stored-plane row): 32 adjacent 4-byte texels =
++    /// 128-byte coalesced cacheline access in the linear IOSurface plane.
++    pub const LOCAL_X: u32 = 32;
++    /// Invocations of one workgroup along y (stored-plane column): 32x4 = 128 threads/workgroup
++    /// (full wave128 occupancy on Adreno 8xx).
++    pub const LOCAL_Y: u32 = 4;
++    /// Stored-plane rows processed per invocation (4x ILP texture/buffer latency hiding, 4x fewer
++    /// workgroups, and 16x32 / 32x16 UBWC macrotile coverage).
++    pub const ROWS_PER_THREAD: u32 = 4;
+     /// Bytes of the `COMPUTE` push-constant range at offset 0: three `uvec4`s.
+     pub const PUSH_BYTES: u32 = 48;
+ 
+@@ -400,7 +405,10 @@
+ 
+     /// The workgroup counts for a stored-plane rectangle `[rect_w, rect_h]`.
+     pub fn groups([rect_w, rect_h]: [u32; 2]) -> [u32; 2] {
+-        [rect_w.div_ceil(Self::LOCAL_X), rect_h.div_ceil(Self::LOCAL_Y)]
++        [
++            rect_w.div_ceil(Self::LOCAL_X),
++            rect_h.div_ceil(Self::LOCAL_Y * Self::ROWS_PER_THREAD),
++        ]
+     }
+ }
+ 
+@@ -492,12 +500,17 @@
+     let m10 = f.composite_extract(p_map, &[1])?;
+     let m11 = f.composite_extract(p_map, &[2])?;
+     let m12 = f.composite_extract(p_map, &[3])?;
++    let one = u32_value(&mut f, 1)?;
++    let two = u32_value(&mut f, 2)?;
++    let three = u32_value(&mut f, 3)?;
++    let four = u32_value(&mut f, RotateImageModule::ROWS_PER_THREAD)?;
++    let ly_base = f.binary(BinOp::IMul, ly, four)?;
+     let in_x = f.binary(BinOp::ULessThan, lx, rect_w)?;
+-    let in_y = f.binary(BinOp::ULessThan, ly, rect_h)?;
++    let in_y = f.binary(BinOp::ULessThan, ly_base, rect_h)?;
+     let inside = f.binary(BinOp::LogicalAnd, in_x, in_y)?;
+     let body: ArmFn<'_, ()> = Box::new(move |f, _| {
+         let sx = f.binary(BinOp::IAdd, sx0, lx)?;
+-        let sy = f.binary(BinOp::IAdd, sy0, ly)?;
++        let sy = f.binary(BinOp::IAdd, sy0, ly_base)?;
+         let px0 = f.binary(BinOp::IMul, m00, sx)?;
+         let px1 = f.binary(BinOp::IMul, m01, sy)?;
+         let px = f.binary(BinOp::IAdd, px0, px1)?;
+@@ -506,45 +519,147 @@
+         let py1 = f.binary(BinOp::IMul, m11, sy)?;
+         let py = f.binary(BinOp::IAdd, py0, py1)?;
+         let py = f.binary(BinOp::IAdd, py, m12)?;
+-        let coord = f.composite_construct(uvec2, &[px, py])?;
+         let row = f.binary(BinOp::IMul, sy, row_words)?;
+         let col = f.binary(BinOp::IMul, sx, n)?;
+         let at = f.binary(BinOp::IAdd, first_word, row)?;
+         let at = f.binary(BinOp::IAdd, at, col)?;
+         let img = f.load(image, MemAccess::default())?;
+-        if store {
+-            let ops = ImageOperands {
+-                lod: Some(zero),
+-                ..ImageOperands::default()
+-            };
+-            let texel = f.fetch(img, coord, &ops)?;
+-            let texel = fetched_words(f, texel, view)?;
+-            for (&word, &lane) in texel.iter().zip(&lanes) {
+-                let place = f.binary(BinOp::IAdd, at, lane)?;
+-                let to = f.access_chain(bytes, &[zero, place])?;
+-                f.store(to, word, MemAccess::default())?;
+-            }
+-        } else {
+-            let mut texel = Vec::with_capacity(lanes.len());
+-            for &lane in &lanes {
+-                let place = f.binary(BinOp::IAdd, at, lane)?;
+-                let from = f.access_chain(bytes, &[zero, place])?;
+-                let word = f.load(from, MemAccess::default())?;
+-                let word = match mask {
+-                    Some(mask) => f.binary(BinOp::BitwiseAnd, word, mask)?,
+-                    None => word,
++        let ly_last = f.binary(BinOp::IAdd, ly_base, three)?;
++        let full4 = f.binary(BinOp::ULessThan, ly_last, rect_h)?;
++        let lanes_full = lanes.clone();
++        let fast: ArmFn<'_, ()> = Box::new(move |f, _| {
++            let mut coords = Vec::with_capacity(4);
++            let mut ats = Vec::with_capacity(4);
++            let (mut cpx, mut cpy, mut cat) = (px, py, at);
++            for k in 0..4 {
++                if k > 0 {
++                    cpx = f.binary(BinOp::IAdd, cpx, m01)?;
++                    cpy = f.binary(BinOp::IAdd, cpy, m11)?;
++                    cat = f.binary(BinOp::IAdd, cat, row_words)?;
++                }
++                coords.push(f.composite_construct(uvec2, &[cpx, cpy])?);
++                ats.push(cat);
++            }
++            if store {
++                let ops = ImageOperands {
++                    lod: Some(zero),
++                    ..ImageOperands::default()
+                 };
+-                texel.push(word);
++                // Issue all 4 texture fetches before the first SSBO store for 4x latency hiding.
++                let mut fetched = Vec::with_capacity(4);
++                for &coord in &coords {
++                    fetched.push(f.fetch(img, coord, &ops)?);
++                }
++                for (raw, &cat) in fetched.into_iter().zip(&ats) {
++                    let texel = fetched_words(f, raw, view)?;
++                    for (&word, &lane) in texel.iter().zip(&lanes_full) {
++                        let place = f.binary(BinOp::IAdd, cat, lane)?;
++                        let to = f.access_chain(bytes, &[zero, place])?;
++                        f.store(to, word, MemAccess::default())?;
++                    }
++                }
++            } else {
++                // Issue all 4 coalesced SSBO loads before the first imageStore for 4x latency hiding.
++                let mut loaded = Vec::with_capacity(4);
++                for &cat in &ats {
++                    let mut texel = Vec::with_capacity(lanes_full.len());
++                    for &lane in &lanes_full {
++                        let place = f.binary(BinOp::IAdd, cat, lane)?;
++                        let from = f.access_chain(bytes, &[zero, place])?;
++                        let word = f.load(from, MemAccess::default())?;
++                        let word = match mask {
++                            Some(mask) => f.binary(BinOp::BitwiseAnd, word, mask)?,
++                            None => word,
++                        };
++                        texel.push(word);
++                    }
++                    loaded.push(texel);
++                }
++                for (texel, &coord) in loaded.into_iter().zip(&coords) {
++                    let texel = stored_texel(f, uvec4, view, &texel)?;
++                    f.write(
++                        img,
++                        coord,
++                        texel,
++                        &ImageOperands::default(),
++                        TexelMemory::default(),
++                    )?;
++                }
+             }
+-            let texel = stored_texel(f, uvec4, view, &texel)?;
+-            f.write(
+-                img,
+-                coord,
+-                texel,
+-                &ImageOperands::default(),
+-                TexelMemory::default(),
+-            )?;
+-        }
++            Ok(ArmEnd::FallThrough(Vec::new()))
++        });
++        let emit_one = |f: &mut FunctionBuilder<'_>,
++                        cpx: Value,
++                        cpy: Value,
++                        cat: Value,
++                        lanes: &[Value]|
++         -> BResult<()> {
++            let coord = f.composite_construct(uvec2, &[cpx, cpy])?;
++            if store {
++                let ops = ImageOperands {
++                    lod: Some(zero),
++                    ..ImageOperands::default()
++                };
++                let texel = f.fetch(img, coord, &ops)?;
++                let texel = fetched_words(f, texel, view)?;
++                for (&word, &lane) in texel.iter().zip(lanes) {
++                    let place = f.binary(BinOp::IAdd, cat, lane)?;
++                    let to = f.access_chain(bytes, &[zero, place])?;
++                    f.store(to, word, MemAccess::default())?;
++                }
++            } else {
++                let mut texel = Vec::with_capacity(lanes.len());
++                for &lane in lanes {
++                    let place = f.binary(BinOp::IAdd, cat, lane)?;
++                    let from = f.access_chain(bytes, &[zero, place])?;
++                    let word = f.load(from, MemAccess::default())?;
++                    let word = match mask {
++                        Some(mask) => f.binary(BinOp::BitwiseAnd, word, mask)?,
++                        None => word,
++                    };
++                    texel.push(word);
++                }
++                let texel = stored_texel(f, uvec4, view, &texel)?;
++                f.write(
++                    img,
++                    coord,
++                    texel,
++                    &ImageOperands::default(),
++                    TexelMemory::default(),
++                )?;
++            }
++            Ok(())
++        };
++        let tail: ArmFn<'_, ()> = Box::new(move |f, _| {
++            // Row 0 is guaranteed in bounds (`ly_base < rect_h`).
++            emit_one(f, px, py, at, &lanes)?;
++            // Row 1 if `ly_base + 1 < rect_h`.
++            let ly1 = f.binary(BinOp::IAdd, ly_base, one)?;
++            let has1 = f.binary(BinOp::ULessThan, ly1, rect_h)?;
++            let lanes1 = lanes.clone();
++            let arm1: ArmFn<'_, ()> = Box::new(move |f, _| {
++                let px1 = f.binary(BinOp::IAdd, px, m01)?;
++                let py1 = f.binary(BinOp::IAdd, py, m11)?;
++                let at1 = f.binary(BinOp::IAdd, at, row_words)?;
++                emit_one(f, px1, py1, at1, &lanes1)?;
++                // Row 2 if `ly_base + 2 < rect_h`.
++                let ly2 = f.binary(BinOp::IAdd, ly_base, two)?;
++                let has2 = f.binary(BinOp::ULessThan, ly2, rect_h)?;
++                let lanes2 = lanes1.clone();
++                let arm2: ArmFn<'_, ()> = Box::new(move |f, _| {
++                    let px2 = f.binary(BinOp::IAdd, px1, m01)?;
++                    let py2 = f.binary(BinOp::IAdd, py1, m11)?;
++                    let at2 = f.binary(BinOp::IAdd, at1, row_words)?;
++                    emit_one(f, px2, py2, at2, &lanes2)?;
++                    Ok(ArmEnd::FallThrough(Vec::new()))
++                });
++                f.if_(&mut (), has2, arm2, None)?;
++                Ok(ArmEnd::FallThrough(Vec::new()))
++            });
++            f.if_(&mut (), has1, arm1, None)?;
++            Ok(ArmEnd::FallThrough(Vec::new()))
++        });
++        f.if_(&mut (), full4, fast, Some(tail))?;
+         Ok(ArmEnd::FallThrough(Vec::new()))
+     });
+     f.if_(&mut (), inside, body, None)?;
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -6863,8 +6863,17 @@
+         let image = match self.stored() {
+             Stored::Made(Storage::Image(image) | Storage::Shadow { image, .. }) => image,
+             // An aliasing image's uses are uses of the buffer's bytes it lies in.
+-            Stored::Made(Storage::Texels(texels) | Storage::Alias { texels, .. }) => {
+-                return texels.bound_use(read, write)
++            Stored::Made(Storage::Texels(texels)) => return texels.bound_use(read, write),
++            Stored::Made(Storage::Alias { image, texels }) => {
++                let mut used = texels.bound_use(read, write);
++                // A rotated texture's stored-frame alias image covers the stored plane's bytes
++                // (`Owner::Buffer::place`), which may extend beyond `rows.shader`.
++                if record.presented.rotation != 0 {
++                    if let Some(bytes) = image.place().range() {
++                        used.range = UseRange::Bytes(bytes);
++                    }
++                }
++                return used;
+             }
+             // A shadow left unmade: a use of the image it will be, its key taken as the texture
+             // was made, in memory of its own (`texture/lazy_shadow.rs`).
+@@ -6909,12 +6918,18 @@
+         access: Access,
+         write: bool,
+     ) -> Result<Use<ResourceKey>, Error> {
+-        if let Storage::Alias { texels, .. } = self.storage()? {
+-            return Ok(if write {
++        if let Storage::Alias { image, texels } = self.storage()? {
++            let mut used = if write {
+                 texels.bound_use(Access::NONE, access)
+             } else {
+                 texels.bound_use(access, Access::NONE)
+-            });
++            };
++            if self.0.record.presented.rotation != 0 {
++                if let Some(bytes) = image.place().range() {
++                    used.range = UseRange::Bytes(bytes);
++                }
++            }
++            return Ok(used);
+         }
+         let image = self.image()?;
+         let identity = image.identity;
+--- a/crates/metal2vulkan-runtime/src/texture/in_place_image.rs
++++ b/crates/metal2vulkan-runtime/src/texture/in_place_image.rs
+@@ -483,7 +483,33 @@
+         (texels, class, storable): (&Texels, PagesClass, bool),
+         facts: &ImageFacts<'_>,
+     ) -> Result<(InPlace, PagesClass), Error> {
+-        let made = self.in_place_image_of(plan, descriptor, (texels, class, storable), facts)?;
++        self.in_place_image_with(plan, descriptor, (texels, class, storable), facts, true)
++    }
++
++    /// Like [`in_place_image`](Self::in_place_image), but binds only `plan` without trying wider
++    /// undeclared usages (`STORAGE` / `COLOR_ATTACHMENT`). Used for read-only rotated stored
++    /// frames, whose Metal semantics drop shader writes and must never expose `STORAGE` over the
++    /// plane's bytes.
++    pub(super) fn in_place_image_exact(
++        &self,
++        plan: &ImagePlan,
++        descriptor: &TextureDescriptor,
++        (texels, class, storable): (&Texels, PagesClass, bool),
++        facts: &ImageFacts<'_>,
++    ) -> Result<(InPlace, PagesClass), Error> {
++        self.in_place_image_with(plan, descriptor, (texels, class, storable), facts, false)
++    }
++
++    fn in_place_image_with(
++        &self,
++        plan: &ImagePlan,
++        descriptor: &TextureDescriptor,
++        (texels, class, storable): (&Texels, PagesClass, bool),
++        facts: &ImageFacts<'_>,
++        try_wider: bool,
++    ) -> Result<(InPlace, PagesClass), Error> {
++        let made =
++            self.in_place_image_of(plan, descriptor, (texels, class, storable), facts, try_wider)?;
+         if class != PagesClass::DmaBufInImport || made.is_ok() {
+             return Ok((made, class));
+         }
+@@ -491,7 +517,7 @@
+             return Ok((made, class));
+         };
+         let over = (texels, PagesClass::DmaBuf, storable);
+-        let made = self.in_place_image_of(plan, descriptor, over, facts)?;
++        let made = self.in_place_image_of(plan, descriptor, over, facts, try_wider)?;
+         Ok((made, PagesClass::DmaBuf))
+     }
+ 
+@@ -502,6 +528,7 @@
+         descriptor: &TextureDescriptor,
+         (texels, class, storable): (&Texels, PagesClass, bool),
+         facts: &ImageFacts<'_>,
++        try_wider: bool,
+     ) -> Result<InPlace, Error> {
+         let layout = texels.layout;
+         if let Some(refused) = rows_not_held(&layout, plan) {
+@@ -537,11 +564,13 @@
+             Ok(placed)
+         };
+         let mut made = None;
+-        let lie = texels.host_lie(class, self.shared().in_place.line());
+-        for wider in &self.in_place_plans(plan, descriptor, (&lie, storable), facts) {
+-            if let Ok(image) = make(wider)? {
+-                made = Some(image);
+-                break;
++        if try_wider {
++            let lie = texels.host_lie(class, self.shared().in_place.line());
++            for wider in &self.in_place_plans(plan, descriptor, (&lie, storable), facts) {
++                if let Ok(image) = make(wider)? {
++                    made = Some(image);
++                    break;
++                }
+             }
+         }
+         let (image, pitched) = match made {
+--- a/crates/metal2vulkan-runtime/src/texture/rotation.rs
++++ b/crates/metal2vulkan-runtime/src/texture/rotation.rs
+@@ -44,6 +44,7 @@
+ use super::super::degradation::Degradation;
+ use super::super::error::{internal, Error, RuntimeGap};
+ use super::super::image_plan::plan_image;
++use super::super::in_place;
+ use super::super::resource::Identity;
+ use super::super::rotated;
+ use super::super::shadow_copy_back::{with_word_view, WordView};
+@@ -51,12 +52,13 @@
+ use super::super::values::ResourceOptions;
+ use super::super::view_plan::{ViewRecord, ViewRequest};
+ use super::super::Device;
++use super::route::{HostWay, Route};
+ use super::{
+     image_error, texture_aspects, IdUse, Image, LazyShadow, ShadowRecipe, Storage, StorageCell,
+     Texture, VkView,
+ };
+ use metal2vulkan::metal::format::is_depth_stencil;
+-use metal2vulkan::metal::{PixelFormat, TextureType};
++use metal2vulkan::metal::{PixelFormat, TextureType, TextureUsage};
+ use metal2vulkan::vk::{ComponentMapping, ImageAspectFlags, ImageUsageFlags, ImageViewType};
+ use std::sync::Arc;
+ 
+@@ -170,7 +172,8 @@
+         call: &'static str,
+         record: &ViewRecord,
+     ) -> Result<Storage, Error> {
+-        let Storage::Shadow { texels, .. } = self.storage()? else {
++        let (Storage::Shadow { texels, .. } | Storage::Alias { texels, .. }) = self.storage()?
++        else {
+             return Err(internal("a rotated texture without its plane's rows"));
+         };
+         let rotation = record.presented.rotation;
+@@ -212,15 +215,23 @@
+         id_use: IdUse,
+     ) -> Result<Texture, Error> {
+         let record = ViewRecord::of_descriptor(layout, descriptor);
+-        // Framebuffer-only rotated IOSurface textures (such as display scanout targets) only
+-        // render through their pass twin (`pass_texture` -> `rotated_storage`) and are never
+-        // bound to shaders. Defer allocating the unused stored-frame shadow `VkImage` until a
+-        // reach actually asks for `Texture::storage()`, saving 14.8 MiB VRAM per scanout slot
+-        // and removing a heavy image allocation from the IOSurface import critical path.
++        let rows = Arc::new(rows);
++        // For read-only rotated textures (including `framebufferOnly` scanout targets that
++        // compositor blur passes sample directly), bind a zero-VRAM linear `Storage::Alias`
++        // image (`SAMPLED` only, never `STORAGE`) directly over `stored`'s host pages. That
++        // preserves Metal's unturned stored-frame read semantics while eliminating the 14.8 MiB
++        // stored-frame shadow allocation and every `vkCmdCopyBufferToImage` copy when sampled.
++        if let Some(storage) =
++            self.rotated_in_place(call, (&rows, &stored), descriptor, (layout, rotation))?
++        {
++            return Ok(Texture::made(self, storage, record, None, id_use));
++        }
++        // Framebuffer-only rotated IOSurface textures that cannot alias host pages defer
++        // allocating the stored-frame shadow `VkImage` until a shader reach actually asks for it.
+         if descriptor.framebuffer_only {
+             let recipe = self.rotated_frame_recipe(
+                 call,
+-                (Arc::new(rows), Arc::new(stored)),
++                (rows, Arc::new(stored)),
+                 descriptor,
+                 (layout, rotation),
+             )?;
+@@ -234,13 +245,87 @@
+                 id_use,
+             ));
+         }
+-        let storage = self.rotated_frame(
++        let storage = self.rotated_frame_shadow(
+             call,
+-            (Arc::new(rows), &stored),
++            (rows, &stored),
+             descriptor,
+             (layout, rotation),
+         )?;
+         Ok(Texture::made(self, storage, record, None, id_use))
++    }
++
++    /// Try to back a read-only rotated texture's stored frame directly over `stored`'s host pages
++    /// as a linear `Storage::Alias` image (`SAMPLED` only, never `STORAGE` or `COLOR_ATTACHMENT`).
++    /// Returns `Ok(None)` when the texture declares shader writes (whose writes Metal drops),
++    /// when `stored` is not routed in place over host pages, or when the device refuses the
++    /// exact linear plan.
++    fn rotated_in_place(
++        &self,
++        call: &'static str,
++        (rows, stored): (&Arc<Texels>, &Texels),
++        descriptor: &TextureDescriptor,
++        (layout, rotation): (&TextureLayout, u8),
++    ) -> Result<Option<Storage>, Error> {
++        let declared_usage = texture_usage(descriptor.usage, descriptor.swizzle);
++        if declared_usage.intersects(TextureUsage::SHADER_WRITE | TextureUsage::SHADER_ATOMIC) {
++            return Ok(None);
++        }
++        let [width, height, depth] = layout.extent;
++        let [stored_width, stored_height] = rotated::stored_extent(rotation, [width, height]);
++        let frame = TextureLayout {
++            extent: [stored_width, stored_height, depth],
++            ..*layout
++        };
++        let read_descriptor = TextureDescriptor {
++            width: u64::from(stored_width),
++            height: u64::from(stored_height),
++            usage: declared_usage.difference(TextureUsage::RENDER_TARGET)
++                | TextureUsage::SHADER_READ,
++            framebuffer_only: false,
++            rotation: 0,
++            ..*descriptor
++        };
++        let facts = self
++            .shared()
++            .textures
++            .facts(self.compile_device().profile());
++        let (read_usage, read_plan) =
++            self.declared_plan(call, &read_descriptor, &frame, &facts)?;
++        if !read_plan.usage.contains(ImageUsageFlags::SAMPLED)
++            || read_plan.usage.contains(ImageUsageFlags::STORAGE)
++        {
++            return Ok(None);
++        }
++        let route =
++            self.route_over_buffer(stored, read_usage, (frame.levels, stored.past().is_some()));
++        let Route::Host {
++            class,
++            way: HostWay::InPlace { .. },
++            ..
++        } = route
++        else {
++            return Ok(None);
++        };
++        let checking = in_place::checking();
++        let (made, class) = self.in_place_image_exact(
++            &read_plan,
++            &read_descriptor,
++            (stored, class, false),
++            &facts,
++        )?;
++        let Ok((image, pitched)) = made else {
++            return Ok(None);
++        };
++        if !checking {
++            let copied = stored.buffer.copied();
++            self.shared()
++                .counts
++                .host_texture_in_place(class, (pitched, false, copied));
++        }
++        Ok(Some(Storage::Alias {
++            image,
++            texels: Arc::clone(rows),
++        }))
+     }
+ 
+     /// Plan and validate a rotated texture's stored-frame shader shadow (`rotated_frame`) without
+@@ -303,9 +388,9 @@
+ 
+     /// The storage of a rotated texture of `descriptor` (checked as `layout`, the frame's extent)
+     /// of `rotation`, its CPU access and blits at `rows` (the plane's rows as the texture's own
+-    /// extent), and its functions' image an image of the stored frame, a shadow of `stored`, the
+-    /// stored frame's texels, whose writes are dropped (the module docs). Refused as
+-    /// [`copied_image`](Self::copied_image) refuses the image.
++    /// extent), and its functions' image an image of the stored frame, in place over `stored` when
++    /// read-only over host pages, else a shadow of `stored` whose writes are dropped (the module
++    /// docs). Refused as [`copied_image`](Self::copied_image) refuses the image.
+     fn rotated_frame(
+         &self,
+         call: &'static str,
+@@ -313,6 +398,21 @@
+         descriptor: &TextureDescriptor,
+         (layout, rotation): (&TextureLayout, u8),
+     ) -> Result<Storage, Error> {
++        if let Some(storage) =
++            self.rotated_in_place(call, (&rows, stored), descriptor, (layout, rotation))?
++        {
++            return Ok(storage);
++        }
++        self.rotated_frame_shadow(call, (rows, stored), descriptor, (layout, rotation))
++    }
++
++    fn rotated_frame_shadow(
++        &self,
++        call: &'static str,
++        (rows, stored): (Arc<Texels>, &Texels),
++        descriptor: &TextureDescriptor,
++        (layout, rotation): (&TextureLayout, u8),
++    ) -> Result<Storage, Error> {
+         let [width, height, depth] = layout.extent;
+         let [stored_width, stored_height] = rotated::stored_extent(rotation, [width, height]);
+         let frame = TextureLayout {
+--- a/crates/metal2vulkan-runtime/src/texture/view_shadow.rs
++++ b/crates/metal2vulkan-runtime/src/texture/view_shadow.rs
+@@ -205,7 +205,7 @@
+         }
+         match self.storage()? {
+             // A rotated texture's view holds the stored frame in its format (`texture/rotation.rs`).
+-            Storage::Shadow { .. } if record.presented.rotation != 0 => {
++            Storage::Shadow { .. } | Storage::Alias { .. } if record.presented.rotation != 0 => {
+                 self.rotated_view(call, record)
+             }
+             Storage::Alias { texels, .. } | Storage::Shadow { texels, .. } => {
+--- a/crates/metal2vulkan-runtime/src/tracker.rs
++++ b/crates/metal2vulkan-runtime/src/tracker.rs
+@@ -219,7 +219,7 @@
+     }
+ 
+     /// Its bytes, rounded out, where it names some.
+-    fn range(self) -> Option<Range<u64>> {
++    pub(super) fn range(self) -> Option<Range<u64>> {
+         let bytes = |granules: u32| u64::from(granules) * PLACE_GRANULE;
+         (self != ImagePlace::WHOLE).then(|| bytes(self.start)..bytes(self.end))
+     }
