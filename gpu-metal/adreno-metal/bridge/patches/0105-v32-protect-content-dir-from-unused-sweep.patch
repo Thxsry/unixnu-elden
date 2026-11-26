@@ -1,0 +1,68 @@
+diff --git a/crates/metal2vulkan-runtime/src/shader_cache/store.rs b/crates/metal2vulkan-runtime/src/shader_cache/store.rs
+--- a/crates/metal2vulkan-runtime/src/shader_cache/store.rs
++++ b/crates/metal2vulkan-runtime/src/shader_cache/store.rs
+@@ -988,7 +988,11 @@
+             let start = entries.len();
+             let newest = survey(&path, now, &mut entries, stop);
+             let unused = now.duration_since(newest).unwrap_or_default() >= UNUSED_BUILD;
+-            if unused_builds && unused && !is_own {
++            // Never remove the cross-build driver pipeline `content/` directory by age: a forward
++            // wall-clock correction (e.g. NTP sync at boot) or multi-day sleep would otherwise wipe
++            // every cached Vulkan pipeline record. `content/` stays bounded by `capacity` LRU +
++            // `chunks.cleanup`.
++            if unused_builds && unused && !is_own && !is_content {
+                 entries.truncate(start);
+                 content_removed |= is_content;
+                 let _ = fs::remove_dir_all(&path);
+diff --git a/crates/metal2vulkan-runtime/src/tests/shader_cache.rs b/crates/metal2vulkan-runtime/src/tests/shader_cache.rs
+--- a/crates/metal2vulkan-runtime/src/tests/shader_cache.rs
++++ b/crates/metal2vulkan-runtime/src/tests/shader_cache.rs
+@@ -1327,4 +1327,48 @@
+     let (calls, _) = made(&store, &LiveCaches::default(), false, false);
+     assert_eq!(calls, read_back);
+     assert_eq!(counts(), (3, 1, 2, 1));
++}
++
++/// The sweep never deletes the cross-build driver pipeline `content/` directory by `UNUSED_BUILD`
++/// age (protecting cached Vulkan pipeline records from forward wall-clock jumps or multi-day idle
++/// gaps), while obsolete build directories older than `UNUSED_BUILD` are still removed.
++#[test]
++fn the_sweep_preserves_content_dir_across_clock_jumps() {
++    let scratch = Scratch::new();
++    let old_build = [9u8; 32];
++    let long_ago = SystemTime::now() - UNUSED_BUILD - Duration::from_secs(24 * 60 * 60);
++
++    let prior = store(scratch.path(), old_build, 1 << 20);
++    let old_entry = name(&old_build, 1);
++    put(&prior, &old_entry, 1, b"old-build-data");
++    let old_path = prior.directory().unwrap().entry_path(&old_entry);
++    set_times(&old_path, long_ago);
++    set_dir_times(old_path.parent().unwrap(), long_ago);
++    set_dir_times(old_path.parent().unwrap().parent().unwrap(), long_ago);
++
++    let driver_entry = entry_name(
++        &crate::shader_cache::store::content(),
++        EntryKind::PipelineData,
++        &[7u8; 32],
++        &NO_PROFILE,
++    );
++    let framed = seal(&identity(1), &data(1, b"driver-pipeline-data"));
++    prior
++        .write_record_soon(&driver_entry, framed)
++        .expect("write content record");
++    let driver_path = prior.directory().unwrap().record_path(&driver_entry);
++    set_times(&driver_path, long_ago);
++    set_dir_times(driver_path.parent().unwrap(), long_ago);
++    set_dir_times(driver_path.parent().unwrap().parent().unwrap(), long_ago);
++
++    let own = store(scratch.path(), BUILD, 1 << 20);
++    own.sweep(&AtomicBool::new(false));
++    assert!(
++        !old_path.parent().unwrap().parent().unwrap().exists(),
++        "stale build directory should be pruned"
++    );
++    assert!(
++        driver_path.exists(),
++        "cross-build content/ driver pipeline cache must survive UNUSED_BUILD age / clock jumps"
++    );
+ }

@@ -8807,6 +8807,7 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
  if(gDevice) {
   char warning[200];size_t n=nmb_last_warning(warning,sizeof warning);
   if(n){row("W %.86s",warning);if(n>86)row("Wb %.86s",warning+86);}
+  char wsum[120];if(nmb_warning_summary(wsum,sizeof wsum))row("Wt %.86s",wsum);
  }
  // ---- the frame work ----
  {std::lock_guard<std::mutex> lock(gBenchLock);for(unsigned r=0;r<4;r++)if(gBench[r][0])row("%.90s",gBench[r]);}

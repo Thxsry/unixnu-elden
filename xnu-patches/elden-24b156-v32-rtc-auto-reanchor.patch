@@ -49,7 +49,7 @@
  #include <pexpert/boot.h>
  #include <sys/stdio.h>
  #include "elden_rtc_calibration_policy.h"
-@@ -8,7 +9,163 @@
+@@ -8,7 +9,170 @@
  
  static const char elden_rtc_cal_path[] = "/private/var";
  static const char elden_rtc_cal_name[] = ".elden-rtc-offset-v1";
@@ -59,6 +59,7 @@
 +static thread_call_t elden_rtc_cal_call = NULL;
 +static bool elden_rtc_cal_ready = false;
 +static bool elden_rtc_cal_has_active = false;
++static uint32_t elden_rtc_cal_boot_counter = 0;
 +static struct elden_rtc_cal_record elden_rtc_cal_active = {0};
 +static struct elden_rtc_cal_record elden_rtc_cal_pending = {0};
 +static uint32_t elden_rtc_cal_pending_seq = 0;
@@ -195,6 +196,12 @@
 +	    elden_rtc_cal_hardware_usable(hardware_utc, floor)) {
 +		return;
 +	}
++	uint32_t boot_counter = __atomic_load_n(&elden_rtc_cal_boot_counter, __ATOMIC_ACQUIRE);
++	if (boot_counter > 10 && counter < boot_counter) {
++		printf("ELDEN_RTC_CAL: ignored bogus reanchor counter=%u < boot=%u utc=%u\n",
++		    counter, boot_counter, (uint32_t)secs);
++		return;
++	}
 +	struct elden_rtc_cal_record next = {0};
 +	bool schedule = false;
 +	elden_rtc_cal_lock();
@@ -213,7 +220,7 @@
  static int
  elden_rtc_cal_check_file(vnode_t file, mount_t data_mount, uint64_t size, vfs_context_t ctx,
      const char *phase)
-@@ -262,14 +419,23 @@
+@@ -262,14 +426,23 @@
  		printf("ELDEN_RTC_CAL: Data root ownership or mode refused status=%d\n", error);
  		return;
  	}
@@ -237,8 +244,9 @@
  		printf("ELDEN_RTC_CAL: record read refused status=%d\n", error);
  		return;
  	}
-@@ -286,14 +452,21 @@
+@@ -286,14 +459,22 @@
  	}
++	__atomic_store_n(&elden_rtc_cal_boot_counter, first, __ATOMIC_RELEASE);
  	uint32_t anchor = create ? request.minimum : record.anchor;
  	if (first < anchor) {
 -		printf("ELDEN_RTC_CAL: counter rollback counter=%u anchor=%u\n", first, anchor);
@@ -265,7 +273,7 @@
  	}
  	if (elden_rtc_cal_hardware_usable(hardware_utc, floor)) {
  		printf("ELDEN_RTC_CAL: hardware UTC usable\n");
-@@ -303,6 +476,7 @@
+@@ -303,6 +484,7 @@
  	uint32_t utc;
  	if ((create && !elden_rtc_cal_create(&request, counter, floor, &record)) ||
  	    !elden_rtc_cal_resume(&record, counter, floor, &utc)) {
@@ -273,7 +281,7 @@
  		printf("ELDEN_RTC_CAL: offset or record outside bounds counter=%u\n", counter);
  		return;
  	}
-@@ -310,6 +484,7 @@
+@@ -310,6 +492,7 @@
  		const char *stage;
  		error = elden_rtc_cal_save(p, scratch, data_root, data_mount, ctx, &record, &stage);
  		if (error) {
@@ -281,7 +289,7 @@
  			printf("ELDEN_RTC_CAL: record commit refused stage=%s status=%d\n", stage, error);
  			return;
  		}
-@@ -330,6 +505,11 @@
+@@ -330,6 +513,11 @@
  		/* This platform sample is available only with its platform clock setter disabled. */
  		clock_set_calendar_microtime(utc, 0);
  	}

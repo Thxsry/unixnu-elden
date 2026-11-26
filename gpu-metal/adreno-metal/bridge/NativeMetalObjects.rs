@@ -400,6 +400,8 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
 static PIPELINE_MAKINGS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5]; // n, us, max us, waited us, failed
 static OTHER_MESSAGES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];      // info, warning or worse
 static LAST_WARNING: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static WARNING_COUNTS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 fn millis_after(text: &str, marker: &str) -> Option<f64> {
     let at = text.find(marker)? + marker.len();
@@ -517,6 +519,16 @@ fn observe_message(message: &DebugMessage) {
         OTHER_MESSAGES[1].fetch_add(1, Relaxed);
         if let Ok(mut last) = LAST_WARNING.lock() {
             *last = message.text.chars().take(160).collect();
+        }
+        if let Ok(mut counts) = WARNING_COUNTS.lock() {
+            let key = if message.id_name.is_empty() { "unnamed" } else { message.id_name.as_str() };
+            if let Some(slot) = counts.get_mut(key) {
+                *slot += 1;
+            } else if counts.len() < 32 {
+                counts.insert(key.to_owned(), 1);
+            } else {
+                *counts.entry("other".to_owned()).or_insert(0) += 1;
+            }
         }
     } else {
         OTHER_MESSAGES[0].fetch_add(1, Relaxed);
@@ -1058,6 +1070,25 @@ pub extern "C" fn nmb_device_shader_cache_stats(device: *const NmbDevice, out: *
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_last_warning(out: *mut c_char, size: usize) -> usize {
     guard(0, || Ok(copy_out(&LAST_WARNING.lock().map(|s| s.clone()).unwrap_or_default(), out, size)))
+}
+
+/// Top warning counts by `id_name` (up to 4, descending), as a C string; returns its length.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_warning_summary(out: *mut c_char, size: usize) -> usize {
+    guard(0, || {
+        let mut items: Vec<(String, u64)> = WARNING_COUNTS
+            .lock()
+            .map(|m| m.iter().map(|(k, &v)| (k.clone(), v)).collect())
+            .unwrap_or_default();
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let summary = items
+            .into_iter()
+            .take(4)
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        Ok(copy_out(&summary, out, size))
+    })
 }
 
 #[unsafe(no_mangle)]
