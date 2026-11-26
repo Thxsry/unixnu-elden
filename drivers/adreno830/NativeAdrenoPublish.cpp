@@ -1012,7 +1012,7 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
      * clients (role != UI_FOCAL) use the full 200 ms heavy-pacing spacing + 225 ms anti-starvation ceiling so
      * heavy background wallpaper/thumbnail batches cannot enter 28-33 ms lock-step resonance with the 120 Hz compositor. */
     const bool focal_ui=!high_prio && NativeAdrenoUserClient::isFocalUiRole(gpu_role);
-    const uint64_t throttle_limit_us=focal_ui?33000u:225000u;
+    const uint64_t throttle_limit_us=focal_ui?33000u:450000u;
     uint32_t retry_wait_us=0;
     const IOReturn status=NativeAdrenoSubmitWithRetry(
         [&](uint32_t *retry_fence)->IOReturn {

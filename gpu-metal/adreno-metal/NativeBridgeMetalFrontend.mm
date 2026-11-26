@@ -207,7 +207,21 @@ static Timed gTimeSurfaceFlush;
 // little of these is time outside the plugin: the render server's own work, or no update from its clients. Totals are the
 // process's, from every thread (the shader primer's too). A few atomic loads per frame.
 static Timed gTimeAlloc,gTimeImport;
-struct TimedScope {Timed &timed;const uint64_t began=nowUs();~TimedScope(){timed.add(began);}};
+static std::atomic<uint32_t> gSlowMemLogs{0};
+struct TimedScope {
+ Timed &timed;
+ const char *tag;
+ uint64_t detail;
+ const uint64_t began=nowUs();
+ TimedScope(Timed &t,const char *k=nullptr,uint64_t d=0):timed(t),tag(k),detail(d){}
+ ~TimedScope(){
+  const uint64_t took=nowUs()-began;
+  timed.add(began);
+  if(tag && took>=50000ull && gSlowMemLogs.fetch_add(1,std::memory_order_relaxed)<16u) {
+   os_log(OS_LOG_DEFAULT,"ELDEN-METAL-SLOW: %{public}s detail=%llu ms=%llu",tag,(unsigned long long)detail,(unsigned long long)(took/1000ull));
+  }
+ }
+};
 struct GapTotals {uint64_t pipeline,library,compile,alloc,import,wait,flush;};
 struct FrameGap {uint64_t endMs;uint32_t gapMs,encodeMs,pipelineMs,libraryMs,compileMs,allocMs,importMs,waitMs,flushMs;};
 static std::mutex gGapLock;
@@ -7203,7 +7217,7 @@ static uint64_t sandboxSafePhysicalMemory() {
  NBQueue *queue=[NBQueue new];queue.handle=handle;return (id<MTLCommandQueue>)queue;
 }
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)d {
- TimedScope timing{gTimeAlloc};   // the FG rows
+ TimedScope timing{gTimeAlloc,"newHeap",d?d.size:0};   // the FG rows
  if(!d)return nil;
  const uint64_t cleanOptions=sanitizeBufferOptions(d.resourceOptions,true);
  NmbHeap *handle=nmb_heap_new(gDevice,d.type,d.size,cleanOptions);
@@ -7279,14 +7293,14 @@ static uint64_t sandboxSafePhysicalMemory() {
  return queue;
 }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
- TimedScope timing{gTimeAlloc};   // the FG rows
+ TimedScope timing{gTimeAlloc,"newBuf",length};   // the FG rows
  const uint64_t cleanOptions=sanitizeBufferOptions(options,false);
  NmbBuffer *handle=nmb_buffer_new(gDevice,length,cleanOptions,nullptr);
  if(!handle){NBLOG(@"native-metal: buffer refused: %@",lastError());return nil;}
  NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=(MTLResourceOptions)cleanOptions;return (id<MTLBuffer>)buffer;
 }
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options {
- TimedScope timing{gTimeAlloc};   // the FG rows
+ TimedScope timing{gTimeAlloc,"newBufBytes",length};   // the FG rows
  if(!bytes)return nil;
  const uint64_t cleanOptions=sanitizeBufferOptions(options,false);
  NmbBuffer *handle=nmb_buffer_new(gDevice,length,cleanOptions,bytes);
@@ -7294,7 +7308,7 @@ static uint64_t sandboxSafePhysicalMemory() {
  NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=(MTLResourceOptions)cleanOptions;return (id<MTLBuffer>)buffer;
 }
 - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer length:(NSUInteger)length options:(MTLResourceOptions)options deallocator:(void (^)(void *,NSUInteger))deallocator {
- TimedScope timing{gTimeImport};   // the FG rows
+ TimedScope timing{gTimeImport,"newBufNoCopy",length};   // the FG rows
  const uint64_t cleanOptions=sanitizeBufferOptions(options,true);
  void *context=deallocator?(__bridge_retained void *)[deallocator copy]:nullptr;
  NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,pointer,length,cleanOptions,context?releaseBlock:nullptr,context);
@@ -7307,7 +7321,7 @@ static uint64_t sandboxSafePhysicalMemory() {
  return (id<MTLBuffer>)buffer;
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
- TimedScope timing{gTimeAlloc};   // the FG rows
+ TimedScope timing{gTimeAlloc,"newTex",d?(uint64_t)d.width*d.height:0};   // the FG rows
  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
  NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);
  if(gLogTextures && textureLogTurn())
@@ -7323,7 +7337,7 @@ static uint64_t sandboxSafePhysicalMemory() {
 // The surface's pages are the texels: its mapping in this process is imported without a copy (pinned by the kernel, mapped into the GPU's
 // 4 KiB context by Turnip), so every process that imports the surface renders and samples the same memory.
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane {
- TimedScope timing{gTimeImport};   // the FG rows
+ TimedScope timing{gTimeImport,"newTexIOSurf",surface?(uint64_t)IOSurfaceGetAllocSize(surface):0};   // the FG rows
  // A planar surface (Apple's lossless-compressed BGRA spelling has one plane, video formats two) is imported whole; the texture starts at
  // the plane's own address and rows. Only a plain surface has no planes, and then only plane 0 exists.
  const size_t planes=surface?IOSurfaceGetPlaneCount(surface):0;
@@ -8193,6 +8207,7 @@ extern "C" bool native_bridge_metal_system_cache(const char *reader,const uint32
 // Whether the cache directory the device opens in survives a boot (the SD row): its files and bytes as the device opens (fts, at most
 // 200000 entries), the builds under its v1/, and a stamp file the render server rewrites at each open: how many opens it counted and
 // the boot session that wrote it last. A stamp of another boot with files 0 is a directory emptied between boots; no stamp, a new one.
+static std::mutex gCacheDirMu;
 static std::string gCacheDirReport;
 static std::string gCacheTries;   // what each cache directory candidate came to (the plugin's device open), the SDb row
 extern "C" void native_bridge_metal_cache_tries(const char *text) {if(text)gCacheTries=text;}
@@ -8221,13 +8236,19 @@ static void noteCacheDirectory(const std::string &root) {
  snprintf(text,sizeof text,"SD %s files %llu %lluM v1 %llu | opens %u prev %.8s %s %.8s%s",tail,(unsigned long long)files,
   (unsigned long long)(bytes>>20),(unsigned long long)builds,opens,prev[0]?prev:"none",strncmp(prev,boot,36)?"!=":"==",boot,
   wrote?"":" stamp-unwritten");
+ std::lock_guard<std::mutex> lock(gCacheDirMu);
  gCacheDirReport=text;
 }
 extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint64_t registryID,void (*missing)(const char *,const char *)) {
  if(gDeviceObject)return gDeviceObject;
  gMissing=missing;gInFlight=[NSMutableSet set];
  if(cache && *cache){configureShaderDiskCache(cache);gCacheRoot=cache;}
- if(!gCacheRoot.empty() && nativeIsRenderServer())noteCacheDirectory(gCacheRoot);
+ if(!gCacheRoot.empty() && nativeIsRenderServer()) {
+  std::string root=gCacheRoot;
+  dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND,0),^{
+   noteCacheDirectory(root);
+  });
+ }
  const bool renderStderr=diagOn() && nativeIsRenderServer();
  if(diagOn() && !gCacheRoot.empty() && (renderStderr || getenv("NATIVE_METAL_DUMP_CB"))) {
   const std::string path=gCacheRoot+"/runtime-stderr.log";
@@ -8652,7 +8673,11 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
   // The shader cache's full counts (nmb_device_shader_cache_detail): functions found/translated, driver data found/unchanged, render pipelines found/compiled, entries
   // rejected, unreadable, handed to the directory (queued, written on the asking thread), bytes written, failed writes, evictions, the driver's own
   // pipeline cache: loads, saves, hits, misses.
-  if(!gCacheDirReport.empty())row("%s",gCacheDirReport.c_str());
+  {
+   std::string report;
+   {std::lock_guard<std::mutex> lock(gCacheDirMu);report=gCacheDirReport;}
+   if(!report.empty())row("%s",report.c_str());
+  }
  if(!gCacheTries.empty())row("SDb tries %.80s",gCacheTries.c_str());
  uint64_t sc[24]={};
   if(nmb_device_shader_cache_detail(gDevice,sc)) {

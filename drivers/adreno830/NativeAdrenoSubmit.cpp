@@ -406,12 +406,22 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
      *   anti-starvation bypass) so no client can ever starve or fail in Turnip. */
     if(!high_prio) {
         const bool high_waiting=highPrioWaiters()>0;
-        const bool high_recent=eff_now_us && last_high_submit_us_ && eff_now_us>=last_high_submit_us_ &&
-            (eff_now_us-last_high_submit_us_)<NativeAdrenoSubmitHighContentionUs;
+        uint32_t hi_unfinished=0;
+        uint32_t hi_newest=newestHighFenceLocked(&hi_unfinished);
+        const uint64_t last_high_ref=last_high_complete_us_>last_high_submit_us_?last_high_complete_us_:last_high_submit_us_;
+        const bool high_recent=hi_unfinished>0 ||
+            (eff_now_us && last_high_ref && eff_now_us>=last_high_ref &&
+             (eff_now_us-last_high_ref)<NativeAdrenoSubmitHighContentionUs);
         if(high_waiting || high_recent) {
             if(allow_throttle) {
                 const IOReturn swept=retireCompletedLocked(eff_now_us);
                 if(swept)return swept;
+                hi_unfinished=0;
+                hi_newest=newestHighFenceLocked(&hi_unfinished);
+                const uint64_t ref_after=last_high_complete_us_>last_high_submit_us_?last_high_complete_us_:last_high_submit_us_;
+                const bool still_recent=hi_unfinished>0 ||
+                    (eff_now_us && ref_after && eff_now_us>=ref_after &&
+                     (eff_now_us-ref_after)<NativeAdrenoSubmitHighContentionUs);
                 uint32_t own_unfinished=0;
                 const uint32_t own_oldest=oldestRangeFenceLocked(range,&own_unfinished);
                 if(high_waiting) {
@@ -421,15 +431,13 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                     ++stats_.retries;
                     return NativeAdrenoSubmitRetry;
                 }
-                if(own_unfinished>=1u) {
+                if(still_recent && own_unfinished>=1u) {
                     if(retry_fence)*retry_fence=own_oldest;
                     __atomic_fetch_add(&native_adreno_prio_stats[4],1u,__ATOMIC_RELAXED);
                     ++stats_.retries;
                     return NativeAdrenoSubmitRetry;
                 }
-                if(allow_heavy_pace && high_recent && pacing && pacing->ema_gpu_us>NativeAdrenoSubmitHeavyEmaUs) {
-                    uint32_t hi_unfinished=0;
-                    const uint32_t hi_newest=newestHighFenceLocked(&hi_unfinished);
+                if(allow_heavy_pace && still_recent && pacing && pacing->ema_gpu_us>NativeAdrenoSubmitHeavyEmaUs) {
                     const bool hi_in_flight=hi_unfinished>0;
                     const bool outside_post_hi_window=!last_high_complete_us_ || eff_now_us<last_high_complete_us_ ||
                         (eff_now_us-last_high_complete_us_)>NativeAdrenoSubmitPostHighWindowUs;
@@ -441,11 +449,13 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                             if(retry_fence)*retry_fence=hi_newest;
                         } else {
                             if(retry_fence)*retry_fence=0;
-                            const uint64_t until_idle=NativeAdrenoSubmitHighContentionUs-(eff_now_us-last_high_submit_us_);
+                            const uint64_t until_idle=(eff_now_us>=ref_after &&
+                                (eff_now_us-ref_after)<NativeAdrenoSubmitHighContentionUs)
+                                ?(NativeAdrenoSubmitHighContentionUs-(eff_now_us-ref_after)):1000u;
                             uint64_t want_us=1000u;
                             if(within_pace_interval) {
                                 const uint64_t pace_rem=NativeAdrenoSubmitHeavyPaceUs-(eff_now_us-pacing->last_submit_us);
-                                want_us=pace_rem<4000u?pace_rem:4000u;
+                                want_us=pace_rem<8000u?pace_rem:8000u;
                             }
                             if(want_us>until_idle)want_us=until_idle;
                             if(want_us<350u)want_us=350u;

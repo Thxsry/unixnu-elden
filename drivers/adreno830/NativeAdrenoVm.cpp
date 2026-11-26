@@ -563,7 +563,9 @@ bool NativeAdrenoVm::exclusivePages(const NativeAdrenoMemory *memory,unsigned cl
 {
     if(!memory->imported() && !memory->scanout())return true;
     size_t imports=0;for(size_t k=0;k<16;++k)imports+=import_spans_[k];
-    if(imports!=import_spans_[cls&15])return false;
+    if(memory->scanout()) {
+        if(imports!=0)return false;
+    } else if(imports!=import_spans_[cls&15])return false;
     const uint64_t pool=NativeAdrenoMemory::poolPhysical();const size_t poolBytes=NativeAdrenoMemory::poolBytes();
     const auto *spans=memory->spans();const size_t n=memory->spanCount();
     if(pool)for(size_t j=0;j<n;++j)if(overlap(spans[j].physical,spans[j].bytes,pool,poolBytes))return false;
@@ -675,7 +677,7 @@ IOReturn NativeAdrenoVm::mapLocked(NativeAdrenoMemory *memory,unsigned upper,uin
     class_spans_[cls]+=spans;
     if(upper)upper_count_+=spans;else lower_count_+=spans;
     record->mapped_spans=spans;result_.completed_spans=spans;
-    if(memory->imported() || memory->scanout())import_spans_[cls]+=spans;
+    if(memory->imported())import_spans_[cls]+=spans;
     if(needsSubmitMaintenance(memory,permissions,writeback))linkMaintained(*record);
     clock.lap(0,4);clock.done(0,memory->bytes());
     {
@@ -793,7 +795,7 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
     clock.lap(1,4);
     if(record->memory->retireAfterQuiescence()!=kIOReturnSuccess)return fail(ArmSmmu4KStateMismatch);
     clock.lap(1,5);clock.done(1,record->memory->bytes());
-    if(record->memory->imported() || record->memory->scanout())import_spans_[cls]-=spans;
+    if(record->memory->imported())import_spans_[cls]-=spans;
     {
         const unsigned kind=record->memory->bytes()<=(size_t)ArmSmmu4KTlbPageLimit*4096?3:4;
         native_adreno_vm_kind_us[kind][0]=native_adreno_vm_kind_us[kind][0]+1;

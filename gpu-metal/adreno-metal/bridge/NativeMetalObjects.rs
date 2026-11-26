@@ -349,7 +349,7 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         let mut options = DeviceOptions::default();
         options.loader = Some(PathBuf::from(loader.to_string_lossy().into_owned()));
         let mut shader_cache = metal2vulkan_runtime::ShaderCacheOptions::in_directory(cache.to_string_lossy().into_owned());
-        shader_cache.capacity = 2 << 30;
+        shader_cache.capacity = 512 << 20;
         shader_cache.memory_capacity = if render_server { 64 << 20 } else { 24 << 20 };
         options.shader_cache = shader_cache;
         options.messages = Some(MessageSink::new(observe_message));
@@ -366,8 +366,11 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         if let Some(records) = records.clone() {
             options.pipeline_records = Some(std::sync::Arc::new(move |record| records.keep(&record)));
         }
-        // Every texture given a shadow image is announced with why no image aliases its bytes (`shadow.log`).
-        options.announce_each.insert(metal2vulkan_runtime::Degradation::ShadowedTexture);
+        // Announcing every shadowed texture (e.g. small offset-64 glyph masks) floods warning counts;
+        // keep it opt-in via NATIVE_METAL_LOG_SHADOWS=1 while preserving one-time notices & counters.
+        if std::env::var("NATIVE_METAL_LOG_SHADOWS").as_deref() == Ok("1") {
+            options.announce_each.insert(metal2vulkan_runtime::Degradation::ShadowedTexture);
+        }
         let _ = SHADOW_LOG.set(PathBuf::from(cache.to_string_lossy().into_owned()).join("shadow.log"));
         open_runtime_diagnostics(cache.to_string_lossy().as_ref());
         let device = Device::system_default_with(&options).map_err(e("device"))?;

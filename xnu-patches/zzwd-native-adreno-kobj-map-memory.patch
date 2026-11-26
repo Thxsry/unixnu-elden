@@ -78,7 +78,7 @@ index d4272a1..9d8d53c 100644
 +				    request_msgh_id == 2819 || request_msgh_id == 2853) {
 +					allow_native_gpu_map = true;
 +					static uint32_t elden_kobj_grant_logs;
-+					if (__atomic_fetch_add(&elden_kobj_grant_logs, 1, __ATOMIC_RELAXED) < 16) {
++					if (__atomic_fetch_add(&elden_kobj_grant_logs, 1, __ATOMIC_RELAXED) < 1) {
 +						char pname[32] = {};
 +						proc_selfname(pname, sizeof(pname));
 +						printf("ELDEN-KOBJ-GRANT: proc=%s id=%d kr=0x%x\n",

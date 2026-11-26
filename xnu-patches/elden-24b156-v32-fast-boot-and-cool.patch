@@ -258,7 +258,7 @@
  			const uint32_t t0 = elden_cpugov.tier0;
  			if (t0 == 1) { cap0 = 11u; }                  /* 2746 MHz >=74 C */
 -			else if (t0 == 2) { cap0 = 10u; }             /* 2400 MHz >=74 C (avoids 1997 MHz sched_lock cliff) */
-+			else if (t0 == 2) { cap0 = (seen_touch == 0u) ? 9u : 10u; } /* 2227 MHz unattended / 2400 MHz touch */
++			else if (t0 == 2) { cap0 = 9u; }              /* 2227 MHz >=78 C (keeps cpu0 <78 C without 1997 MHz cliff) */
  			else if (t0 == 3) { cap0 = 5u; }              /* 1382 MHz >=85 C */
  			else if (t0 >= 4) { cap0 = 3u; }              /*  960 MHz >=90 C */
  			const uint32_t t1 = elden_cpugov.tier1;

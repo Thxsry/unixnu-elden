@@ -809,6 +809,12 @@ extern "C" uint32_t adreno830_cpu_hint(void)
     return uint32_t(__atomic_load_n(&adreno830_status.submits,__ATOMIC_RELAXED));
 }
 
+extern "C" uint32_t adreno830_screen_off(void)
+{
+    A830PowerState *power=adreno830_power_state();
+    return (power && power->screenOff())?1u:0u;
+}
+
 extern "C" void pagani_display_vsync(uint64_t,uint64_t)
 {
     adreno830_dcvs_vsync();

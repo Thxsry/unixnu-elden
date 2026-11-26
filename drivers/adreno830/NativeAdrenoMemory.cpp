@@ -15,6 +15,18 @@ void NativeAdrenoMemory::setKopt(uint32_t bits) {native_adreno_kopt=bits;}
 #include <IOKit/IOLib.h>
 #include <kern/task.h>
 #include <string.h>
+#ifdef KERNEL
+#include <kern/clock.h>
+static uint64_t memNowUs()
+{
+    uint64_t ticks=0,ns=0;
+    clock_get_uptime(&ticks);
+    absolutetime_to_nanoseconds(ticks,&ns);
+    return ns/1000ull;
+}
+#else
+static uint64_t memNowUs() {return 0;}
+#endif
 
 static bool outputWidth(unsigned bits)
 {return bits==32 || bits==36 || bits==40 || bits==42 || bits==44 || bits==48;}
@@ -361,9 +373,12 @@ IOReturn NativeAdrenoMemory::allocateSystem(size_t bytes,unsigned bits,bool writ
     IOOptionBits options=static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryMapperNone)|
         static_cast<IOOptionBits>(kIOMemoryPageable);
     if(write_combined)options|=kIOMapWriteCombineCache;
+    const uint64_t t0=memNowUs();
     descriptor_=IOBufferMemoryDescriptor::inTaskWithOptions(nullptr,options,bytes,4096);
     if(!descriptor_)return kIOReturnNoMemory;
+    const uint64_t t1=memNowUs();
     status=descriptor_->prepare();
+    const uint64_t t2=memNowUs();
     if(status!=kIOReturnSuccess) {descriptor_->release();descriptor_=nullptr;return status;}
     prepared_=true;system_=true;bytes_=bytes;write_combined_=write_combined;mapping_=nullptr;
     status=kIOReturnUnsupported;
@@ -414,6 +429,18 @@ IOReturn NativeAdrenoMemory::allocateSystem(size_t bytes,unsigned bits,bool writ
     noteDynBytes((int64_t)bytes);
     __atomic_fetch_add(&native_adreno_dyn_stats[0],1u,__ATOMIC_RELAXED);
     __atomic_fetch_add(&native_adreno_dyn_stats[1],(uint32_t)span_count_,__ATOMIC_RELAXED);
+#ifdef KERNEL
+    {
+        const uint64_t t3=memNowUs();
+        if(t3>=t0 && t3-t0>=50000ull) {
+            IOLog("ELDEN-A830-SLOW-MEM: alloc bytes=%zu spans=%zu desc_ms=%llu prep_ms=%llu rest_ms=%llu\n",
+                  bytes,span_count_,(unsigned long long)((t1-t0)/1000ull),
+                  (unsigned long long)((t2-t1)/1000ull),(unsigned long long)((t3-t2)/1000ull));
+        }
+    }
+#else
+    (void)t0;(void)t1;(void)t2;
+#endif
     return kIOReturnSuccess;
 failed:
     system_=false;write_combined_=false;
@@ -446,10 +473,12 @@ IOReturn NativeAdrenoMemory::importTask(void *task,uint64_t address,size_t bytes
     native_adreno_import_stage=13;
     IOReturn status=NativeAdrenoQueryCpu4K(&cpu);if(status!=kIOReturnSuccess)return status;
     const uint64_t limit=UINT64_C(1)<<bits;
+    const uint64_t t0=memNowUs();
     imported_=importRange(address,bytes,kIODirectionInOut,task);
     native_adreno_import_stage=14;
     if(!imported_)return kIOReturnNoMemory;
     native_adreno_import_stage=15;
+    const uint64_t t1=memNowUs();
     status=imported_->prepare();
     if(status==kNativeAdrenoProtectionFailure) {
         /* Read-only memory of the owner (a mapped file, constant data): cannot be pinned for writing. Pin it for reading only; the GPU then maps it
@@ -460,6 +489,7 @@ IOReturn NativeAdrenoMemory::importTask(void *task,uint64_t address,size_t bytes
         status=imported_->prepare();
         if(status==kIOReturnSuccess)read_only_=true;
     }
+    const uint64_t t2=memNowUs();
     if(status!=kIOReturnSuccess) {imported_->release();imported_=nullptr;return status;}
     prepared_=true;bytes_=bytes;
     status=kIOReturnUnsupported;
@@ -488,6 +518,18 @@ IOReturn NativeAdrenoMemory::importTask(void *task,uint64_t address,size_t bytes
     native_adreno_import_stage=19;
     __atomic_fetch_add(&native_adreno_pool_stats[7],(uint32_t)span_count_,__ATOMIC_RELAXED);
     __atomic_fetch_add(&liveImports,1u,__ATOMIC_RELAXED);live_import_=true;
+#ifdef KERNEL
+    {
+        const uint64_t t3=memNowUs();
+        if(t3>=t0 && t3-t0>=50000ull) {
+            IOLog("ELDEN-A830-SLOW-MEM: import bytes=%zu spans=%zu range_ms=%llu prep_ms=%llu seg_ms=%llu\n",
+                  bytes,span_count_,(unsigned long long)((t1-t0)/1000ull),
+                  (unsigned long long)((t2-t1)/1000ull),(unsigned long long)((t3-t2)/1000ull));
+        }
+    }
+#else
+    (void)t0;(void)t1;(void)t2;
+#endif
     return kIOReturnSuccess;
 failed:
     (void)release();return status;

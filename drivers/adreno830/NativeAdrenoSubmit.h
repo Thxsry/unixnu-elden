@@ -15,11 +15,11 @@ enum : uint32_t {
     NativeAdrenoSubmitInitialJobs=64,                      /* heap job pool initial/max capacity (Phase 2A) */
     NativeAdrenoSubmitMaxJobs=256,
     NativeAdrenoSubmitMaxPerClient=6,                      /* uniform per-client pipelining depth (no process whitelists) */
-    NativeAdrenoSubmitRetryLimitUs=300000,                 /* longest in-kernel wait for ring space */
-    NativeAdrenoSubmitHighContentionUs=50000,              /* contention window after a high-priority submit (50 ms) */
+    NativeAdrenoSubmitRetryLimitUs=500000,                 /* longest in-kernel wait for ring space */
+    NativeAdrenoSubmitHighContentionUs=150000,             /* contention window after high-prio activity (150 ms; prevents 58 ms starvation loop) */
     NativeAdrenoSubmitHeavyEmaUs=6000,                     /* heavy low-prio client threshold (>6 ms EMA GPU time) */
     NativeAdrenoSubmitPostHighWindowUs=2500,               /* post-high-prio completion launch window (<=2.5 ms) */
-    NativeAdrenoSubmitHeavyPaceUs=200000,                  /* 200 ms spacing for heavy non-focal clients under contention (breaks 28-33 ms resonance) */
+    NativeAdrenoSubmitHeavyPaceUs=400000,                  /* 400 ms spacing for heavy non-focal clients under active contention */
     NativeAdrenoSubmitHistory=64,                          /* fences remembered for fault attribution */
 };
 

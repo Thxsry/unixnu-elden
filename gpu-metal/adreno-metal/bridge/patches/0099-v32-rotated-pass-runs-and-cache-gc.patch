@@ -1,0 +1,323 @@
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 16d22d7..58593c4 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -3573,6 +3573,21 @@ impl EncoderCore {
+         self.shadows.leave_merge(copies)
+     }
+ 
++    /// Go on with a run of passes over the rotated shadowed texture of `copies` (`pass_runs.rs`).
++    pub(super) fn go_on_rotated(
++        &mut self,
++        copies: &Arc<ShadowCopies>,
++        area: Option<[u32; 4]>,
++    ) -> bool {
++        self.shadows.go_on_rotated(copies, area)
++    }
++
++    /// The unmerged `Step::Back` of what the encoder's commands wrote through the rotated shadowed
++    /// texture of `copies`, deferred to its batch's submission (`pass_runs.rs`).
++    pub(super) fn leave_rotated_back(&mut self, copies: &ShadowCopies) -> Option<ShadowCopy> {
++        self.shadows.leave_rotated_back(copies)
++    }
++
+     /// The encoder's hold on what `merge` took (its scratch, or its kept image), handed to a run
+     /// of passes that holds it past the encoder's end (`pass_runs.rs`); `None` where it holds
+     /// none for it.
+diff --git a/crates/metal2vulkan-runtime/src/pass_runs.rs b/crates/metal2vulkan-runtime/src/pass_runs.rs
+index e2d9484..3b903cb 100644
+--- a/crates/metal2vulkan-runtime/src/pass_runs.rs
++++ b/crates/metal2vulkan-runtime/src/pass_runs.rs
+@@ -307,6 +307,8 @@ pub(super) enum RunHeld {
+         merge: Arc<ShadowMerge>,
+         lease: Option<MergeLease>,
+     },
++    /// A rotated shadowed texture's deferred `Step::Back` dirty rectangle (`None` = whole image).
++    Rotated(Option<[u32; 4]>),
+ }
+ 
+ impl RunHeld {
+@@ -317,6 +319,7 @@ impl RunHeld {
+         match self {
+             RunHeld::Linear(merge) => merge.lend(),
+             RunHeld::Shadow { lease, .. } => drop(lease),
++            RunHeld::Rotated(_) => {}
+         }
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index a7bf47d..9109670 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -1329,8 +1329,11 @@ struct RunColor {
+ struct ShadowRunColor {
+     copies: Arc<ShadowCopies>,
+     joining: Joining,
++    rotated: bool,
+     on: Option<(Arc<ShadowMerge>, Option<MergeLease>, Arc<RunMerge>)>,
+-    /// It follows a pass that merged in place ([`Joined::Placed`]): it opens the run.
++    on_rotated: Option<Arc<RunMerge>>,
++    /// It follows a pass that merged in place ([`Joined::Placed`]), or opens a rotated run: it
++    /// defers its copy back to its batch's submission.
+     opens: bool,
+ }
+ 
+@@ -5560,6 +5563,12 @@ impl RenderLowering {
+                     && copies.whole_area().is_some()
+                     && c.target.level == 0
+                     && c.target.layer == 0;
++                let rotated = matches!(
++                    copies.target(),
++                    Some(ShadowTarget::Rotated { turn, .. }) if !turn.loads_apart()
++                ) && copies.whole_area().is_some()
++                    && c.target.level == 0
++                    && c.target.layer == 0;
+                 let alone = attached
+                     .iter()
+                     .filter(|&&(k, _)| k == key || k == bytes)
+@@ -5570,21 +5579,22 @@ impl RenderLowering {
+                         .count()
+                         == 1
+                     && !drawn_shadows.iter().any(|other| over(other, key, bytes));
+-                let joins = quiet
++                let common = quiet
+                     && !laying
+                     && !inline
+                     && instances.len() == 1
+-                    && image
+-                    && copies.merges_back()
+                     && !copies.merges_on_host(&device)
+-                    && c.load == LoadAction::Load
+                     && stored(c)
+                     && c.stand_in.is_none()
+                     && c.planes.is_none()
+                     && !named.contains(&bytes)
+                     && !host_overlap(bytes)
+                     && alone;
+-                if joins {
++                let joins_merged =
++                    common && image && copies.merges_back() && c.load == LoadAction::Load;
++                let joins_rotated =
++                    common && rotated && !copies.merges_back() && copies.writes_reach_truth();
++                if joins_merged || joins_rotated {
+                     let joined = Joining {
+                         key: RunKey::Shadow(key),
+                         bytes,
+@@ -5593,7 +5603,9 @@ impl RenderLowering {
+                     shadow_runs.push(ShadowRunColor {
+                         copies: Arc::clone(copies),
+                         joining: joined,
++                        rotated: joins_rotated,
+                         on: None,
++                        on_rotated: None,
+                         opens: false,
+                     });
+                 }
+@@ -5651,13 +5663,26 @@ impl RenderLowering {
+                         held: RunHeld::Shadow { merge, lease },
+                         last,
+                         ..
+-                    } => {
++                    } if !run.rotated => {
+                         if core.go_on_shadow(&run.copies, Arc::clone(&merge)) {
+                             run.on = Some((merge, lease, last));
+                         }
+                     }
++                    Joined::On {
++                        held: RunHeld::Rotated(prev_area),
++                        last,
++                        ..
++                    } if run.rotated => {
++                        if core.go_on_rotated(&run.copies, prev_area) {
++                            run.on_rotated = Some(last);
++                        } else {
++                            // Carry was lost (e.g. fence wait); still open a fresh rotated run.
++                            run.opens = true;
++                        }
++                    }
+                     Joined::On { held, .. } => held.end(),
+                     Joined::Placed => run.opens = true,
++                    Joined::Opens if run.rotated => run.opens = true,
+                     Joined::Outgrew | Joined::Opens => {}
+                 }
+             }
+@@ -6905,11 +6930,43 @@ impl RenderLowering {
+         for ShadowRunColor {
+             copies,
+             joining,
++            rotated,
+             on,
++            on_rotated,
+             opens,
+         } in shadow_runs
+         {
+             let now = run_point.ok_or_else(|| internal("a run's pass encoded again"))?;
++            if rotated {
++                if on_rotated.is_none() && !opens {
++                    continue;
++                }
++                let Some(copy) = core.leave_rotated_back(&copies) else {
++                    continue;
++                };
++                if !matches!(copy.step, Step::Back) {
++                    return Err(internal("a rotated run's copy back that is not Step::Back"));
++                }
++                let area = copy.area;
++                if !core.note_left_uses(copy.stages(), &copy.uses()) {
++                    continue;
++                }
++                if let Some((log, bytes)) = copy.written_log(&device) {
++                    core.command_buffer().dirty().wrote_back(log, bytes);
++                }
++                let left = RunMerge::new(RunWork::Shadow(copy), on_rotated.clone());
++                core.defer(Deferred::RunMerge(Arc::clone(&left)))?;
++                if let Some(last) = &on_rotated {
++                    last.take_over();
++                }
++                (core.command_buffer().state().pass_runs()).open(
++                    joining,
++                    RunHeld::Rotated(area),
++                    left,
++                    now,
++                );
++                continue;
++            }
+             if on.is_none() && !opens {
+                 (core.command_buffer().state().pass_runs()).placed(joining, now);
+                 continue;
+diff --git a/crates/metal2vulkan-runtime/src/shader_cache/store.rs b/crates/metal2vulkan-runtime/src/shader_cache/store.rs
+index bd2512d..c8c6969 100644
+--- a/crates/metal2vulkan-runtime/src/shader_cache/store.rs
++++ b/crates/metal2vulkan-runtime/src/shader_cache/store.rs
+@@ -63,7 +63,7 @@ const MAX_ENTRY: u64 = 256 << 20;
+ /// A temporary file older than this was left by a writer that died, and a scan removes it.
+ const STALE_TEMPORARY: Duration = Duration::from_secs(60 * 60);
+ /// Another build's directory nothing used for this long is removed by the scan at creation.
+-pub(crate) const UNUSED_BUILD: Duration = Duration::from_secs(30 * 24 * 60 * 60);
++pub(crate) const UNUSED_BUILD: Duration = Duration::from_secs(2 * 24 * 60 * 60);
+ /// A scan that finds the directory past its cap removes entries down to this share of it (in
+ /// percent), so the next few writes do not each start another scan.
+ const LOW_WATER: u64 = 90;
+diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
+index 5232577..16e4ded 100644
+--- a/crates/metal2vulkan-runtime/src/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/shadow.rs
+@@ -4318,6 +4318,49 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
+         copies.pop()
+     }
+ 
++    /// Go on with a run of passes over the rotated shadowed texture of `copies` (`pass_runs.rs`):
++    /// its shadow image is carried from the run's earlier pass(es) whose `Step::Back` was deferred,
++    /// covering dirty rectangle `area` (`None` = whole image). Marks the entry dirty over `area`
++    /// so `after()` unions this pass's writes with it, and `before()` flushes `area` in place if
++    /// this pass needs texels outside what the carried image holds.
++    pub(super) fn go_on_rotated(
++        &mut self,
++        copies: &Arc<ShadowCopies>,
++        area: Option<[u32; 4]>,
++    ) -> bool {
++        let key = copies.shadow_key;
++        let met = self.entries.iter().any(|e| e.copies.shadow_key == key);
++        let carried = (self.carry.entries.iter())
++            .any(|carried| carried.copies.shadow_key == key && carried.stale.is_none());
++        if met || !carried {
++            return false;
++        }
++        let i = self.entry(copies);
++        let entry = &mut self.entries[i];
++        entry.dirty = true;
++        entry.area = area;
++        entry.run = true;
++        true
++    }
++
++    /// The unmerged `Step::Back` copy back of what the encoder's commands wrote through the rotated
++    /// shadowed texture of `copies`, left to its batch's submission (`pass_runs.rs`), after which
++    /// the shadow image stays carried for any following pass of the run.
++    pub(super) fn leave_rotated_back(&mut self, copies: &ShadowCopies) -> Option<ShadowCopy<M>> {
++        let key = copies.shadow_key;
++        let i = self
++            .entries
++            .iter()
++            .position(|e| e.copies.shadow_key == key)?;
++        let entry = &self.entries[i];
++        if !entry.dirty || entry.merge.is_some() || entry.two_ways {
++            return None;
++        }
++        let mut copies = Vec::new();
++        self.copy_back(i, &mut copies);
++        copies.pop()
++    }
++
+     /// The copies to record, in order, before a command that uses the shadowed textures
+     /// `shadows` and has `uses` (every use of the command, the textures' among them): merges of
+     /// the textures kept before the command before, copies back of what the command touches,
+diff --git a/crates/metal2vulkan-runtime/src/tests/shadow.rs b/crates/metal2vulkan-runtime/src/tests/shadow.rs
+index 09fd397..741a1fa 100644
+--- a/crates/metal2vulkan-runtime/src/tests/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/tests/shadow.rs
+@@ -1909,6 +1909,64 @@ fn a_copy_of_an_image_takes_the_regions_of_its_direction() {
+     assert_ne!(shape(&into), shape(&back));
+ }
+ 
++/// Multi-pass rotated runs (`pass_runs.rs`): `go_on_rotated` carries the deferred `Step::Back`
++/// dirty box into the next encoder without emitting an extra `Step::Into`, unions the new pass's
++/// dirty box with it, and `leave_rotated_back` returns a single `Step::Back` covering the union.
++#[test]
++fn rotated_run_unions_dirty_area_and_defers_copy_back() {
++    let plane = ResourceKey::new();
++    let copies = Arc::new({
++        let mut s = Arc::into_inner(surface_shadow(plane)).expect("one holder");
++        // PrivateBuffer backing yields unmerged Step::Back (matching ShadowTarget::Rotated).
++        s.backing = Backing::PrivateBuffer;
++        s
++    });
++    assert!(!copies.merges_back());
++    let mut enc1 = ShadowSync::<Boxed>::default();
++    let u1 = ShadowUse {
++        writes: true,
++        loads: Some([0, 0, 100, 100]),
++        area: Some([0, 0, 100, 100]),
++        tile_stores: false,
++        ..through(&copies, true).0
++    };
++    let c1 = enc1
++        .before(std::slice::from_ref(&u1), &[], |_, _, _| unreachable!())
++        .expect("pass 1");
++    assert_eq!(kept_steps(&c1), ["into Some([0, 0, 100, 100])"]);
++    enc1.after(std::slice::from_ref(&u1), &[], &[]);
++    let back1 = enc1.leave_rotated_back(&copies).expect("deferred step::back");
++    assert!(matches!(back1.step, Step::Back));
++    assert_eq!(back1.area, Some([0, 0, 100, 100]));
++    // Encoder 1's finish now has nothing left to copy back, and carries the image on.
++    assert!(enc1.finish().is_empty());
++    let carry = enc1.ended();
++
++    // Encoder 2 continues the rotated run inside the held area: zero Step::Into, unioned area!
++    let mut enc2 = ShadowSync::<Boxed>::carrying(carry);
++    assert!(enc2.go_on_rotated(&copies, back1.area));
++    let u2 = ShadowUse {
++        writes: true,
++        loads: Some([10, 10, 80, 80]),
++        area: Some([10, 10, 80, 80]),
++        tile_stores: false,
++        ..through(&copies, true).0
++    };
++    let c2 = enc2
++        .before(std::slice::from_ref(&u2), &[], |_, _, _| unreachable!())
++        .expect("pass 2");
++    assert!(
++        c2.is_empty(),
++        "expected zero copy-in for carried rotated pass: {:?}",
++        kept_steps(&c2)
++    );
++    enc2.after(std::slice::from_ref(&u2), &[], &[]);
++    let back2 = enc2.leave_rotated_back(&copies).expect("unioned step::back");
++    assert!(matches!(back2.step, Step::Back));
++    assert_eq!(back2.area, Some([0, 0, 100, 100]));
++    assert!(enc2.finish().is_empty());
++}
++
+ /// The texels of a 3840x2160 surface.
+ const SURFACE_TEXELS: u64 = 3840 * 2160;
+ 

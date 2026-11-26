@@ -27,8 +27,8 @@ static volatile uint32_t gSetCalls = 0;
 static volatile uint32_t gUnknownCalls = 0;
 static volatile uint32_t gLastGoal = 0;
 static volatile uint32_t gSetSeq = 0;
-static volatile uint32_t gEpochUnknownBudget = 32;
-static volatile uint32_t gEpochNitsBudget = 24;
+static volatile uint32_t gEpochUnknownBudget = 4;
+static volatile uint32_t gEpochNitsBudget = 2;
 static IOLock *gPublishLock = nullptr;
 
 static uint32_t levelForNits(int32_t fixed)
@@ -279,8 +279,8 @@ public:
         const uint32_t prevGoal = __atomic_exchange_n(&gLastGoal, goal, __ATOMIC_ACQ_REL);
         __atomic_fetch_add(&gSetSeq, 1u, __ATOMIC_RELEASE);
         if (goal == 0u) {
-            __atomic_store_n(&gEpochUnknownBudget, 32u, __ATOMIC_RELAXED);
-            __atomic_store_n(&gEpochNitsBudget, 16u, __ATOMIC_RELAXED);
+            __atomic_store_n(&gEpochUnknownBudget, 4u, __ATOMIC_RELAXED);
+            __atomic_store_n(&gEpochNitsBudget, 2u, __ATOMIC_RELAXED);
         }
         uint32_t nitsBudget = __atomic_load_n(&gEpochNitsBudget, __ATOMIC_RELAXED);
         bool logNits = false;
@@ -291,7 +291,7 @@ public:
                 break;
             }
         }
-        if (logNits || goal == 0u || (prevGoal == 0u && goal != 0u) || (n % 60u) == 0u) {
+        if (logNits || goal == 0u || (prevGoal == 0u && goal != 0u) || (n % 200u) == 0u) {
             IOLog("ELDEN_LCD setProperties #%u kind=%s raw=%d -> level=%u (prev=%u)\n",
                   n, kind, raw, goal, prevGoal);
         }
@@ -312,7 +312,7 @@ public:
             publishLevel(level);
         }
         if (gPublishLock) IOLockUnlock(gPublishLock);
-        __atomic_store_n(&gEpochUnknownBudget, 32u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gEpochUnknownBudget, 4u, __ATOMIC_RELAXED);
         __atomic_store_n(&gEpochNitsBudget, 16u, __ATOMIC_RELAXED);
         IOLog("ELDEN_LCD backlight: sync readback level=%u applied=%u\n", level, unsigned(current));
     }

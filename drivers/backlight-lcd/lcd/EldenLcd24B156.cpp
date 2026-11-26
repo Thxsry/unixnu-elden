@@ -699,7 +699,7 @@ static void runWorker(thread_call_param_t, thread_call_param_t)
                 if (diag.settled_attempted)
                     logBacklightRegisters("set-settled", diag.settled, diag.settled_result);
             }
-            if (rc != 0 || diag.settled_attempted || n <= 8u || (n % 20u) == 0u) {
+            if (rc != 0 || diag.settled_attempted || n <= 2u || (n % 200u) == 0u) {
                 if (rc != 0) {
                     const EldenBacklightRegisters &last =
                         diag.settled.valid ? diag.settled : diag.initial;

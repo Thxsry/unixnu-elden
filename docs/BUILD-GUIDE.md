@@ -53,7 +53,7 @@ python3 tools/gen-firmware-headers.py   --aw88461-acf "$ELDEN_FW_DIR/aw882xx_acf
 
 1. Apply `gpu-metal/mesa-patches/*.patch` onto Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d` (validated by `mesa_patch_identity.py`) and build `libvulkan_freedreno.dylib` via `build-turnip-darwin.py --target ios`.
 2. Compile `gpu-metal/adreno-metal/shaders/scanout_scale.metal` to `ScanoutScaleMetallib.h` using `xcrun -sdk iphoneos metal`.
-3. Apply `gpu-metal/adreno-metal/bridge/patches/0065..0098` on top of `metal2vulkan` (`46e7cc96` + upstream `0063`–`0064`) and build `NativeAdrenoMetal.bundle` via `build-adreno-metal-bridge.py` and `build-adreno-metal-plugin.py`.
+3. Apply `gpu-metal/adreno-metal/bridge/patches/0065..0099` on top of `metal2vulkan` (`46e7cc96` + upstream `0063`–`0064`) and build `NativeAdrenoMetal.bundle` via `build-adreno-metal-bridge.py` and `build-adreno-metal-plugin.py`.
 
 ## 5. Build UEFI Firmware (`uefi/`)
 

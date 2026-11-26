@@ -290,6 +290,7 @@ extern volatile uint32_t pagani_screen_state;
 enum : uint32_t {A830ThermalValid=1u<<0,A830ThermalLimiting=1u<<1,A830ThermalEmergency=1u<<2};
 int32_t adreno830_thermal_state(uint32_t *flags);
 uint32_t adreno830_cpu_hint(void);
+uint32_t adreno830_screen_off(void);
 /* The display's own hook names (PD NativeMobileDisplay: NativeLegacyDisplay.cpp calls pagani_display_vsync on every
  * refresh tick and pagani_display_late for a swap past its target, DpuProbe.cpp pagani_display_underrun when the INTF1
  * underrun count grows; the display carries weak empty defaults). These strong definitions forward them to the
