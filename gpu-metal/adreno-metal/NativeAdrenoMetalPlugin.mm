@@ -157,9 +157,9 @@ static uint32_t chosenU32(const char *name) {
 // first 48 rows and the table has grown past 70, so in its own order the frame work (S, SA, G, H, J, K) never reached the log.
 static bool gTablePerfFirst;
 static void framesFirst(char *table, size_t size) {
-    // In this order, each prefix's rows in the table's own order; the kernel keeps the first 48 rows, so the least needed go last.
+    // In this order, each prefix's rows in the table's own order; the kernel keeps the first 64 rows, so the least needed go last.
     static const char *const kFirst[] = {"SCV", "FG", "PT", "BK ", "PS ", "RM ", "ML ", "TH", "P0", "P1", "SR", "W ", "S c", "SA ", "G ", "H ", "J ", "K ", "Kb ",
-                                         "T ", "VP ", "V ", "SD", "SC", "PR", "CM ", "FL "};
+                                         "T ", "VP ", "V ", "SD", "SC", "PR", "CM ", "FL ", "N ", "L "};
     constexpr size_t kGroups = sizeof kFirst / sizeof kFirst[0];
     std::string groups[kGroups + 1];
     for (const char *line = table; *line;) {
@@ -181,7 +181,7 @@ static void *streamTelemetry(void *arg) {
     pthread_setname_np("native-metal-telemetry");
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);   // a row is up to 46 marker calls: behind the render server's own work
     sleep(5);
-    static char table[12288], sent[48][92];   // room for the PT and FG rows past the 8 KiB the table once fit in
+    static char table[12288], sent[64][92];   // room for the PT, FG, SC, PR, N, L rows (64-row 0xC000|row table)
     for (unsigned pass = 0;; ++pass) {
         native_bridge_metal_telemetry(table, sizeof table);
         if (gTablePerfFirst) framesFirst(table, sizeof table);
@@ -190,7 +190,7 @@ static void *streamTelemetry(void *arg) {
             char *end = strchr(line, '\n');
             if (end) *end = 0;
             if (pass % 5 == 0) os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal table: %{public}s", line);
-            if (row < 48 && strncmp(sent[row], line, sizeof sent[row] - 1)) {
+            if (row < 64 && strncmp(sent[row], line, sizeof sent[row] - 1)) {
                 strlcpy(sent[row], line, sizeof sent[row]);
                 g->mark(0xC000u | row);
                 const size_t length = strlen(sent[row]);
@@ -202,7 +202,7 @@ static void *streamTelemetry(void *arg) {
             if (!end) {++row; break;}
             line = end + 1;
         }
-        for (; row < 48; ++row)
+        for (; row < 64; ++row)
             if (sent[row][0]) {sent[row][0] = 0; g->mark(0xC000u | row);}
         sleep(6);
     }

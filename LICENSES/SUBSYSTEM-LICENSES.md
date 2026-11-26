@@ -30,7 +30,7 @@ This repository follows a **strict source-only distribution policy**. No proprie
 | `apps/EldenBoot/`, `apps/EldenBootV2/`, `apps/EldenGpuSuiteV29/` | `BSD-2-Clause-Patent` | Native iPadOS UIKit one-tap fastboot, haptics lab, hardware status center, and v29 Iris HW encode / hardware verification tests (source-only). |
 | `apps/AppSync/` | `GPL-3.0-or-later` | `appinst_24b156.m`, `unixnu-appinstd.m`, loopback `/local/haptics` & `/local/hwstatus` patch, and overlay builder script (`GPL-3.0-or-later`). Contains zero Apple binaries or APSL copies. |
 | `soc/sm8750/` & `dts/` | `BSD-2-Clause-Patent`, `BSD-3-Clause` (`*.dts`/`*.dtsi`), & `MIT` (`LICENSE.Adreno830`) | SM8750P resource headers, RPMh/CmdDB/GPU-power helpers, and TB322FC device trees. |
-| `xnu-patches/` | `BSD-2-Clause-Patent` / `MIT` (m1n1) patch files — **`APSL-2.0` patch boundary** | Unified diffs only (106 active patches in `arm64e-console-series` + 2 stripped `release/` patches). Zero Apple XNU source files are redistributed. See [`LICENSES/APSL-2.0-BOUNDARY.md`](APSL-2.0-BOUNDARY.md). |
+| `xnu-patches/` | `BSD-2-Clause-Patent` / `MIT` (m1n1) patch files — **`APSL-2.0` patch boundary** | Unified diffs only (107 active patches in `arm64e-console-series` + 2 stripped `release/` patches). Zero Apple XNU source files are redistributed. See [`LICENSES/APSL-2.0-BOUNDARY.md`](APSL-2.0-BOUNDARY.md). |
 
 ## Source-Only Distribution Policy
 

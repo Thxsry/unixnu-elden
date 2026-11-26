@@ -15,11 +15,12 @@ enum : uint32_t {
     NativeAdrenoSubmitInitialJobs=64,                      /* heap job pool initial/max capacity (Phase 2A) */
     NativeAdrenoSubmitMaxJobs=256,
     NativeAdrenoSubmitMaxPerClient=6,                      /* uniform per-client pipelining depth (no process whitelists) */
-    NativeAdrenoSubmitRetryLimitUs=500000,                 /* longest in-kernel wait for ring space */
-    NativeAdrenoSubmitHighContentionUs=150000,             /* contention window after high-prio activity (150 ms; prevents 58 ms starvation loop) */
+    NativeAdrenoSubmitRetryLimitUs=1000000,                /* longest in-kernel wait for ring space */
+    NativeAdrenoSubmitHighContentionUs=250000,             /* contention window after high-prio activity (250 ms; covers 5 Hz Lock Screen) */
     NativeAdrenoSubmitHeavyEmaUs=6000,                     /* heavy low-prio client threshold (>6 ms EMA GPU time) */
     NativeAdrenoSubmitPostHighWindowUs=2500,               /* post-high-prio completion launch window (<=2.5 ms) */
-    NativeAdrenoSubmitHeavyPaceUs=400000,                  /* 400 ms spacing for heavy non-focal clients under active contention */
+    NativeAdrenoSubmitHeavyPaceUs=400000,                  /* 400 ms spacing for heavy non-focal clients under steady contention */
+    NativeAdrenoSubmitActiveHeavyPaceUs=900000,            /* 900 ms spacing during active >=33 Hz high-prio animation bursts */
     NativeAdrenoSubmitHistory=64,                          /* fences remembered for fault attribution */
 };
 
@@ -88,6 +89,7 @@ class NativeAdrenoSubmit final {
     volatile uint32_t high_prio_waiters_=0;
     volatile uint32_t last_high_fence_=0;
     uint64_t last_high_submit_us_=0;
+    uint64_t last_high_gap_us_=0;
     uint64_t last_high_complete_us_=0;
     uint64_t last_job_complete_us_=0;
     ClientPacing client_pacing_[NativeAdrenoSubmitRanges]{};

@@ -207,6 +207,14 @@ static Timed gTimeSurfaceFlush;
 // little of these is time outside the plugin: the render server's own work, or no update from its clients. Totals are the
 // process's, from every thread (the shader primer's too). A few atomic loads per frame.
 static Timed gTimeAlloc,gTimeImport;
+static std::mutex gSlowImpLock;
+static uint64_t gSlowImpUs,gSlowImpSurfUs,gSlowImpTexUs,gSlowImpBytes;
+static char gSlowImpKind='-';
+static void noteSlowImport(char kind,uint64_t totalUs,uint64_t surfUs,uint64_t texUs,uint64_t bytes) {
+ if(totalUs<=gTimeImport.slowest.load(std::memory_order_relaxed) && totalUs<50000ull)return;
+ std::lock_guard<std::mutex> lock(gSlowImpLock);
+ if(totalUs>gSlowImpUs){gSlowImpUs=totalUs;gSlowImpKind=kind;gSlowImpSurfUs=surfUs;gSlowImpTexUs=texUs;gSlowImpBytes=bytes;}
+}
 static std::atomic<uint32_t> gSlowMemLogs{0};
 struct TimedScope {
  Timed &timed;
@@ -7311,7 +7319,10 @@ static uint64_t sandboxSafePhysicalMemory() {
  TimedScope timing{gTimeImport,"newBufNoCopy",length};   // the FG rows
  const uint64_t cleanOptions=sanitizeBufferOptions(options,true);
  void *context=deallocator?(__bridge_retained void *)[deallocator copy]:nullptr;
+ const uint64_t t0=nowUs();
  NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,pointer,length,cleanOptions,context?releaseBlock:nullptr,context);
+ const uint64_t took=nowUs()-t0;
+ noteSlowImport('N',took,took,0,length);
  if(!handle) {
   if(context)(void)(__bridge_transfer id)context;
   NBLOG(@"native-metal: no-copy buffer refused: %@",lastError());return nil;
@@ -7352,8 +7363,12 @@ static uint64_t sandboxSafePhysicalMemory() {
  if(!row && plane<2 && b3a8Planes(surface,allocation,computed)){start=(uintptr_t)base+computed[plane*2];row=computed[plane*2+1];}
  if(start<(uintptr_t)base || start-(uintptr_t)base>=allocation || !row){refuseSurface(3,surface,d,plane,start-(uintptr_t)base,row);return nil;}
  const size_t bytes=(allocation+page-1)&~(page-1);
+ const uint64_t tSurf=nowUs();
  NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer){refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);return nil;}
+ const uint64_t tTex=nowUs();
  NBTexture *texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
+ const uint64_t tDone=nowUs();
+ noteSlowImport(planes>=2?'P':'I',tDone-tSurf,tTex-tSurf,tDone-tTex,bytes);
  if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}
  if(gLogTextures)logTexture("iosurface",d,surface,plane,base,start-(uintptr_t)base,row,texture!=nil);
  if(diagOn() && !isRenderServer() && nbVideoFormat(IOSurfaceGetPixelFormat(surface))) {   // bili black video: what a video plane import sees
@@ -8776,10 +8791,16 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
  // first: t the commit (ms of uptime, the kernel log's clock), g the gap, e its frame's encoding, then p pipelines and functions,
  // l libraries, c compiles, a creation, i imports, w waits, f surface flushes (ms).
  {
+  char impDetail[36]={};
+  {
+   std::lock_guard<std::mutex> ilock(gSlowImpLock);
+   if(gSlowImpUs>=1000ull)
+    snprintf(impDetail,sizeof impDetail,"[%c s%llu t%llu %lluK]",gSlowImpKind,(ull)ms(gSlowImpSurfUs),(ull)ms(gSlowImpTexUs),(ull)(gSlowImpBytes>>10));
+  }
   std::lock_guard<std::mutex> lock(gGapLock);
-  row("FG 25+%llu 50+%llu 100+%llu 250+%llu | alloc n%llu %llums max%llums | imp n%llu %llums max%llums",(ull)gGapBins[0],
+  row("FG 25+%llu 50+%llu 100+%llu 250+%llu | a n%llu %llum m%llu | i n%llu %llum m%llu%s",(ull)gGapBins[0],
    (ull)gGapBins[1],(ull)gGapBins[2],(ull)gGapBins[3],(ull)gTimeAlloc.count.load(),ms(gTimeAlloc.total.load()),
-   ms(gTimeAlloc.slowest.load()),(ull)gTimeImport.count.load(),ms(gTimeImport.total.load()),ms(gTimeImport.slowest.load()));
+   ms(gTimeAlloc.slowest.load()),(ull)gTimeImport.count.load(),ms(gTimeImport.total.load()),ms(gTimeImport.slowest.load()),impDetail);
   const unsigned kept=gGapCount<8?gGapCount:8;
   for(unsigned r=0;r<kept;r+=2) {
    char text[2][48]={};

@@ -40,7 +40,7 @@ extern "C" void proc_selfname(char *, int);
 extern "C" int proc_selfpid(void);
 extern "C" int snprintf(char *,size_t,const char *,...) __attribute__((format(printf,3,4)));
 /* The plugin's telemetry table (rows of text the Metal bridge keeps), sent as markers: 0xC000|row starts a row, 0x8000|(a<<7)|b appends two characters. */
-extern "C" {char native_adreno_metal_rows[48][96];volatile uint32_t native_adreno_metal_rows_seq;}
+extern "C" {char native_adreno_metal_rows[64][96];volatile uint32_t native_adreno_metal_rows_seq;}
 
 extern "C" {
 /* What the processes that reached this driver did, for the boot diagnostic page. Plain counters and short strings. */
@@ -947,9 +947,24 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
 IOReturn AGXDeviceUserClient::locked(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size)
 {
     if(!lock_)return kIOReturnNotReady;
+    const bool trace=(method==NativeAdrenoMethodBoMap);
+    const uint64_t t0=trace?nowUs():0;
     lockMetered(lock_,Adreno830WaitConnection);
+    const uint64_t t1=trace?nowUs():0;
     const IOReturn status=live_?box_->core.dispatch(method,input,input_size,output,output_size,&g.clock):kIOReturnNotReady;
     IOLockUnlock(lock_);
+    if(trace) {
+        const uint64_t t2=nowUs();
+        if(t2>=t0 && (t2-t0)>=50000u) {
+            static volatile uint32_t slowIoctlLogs;
+            if(__atomic_load_n(&slowIoctlLogs,__ATOMIC_RELAXED)<16u &&
+               __atomic_fetch_add(&slowIoctlLogs,1u,__ATOMIC_RELAXED)<16u) {
+                IOLog("ELDEN-A830-SLOW-IOCTL: proc=%s m=%u st=%08x tot=%llums lk=%llums work=%llums\n",
+                    name_,method,uint32_t(status),(unsigned long long)((t2-t0)/1000u),
+                    (unsigned long long)((t1-t0)/1000u),(unsigned long long)((t2-t1)/1000u));
+            }
+        }
+    }
     return status;
 }
 /* WaitFence (ARCHITECTURE 4.13.3): one zero-timeout core call under the connection lock validates the fence and reaps it when it already
@@ -1012,7 +1027,7 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
      * clients (role != UI_FOCAL) use the full 200 ms heavy-pacing spacing + 225 ms anti-starvation ceiling so
      * heavy background wallpaper/thumbnail batches cannot enter 28-33 ms lock-step resonance with the 120 Hz compositor. */
     const bool focal_ui=!high_prio && NativeAdrenoUserClient::isFocalUiRole(gpu_role);
-    const uint64_t throttle_limit_us=focal_ui?33000u:450000u;
+    const uint64_t throttle_limit_us=focal_ui?33000u:950000u;
     uint32_t retry_wait_us=0;
     const IOReturn status=NativeAdrenoSubmitWithRetry(
         [&](uint32_t *retry_fence)->IOReturn {
@@ -1277,8 +1292,11 @@ IOReturn AGXDeviceUserClient::importBo(const void *input,size_t input_size,void 
     IOReturn status=kIOReturnNotReady;
     uint32_t output_bits=0;
     bool ready=false,has_slot=false;
+    const uint64_t imp_t0=nowUs();
+    uint64_t imp_t1=imp_t0,imp_t2=imp_t0,imp_t3=imp_t0,imp_t4=imp_t0;
     if(lock_) {
         lockMetered(lock_,Adreno830WaitConnection);
+        imp_t1=nowUs();
         if(live_ && !closing_) {
             ready=true;
             output_bits=box_->core.outputBits();
@@ -1307,19 +1325,38 @@ IOReturn AGXDeviceUserClient::importBo(const void *input,size_t input_size,void 
             status=NativeAdrenoUserClient::prepareImportMemory(&request,task,output_bits,
                 scanout.memory?&scanout:nullptr,&local_mem,&is_scanout);
             if(memory)memory->release();
+            imp_t2=nowUs();
             if(status==kIOReturnSuccess) {
                 lockMetered(lock_,Adreno830WaitConnection);
+                imp_t3=nowUs();
                 if(live_ && !closing_) {
                     status=box_->core.adoptBo(local_mem,true,is_scanout,request.address,request.bytes,&reply);
                 } else {
                     status=kIOReturnNotReady;
                 }
                 IOLockUnlock(lock_);
+                imp_t4=nowUs();
                 if(status!=kIOReturnSuccess) {
                     NativeAdrenoUserClient::releasePreparedMemory(&local_mem,g.submit);
                     if(status==kIOReturnNoResources)
                         NativeAdrenoUserClient::noteImportFailure(status,2,request.bytes,request.address);
                 }
+            }
+        }
+    }
+    {
+        const uint64_t imp_end=nowUs();
+        if(imp_end>=imp_t0 && (imp_end-imp_t0)>=50000u) {
+            static volatile uint32_t slowImpLogs;
+            if(__atomic_load_n(&slowImpLogs,__ATOMIC_RELAXED)<16u &&
+               __atomic_fetch_add(&slowImpLogs,1u,__ATOMIC_RELAXED)<16u) {
+                IOLog("ELDEN-A830-SLOW-IOCTL: proc=%s m=16 st=%08x tot=%llums lk1=%llums prep=%llums lk2=%llums adopt=%llums bytes=%llu\n",
+                    name_,uint32_t(status),(unsigned long long)((imp_end-imp_t0)/1000u),
+                    (unsigned long long)((imp_t1-imp_t0)/1000u),
+                    (unsigned long long)(imp_t2>imp_t1?(imp_t2-imp_t1)/1000u:0u),
+                    (unsigned long long)(imp_t3>imp_t2?(imp_t3-imp_t2)/1000u:0u),
+                    (unsigned long long)(imp_t4>imp_t3?(imp_t4-imp_t3)/1000u:0u),
+                    (unsigned long long)request.bytes);
             }
         }
     }
@@ -1831,12 +1868,12 @@ static IOReturn noteMarker(uint32_t value)
     const uint32_t slot=native_adreno_metal_diag.marks_total&15;
     /* Text stream into the rows table, two characters per marker: 0xC000|row starts a row. Not counted as markers. */
     if(value>=0x8000) {
-        static unsigned row=48,length;
+        static unsigned row=64,length;
         if(value>=0xC000) {
             row=value&0x3f;length=0;
-            if(row<48)memset(native_adreno_metal_rows[row],0,sizeof(native_adreno_metal_rows[row]));
+            if(row<64)memset(native_adreno_metal_rows[row],0,sizeof(native_adreno_metal_rows[row]));
             native_adreno_metal_rows_seq=native_adreno_metal_rows_seq+1;
-        } else if(row<48) {
+        } else if(row<64) {
             const char pair[2]={char((value>>7)&0x7f),char(value&0x7f)};
             for(unsigned i=0;i<2;++i)if(pair[i] && length<sizeof(native_adreno_metal_rows[row])-1)native_adreno_metal_rows[row][length++]=pair[i];
         }

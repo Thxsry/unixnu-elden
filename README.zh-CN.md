@@ -100,7 +100,7 @@
 
 | 路径 | 内容说明 |
 | --- | --- |
-| [`xnu-patches/`](xnu-patches/) | 精简后的 106 个活跃 `arm64e-console-series` XNU 补丁 + 2 个脱机 `release/` 补丁（仅统一差异，不含任何苹果源码文件） |
+| [`xnu-patches/`](xnu-patches/) | 精简后的 107 个活跃 `arm64e-console-series` XNU 补丁 + 2 个脱机 `release/` 补丁（仅统一差异，不含任何苹果源码文件） |
 | [`drivers/`](drivers/) | 原生内核驱动：`adreno830`、`audio`、`backlight-lcd`、`battery`、`bluetooth`、`bluetooth-p2`、`buttons`、`camera`、`camera-p2`、`dp-altmode`、`haptics`、`haptics-p2`、`iris-vpu`、`sdcard`、`sensors`、`touch`、`usb`、`usbc-host`、`usbc-host-p2`、`wifi` |
 | [`gpu-metal/`](gpu-metal/) | `adreno-metal/` 本地增量源码 + `metal2vulkan` 补丁 `0065..0096`、`mesa-patches/`（37 个 Turnip Darwin 补丁）与 `patches/0001-metal-client-persistent-cache-and-threads.patch`（`v29b` 客户端着色器缓存与 32 线程高水位修复） |
 | [`uefi/`](uefi/) | `EldenPayloadDxe`、`EldenPayloadLoader`、`EldenRamDiskDxe`、`EldenUfsStage2`、UEFI `"Reboot to Fastboot"` 与防卡键补丁及纯文本覆盖层 |

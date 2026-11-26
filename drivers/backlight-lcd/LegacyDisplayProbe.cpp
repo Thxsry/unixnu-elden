@@ -289,7 +289,7 @@ extern "C" volatile uint64_t native_legacy_dflip_stale[64][4] __attribute__((wea
 extern "C" volatile uint32_t native_legacy_dflip_stale_count __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_tear[12] __attribute__((weak_import));
 extern "C" volatile uint64_t (*native_legacy_swap_ring)[4] __attribute__((weak_import));
-extern "C" char native_adreno_metal_rows[48][96] __attribute__((weak_import));
+extern "C" char native_adreno_metal_rows[64][96] __attribute__((weak_import));
 struct EldenAdrenoClientRecord { char name[20]; uint32_t opens, refused, closes, slot, peak_mib, last_refusal, hangs; };
 struct EldenAdrenoClientText { char name[20]; char text[64]; };
 struct EldenAdrenoMetalDiag {
@@ -408,7 +408,7 @@ extern "C" void elden_native_present_report(void) {
     }
     if(&native_adreno_metal_rows) {
         // The Metal plugin's telemetry table (diag=1 in the render server streams it every six seconds).
-        for(unsigned i=0;i<48;++i)if(native_adreno_metal_rows[i][0])printf("ELDEN-METAL-ROW: %02u %.95s\n",i,native_adreno_metal_rows[i]);
+        for(unsigned i=0;i<64;++i)if(native_adreno_metal_rows[i][0])printf("ELDEN-METAL-ROW: %02u %.95s\n",i,native_adreno_metal_rows[i]);
     }
     if(&native_adreno_metal_diag) {
         const auto &m = native_adreno_metal_diag;

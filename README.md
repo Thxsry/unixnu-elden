@@ -100,7 +100,7 @@ Stock Qualcomm ABL (boot_a / fastboot boot)
 
 | Path | Contents |
 | --- | --- |
-| [`xnu-patches/`](xnu-patches/) | Curated 106-patch `arm64e-console-series` + 2 stripped `release/` patches against XNU (unified diffs only; zero Apple source files) |
+| [`xnu-patches/`](xnu-patches/) | Curated 107-patch `arm64e-console-series` + 2 stripped `release/` patches against XNU (unified diffs only; zero Apple source files) |
 | [`drivers/`](drivers/) | Native kernel drivers: `adreno830`, `audio`, `backlight-lcd`, `battery`, `bluetooth`, `bluetooth-p2`, `buttons`, `camera`, `camera-p2`, `dp-altmode`, `haptics`, `haptics-p2`, `iris-vpu`, `sdcard`, `sensors`, `touch`, `usb`, `usbc-host`, `usbc-host-p2`, `wifi` |
 | [`gpu-metal/`](gpu-metal/) | `adreno-metal/` local deltas + `metal2vulkan` patches `0065..0096`, `mesa-patches/` (37 Turnip Darwin patches), and `patches/0001-metal-client-persistent-cache-and-threads.patch` (`v29b` client shader cache & 32-thread watermark fix) |
 | [`uefi/`](uefi/) | `EldenPayloadDxe`, `EldenPayloadLoader`, `EldenRamDiskDxe`, `EldenUfsStage2`, UEFI `"Reboot to Fastboot"` & stuck-key resilience patches & text-only overlays |

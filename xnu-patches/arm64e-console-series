@@ -186,3 +186,5 @@ elden-24b156-v32-rtc-auto-reanchor.patch
 elden-24b156-v32-fast-boot-and-cool.patch
 # DEV v32: unify iOS MNT_UNION "/" fsid/devid/vol-UUID with covered MNT_ROOTFS across stat/getattrlist/statfs/volfs (fixes LS -9499 & MobileCoreTypes/IconServices cache purge).
 elden-24b156-v32-union-root-fsid.patch
+# DEV v32: remove 48x boot-time "union readdir:" printf measurement lines (keep native-union-readdir-eof.patch).
+elden-24b156-vfs-union-readdir-report.patch

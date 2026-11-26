@@ -264,7 +264,7 @@ IOReturn NativeAdrenoSubmit::attach(NativeAdrenoVm *vm,NativeAdrenoRing *ring)
     jobs_=pool;job_cap_=NativeAdrenoSubmitInitialJobs;
     vm_=vm;table_vm_=vm;ring_=ring;attached_=true;stats_={};
     __atomic_store_n(&high_prio_waiters_,0u,__ATOMIC_RELEASE);
-    last_high_submit_us_=0;last_high_complete_us_=0;last_job_complete_us_=0;
+    last_high_submit_us_=0;last_high_gap_us_=0;last_high_complete_us_=0;last_job_complete_us_=0;
     for(auto &cp:client_pacing_)cp=ClientPacing{};
     table_mode_=0;write_table_=nullptr;table_cookie_=nullptr;
     for(auto &entry:history_)entry=HistoryEntry{};
@@ -279,7 +279,7 @@ IOReturn NativeAdrenoSubmit::detach()
     jobs_=nullptr;job_cap_=0;
     attached_=false;vm_=nullptr;table_vm_=nullptr;ring_=nullptr;
     __atomic_store_n(&high_prio_waiters_,0u,__ATOMIC_RELEASE);
-    last_high_submit_us_=0;last_high_complete_us_=0;last_job_complete_us_=0;
+    last_high_submit_us_=0;last_high_gap_us_=0;last_high_complete_us_=0;last_job_complete_us_=0;
     for(auto &cp:client_pacing_)cp=ClientPacing{};
     table_mode_=0;write_table_=nullptr;table_cookie_=nullptr;
     return kIOReturnSuccess;
@@ -441,8 +441,11 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                     const bool hi_in_flight=hi_unfinished>0;
                     const bool outside_post_hi_window=!last_high_complete_us_ || eff_now_us<last_high_complete_us_ ||
                         (eff_now_us-last_high_complete_us_)>NativeAdrenoSubmitPostHighWindowUs;
+                    const bool hi_animating=last_high_gap_us_>0 && last_high_gap_us_<30000u &&
+                        eff_now_us>=ref_after && (eff_now_us-ref_after)<80000u;
+                    const uint64_t eff_pace_us=hi_animating?NativeAdrenoSubmitActiveHeavyPaceUs:NativeAdrenoSubmitHeavyPaceUs;
                     const bool within_pace_interval=pacing->last_submit_us && eff_now_us>=pacing->last_submit_us &&
-                        (eff_now_us-pacing->last_submit_us)<NativeAdrenoSubmitHeavyPaceUs;
+                        (eff_now_us-pacing->last_submit_us)<eff_pace_us;
                     if(hi_in_flight || outside_post_hi_window || within_pace_interval) {
                         uint32_t wait_us=0;
                         if(hi_in_flight) {
@@ -454,7 +457,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                                 ?(NativeAdrenoSubmitHighContentionUs-(eff_now_us-ref_after)):1000u;
                             uint64_t want_us=1000u;
                             if(within_pace_interval) {
-                                const uint64_t pace_rem=NativeAdrenoSubmitHeavyPaceUs-(eff_now_us-pacing->last_submit_us);
+                                const uint64_t pace_rem=eff_pace_us-(eff_now_us-pacing->last_submit_us);
                                 want_us=pace_rem<8000u?pace_rem:8000u;
                             }
                             if(want_us>until_idle)want_us=until_idle;
@@ -493,7 +496,13 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         for(size_t j=0;j<handle_count;++j)if(handles[j]==buffer.handle) {known=true;break;}
         if(!known)handles[handle_count++]=buffer.handle;
     }
-    if(high_prio && eff_now_us)last_high_submit_us_=eff_now_us;
+    if(high_prio && eff_now_us) {
+        if(last_high_submit_us_ && eff_now_us>last_high_submit_us_) {
+            const uint64_t gap=eff_now_us-last_high_submit_us_;
+            last_high_gap_us_=gap<1000000u?gap:1000000u;
+        }
+        last_high_submit_us_=eff_now_us;
+    }
     Job *job=slotLocked(range);
     if(!job) {
         ++stats_.sweeps;

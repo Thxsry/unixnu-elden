@@ -23,7 +23,9 @@ constexpr uint64_t NsPerMs=1000000,NsPerS=1000000000;
 A830Dcvs *gDcvs;
 bool gThermalLoop=false;
 uint8_t gMinBus=1;
+#if defined(KERNEL)
 uint64_t gNextPwrLogNs=0;
+#endif
 
 constexpr uint32_t gmuReg(uint32_t dword) {return A830_GMU_REG_BYTE(dword);}
 /* 19.2 MHz XO ticks to ns: 1e9 / 19.2e6 = 625 / 12. */
@@ -124,7 +126,7 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     haveSample_=false;down_=saturated_=0;raisedLast_=false;idle_=false;
     wakeUntil_=touchUntil_=lateUntil_=retryAt_=0;lateLevel_=0;lastBusyPermille_=0;
     submits_=seenSubmits_=vsyncs_=windowVsyncs_=late_=seenLate_=underrunTotal_=seenUnderruns_=0;
-    lastSubmitNs_=lastVsyncNs_=lastWindow_=0;touchPrimed_=false;
+    lastSubmitNs_=lastVsyncNs_=lastWindow_=0;touchPrimed_=false;touchHook_=touchHookSeen_=0;
     seenSeqno_=power->submittedSeqno();hookedSubmits_=0;
     nextStatus_=nextWatchdog_=0;residencyStart_=statusStart_=lastAccount_=0;statusBusyNs_=statusNs_=0;
     for(auto &ns:residencyNs_)ns=0;
@@ -252,6 +254,7 @@ void A830Dcvs::noteSubmit()
 
 void A830Dcvs::noteTouchWake()
 {
+    __atomic_fetch_add(&touchHook_,1u,__ATOMIC_RELAXED);
     if(initialized_ && config_.governor && env_.wake)env_.wake(env_.context);
 }
 
@@ -272,6 +275,7 @@ void A830Dcvs::noteLateFrame(uint32_t lateUs)
     __atomic_fetch_add(&late_,1u,__ATOMIC_RELAXED);
     uint32_t prev=__atomic_load_n(&lateMaxUs_,__ATOMIC_RELAXED);
     while(lateUs>prev && !__atomic_compare_exchange_n(&lateMaxUs_,&prev,lateUs,true,__ATOMIC_RELEASE,__ATOMIC_RELAXED)){}
+    if(lateUs>=8000u && initialized_ && config_.governor && env_.wake)env_.wake(env_.context);
 }
 
 void A830Dcvs::noteUnderruns(uint32_t total) {__atomic_store_n(&underrunTotal_,total,__ATOMIC_RELAXED);}
@@ -373,9 +377,11 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
 void A830Dcvs::sampleTouch(uint64_t now)
 {
     const uint32_t touches=pagani_input_touch_events;
-    if(!touchPrimed_) {touchSeen_=touches;touchPrimed_=true;return;}
-    if(touches==touchSeen_)return;
+    const uint32_t hooks=__atomic_load_n(&touchHook_,__ATOMIC_RELAXED);
+    if(!touchPrimed_) {touchSeen_=touches;touchHookSeen_=hooks;touchPrimed_=true;return;}
+    if(touches==touchSeen_ && hooks==touchHookSeen_)return;
     touchSeen_=touches;
+    touchHookSeen_=hooks;
     /* The screen rule: touches on the dark display neither boost nor pre-wake (A830PowerState::noteTouch ignores them too). */
     if(power_->config().screenSlumber!=A830SlumberOff && power_->screenOff())return;
     ++stats_.touches;
@@ -592,6 +598,8 @@ void A830Dcvs::sampleThermal(uint64_t now)
 #if defined(KERNEL)
         if(hot_!=wasHot)printf("ELDEN-A830-THERMAL: %s deci=%d zone=%u at-ns=%llu\n",hot_?"hot: held at 160 MHz":"cool: released",
                                int(thermal_.last_deci),unsigned(thermal_.zone),(unsigned long long)now);
+#else
+        (void)wasHot;
 #endif
         stats_.thermalHot=hot_;
         thermalCeiling_=hot_?levelAtMost(config_.annibaleHotKhz):table_.count;
