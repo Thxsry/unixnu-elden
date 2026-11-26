@@ -1,0 +1,574 @@
+diff --git a/crates/metal2vulkan-runtime/src/compute.rs b/crates/metal2vulkan-runtime/src/compute.rs
+index 0e1bd27..79f9703 100644
+--- a/crates/metal2vulkan-runtime/src/compute.rs
++++ b/crates/metal2vulkan-runtime/src/compute.rs
+@@ -1306,6 +1306,7 @@ impl ComputeCommandEncoder {
+         if !scope.intersects(BarrierScope::BUFFERS.union(BarrierScope::TEXTURES)) {
+             return;
+         }
++        self.body.core.note_reaches_unnamed();
+         self.body.core.memory_barrier();
+         self.capture(|| Event::Barrier);
+     }
+@@ -3306,6 +3307,12 @@ fn record(
+         ),
+         None => None,
+     };
++    if commands.root_table.is_some()
++        || heap.is_some()
++        || tables.pipeline.reads_texture_handles()
++    {
++        core.note_reaches_unnamed();
++    }
+     // A dispatch that records later goes on in a new `VkCommandBuffer`, made now.
+     let pending = match pending {
+         Some((dispatch, begun)) => Some((dispatch, begun, core.continuation()?)),
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 58593c4..5ed913d 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -71,7 +71,7 @@ use super::index_rewrite::{
+ use super::kept_commands::{Held, KeptEffects};
+ use super::managed_sync::{self, SyncCopy};
+ use super::noted_apart::{Moved, NotedApart, NotedInto};
+-use super::pass_runs::RunKeep;
++use super::pass_runs::{RunHeld, RunKeep, RunKey};
+ use super::pending_dispatch::PendingDispatch;
+ use super::pipeline::VariantObjects;
+ use super::rebind::{CallGate, Holds, Taken};
+@@ -458,6 +458,9 @@ pub(super) struct EncoderCore {
+     /// Whether a command of the encoder's recorded into the tail of the group it joined: its
+     /// work runs or not with that `VkCommandBuffer` (`encoder_fold.rs`'s **Failed**).
+     in_tail: bool,
++    /// Whether a command of the encoder may reach memory its uses do not name (root/handle tables,
++    /// heaps, or memory barriers), used by [`PassRuns::pass_compute`].
++    reaches_unnamed: bool,
+     /// The bytes the commands recorded into `raw` wrote, on a device whose image uses miss such
+     /// writes inside one `VkCommandBuffer`, where a use of an image over them goes in a new one
+     /// (`alias_split.rs`); `None` on any other device, and in a core that records commit-time
+@@ -936,6 +939,7 @@ impl EncoderCore {
+             joining,
+             fold,
+             in_tail: false,
++            reaches_unnamed: false,
+             alias_writes,
+             owed: Owed::default(),
+             ended: Vec::new(),
+@@ -1125,6 +1129,7 @@ impl EncoderCore {
+             joining: None,
+             fold: None,
+             in_tail: false,
++            reaches_unnamed: false,
+             alias_writes: None,
+             owed: Owed::default(),
+             ended: Vec::new(),
+@@ -2474,6 +2479,12 @@ impl EncoderCore {
+         !self.heaps.is_empty() || !heap_keys.among(self.keys.iter().copied()).is_empty()
+     }
+ 
++    /// Whether its commands made any heap explicitly resident (`useHeap:`): a resource that only
++    /// came from an unrelated heap cannot reach a non-heap buffer's bytes (`pass_runs.rs`).
++    pub(super) fn used_resident_heaps(&self) -> bool {
++        !self.heaps.is_empty()
++    }
++
+     /// Note `heaps`, which a command the encoder recorded reached through what it made resident.
+     pub(super) fn touch_heaps(&mut self, heaps: impl IntoIterator<Item = Heap>) {
+         let rebinds = self.device().shared().rebinds.any();
+@@ -3521,6 +3532,13 @@ impl EncoderCore {
+         &mut self.uses
+     }
+ 
++    /// Note that a command of this encoder may reach memory its uses do not name (root/handle
++    /// tables, heaps, or an intra-encoder memory barrier), so [`PassRuns::pass_compute`] ends
++    /// any open run conservatively.
++    pub(super) fn note_reaches_unnamed(&mut self) {
++        self.reaches_unnamed = true;
++    }
++
+     /// Leave `work` to record here later: the shadowed textures written since their last copy
+     /// back are copied back where the work leaves them (`Deferred::leaves_shadows`), the
+     /// encoder's `VkCommandBuffer` ends, and its later commands go into a new one. Where the GPU
+@@ -4033,6 +4051,7 @@ impl EncoderCore {
+             joining,
+             fold,
+             in_tail,
++            reaches_unnamed,
+             open_pass,
+             mut ended,
+             mut segments,
+@@ -4072,6 +4091,7 @@ impl EncoderCore {
+         }
+         // The keys it found, for the device's next encoder (`host_aliases::Quiet`).
+         (open.command_buffer.generation().aliases).give_quiet(aliases_quiet);
++        let used_resident_heaps = !heaps.is_empty();
+         let keyed = open
+             .command_buffer
+             .device()
+@@ -4094,6 +4114,56 @@ impl EncoderCore {
+             (open.command_buffer.device().shared().counts)
+                 .shadow_attachments(attachment_shadows.len(), first);
+         }
++        let fails = fails_command_buffer.is_some() || faults.is_some();
++        // A quiet compute encoder that touches none of an open shadowed-texture pass run's bytes
++        // or shadow image passes the run instead of breaking it (`pass_runs.rs`).
++        let ended_runs: Vec<RunHeld> =
++            if kind == EncoderKind::Compute && !state.pass_runs().is_empty() {
++                let quiet_non_heap = !reaches_unnamed
++                    && !fails
++                    && left_out == 0
++                    && segments.is_empty()
++                    && !uses.fenced()
++                    && !used_resident_heaps
++                    && residency.as_ref().is_none_or(|r| r.is_empty());
++                let shared = open.command_buffer.device().shared();
++                let rebinds = &shared.rebinds;
++                let pages_meet = |a: ResourceKey, b: ResourceKey| {
++                    let (a, b) = (rebinds.host_range(a), rebinds.host_range(b));
++                    a.zip(b)
++                        .is_some_and(|(a, b)| a.start < b.end && b.start < a.end)
++                };
++                let host_overlap = |bytes: ResourceKey| {
++                    rebinds.host_range(bytes).is_some_and(|range| {
++                        keys.iter().any(|&other| {
++                            rebinds
++                                .host_range(other)
++                                .is_some_and(|o| o.start < range.end && range.start < o.end)
++                        })
++                    })
++                };
++                let now = state.run_point();
++                state.pass_runs().pass_compute(now, |key, bytes| {
++                    let RunKey::Shadow(shadow) = *key else {
++                        return true;
++                    };
++                    let bytes_in_heap = !shared.heap_keys.among([bytes]).is_empty();
++                    let quiet = quiet_non_heap && (!bytes_in_heap || heaps.is_empty());
++                    !quiet
++                        || keys.contains(&bytes)
++                        || keys.contains(&shadow)
++                        || host_overlap(bytes)
++                        || shadows.used_copies().any(|copies| {
++                            let (truth, _) = copies.truth();
++                            copies.shadow_key == shadow
++                                || truth == bytes
++                                || copies.alias() == Some(bytes)
++                                || pages_meet(truth, bytes)
++                        })
++                })
++            } else {
++                Vec::new()
++            };
+         // What the encoder leaves the command buffer's later encoders (`shadow::ShadowCarry`).
+         state.shadows_carried(shadows.ended());
+         // What its first uses of copies taken at use decided, for an encoding of it again and
+@@ -4122,7 +4192,6 @@ impl EncoderCore {
+         state.encoder_holds(encoder, uses.held().to_vec());
+         // Whether it may begin or go on in a group of encoders
+         // (`encoder_fold.rs`).
+-        let fails = fails_command_buffer.is_some() || faults.is_some();
+         match fails_command_buffer {
+             Some(CommandBufferError::GpuHang) => {
+                 state.hang_from(encoder, open.command_buffer.device())?;
+@@ -4285,6 +4354,9 @@ impl EncoderCore {
+             state.holds.push(holds);
+         }
+         drop(state);
++        for held in ended_runs {
++            held.end();
++        }
+         for log in unkept {
+             let device = open.command_buffer.device();
+             device.shared().scheduler.spare_logs().give(log);
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 2fb9db3..66f4504 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -308,6 +308,7 @@ pub use copy_plan::{BlitOption, CopyProblem};
+ pub use degradation::{Degradation, DegradationCategory, DegradeNotice};
+ pub use degradation::{MisplacedNotice, NoticePlace};
+ pub use depth_stencil::DepthStencilState;
++pub use pass_runs::pass_run_diagnostics;
+ pub use device::{
+     DebugMessage, Device, DeviceHandles, DeviceKind, DeviceOptions, ExtraQueue, LayerSetting,
+     LayerSettingValue, MessageKind, MessageSeverity, MessageSink, PhysicalDeviceIdentity,
+diff --git a/crates/metal2vulkan-runtime/src/pass_runs.rs b/crates/metal2vulkan-runtime/src/pass_runs.rs
+index 3b903cb..0b5a1d5 100644
+--- a/crates/metal2vulkan-runtime/src/pass_runs.rs
++++ b/crates/metal2vulkan-runtime/src/pass_runs.rs
+@@ -130,9 +130,51 @@ use super::shadow_merge::{MergeLease, ShadowMerge};
+ use super::tracker::Barrier;
+ use crate::device::functions::Vk;
+ use ash::vk;
+-use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::Arc;
+ 
++static ROTATED_SEEN: AtomicU64 = AtomicU64::new(0);
++static ROTATED_JOINED: AtomicU64 = AtomicU64::new(0);
++static ROTATED_CONTINUED: AtomicU64 = AtomicU64::new(0);
++static COMPUTE_PASSED: AtomicU64 = AtomicU64::new(0);
++static COMPUTE_ENDED: AtomicU64 = AtomicU64::new(0);
++static ROTATED_REJECT_MASK: AtomicU64 = AtomicU64::new(0);
++static PLACED_FAIL_ALIGN: AtomicU64 = AtomicU64::new(0);
++static PLACED_FAIL_SIZE: AtomicU64 = AtomicU64::new(0);
++
++pub(crate) fn note_rotated_seen() {
++    ROTATED_SEEN.fetch_add(1, Ordering::Relaxed);
++}
++pub(crate) fn note_rotated_joined() {
++    ROTATED_JOINED.fetch_add(1, Ordering::Relaxed);
++}
++pub(crate) fn note_rotated_continued() {
++    ROTATED_CONTINUED.fetch_add(1, Ordering::Relaxed);
++}
++pub(crate) fn note_rotated_reject(mask: u64) {
++    ROTATED_REJECT_MASK.fetch_or(mask, Ordering::Relaxed);
++}
++pub(crate) fn note_placed_fail_align() {
++    PLACED_FAIL_ALIGN.fetch_add(1, Ordering::Relaxed);
++}
++pub(crate) fn note_placed_fail_size() {
++    PLACED_FAIL_SIZE.fetch_add(1, Ordering::Relaxed);
++}
++
++/// Process-wide diagnostics for rotated pass runs and host-image placement checks.
++pub fn pass_run_diagnostics() -> [u64; 8] {
++    [
++        ROTATED_SEEN.load(Ordering::Relaxed),
++        ROTATED_JOINED.load(Ordering::Relaxed),
++        ROTATED_CONTINUED.load(Ordering::Relaxed),
++        COMPUTE_PASSED.load(Ordering::Relaxed),
++        COMPUTE_ENDED.load(Ordering::Relaxed),
++        ROTATED_REJECT_MASK.load(Ordering::Relaxed),
++        PLACED_FAIL_ALIGN.load(Ordering::Relaxed),
++        PLACED_FAIL_SIZE.load(Ordering::Relaxed),
++    ]
++}
++
+ /// The merge a run's pass leaves to its batch's submission: a linear attachment's
+ /// (`LinearMerge::record_alone`), or a shadowed texture's, a merge of its shadow's copies.
+ pub(super) enum RunWork {
+@@ -453,6 +495,40 @@ impl PassRuns {
+         });
+     }
+ 
++    /// Whether any pass run is currently open.
++    pub(super) fn is_empty(&self) -> bool {
++        self.open.is_empty()
++    }
++
++    /// For a compute encoder ending at `now` (before its `Recorded` entry is pushed): keep open
++    /// any shadowed-texture run (`RunKey::Shadow`) that follows `now` and is untouched by the
++    /// compute encoder (`run.passed += 1`), and end every other run. Linear runs stay ended
++    /// conservatively so only shadowed runs (such as rotated scanout passes interleaved with
++    /// QuartzCore blur/glass compute shaders) span disjoint compute encoders.
++    pub(super) fn pass_compute(
++        &mut self,
++        now: RunPoint,
++        touches: impl Fn(&RunKey, ResourceKey) -> bool,
++    ) -> Vec<RunHeld> {
++        let mut ended = Vec::new();
++        let mut open = Vec::with_capacity(self.open.len());
++        for mut run in self.open.drain(..) {
++            let keep = matches!(run.joining.key, RunKey::Shadow(_))
++                && run.follows(now)
++                && !touches(&run.joining.key, run.joining.bytes);
++            if keep {
++                run.passed += 1;
++                COMPUTE_PASSED.fetch_add(1, Ordering::Relaxed);
++                open.push(run);
++            } else {
++                COMPUTE_ENDED.fetch_add(1, Ordering::Relaxed);
++                ended.extend(run.left.map(|(held, _)| held));
++            }
++        }
++        self.open = open;
++        ended
++    }
++
+     /// End every open run as the command buffer commits, after which none goes on: what each
+     /// holds, to let go of ([`RunHeld::end`]).
+     pub(super) fn close(&mut self) -> Vec<RunHeld> {
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 9109670..be94a05 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -5441,17 +5441,22 @@ impl RenderLowering {
+                 .flatten()
+                 .any(|c| c.resolve.is_some() || c.copied_resolve.is_some())
+                 || layout.depth_stencil.iter().any(|ds| ds.resolve.is_some());
+-            let quiet = !unnamed_reads
+-                && !reached_heaps
+-                && pending.is_empty()
++            let resident_heaps = core.used_resident_heaps();
++            let fenced = core.uses().fenced();
++            let single_part = core.uses().parts() == 1;
++            let other_quiet = pending.is_empty()
+                 && dispatches.is_empty()
+                 && grouped.is_none()
+                 && !resolves
+                 && reload_at.is_empty()
+                 && layout.visibility.is_none()
+-                && !rate_mapped
+-                && !core.uses().fenced()
+-                && core.uses().parts() == 1;
++                && !rate_mapped;
++            let quiet_non_heap = !unnamed_reads
++                && !resident_heaps
++                && other_quiet
++                && !fenced
++                && single_part;
++            let quiet = quiet_non_heap && !reached_heaps;
+             let named = core.named_keys();
+             let rebinds = &device.shared().rebinds;
+             // Overlapping host ranges name the same bytes.
+@@ -5579,21 +5584,51 @@ impl RenderLowering {
+                         .count()
+                         == 1
+                     && !drawn_shadows.iter().any(|other| over(other, key, bytes));
+-                let common = quiet
+-                    && !laying
++                let is_rotated_target =
++                    matches!(copies.target(), Some(ShadowTarget::Rotated { .. }));
++                let bytes_in_heap = !device.shared().heap_keys.among([bytes]).is_empty();
++                let common_base = !laying
+                     && !inline
+                     && instances.len() == 1
+-                    && !copies.merges_on_host(&device)
+                     && stored(c)
+                     && c.stand_in.is_none()
+                     && c.planes.is_none()
+                     && !named.contains(&bytes)
+                     && !host_overlap(bytes)
+                     && alone;
+-                let joins_merged =
+-                    common && image && copies.merges_back() && c.load == LoadAction::Load;
+-                let joins_rotated =
+-                    common && rotated && !copies.merges_back() && copies.writes_reach_truth();
++                let joins_merged = quiet
++                    && common_base
++                    && image
++                    && copies.merges_back()
++                    && !copies.merges_on_host(&device)
++                    && c.load == LoadAction::Load;
++                let joins_rotated = quiet_non_heap
++                    && !bytes_in_heap
++                    && common_base
++                    && rotated
++                    && !copies.merges_back()
++                    && copies.writes_reach_truth();
++                if is_rotated_target {
++                    crate::pass_runs::note_rotated_seen();
++                    if joins_rotated {
++                        crate::pass_runs::note_rotated_joined();
++                    } else {
++                        let mut mask = 0u64;
++                        if unnamed_reads { mask |= 1 << 0; }
++                        if resident_heaps { mask |= 1 << 1; }
++                        if fenced { mask |= 1 << 2; }
++                        if !single_part { mask |= 1 << 3; }
++                        if inline { mask |= 1 << 4; }
++                        if instances.len() != 1 { mask |= 1 << 5; }
++                        if !stored(c) { mask |= 1 << 6; }
++                        if c.stand_in.is_some() || c.planes.is_some() { mask |= 1 << 7; }
++                        if named.contains(&bytes) || host_overlap(bytes) || !alone { mask |= 1 << 8; }
++                        if !rotated { mask |= 1 << 9; }
++                        if !other_quiet { mask |= 1 << 10; }
++                        if laying || bytes_in_heap { mask |= 1 << 11; }
++                        crate::pass_runs::note_rotated_reject(mask);
++                    }
++                }
+                 if joins_merged || joins_rotated {
+                     let joined = Joining {
+                         key: RunKey::Shadow(key),
+@@ -5622,7 +5657,14 @@ impl RenderLowering {
+                     RunKey::Linear { .. } => false,
+                     RunKey::Shadow(shadow) => over(copies, shadow, bytes),
+                 };
+-                !quiet
++                let is_quiet = match *key {
++                    RunKey::Linear { .. } => quiet,
++                    RunKey::Shadow(_) if device.shared().heap_keys.among([bytes]).is_empty() => {
++                        quiet_non_heap
++                    }
++                    RunKey::Shadow(_) => quiet,
++                };
++                !is_quiet
+                     || named.contains(&bytes)
+                     || host_overlap(bytes)
+                     || attached.iter().any(attached_over)
+@@ -6958,6 +7000,7 @@ impl RenderLowering {
+                 core.defer(Deferred::RunMerge(Arc::clone(&left)))?;
+                 if let Some(last) = &on_rotated {
+                     last.take_over();
++                    crate::pass_runs::note_rotated_continued();
+                 }
+                 (core.command_buffer().state().pass_runs()).open(
+                     joining,
+diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
+index 16e4ded..52f1119 100644
+--- a/crates/metal2vulkan-runtime/src/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/shadow.rs
+@@ -3936,6 +3936,11 @@ impl<M> ShadowSync<M> {
+         self.carry.drop_where(writes);
+     }
+ 
++    /// Every shadowed texture this encoder met, for [`PassRuns::pass_compute`] conflict checks.
++    pub(super) fn used_copies(&self) -> impl Iterator<Item = &Arc<ShadowCopies>> {
++        self.entries.iter().map(|entry| &entry.copies)
++    }
++
+     /// What the encoder leaves its command buffer's later encoders: every texture whose image
+     /// holds the truth as its commands left it, with where it holds it, and the textures it
+     /// never met that it still carried.
+diff --git a/crates/metal2vulkan-runtime/src/tests/shadow.rs b/crates/metal2vulkan-runtime/src/tests/shadow.rs
+index 741a1fa..0e4a5fe 100644
+--- a/crates/metal2vulkan-runtime/src/tests/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/tests/shadow.rs
+@@ -1967,6 +1967,111 @@ fn rotated_run_unions_dirty_area_and_defers_copy_back() {
+     assert!(enc2.finish().is_empty());
+ }
+ 
++/// Disjoint compute encoders preserve an open rotated `PassRuns` entry (`pass_compute`), while a
++/// compute encoder touching the run's bytes or shadow key ends it.
++#[test]
++fn pass_runs_preserved_across_disjoint_compute_encoders() {
++    use crate::pass_runs::{Joined, Joining, PassRuns, RunHeld, RunKey, RunMerge, RunPoint, RunWork};
++    let plane = ResourceKey::new();
++    let copies = Arc::new({
++        let mut s = Arc::into_inner(surface_shadow(plane)).expect("one holder");
++        s.backing = Backing::PrivateBuffer;
++        s
++    });
++    let mut enc = ShadowSync::<Boxed>::default();
++    let u = ShadowUse {
++        writes: true,
++        loads: Some([0, 0, 100, 100]),
++        area: Some([0, 0, 100, 100]),
++        tile_stores: false,
++        ..through(&copies, true).0
++    };
++    let _ = enc.before(std::slice::from_ref(&u), &[], |_, _, _| unreachable!()).unwrap();
++    enc.after(std::slice::from_ref(&u), &[], &[]);
++    let back = enc.leave_rotated_back(&copies).unwrap();
++    let copy = ShadowCopy {
++        copies: back.copies,
++        step: Step::Back,
++        kept: back.kept,
++        area: back.area,
++        cause: back.cause,
++        moves: back.moves,
++        later: back.later,
++        clear: back.clear,
++    };
++    let mut runs = PassRuns::default();
++    let joining = Joining {
++        key: RunKey::Shadow(copies.shadow_key),
++        bytes: plane,
++        area: [0; 4],
++    };
++    let merge = RunMerge::new(RunWork::Shadow(copy), None);
++    runs.open(
++        joining,
++        RunHeld::Rotated(Some([0, 0, 100, 100])),
++        Arc::clone(&merge),
++        RunPoint {
++            ended: 0,
++            batches: 1,
++            signals: false,
++        },
++    );
++    // Two disjoint compute encoders at ended=1 and ended=2 keep the rotated run open.
++    for ended in [1, 2] {
++        let closed = runs.pass_compute(
++            RunPoint {
++                ended,
++                batches: 1,
++                signals: false,
++            },
++            |_, _| false,
++        );
++        assert!(closed.is_empty(), "disjoint compute at ended={ended} must keep run open");
++    }
++    // Render pass at ended=3 continues the run and takes over pass 1's merge.
++    let (joined, ended) = runs.end_of(
++        RunPoint {
++            ended: 3,
++            batches: 1,
++            signals: false,
++        },
++        &[joining],
++        |_, _| false,
++    );
++    assert!(ended.is_empty());
++    assert!(
++        matches!(
++            joined.as_slice(),
++            [Joined::On {
++                held: RunHeld::Rotated(Some([0, 0, 100, 100])),
++                ..
++            }]
++        ),
++        "render pass after disjoint compute encoders should continue rotated run"
++    );
++    // Re-open at ended=3, then a compute encoder touching the plane at ended=4 ends the run.
++    runs.open(
++        joining,
++        RunHeld::Rotated(Some([0, 0, 100, 100])),
++        merge,
++        RunPoint {
++            ended: 3,
++            batches: 1,
++            signals: false,
++        },
++    );
++    let closed = runs.pass_compute(
++        RunPoint {
++            ended: 4,
++            batches: 1,
++            signals: false,
++        },
++        |_, bytes| bytes == plane,
++    );
++    assert_eq!(closed.len(), 1, "conflicting compute encoder must end the run");
++    assert!(runs.is_empty());
++}
++
+ /// The texels of a 3840x2160 surface.
+ const SURFACE_TEXELS: u64 = 3840 * 2160;
+ 
+diff --git a/crates/metal2vulkan-runtime/src/texture/in_place_image.rs b/crates/metal2vulkan-runtime/src/texture/in_place_image.rs
+index 2d5ac42..8ba0ef1 100644
+--- a/crates/metal2vulkan-runtime/src/texture/in_place_image.rs
++++ b/crates/metal2vulkan-runtime/src/texture/in_place_image.rs
+@@ -2093,12 +2093,14 @@ fn placed(
+     type_index: u32,
+ ) -> Result<(), (Refusal, String)> {
+     let why = if !at.is_multiple_of(requirements.alignment.max(1)) {
++        crate::pass_runs::note_placed_fail_align();
+         format!(
+             "its image is aligned to {} bytes, where the texels lie at offset {at} of the \
+              buffer's memory",
+             requirements.alignment
+         )
+     } else if requirements.size > room {
++        crate::pass_runs::note_placed_fail_size();
+         format!(
+             "its image takes {} bytes, past the {room} bytes of the buffer's memory from its \
+              texels",
+diff --git a/crates/metal2vulkan-runtime/src/texture/rotation.rs b/crates/metal2vulkan-runtime/src/texture/rotation.rs
+index 09ec27f..00976bd 100644
+--- a/crates/metal2vulkan-runtime/src/texture/rotation.rs
++++ b/crates/metal2vulkan-runtime/src/texture/rotation.rs
+@@ -410,6 +410,9 @@ impl Device {
+             resource_options: ResourceOptions::private(),
+             ..*descriptor
+         };
+-        self.new_image(plan, layout, &private, hazard)
++        // Every shadow image built here is overwritten by `Step::Into` before any shader reads it;
++        // skipping the synchronous GPU zero-clear removes a 150-880 ms stall on IOSurface import.
++        let identity = Identity::new(hazard, false);
++        self.new_image_as_it_lies(plan, layout, &private, identity, Device::runtime_owner)
+     }
+ }

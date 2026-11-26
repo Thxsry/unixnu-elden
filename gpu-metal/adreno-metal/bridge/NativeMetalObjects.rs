@@ -615,6 +615,45 @@ pub extern "C" fn nmb_device_texture_counts(device: *const NmbDevice, out: *mut 
     })
 }
 
+/// Extended shadow diagnostics into the caller's eight words: host-page textures shadowed for rows, placement, or exact policy,
+/// lazy shadows left unmade and made at use, shadow attachment passes, and standing copy-in skips vs checks.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_texture_counts_ext(device: *const NmbDevice, out: *mut u64) -> bool {
+    guard(false, || {
+        if out.is_null() {
+            return Err("null counts".into());
+        }
+        // SAFETY: the header's eight words.
+        let out = unsafe { std::slice::from_raw_parts_mut(out, 8) };
+        let w = get(device)?.0.work_counts();
+        out.copy_from_slice(&[
+            w.host_texture_shadows_refused_rows,
+            w.host_texture_shadows_refused_placement,
+            w.host_texture_shadows_exact,
+            w.shadows_left_unmade,
+            w.shadows_made_at_use,
+            w.shadow_attachment_passes,
+            w.shadow_copies_in_skipped_by_standing,
+            w.shadow_copies_in_against_standing,
+        ]);
+        Ok(true)
+    })
+}
+
+/// Rotated pass-run and host-image placement diagnostics into the caller's eight words.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_pass_run_counts(out: *mut u64) -> bool {
+    guard(false, || {
+        if out.is_null() {
+            return Err("null counts".into());
+        }
+        // SAFETY: the header's eight words.
+        let out = unsafe { std::slice::from_raw_parts_mut(out, 8) };
+        out.copy_from_slice(&metal2vulkan_runtime::pass_run_diagnostics());
+        Ok(true)
+    })
+}
+
 /// The warm pass and where work ran, into the caller's eight words: records warmed, failed and unread, driver bytes the pass added; scheduler
 /// passes and batches submitted on the committing thread; render log waits, and encoder ends the lowering thread lowered.
 #[unsafe(no_mangle)]

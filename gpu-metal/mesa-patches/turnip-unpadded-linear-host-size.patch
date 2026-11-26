@@ -1,0 +1,55 @@
+diff --git a/src/freedreno/fdl/fd6_layout.c b/src/freedreno/fdl/fd6_layout.c
+index 65c2054..c3709a6 100644
+--- a/src/freedreno/fdl/fd6_layout.c
++++ b/src/freedreno/fdl/fd6_layout.c
+@@ -288,7 +288,7 @@ fdl6_layout_image(struct fdl_layout *layout, const struct fd_dev_info *info,
+        * The pitch is already sufficiently aligned, but height
+        * may not be. note this only matters if last level is linear
+        */
+-      if (level == params->mip_levels - 1)
++      if (level == params->mip_levels - 1 && !explicit_layout && !params->unpadded_linear)
+          nblocksy = align(nblocksy, 4);
+ 
+       slice->offset = offset + layout->size;
+@@ -346,7 +346,8 @@ fdl6_layout_image(struct fdl_layout *layout, const struct fd_dev_info *info,
+    if (layout->layer_first)
+       layout->layer_size = align64(layout->size, 4096);
+ 
+-   if (layout->layer_first && !explicit_layout) {
++   if (layout->layer_first && !explicit_layout &&
++       !(params->unpadded_linear && params->array_size == 1)) {
+       if (params->sparse) {
+          if (!in_sparse_miptail) {
+             layout->mip_tail_first_lod = layout->mip_levels;
+diff --git a/src/freedreno/fdl/freedreno_layout.h b/src/freedreno/fdl/freedreno_layout.h
+index d0e482d..8345e8b 100644
+--- a/src/freedreno/fdl/freedreno_layout.h
++++ b/src/freedreno/fdl/freedreno_layout.h
+@@ -112,6 +112,11 @@ struct fdl_image_params {
+ 
+    bool force_disable_linear_fallback;
+ 
++   /* Linear host-imported or explicit-layout 2D image loaded/stored over its
++    * exact texels alone (tu_attachment_unpadded): skip 4-row tail over-allocation.
++    */
++   bool unpadded_linear;
++
+    uint32_t plane;
+ };
+ 
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index 1c8fabb..1598303 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -760,6 +760,11 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
+          .sparse = image->vk.create_flags &
+             VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT,
+          .force_disable_linear_fallback = force_disable_linear_fallback,
++         .unpadded_linear = (tile_mode == TILE6_LINEAR &&
++            (plane_layouts != NULL ||
++             (image->vk.external_handle_types &
++              (VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT |
++               VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT)))),
+          .plane = i,
+       };
+ 

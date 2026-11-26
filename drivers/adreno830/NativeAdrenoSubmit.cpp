@@ -441,7 +441,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                     const bool hi_in_flight=hi_unfinished>0;
                     const bool outside_post_hi_window=!last_high_complete_us_ || eff_now_us<last_high_complete_us_ ||
                         (eff_now_us-last_high_complete_us_)>NativeAdrenoSubmitPostHighWindowUs;
-                    const bool hi_animating=last_high_gap_us_>0 && last_high_gap_us_<30000u &&
+                    const bool hi_animating=last_high_gap_us_>0 && last_high_gap_us_<35000u &&
                         eff_now_us>=ref_after && (eff_now_us-ref_after)<80000u;
                     const uint64_t eff_pace_us=hi_animating?NativeAdrenoSubmitActiveHeavyPaceUs:NativeAdrenoSubmitHeavyPaceUs;
                     const bool within_pace_interval=pacing->last_submit_us && eff_now_us>=pacing->last_submit_us &&

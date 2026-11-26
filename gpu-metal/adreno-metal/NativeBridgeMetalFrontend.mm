@@ -1481,9 +1481,9 @@ static bool querySurfaceVmKey(void *base,size_t bytes,NBSurfVmKey &out) {
 // Returns true if any caller-dropped entry remains in the 1 s idle grace window so the caller can arm a one-shot idle trim.
 static bool pruneHeldImports(bool all,std::vector<NBBuffer *> &gone) {
  const bool rs=isRenderServer();
- const size_t kMaxIdleEntries=rs?24:12;
- const uint64_t kMaxIdleBytes=rs?(64ull<<20):(32ull<<20);
- constexpr uint64_t kIdleTtlUs=1000000;        // 1 s grace for swapchains/pools without churning BoImport
+ const size_t kMaxIdleEntries=rs?64:24;
+ const uint64_t kMaxIdleBytes=rs?(160ull<<20):(64ull<<20);
+ const uint64_t kIdleTtlUs=rs?15000000ull:5000000ull; // 15 s (rs) / 5 s (apps); pressure still evicts immediately
  if(all) {
   while(!gImportCache.lru.empty()) {
    gImportCache.eraseLocked(std::prev(gImportCache.lru.end()),gone);
@@ -1540,7 +1540,8 @@ static bool pruneHeldImports(bool all,std::vector<NBBuffer *> &gone) {
 static std::atomic<bool> gImportIdleTrimArmed{false};
 static void armImportIdleTrim() {
  if(gImportIdleTrimArmed.exchange(true,std::memory_order_acq_rel))return;
- dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1050*NSEC_PER_MSEC)),
+ const int64_t trimMs=isRenderServer()?5050:2050;
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,trimMs*NSEC_PER_MSEC),
                 dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
   gImportIdleTrimArmed.store(false,std::memory_order_release);
   std::vector<NBBuffer *> gone;
@@ -8862,6 +8863,14 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
   if(nmb_device_texture_counts(gDevice,tc))
    row("L inp %llu/%llu rf %llu/%llu sh %llu cp %llu bk %llu rt %llu",(ull)tc[0],(ull)tc[1],(ull)tc[2],
     (ull)tc[3],(ull)tc[4],(ull)tc[5],(ull)tc[6],(ull)tc[7]);
+  uint64_t tce[8]={};
+  if(nmb_device_texture_counts_ext(gDevice,tce))
+   row("Lb rw %llu pl %llu ex %llu lz %llu/%llu ap %llu st %llu/%llu",(ull)tce[0],(ull)tce[1],(ull)tce[2],
+    (ull)tce[3],(ull)tce[4],(ull)tce[5],(ull)tce[6],(ull)tce[7]);
+  uint64_t prc[8]={};
+  if(nmb_device_pass_run_counts(prc))
+   row("Lr rot %llu/%llu/%llu cmp %llu/%llu rej %llx pl %llu/%llu",(ull)prc[0],(ull)prc[1],(ull)prc[2],
+    (ull)prc[3],(ull)prc[4],(ull)prc[5],(ull)prc[6],(ull)prc[7]);
   // Textures over host pages at rows or offsets this GPU's linear images cannot take: how many, MiB, the largest and who made it.
   {
    std::lock_guard<std::mutex> lock(gUnalignedLock);

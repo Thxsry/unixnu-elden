@@ -69,6 +69,10 @@ const char *nmb_runtime_build(void);
 void nmb_set_suppress_pipeline_records(bool suppress);
 // Linear images made/refused/refused again, shadowed textures, shadow copies, texels copied back, linear passes in place/through copies.
 bool nmb_device_texture_counts(const NmbDevice *, uint64_t out[8]);
+// Extended shadow diagnostics: refused rows, refused placement, exact shadows, lazy unmade/made, attachment passes, standing skipped/checked.
+bool nmb_device_texture_counts_ext(const NmbDevice *, uint64_t out[8]);
+// Rotated pass-run & host-image placement diagnostics: seen, joined, continued, compute passed/ended, reject mask, placed fail align/size.
+bool nmb_device_pass_run_counts(uint64_t out[8]);
 // Records warmed, failed and unread, driver bytes the warm pass added; scheduler passes and batches submitted on the committing thread;
 // render log waits, and encoder ends the lowering thread lowered.
 bool nmb_device_flow_counts(const NmbDevice *, uint64_t out[8]);

@@ -1206,8 +1206,10 @@ IOReturn AGXDeviceUserClient::allocBo(const void *input,size_t input_size,void *
         NativeAdrenoUserClient::noteMethodStat(NativeAdrenoMethodBoAlloc,kIOReturnNoResources);
         return kIOReturnNoResources;
     }
+    const uint64_t bo_t0=nowUs();
     NativeAdrenoMemory local_mem;
     IOReturn status=NativeAdrenoUserClient::prepareBoMemory(&request,output_bits,keep_pool,g.submit,&g.clock,&local_mem);
+    const uint64_t bo_t1=nowUs();
     if(status!=kIOReturnSuccess) {
         lockMetered(lock_,Adreno830WaitConnection);
         if(live_)box_->core.noteAllocFailure(status,request.bytes);
@@ -1217,6 +1219,7 @@ IOReturn AGXDeviceUserClient::allocBo(const void *input,size_t input_size,void *
     }
     NativeAdrenoAbiBoAllocReply reply{};
     lockMetered(lock_,Adreno830WaitConnection);
+    const uint64_t bo_t2=nowUs();
     if(live_ && !closing_) {
         status=box_->core.adoptBo(local_mem,false,false,0,0,&reply);
         if(status!=kIOReturnSuccess)box_->core.noteAllocFailure(status,request.bytes);
@@ -1224,6 +1227,19 @@ IOReturn AGXDeviceUserClient::allocBo(const void *input,size_t input_size,void *
         status=kIOReturnNotReady;
     }
     IOLockUnlock(lock_);
+    const uint64_t bo_t3=nowUs();
+    if(bo_t3>=bo_t0 && (bo_t3-bo_t0)>=50000u) {
+        static volatile uint32_t slowAllocLogs;
+        if(__atomic_load_n(&slowAllocLogs,__ATOMIC_RELAXED)<16u &&
+           __atomic_fetch_add(&slowAllocLogs,1u,__ATOMIC_RELAXED)<16u) {
+            IOLog("ELDEN-A830-SLOW-IOCTL: proc=%s m=0 st=%08x tot=%llums prep=%llums lk=%llums adopt=%llums bytes=%llu\n",
+                name_,uint32_t(status),(unsigned long long)((bo_t3-bo_t0)/1000u),
+                (unsigned long long)((bo_t1-bo_t0)/1000u),
+                (unsigned long long)(bo_t2>bo_t1?(bo_t2-bo_t1)/1000u:0u),
+                (unsigned long long)(bo_t3>bo_t2?(bo_t3-bo_t2)/1000u:0u),
+                (unsigned long long)request.bytes);
+        }
+    }
     if(status!=kIOReturnSuccess) {
         NativeAdrenoUserClient::releasePreparedMemory(&local_mem,g.submit);
     } else {

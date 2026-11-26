@@ -82,7 +82,8 @@
     "patches/mesa/turnip-darwin-map-relief-cache-budget.patch",
     "patches/mesa/turnip-pass-trace-gate.patch",
     "patches/mesa/turnip-linear-color-sysmem.patch",
-    "patches/mesa/turnip-darwin-device-local-and-bo-cache.patch"
+    "patches/mesa/turnip-darwin-device-local-and-bo-cache.patch",
+    "patches/mesa/turnip-unpadded-linear-host-size.patch"
   ],
   "integer_fma_reference": {
     "repository": "https://github.com/ucb-bar/berkeley-softfloat-3",
