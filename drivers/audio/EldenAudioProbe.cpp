@@ -761,7 +761,9 @@ static bool bringUpAndProbeMic(AudioState *st)
     const uint32_t capPeriodBytes = ELDEN_AUD_PERIOD_FRAMES * st->micChannels * 2u;
     const uint32_t frameBytes = st->micChannels * 2u;
     uint32_t asked = 0u, got = 0u, rerr = 0u;
-    constexpr uint32_t kProbePeriods = 50u;
+    constexpr uint32_t kProbeTargetFrames = 50u * ELDEN_AUD_PERIOD_FRAMES; /* 24000 frames = 500 ms */
+    constexpr uint32_t kProbeMaxPeriods = 54u; /* allow 1 short initial RD_SH_MEM boundary flush */
+    uint32_t firstBytes = 0u;
     EldenMicStats stats;
     elden_mic_stats_init(&stats);
 
@@ -769,9 +771,9 @@ static bool bringUpAndProbeMic(AudioState *st)
         for (uint32_t i = 0; i < kCapInFlight; ++i) {
             if (submitCapRead(st, asked, capPeriodBytes)) ++asked;
         }
-        for (unsigned waited = 0; waited < 2000u && got < kProbePeriods; waited += 5u) {
+        for (unsigned waited = 0; waited < 2200u && got < kProbeMaxPeriods && stats.frames < kProbeTargetFrames; waited += 5u) {
             CapDoneEntry ev;
-            while (popCapDone(st, &ev) && got < kProbePeriods) {
+            while (popCapDone(st, &ev) && got < kProbeMaxPeriods && stats.frames < kProbeTargetFrames) {
                 ++got;
                 if (ev.status != 0u) {
                     ++rerr;
@@ -780,13 +782,23 @@ static bool bringUpAndProbeMic(AudioState *st)
                     uint32_t off = (ev.offset < capPeriodBytes) ? (ev.offset & ~(frameBytes - 1u)) : 0u;
                     uint32_t bytes = ev.dataBytes ? ev.dataBytes : capPeriodBytes;
                     if (bytes > capPeriodBytes - off) bytes = capPeriodBytes - off;
+                    if (got == 1u) firstBytes = bytes;
                     const uint8_t *src = st->dmaVa + ELDEN_AUD_CAP_DMA_OFFSET + slot * capPeriodBytes + off;
                     syncCapDma(st, src, bytes);
-                    elden_mic_stats_feed(&stats, reinterpret_cast<const int16_t *>(src), bytes / frameBytes, (uint16_t)st->micChannels);
+                    uint32_t nframes = bytes / frameBytes;
+                    if (stats.frames + nframes > kProbeTargetFrames)
+                        nframes = kProbeTargetFrames - stats.frames;
+                    /* Skip initial partial RD_SH_MEM boundary flush (< full period) so stats cover 50 full periods. */
+                    if (got == 1u && nframes < ELDEN_AUD_PERIOD_FRAMES) {
+                        /* discard partial boundary frame */
+                    } else {
+                        elden_mic_stats_feed(&stats, reinterpret_cast<const int16_t *>(src), nframes, (uint16_t)st->micChannels);
+                    }
                 }
-                if (asked < kProbePeriods && submitCapRead(st, asked, capPeriodBytes)) ++asked;
+                if (asked < kProbeMaxPeriods && stats.frames < kProbeTargetFrames &&
+                    submitCapRead(st, asked, capPeriodBytes)) ++asked;
             }
-            if (got < kProbePeriods) IOSleep(5);
+            if (got < kProbeMaxPeriods && stats.frames < kProbeTargetFrames) IOSleep(5);
         }
     }
     stopTxGraphs(st, beOpen, feOpen, beStarted, feStarted);
@@ -795,8 +807,8 @@ static bool bringUpAndProbeMic(AudioState *st)
     const uint32_t meanR = elden_mic_stats_mean_abs(stats.sum_abs_r, stats.frames);
     const uint32_t hzL   = elden_mic_stats_est_hz(stats.zcr_l, stats.frames, ELDEN_AUD_RATE);
     const uint32_t hzR   = elden_mic_stats_est_hz(stats.zcr_r, stats.frames, ELDEN_AUD_RATE);
-    printf("ELDEN-MIC: probe ch=%u got=%u/%u rerr=%u frames=%u peakL=%u peakR=%u meanL=%u meanR=%u hzL=%u hzR=%u nz=%u/%u\n",
-           st->micChannels, got, kProbePeriods, rerr, stats.frames,
+    printf("ELDEN-MIC: probe ch=%u got=%u/%u rerr=%u frames=%u firstB=%u peakL=%u peakR=%u meanL=%u meanR=%u hzL=%u hzR=%u nz=%u/%u\n",
+           st->micChannels, got, kProbeMaxPeriods, rerr, stats.frames, firstBytes,
            stats.peak_l, stats.peak_r, meanL, meanR, hzL, hzR, stats.nonzero_l, stats.nonzero_r);
 
     st->micReady = (got > 0u && rerr < got);

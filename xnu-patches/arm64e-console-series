@@ -180,3 +180,7 @@ elden-24b156-v30-reboot-sysctls-xnupost.patch
 elden-24b156-v30-usb-host-exports.patch
 # DEV v31: exclude DEVELOPMENT-only vm_parameter_validation_kern fuzz sysctl test (~151 KiB __TEXT_EXEC reclaimed for Camera P1/P2 + DP Alt-Mode).
 elden-24b156-v31-drop-vm-param-validation-test.patch
+# DEV v32: auto-reanchor /private/var/.elden-rtc-offset-v1 on PESetUTCTimeOfDay (NTP/settimeofday) & skip 1.25s resume delay.
+elden-24b156-v32-rtc-auto-reanchor.patch
+# DEV v32: 6-worker parallel cs_native4k_prepare + cooler unattended boot cap + SCMI limits-get gate + silence DYLD unnest log.
+elden-24b156-v32-fast-boot-and-cool.patch

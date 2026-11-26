@@ -85,8 +85,9 @@ static bool gauges_agree(const EldenChargeRawSnapshot *r,const EldenBatterySnaps
     if(!within(s->percent,soc1,soc2,1)||!within(s->voltage_mv,(int)(v1/1000),(int)(v2/1000),150)||
        !within(s->temperature_centi_c,(int)t1*10,(int)t2*10,500))return false;
     /* Both gauges use charge-positive current, opposite the aggregate raw
-     * value. Never publish a strong net charge against two discharging cells. */
-    if((s->current_ma>20&&i1<-5&&i2<-5)||(s->current_ma<-20&&i1>5&&i2>5))return false;
+     * value. Allow sequential 30 ms GLINK zero-crossing jitter (<500 mA) while
+     * still rejecting strong opposite-sign/stub (+4000 mA) mismatches. */
+    if((s->current_ma>500&&i1<-100&&i2<-100)||(s->current_ma<-500&&i1>100&&i2>100))return false;
     return true;
 }
 void elden_battery_gate_reset(EldenBatteryGate *g){if(g)memset(g,0,sizeof(*g));}

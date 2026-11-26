@@ -348,10 +348,19 @@ static void test_csiphy_sm8750_v240(void)
     assert(hw.regs[CSIPHY_CMN_CTRL(6) >> 2] == 0x01u);
     /* Common (4) + 103-16 skew skipped (87) + IRQ masks CTRL11..21 (11) = 102 writes. */
     assert(hw.write_count == 102u);
+    /* Verify SM8750 v2.4.0 silicon-verified 0xd1 (209 us) analog settle delay on all 5 lanes. */
+    assert(hw.delay_total_us == 5000u + 5u * 0xd1u);
 
-    /* 6. IRQ clear cycle + clean power-down. */
+    /* 6. Diagnostic readback (COMMON_STATUS0..10 + MIPI_STATUS 0x1058), IRQ clear, & power-down. */
     hw.regs[CSIPHY_CMN_STATUS(0) >> 2] = 0x5au;
     hw.regs[CSIPHY_CMN_STATUS(3) >> 2] = 0x04u;
+    hw.regs[CSIPHY_SM8750_MIPI_STATUS_OFFSET >> 2] = 0x12345678u;
+    EldenCsiphyDiag phy_diag;
+    assert(elden_csiphy_read_diag(&phy, &phy_diag) == 0);
+    assert(phy_diag.common_status[0] == 0x5au);
+    assert(phy_diag.common_status[3] == 0x04u);
+    assert(phy_diag.status_or == (0x5au | 0x04u));
+    assert(phy_diag.mipi_status == 0x12345678u);
     uint32_t any_irq = 0u;
     assert(elden_csiphy_clear_irqs(&phy, &any_irq) == 0);
     assert(any_irq == (0x5au | 0x04u));
@@ -390,6 +399,7 @@ typedef struct {
     uint32_t csid[ELDEN_CSID_FULL_MMIO_BYTES / 4u];
     uint32_t vfe[ELDEN_VFE_FULL_MMIO_BYTES / 4u];
     uint32_t wm_addr_history[32];
+    uint32_t aup_at_wm_write[32];
     uint32_t wm_addr_writes;
     uint32_t rup_triggers;
     uint32_t aup_triggers;
@@ -414,8 +424,10 @@ static void mock_csid_wr(void *ctx, uint32_t off, uint32_t val)
         hw->csid[CSID980_TOP_IRQ_STATUS(hw->is_lite) >> 2] |= CSID980_TOP_IRQ_RST_DONE;
     } else if (off == CSID980_IRQ_CMD && (val & CSID980_IRQ_CMD_CLEAR)) {
         const uint32_t top_clr = hw->csid[CSID980_TOP_IRQ_CLEAR(hw->is_lite) >> 2];
+        const uint32_t rx_clr  = hw->csid[CSID980_CSI2_RX_IRQ_CLEAR(hw->is_lite) >> 2];
         const uint32_t bd_clr  = hw->csid[CSID980_BUF_DONE_IRQ_CLEAR(hw->is_lite) >> 2];
         hw->csid[CSID980_TOP_IRQ_STATUS(hw->is_lite) >> 2] &= ~top_clr;
+        hw->csid[CSID980_CSI2_RX_IRQ_STATUS(hw->is_lite) >> 2] &= ~rx_clr;
         hw->csid[CSID980_BUF_DONE_IRQ_STATUS(hw->is_lite) >> 2] &= ~bd_clr;
         for (uint8_t r = 0u; r < 4u; ++r) {
             const uint32_t r_clr = hw->csid[CSID980_RDIN_IRQ_CLEAR(hw->is_lite, r) >> 2];
@@ -445,6 +457,7 @@ static void mock_vfe_wr(void *ctx, uint32_t off, uint32_t val)
 
     const uint32_t wm0 = VFEG4_RDI_WM(hw->is_lite, 0u);
     if (off == VFEG4_WM_IMAGE_ADDR(hw->is_lite, wm0) && hw->wm_addr_writes < 32u) {
+        hw->aup_at_wm_write[hw->wm_addr_writes] = hw->aup_triggers;
         hw->wm_addr_history[hw->wm_addr_writes++] = val;
     }
 }
@@ -541,7 +554,32 @@ static void test_ife_rdi_pingpong_and_overflow_recovery(void)
     assert(hw->wm_addr_writes == 2u);
     assert(hw->wm_addr_history[0] == (uint32_t)(bufs[0].iova >> 8));
     assert(hw->wm_addr_history[1] == (uint32_t)(bufs[1].iova >> 8));
+    /* Ping-pong priming MUST interleave AUP after buf[0] before buf[1] overwrites IMAGE_ADDR! */
+    assert(hw->aup_at_wm_write[0] == 0u);
+    assert(hw->aup_at_wm_write[1] >= 1u);
     assert(hw->aup_triggers >= 2u && hw->rup_triggers >= 2u);
+    /* Software AUP/RUP shadow masks must be cleared immediately after RUP_SET (camss-csid-980.c). */
+    assert(ife.aup_mask == 0u && ife.rup_mask == 0u);
+    assert(hw->csid[CSID980_CSI2_RX_IRQ_MASK(false) >> 2] != 0u);
+
+    /* Verify CSI2_RX IRQ status capture, clear, and diagnostic readback. */
+    {
+        EldenCamIfeIrqEvent rx_ev;
+        hw->csid[CSID980_CSI2_RX_IRQ_STATUS(false) >> 2] = 0x00000105u;
+        assert(elden_cam_ife_poll_irq(&ife, &rx_ev) == 0);
+        assert(rx_ev.rx_status == 0x00000105u);
+        assert(ife.rx_irq_seen == 0x00000105u);
+        assert(hw->csid[CSID980_CSI2_RX_IRQ_STATUS(false) >> 2] == 0u);
+
+        EldenCamIfeDiag diag;
+        assert(elden_cam_ife_read_diag(&ife, &diag) == 0);
+        assert(diag.rx_cfg0 == rx0);
+        assert(diag.rdi_cfg0 == rdi_cfg0);
+        assert(diag.rdi_ctrl == CSID980_RDI_CTRL_START_CMD);
+        assert(diag.rx_irq_seen == 0x00000105u);
+        assert(diag.wm_cfg == (VFEG4_WM_CFG_EN | VFEG4_WM_CFG_MODE));
+        assert(diag.wm_addr == (uint32_t)(bufs[1].iova >> 8));
+    }
 
     /* Simulate 4 clean frames (including coalesced EOF-before-new-SOF timestamp case on frame 2). */
     for (uint32_t f = 0u; f < 4u; ++f) {
@@ -610,8 +648,9 @@ static void test_ife_rdi_pingpong_and_overflow_recovery(void)
     assert(hw->vfe[VFEG4_WM_CFG(false, wm23) >> 2] == 0u);
     assert(hw->csid[CSID980_RDI_CTRL(false, 0) >> 2] == 0u);
     assert((hw->csid[CSID980_RDI_CFG0(false, 0) >> 2] & CSID980_RDI_CFG0_EN) == 0u);
+    assert(hw->csid[CSID980_CSI2_RX_IRQ_MASK(false) >> 2] == 0u);
 
-    /* 3. Lite CSID_LITE0 + VFE_LITE0 (WM 0) + VC > 3 (VC_MODE) verification. */
+    /* 3. Lite CSID_LITE0 + VFE_LITE0 (WM 0) + VC > 3 (VC_MODE) & dt_id == (rdi & 3) verification. */
     memset(hw, 0, sizeof(*hw));
     hw->is_lite = true;
     hw->csid[CSID980_HW_VERSION >> 2] = 0x90800001u;
@@ -633,6 +672,10 @@ static void test_ife_rdi_pingpong_and_overflow_recovery(void)
     };
     assert(elden_cam_ife_start(&ife, &lite_cfg) == 0);
     assert((hw->csid[CSID980_CSI2_RX_CFG1(true) >> 2] & CSID980_RX_CFG1_VC_MODE) != 0u);
+    /* Verify RDI_CFG0 DT_ID (bits 28:27) uses rdi_index & 3 (0), NOT virtual_channel & 3 (1). */
+    assert(((hw->csid[CSID980_RDI_CFG0(true, 0) >> 2] >> 27) & 0x3u) == 0u);
+    assert(ife.aup_mask == 0u && ife.rup_mask == 0u);
+    assert(hw->aup_at_wm_write[0] == 0u && hw->aup_at_wm_write[1] >= 1u);
     assert(VFEG4_RDI_WM(true, 0) == 0u);
     assert(hw->vfe[VFEG4_WM_CFG(true, 0) >> 2] == (VFEG4_WM_CFG_EN | VFEG4_WM_CFG_MODE));
     assert(elden_cam_ife_stop(&ife) == 0);

@@ -1,0 +1,316 @@
+--- a/bsd/kern/elden_rtc_calibration_policy.h
++++ b/bsd/kern/elden_rtc_calibration_policy.h
+@@ -174,4 +174,39 @@
+     *utc = current_utc;
+     return true;
+ }
++
++#define ELDEN_RTC_CAL_REANCHOR_MIN_DRIFT INT64_C(2)
++
++static inline bool
++elden_rtc_cal_should_reanchor(bool has_active, const struct elden_rtc_cal_record *active,
++    uint32_t counter, uint64_t floor, uint64_t new_utc, struct elden_rtc_cal_record *out)
++{
++    if (!floor || !out || new_utc < ELDEN_RTC_CAL_EARLIEST ||
++        new_utc < floor || new_utc >= ELDEN_RTC_CAL_END) {
++        return false;
++    }
++    int64_t new_offset = (int64_t)new_utc - (int64_t)counter;
++    uint32_t derived = 0;
++    if (!elden_rtc_cal_derive(new_offset, counter, &derived) ||
++        derived != (uint32_t)new_utc) {
++        return false;
++    }
++    if (has_active && active) {
++        if (counter >= active->anchor) {
++            int64_t drift = new_offset - active->offset;
++            if (drift > -ELDEN_RTC_CAL_REANCHOR_MIN_DRIFT &&
++                drift < ELDEN_RTC_CAL_REANCHOR_MIN_DRIFT) {
++                return false;
++            }
++        }
++    }
++    *out = (struct elden_rtc_cal_record) {
++        .magic = ELDEN_RTC_CAL_MAGIC,
++        .anchor = counter,
++        .offset = new_offset,
++        .anchor_utc = (uint32_t)new_utc,
++        .reserved = 0,
++    };
++    return true;
++}
+ #endif
+--- a/bsd/kern/elden_rtc_calibration.inc
++++ b/bsd/kern/elden_rtc_calibration.inc
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+ #include <kern/clock.h>
++#include <kern/thread_call.h>
+ #include <pexpert/boot.h>
+ #include <sys/stdio.h>
+ #include "elden_rtc_calibration_policy.h"
+@@ -8,7 +9,163 @@
+ 
+ static const char elden_rtc_cal_path[] = "/private/var";
+ static const char elden_rtc_cal_name[] = ".elden-rtc-offset-v1";
++static const char elden_rtc_cal_full_path[] = "/private/var/.elden-rtc-offset-v1";
++
++static mount_t elden_rtc_cal_mount = NULL;
++static thread_call_t elden_rtc_cal_call = NULL;
++static bool elden_rtc_cal_ready = false;
++static bool elden_rtc_cal_has_active = false;
++static struct elden_rtc_cal_record elden_rtc_cal_active = {0};
++static struct elden_rtc_cal_record elden_rtc_cal_pending = {0};
++static uint32_t elden_rtc_cal_pending_seq = 0;
++static uint32_t elden_rtc_cal_written_seq = 0;
++static volatile bool elden_rtc_cal_spin = false;
++
++static void
++elden_rtc_cal_lock(void)
++{
++	while (__atomic_test_and_set(&elden_rtc_cal_spin, __ATOMIC_ACQUIRE)) {
++		__asm__ volatile("yield" ::: "memory");
++	}
++}
++
++static void
++elden_rtc_cal_unlock(void)
++{
++	__atomic_clear(&elden_rtc_cal_spin, __ATOMIC_RELEASE);
++}
++
++static int
++elden_rtc_cal_write_kernel(const struct elden_rtc_cal_record *rec)
++{
++	mount_t expected_mount = __atomic_load_n(&elden_rtc_cal_mount, __ATOMIC_ACQUIRE);
++	if (!expected_mount || !elden_data_store_qualified()) {
++		return ENXIO;
++	}
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t dir_vp = NULLVP;
++	int error = vnode_lookup(elden_rtc_cal_path,
++	    VNODE_LOOKUP_NOFOLLOW | VNODE_LOOKUP_NOFOLLOW_ANY, &dir_vp, ctx);
++	if (error) {
++		return error;
++	}
++	mount_t live_mount = vnode_mount(dir_vp);
++	if (vnode_vtype(dir_vp) != VDIR || live_mount != expected_mount ||
++	    (vfs_flags(live_mount) & (MNT_RDONLY | MNT_IGNORE_OWNERSHIP))) {
++		vnode_put(dir_vp);
++		return EXDEV;
++	}
++	vnode_t vp = NULLVP;
++	error = vnode_open(elden_rtc_cal_full_path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW,
++	    0600, 0, &vp, ctx);
++	if (error) {
++		vnode_put(dir_vp);
++		return error;
++	}
++	if (vnode_mount(vp) != live_mount || vnode_vtype(vp) != VREG) {
++		error = EXDEV;
++	} else {
++		struct vnode_attr check_va = {0};
++		VATTR_INIT(&check_va);
++		VATTR_WANTED(&check_va, va_uid);
++		VATTR_WANTED(&check_va, va_nlink);
++		error = vnode_getattr(vp, &check_va, ctx);
++		if (!error && (!VATTR_IS(&check_va, va_uid, 0) || !VATTR_IS(&check_va, va_nlink, 1))) {
++			error = EPERM;
++		}
++	}
++	if (!error) {
++		int resid = (int)sizeof(*rec);
++		error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)rec, (int)sizeof(*rec), 0,
++		    UIO_SYSSPACE, IO_NOCACHE | IO_SYNC | IO_UNIT, vfs_context_ucred(ctx),
++		    &resid, vfs_context_proc(ctx));
++		if (!error && resid) {
++			error = EIO;
++		}
++	}
++	if (!error) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_mode, 0600);
++		/* Kernel vnode_open does not finish O_TRUNC on the non-compound path. */
++		VATTR_SET(&va, va_data_size, sizeof(*rec));
++		error = vnode_setattr(vp, &va, ctx);
++	}
++	if (!error) {
++		error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++	}
++	int close_error = vnode_close(vp, FWRITE, ctx);
++	if (!error) {
++		error = close_error;
++	}
++	if (!error) {
++		(void)VNOP_FSYNC(dir_vp, MNT_WAIT, ctx);
++	}
++	vnode_put(dir_vp);
++	return error;
++}
++
++static void
++elden_rtc_cal_sync_worker(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++{
++	for (unsigned iter = 0; iter < 4; ++iter) {
++		struct elden_rtc_cal_record rec;
++		uint32_t seq;
++		elden_rtc_cal_lock();
++		if (elden_rtc_cal_pending_seq == elden_rtc_cal_written_seq) {
++			elden_rtc_cal_unlock();
++			return;
++		}
++		rec = elden_rtc_cal_pending;
++		seq = elden_rtc_cal_pending_seq;
++		elden_rtc_cal_unlock();
+ 
++		int error = elden_rtc_cal_write_kernel(&rec);
++		elden_rtc_cal_lock();
++		if (!error) {
++			elden_rtc_cal_active = rec;
++			elden_rtc_cal_has_active = true;
++		}
++		elden_rtc_cal_written_seq = seq;
++		elden_rtc_cal_unlock();
++		printf("ELDEN_RTC_CAL: auto-synced counter=%u offset=%lld utc=%u status=%d\n",
++		    rec.anchor, (long long)rec.offset, rec.anchor_utc, error);
++	}
++}
++
++void elden_rtc_cal_notify_settime(clock_sec_t secs);
++
++void
++elden_rtc_cal_notify_settime(clock_sec_t secs)
++{
++	if (!__atomic_load_n(&elden_rtc_cal_ready, __ATOMIC_ACQUIRE)) {
++		return;
++	}
++	thread_call_t call = __atomic_load_n(&elden_rtc_cal_call, __ATOMIC_ACQUIRE);
++	if (!call || secs < ELDEN_RTC_CAL_EARLIEST || secs >= ELDEN_RTC_CAL_END) {
++		return;
++	}
++	uint32_t counter = 0, hardware_utc = 0;
++	uint64_t floor = 0;
++	if (!PE_elden_rtc_sample(&counter, &hardware_utc, &floor) || !floor ||
++	    elden_rtc_cal_hardware_usable(hardware_utc, floor)) {
++		return;
++	}
++	struct elden_rtc_cal_record next = {0};
++	bool schedule = false;
++	elden_rtc_cal_lock();
++	if (elden_rtc_cal_should_reanchor(elden_rtc_cal_has_active, &elden_rtc_cal_active,
++	    counter, floor, (uint64_t)secs, &next)) {
++		elden_rtc_cal_pending = next;
++		++elden_rtc_cal_pending_seq;
++		schedule = true;
++	}
++	elden_rtc_cal_unlock();
++	if (schedule) {
++		thread_call_enter(call);
++	}
++}
++
+ static int
+ elden_rtc_cal_check_file(vnode_t file, mount_t data_mount, uint64_t size, vfs_context_t ctx,
+     const char *phase)
+@@ -262,14 +419,23 @@
+ 		printf("ELDEN_RTC_CAL: Data root ownership or mode refused status=%d\n", error);
+ 		return;
+ 	}
++	__atomic_store_n(&elden_rtc_cal_mount, data_mount, __ATOMIC_RELEASE);
++	if (!__atomic_load_n(&elden_rtc_cal_call, __ATOMIC_ACQUIRE)) {
++		thread_call_t call = thread_call_allocate_with_options(elden_rtc_cal_sync_worker,
++		    NULL, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
++		__atomic_store_n(&elden_rtc_cal_call, call, __ATOMIC_RELEASE);
++	}
+ 
+ 	struct elden_rtc_cal_record record;
+ 	error = elden_rtc_cal_read(p, data_root, data_mount, ctx, &record);
+ 	bool create = error == ENOENT;
+ 	if (create && !requested) {
++		__atomic_store_n(&elden_rtc_cal_ready, true, __ATOMIC_RELEASE);
++		printf("ELDEN_RTC_CAL: no record yet (auto-reanchor armed)\n");
+ 		return;
+ 	}
+ 	if (error && !create) {
++		__atomic_store_n(&elden_rtc_cal_ready, true, __ATOMIC_RELEASE);
+ 		printf("ELDEN_RTC_CAL: record read refused status=%d\n", error);
+ 		return;
+ 	}
+@@ -286,14 +452,21 @@
+ 	}
+ 	uint32_t anchor = create ? request.minimum : record.anchor;
+ 	if (first < anchor) {
+-		printf("ELDEN_RTC_CAL: counter rollback counter=%u anchor=%u\n", first, anchor);
++		__atomic_store_n(&elden_rtc_cal_ready, true, __ATOMIC_RELEASE);
++		printf("ELDEN_RTC_CAL: counter rollback counter=%u anchor=%u (auto-reanchor armed)\n",
++		    first, anchor);
+ 		return;
+ 	}
+-	delay_for_interval(1250, NSEC_PER_MSEC);
+-	if (!PE_elden_rtc_sample(&counter, &hardware_utc, &second_floor) ||
+-	    floor != second_floor || !elden_rtc_cal_ticks(first, counter)) {
+-		printf("ELDEN_RTC_CAL: counter did not advance normally first=%u\n", first);
+-		return;
++	if (create) {
++		delay_for_interval(1250, NSEC_PER_MSEC);
++		if (!PE_elden_rtc_sample(&counter, &hardware_utc, &second_floor) ||
++		    floor != second_floor || !elden_rtc_cal_ticks(first, counter)) {
++			__atomic_store_n(&elden_rtc_cal_ready, true, __ATOMIC_RELEASE);
++			printf("ELDEN_RTC_CAL: counter did not advance normally first=%u\n", first);
++			return;
++		}
++	} else {
++		counter = first;
+ 	}
+ 	if (elden_rtc_cal_hardware_usable(hardware_utc, floor)) {
+ 		printf("ELDEN_RTC_CAL: hardware UTC usable\n");
+@@ -303,6 +476,7 @@
+ 	uint32_t utc;
+ 	if ((create && !elden_rtc_cal_create(&request, counter, floor, &record)) ||
+ 	    !elden_rtc_cal_resume(&record, counter, floor, &utc)) {
++		__atomic_store_n(&elden_rtc_cal_ready, true, __ATOMIC_RELEASE);
+ 		printf("ELDEN_RTC_CAL: offset or record outside bounds counter=%u\n", counter);
+ 		return;
+ 	}
+@@ -310,6 +484,7 @@
+ 		const char *stage;
+ 		error = elden_rtc_cal_save(p, scratch, data_root, data_mount, ctx, &record, &stage);
+ 		if (error) {
++			__atomic_store_n(&elden_rtc_cal_ready, true, __ATOMIC_RELEASE);
+ 			printf("ELDEN_RTC_CAL: record commit refused stage=%s status=%d\n", stage, error);
+ 			return;
+ 		}
+@@ -330,6 +505,11 @@
+ 		/* This platform sample is available only with its platform clock setter disabled. */
+ 		clock_set_calendar_microtime(utc, 0);
+ 	}
++	elden_rtc_cal_lock();
++	elden_rtc_cal_active = record;
++	elden_rtc_cal_has_active = true;
++	elden_rtc_cal_unlock();
++	__atomic_store_n(&elden_rtc_cal_ready, true, __ATOMIC_RELEASE);
+ 	printf("ELDEN_RTC_CAL: %s counter=%u anchor=%u utc=%u advanced=%u\n",
+ 	    create ? "created" : "resumed", counter, record.anchor, utc, (unsigned)advanced);
+ }
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -1427,6 +1427,8 @@
+ 	       static_cast<IOService *>(gIOPlatform)->callPlatformFunction(
+ 		       "EldenRtcReadRawCounter", false, counter, hardwareUtc, floor, nullptr) == kIOReturnSuccess;
+ }
++
++__attribute__((weak)) extern "C" void elden_rtc_cal_notify_settime(clock_sec_t secs);
+ 
+ void
+ PESetUTCTimeOfDay(clock_sec_t secs, clock_usec_t usecs)
+@@ -1435,6 +1437,9 @@
+ 	if (gIOPlatform) {
+ 		gIOPlatform->setUTCTimeOfDay(secs, usecs * NSEC_PER_USEC);
+ 	}
++	if (elden_rtc_cal_notify_settime) {
++		elden_rtc_cal_notify_settime(secs);
++	}
+ }
+ 
+ coprocessor_type_t

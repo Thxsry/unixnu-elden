@@ -3079,7 +3079,7 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
                 es->cfg.gopFrames = 60u;
                 es->cfg.profile = (ucodec == kCodecHvc1)
                     ? ELDEN_IRIS_ENC_HEVC_PROF_MAIN : ELDEN_IRIS_ENC_H264_PROF_HIGH;
-                es->cfg.rcMode = ELDEN_IRIS_ENC_RC_CBR_CFR;
+                es->cfg.rcMode = ELDEN_IRIS_ENC_RC_VBR_CFR;
                 es->cfg.colorPrimaries = 2u;
                 es->cfg.transferFn = 2u;
                 es->cfg.ycbcrMatrix = 2u;

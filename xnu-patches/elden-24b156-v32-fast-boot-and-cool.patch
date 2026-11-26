@@ -1,0 +1,302 @@
+--- a/bsd/kern/ubc_subr.c	2026-11-26 00:58:56
++++ b/bsd/kern/ubc_subr.c	2026-11-26 15:46:04
+@@ -68,6 +68,7 @@
+ #include <kern/kalloc.h>
+ #include <kern/zalloc.h>
+ #include <kern/thread.h>
++#include <kern/sched_prim.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_pageout.h>
+ #include <vm/vm_map.h>
+@@ -5898,7 +5899,113 @@
+  * uncached: through the page cache they left almost no free memory when the first daemons started. */
+ #define CS_NATIVE4K_CHUNK       (1024 * 1024)
+ #define CS_NATIVE4K_UNCACHED    (32 * 1024 * 1024)
++#define CS_NATIVE4K_WORKERS     6
++extern kern_return_t thread_terminate(thread_t);
++
++struct cs_native4k_work {
++	vnode_t vp;
++	const struct cs_blob *blob;
++	const CS_CodeDirectory *cd;
++	const struct cs_hash *md;
++	vm_offset_t storage;
++	uint64_t limit;
++	int ioflags;
++	kauth_cred_t cred;
++	proc_t proc;
++	_Atomic uint64_t next_chunk;
++	_Atomic int error;
++	_Atomic int active;
++};
++
++static inline void
++cs_native4k_set_error(struct cs_native4k_work *w, int err)
++{
++	int expected = 0;
++	(void)atomic_compare_exchange_strong_explicit(&w->error, &expected, err,
++	    memory_order_acq_rel, memory_order_relaxed);
++}
++
++static void
++cs_native4k_worker_run(struct cs_native4k_work *w, uint8_t *buffer)
++{
++	const CS_CodeDirectory *cd = w->cd;
++	const struct cs_hash *md = w->md;
++	const struct cs_blob *blob = w->blob;
++	const char *lower = blob->csb_mem_kaddr;
++	const char *upper = lower + blob->csb_mem_size;
+ 
++	while (atomic_load_explicit(&w->error, memory_order_relaxed) == 0) {
++		uint64_t chunk = atomic_fetch_add_explicit(&w->next_chunk,
++		    (uint64_t)CS_NATIVE4K_CHUNK, memory_order_relaxed);
++		if (chunk >= w->limit) {
++			break;
++		}
++		size_t chunk_length = MIN((uint64_t)CS_NATIVE4K_CHUNK, w->limit - chunk);
++		int resid = 0;
++		off_t position;
++		if (os_add_overflow(blob->csb_base_offset, (off_t)chunk, &position)) {
++			cs_native4k_set_error(w, EOVERFLOW);
++			break;
++		}
++		const uint64_t read_start = mach_absolute_time();
++		int err = vn_rdwr(UIO_READ, w->vp, (caddr_t)buffer, (int)chunk_length, position,
++		    UIO_SYSSPACE, w->ioflags, w->cred, &resid, w->proc);
++		const uint64_t hash_start = mach_absolute_time();
++		os_atomic_add(&cs_native4k_read_ticks, hash_start - read_start, relaxed);
++		os_atomic_add(&cs_native4k_bytes, (uint64_t)chunk_length, relaxed);
++		if (err || resid) {
++			cs_native4k_set_error(w, err ? err : EIO);
++			break;
++		}
++		for (size_t block = 0; block < chunk_length; block += 16384) {
++			union cs_hash_union ctx;
++			uint8_t digest[CS_HASH_MAX_SIZE];
++			const uint8_t *expected;
++			const uint8_t *data = buffer + block;
++			size_t length = MIN((size_t)16384, chunk_length - block);
++			uint64_t offset = chunk + block;
++			expected = hashes(cd, (uint32_t)(offset >> 14), md->cs_size, lower, upper);
++			if (expected == NULL) {
++				cs_native4k_set_error(w, EBADEXEC);
++				return;
++			}
++			md->cs_init(&ctx);
++			md->cs_update(&ctx, data, length);
++			md->cs_final(digest, &ctx);
++			if (bcmp(expected, digest, md->cs_size)) {
++				os_atomic_inc(&cs_validate_page_bad_hash, relaxed);
++				cs_native4k_set_error(w, EBADEXEC);
++				return;
++			}
++			os_atomic_inc(&cs_native4k_full_blocks, relaxed);
++			for (size_t sub = 0; sub < length; sub += PAGE_SIZE) {
++				size_t bytes = MIN((size_t)PAGE_SIZE, length - sub);
++				vm_size_t index = (offset + sub) >> PAGE_SHIFT;
++				md->cs_init(&ctx);
++				md->cs_update(&ctx, data + sub, bytes);
++				md->cs_final(digest, &ctx);
++				memcpy((void *)(w->storage + index * md->cs_size), digest, md->cs_size);
++			}
++		}
++		os_atomic_add(&cs_native4k_hash_ticks, mach_absolute_time() - hash_start, relaxed);
++	}
++}
++
++static void
++cs_native4k_worker(void *arg, wait_result_t wr __unused)
++{
++	struct cs_native4k_work *w = (struct cs_native4k_work *)arg;
++	uint8_t *buf = kalloc_data(CS_NATIVE4K_CHUNK, Z_WAITOK);
++	if (buf != NULL) {
++		cs_native4k_worker_run(w, buf);
++		kfree_data(buf, CS_NATIVE4K_CHUNK);
++	}
++	if (atomic_fetch_sub_explicit(&w->active, 1, memory_order_acq_rel) == 1) {
++		thread_wakeup((event_t)&w->active);
++	}
++	thread_terminate(current_thread());
++}
++
+ __attribute__((noinline))
+ static int
+ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+@@ -5908,7 +6014,7 @@
+ 	vm_offset_t storage = 0;
+ 	vm_size_t allocation = 0, count = 0;
+ 	uint8_t *buffer = NULL;
+-	uint64_t limit, offset, chunk;
++	uint64_t limit;
+ 	int error = EBADEXEC, ioflags;
+ 	kern_return_t kr;
+ 
+@@ -5945,59 +6051,50 @@
+ 	}
+ 	/* Executables are faulted in right after their signature is added and stay cached. */
+ 	ioflags = limit > CS_NATIVE4K_UNCACHED ? IO_NOCACHE : 0;
+-	for (chunk = 0; chunk < limit; chunk += CS_NATIVE4K_CHUNK) {
+-		size_t chunk_length = MIN((uint64_t)CS_NATIVE4K_CHUNK, limit - chunk);
+-		int resid = 0;
+-		off_t position;
+-		if (os_add_overflow(blob->csb_base_offset, (off_t)chunk, &position)) {
+-			error = EOVERFLOW;
+-			goto out;
+-		}
+-		const uint64_t read_start = mach_absolute_time();
+-		error = vn_rdwr(UIO_READ, vp, (caddr_t)buffer, (int)chunk_length, position,
+-		    UIO_SYSSPACE, ioflags, vfs_context_ucred(vfs_context_current()),
+-		    &resid, current_proc());
+-		const uint64_t hash_start = mach_absolute_time();
+-		os_atomic_add(&cs_native4k_read_ticks, hash_start - read_start, relaxed);
+-		os_atomic_add(&cs_native4k_bytes, (uint64_t)chunk_length, relaxed);
+-		if (error || resid) {
+-			error = error ? error : EIO;
+-			goto out;
+-		}
+-		for (size_t block = 0; block < chunk_length; block += 16384) {
+-			union cs_hash_union ctx;
+-			uint8_t digest[CS_HASH_MAX_SIZE];
+-			const uint8_t *expected;
+-			const uint8_t *data = buffer + block;
+-			const char *lower = blob->csb_mem_kaddr;
+-			const char *upper = lower + blob->csb_mem_size;
+-			size_t length = MIN((size_t)16384, chunk_length - block);
+-			offset = chunk + block;
+-			expected = hashes(cd, (uint32_t)(offset >> 14), md->cs_size, lower, upper);
+-			if (expected == NULL) {
+-				error = EBADEXEC;
+-				goto out;
+-			}
+-			md->cs_init(&ctx);
+-			md->cs_update(&ctx, data, length);
+-			md->cs_final(digest, &ctx);
+-			if (bcmp(expected, digest, md->cs_size)) {
+-				os_atomic_inc(&cs_validate_page_bad_hash, relaxed);
+-				error = EBADEXEC;
+-				goto out;
+-			}
+-			os_atomic_inc(&cs_native4k_full_blocks, relaxed);
+-			for (size_t sub = 0; sub < length; sub += PAGE_SIZE) {
+-				size_t bytes = MIN((size_t)PAGE_SIZE, length - sub);
+-				vm_size_t index = (offset + sub) >> PAGE_SHIFT;
+-				md->cs_init(&ctx);
+-				md->cs_update(&ctx, data + sub, bytes);
+-				md->cs_final(digest, &ctx);
+-				memcpy((void *)(storage + index * md->cs_size), digest, md->cs_size);
++	struct cs_native4k_work work = {
++		.vp = vp,
++		.blob = blob,
++		.cd = cd,
++		.md = md,
++		.storage = storage,
++		.limit = limit,
++		.ioflags = ioflags,
++		.cred = vfs_context_ucred(vfs_context_current()),
++		.proc = current_proc(),
++	};
++	atomic_init(&work.next_chunk, 0);
++	atomic_init(&work.error, 0);
++	atomic_init(&work.active, 0);
++
++	/* Parallelize multi-MiB blobs (the 83 DSC subcaches, ~6.24 GB total) across 6 workers
++	 * matching NativeUfsBlock::kBounces=6 to cut cold-boot SHA-256 verification ~4-5x. */
++	if (limit >= (uint64_t)4 * CS_NATIVE4K_CHUNK) {
++		uint64_t nchunks = (limit + CS_NATIVE4K_CHUNK - 1) / CS_NATIVE4K_CHUNK;
++		int helpers = (int)MIN((uint64_t)(CS_NATIVE4K_WORKERS - 1), nchunks - 1);
++		for (int i = 0; i < helpers; i++) {
++			thread_t th = THREAD_NULL;
++			atomic_fetch_add_explicit(&work.active, 1, memory_order_relaxed);
++			if (kernel_thread_start(cs_native4k_worker, &work, &th) == KERN_SUCCESS) {
++				thread_deallocate(th);
++			} else {
++				atomic_fetch_sub_explicit(&work.active, 1, memory_order_relaxed);
++				break;
+ 			}
+ 		}
+-		os_atomic_add(&cs_native4k_hash_ticks, mach_absolute_time() - hash_start, relaxed);
+ 	}
++	cs_native4k_worker_run(&work, buffer);
++	while (atomic_load_explicit(&work.active, memory_order_acquire) > 0) {
++		assert_wait_timeout((event_t)&work.active, THREAD_UNINT, 10, NSEC_PER_MSEC);
++		if (atomic_load_explicit(&work.active, memory_order_acquire) == 0) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++			break;
++		}
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++	error = atomic_load_explicit(&work.error, memory_order_acquire);
++	if (error != 0) {
++		goto out;
++	}
+ 	kr = mach_vm_protect(kernel_map, storage, allocation, FALSE, VM_PROT_READ);
+ 	if (kr != KERN_SUCCESS) {
+ 		error = EPERM;
+--- a/osfmk/arm64/elden/elden_usb_console.c	2026-11-26 07:18:03
++++ b/osfmk/arm64/elden/elden_usb_console.c	2026-11-26 15:46:04
+@@ -713,7 +713,8 @@
+ 	if (elden_scmi_call("level get", 0x13, 8, tx, 1, 1, &bytes)) {
+ 		printf("ELDEN-SCMI: domain %u level-get %u\n", d, elden_scmi_rx[0]);
+ 	}
+-	if (elden_scmi_call("limits get", 0x13, 6, tx, 1, 2, &bytes)) {
++	if ((elden_scmi.flags[d] & (1u << 31)) &&
++	    elden_scmi_call("limits get", 0x13, 6, tx, 1, 2, &bytes)) {
+ 		printf("ELDEN-SCMI: domain %u limits max %u min %u\n", d, elden_scmi_rx[0], elden_scmi_rx[1]);
+ 	}
+ }
+@@ -875,7 +876,7 @@
+ 	thread_set_thread_name(current_thread(), "elden-cpugov");
+ 	elden_bind_ncc0(0);
+ 	/* Let early UFS/root mount complete before starting periodic SCMI traffic. */
+-	assert_wait_timeout((event_t)(uintptr_t)&elden_cpugov, THREAD_UNINT, 5000, NSEC_PER_MSEC);
++	assert_wait_timeout((event_t)(uintptr_t)&elden_cpugov, THREAD_UNINT, 2000, NSEC_PER_MSEC);
+ 	thread_block(THREAD_CONTINUE_NULL);
+ 
+ 	if (!elden_scmi_lock_take(500)) {
+@@ -1107,7 +1108,7 @@
+ 		} else if (turbo_mode) {
+ 			const uint32_t t0 = elden_cpugov.tier0;
+ 			if (t0 == 1) { cap0 = 11u; }                  /* 2746 MHz >=74 C */
+-			else if (t0 == 2) { cap0 = 10u; }             /* 2400 MHz >=74 C (avoids 1997 MHz sched_lock cliff) */
++			else if (t0 == 2) { cap0 = (seen_touch == 0u) ? 9u : 10u; } /* 2227 MHz unattended / 2400 MHz touch */
+ 			else if (t0 == 3) { cap0 = 5u; }              /* 1382 MHz >=85 C */
+ 			else if (t0 >= 4) { cap0 = 3u; }              /*  960 MHz >=90 C */
+ 			const uint32_t t1 = elden_cpugov.tier1;
+@@ -1135,17 +1136,21 @@
+ 			else if (now < high1_until) { want1 = 10u; }      /* 3283 MHz sustained Prime */
+ 			else if (now < touch_until) { want1 = (b1 > 0u) ? 10u : 6u; } /* 3283 MHz Prime active / 2438 MHz ready on touch */
+ 			else if (now < act1_until) { want1 = active1; }   /* 2438 MHz efficient Prime step */
+-			else if (now < boot_until) { want1 = boot1; }     /* 2842 MHz early boot */
++			else if (now < boot_until && b1 > 0u) { want1 = 5u; } /* 2246 MHz early boot only when Prime busy */
+ 			else if (now < flip_until && b1 > 0u) { want1 = (b1_heavy > 0u) ? 10u : 6u; } /* 2438-3283 MHz when Prime busy during flips */
+ 		} else {
+ 			if (now < touch_until) { want0 = boost0; want1 = boost1; }
+ 			else if (now < boot_until) { want0 = boot0; want1 = boot1; }
+ 			else if (now < flip_until) { want0 = active0; want1 = active1; }
+ 		}
+-		/* v28 boot-storm cap: keep peak power below SM8750 BCL/LMh stall threshold until first touch or +55 s */
+-		if (turbo_mode && seen_touch == 0u && now < start_ms + 55000ull) {
+-			if (cap0 > active0) { cap0 = active0; }
+-			if (cap1 > boot1) { cap1 = boot1; }
++		/* v32 boot-storm cap: keep unattended boot peak below 78 C tier-2 until first touch or +75 s */
++		if (turbo_mode && seen_touch == 0u && now < start_ms + 75000ull) {
++			uint32_t bcap0 = 9u, bcap1 = 5u;                  /* 2227 MHz NCC0, 2246 MHz Prime */
++			if (b0_heavy >= 4u && elden_cpugov.cpu0_deci >= 700) {
++				bcap0 = 8u; bcap1 = 4u;                       /* 1997 / 1958 MHz all-core >=70 C taper */
++			}
++			if (cap0 > bcap0) { cap0 = bcap0; }
++			if (cap1 > bcap1) { cap1 = bcap1; }
+ 		}
+ 		if (want0 > cap0) { want0 = cap0; }
+ 		if (want1 > cap1) { want1 = cap1; }
+--- a/bsd/vm/vm_unix.c	2026-11-21 01:06:54
++++ b/bsd/vm/vm_unix.c	2026-11-26 15:46:04
+@@ -748,7 +748,7 @@
+  * 2	- unthrottled logging of unexpected unnesting events
+  * 3+	- unthrottled logging of all unnesting events
+  */
+-int shared_region_unnest_logging = 1;
++int shared_region_unnest_logging = 0;
+ 
+ SYSCTL_INT(_vm, OID_AUTO, shared_region_unnest_logging, CTLFLAG_RW | CTLFLAG_LOCKED,
+     &shared_region_unnest_logging, 0, "");

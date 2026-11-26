@@ -44,6 +44,8 @@ constexpr uint64_t kCamBistMclkBasePa          = 0x01760000ULL;
 constexpr uint32_t kCamBistMclkBytes           = 0x6000u;
 constexpr uint64_t kCamCcBasePa                = 0x0ade0000ULL;
 constexpr uint32_t kCamCcBytes                 = 0x20000u;
+constexpr uint64_t kAppsSmmuBasePa             = 0x15000000ULL;
+constexpr uint32_t kAppsSmmuBytes              = 0x00100000u;
 
 /* Verified GCC camera CBCRs (gcc-sm8750.c). */
 constexpr uint32_t kGccCamBistMclkAhbCbcr      = 0xa0004u;
@@ -52,8 +54,27 @@ constexpr uint32_t kGccCameraHfAxiCbcr         = 0x26014u;
 constexpr uint32_t kGccCameraSfAxiCbcr         = 0x26024u;
 constexpr uint32_t kGccCameraXoCbcr            = 0x26034u;
 
-/* Verified CAM_CC registers (camcc-sm8750.c). */
-constexpr uint32_t kCamCcPll0Mode              = 0x00000u;
+/* Verified CAM_CC TAYCAN_ELU PLL offsets & registers (camcc-sm8750.c, clk-alpha-pll.c). */
+constexpr uint32_t kCamCcPll0Base              = 0x00000u; /* 1200 MHz (EVEN=600M, ODD=400M) */
+constexpr uint32_t kCamCcPll3Base              = 0x03000u; /* 720.56 MHz (EVEN=360.28M -> TFE0) */
+constexpr uint32_t kPllOffMode                 = 0x00u;
+constexpr uint32_t kPllOffOpmode               = 0x04u;
+constexpr uint32_t kPllOffState                = 0x08u;
+constexpr uint32_t kPllOffStatus               = 0x0cu;
+constexpr uint32_t kPllOffLVal                 = 0x10u;
+constexpr uint32_t kPllOffAlphaVal             = 0x14u;
+constexpr uint32_t kPllOffUserCtl              = 0x18u;
+constexpr uint32_t kPllOffUserCtlU             = 0x1cu;
+constexpr uint32_t kPllOffConfigCtl            = 0x20u;
+constexpr uint32_t kPllOffConfigCtlU           = 0x24u;
+constexpr uint32_t kPllOffConfigCtlU1          = 0x28u;
+constexpr uint32_t kPllOutCtrl                 = 1u << 0;
+constexpr uint32_t kPllResetN                  = 1u << 2;
+constexpr uint32_t kPllLockDet                 = 1u << 31;
+constexpr uint32_t kPllOpmodeRun               = 1u;
+constexpr uint32_t kPllCalLVal                 = 0x44u; /* TRION_PLL_CAL_VAL << 16 */
+
+/* Verified CAM_CC RCG, CBCR, and GDSC registers (camcc-sm8750.c). */
 constexpr uint32_t kCamCcCsidCsiphyRxCbcr      = 0x10020u;
 constexpr uint32_t kCamCcCsi3PhyTimerCmdRcgr   = 0x10064u;
 constexpr uint32_t kCamCcCsi3PhyTimerCbcr      = 0x1007cu;
@@ -64,10 +85,15 @@ constexpr uint32_t kCamCcCsiphy4Cbcr           = 0x100a0u;
 constexpr uint32_t kCamCcFastAhbCmdRcgr        = 0x100dcu;
 constexpr uint32_t kCamCcSlowAhbCmdRcgr        = 0x10100u;
 constexpr uint32_t kCamCcTfe0Gdscr             = 0x11004u;
+constexpr uint32_t kCamCcTfe0CmdRcgr           = 0x11018u;
 constexpr uint32_t kCamCcTfe0MainCbcr          = 0x11030u;
 constexpr uint32_t kCamCcCamnocRtTfe0MainCbcr  = 0x11040u;
 constexpr uint32_t kCamCcTfe0MainFastAhbCbcr   = 0x11060u;
 constexpr uint32_t kCamCcCphyRxCmdRcgr         = 0x11068u;
+constexpr uint32_t kCamCcTfe1CmdRcgr           = 0x11098u;
+constexpr uint32_t kCamCcCamnocRtTfe1MainCbcr  = 0x110c0u;
+constexpr uint32_t kCamCcTfe2CmdRcgr           = 0x11100u;
+constexpr uint32_t kCamCcCamnocRtTfe2MainCbcr  = 0x11128u;
 constexpr uint32_t kCamCcCci0CmdRcgr           = 0x1126cu;
 constexpr uint32_t kCamCcCci0Cbcr              = 0x11284u;
 constexpr uint32_t kCamCcCci1CmdRcgr           = 0x11288u;
@@ -77,13 +103,47 @@ constexpr uint32_t kCamCcCsidCbcr              = 0x112d8u;
 constexpr uint32_t kCamCcCamnocRtAxiCmdRcgr    = 0x112e8u;
 constexpr uint32_t kCamCcCamnocRtAxiCbcr       = 0x11300u;
 constexpr uint32_t kCamCcCamnocNrtAxiCbcr      = 0x11310u;
+constexpr uint32_t kCamCcCamnocDcdXoCbcr       = 0x11320u;
+constexpr uint32_t kCamCcCamnocXoCbcr          = 0x11324u;
+constexpr uint32_t kCamCcQdssDebugXoCbcr       = 0x11348u;
 constexpr uint32_t kCamCcTitanTopGdscr         = 0x1134cu;
+constexpr uint32_t kCamCcCoreAhbCbcr           = 0x11360u;
+constexpr uint32_t kCamCcXoCmdRcgr             = 0x11364u;
 constexpr uint32_t kCamCcGdscClkCbcr           = 0x1137cu;
 constexpr uint32_t kCamCcSleepClkCbcr          = 0x11398u;
 constexpr uint32_t kCamCcCamTopFastAhbCbcr     = 0x1139cu;
 constexpr uint32_t kCamCcCamTopAhbCbcr         = 0x113acu;
 constexpr uint32_t kCamCcDrvXoCbcr             = 0x113c0u;
 constexpr uint32_t kCamCcDrvAhbCbcr            = 0x113c4u;
+
+/* SM8750 APPS SMMUv2 registers (verified live on TB322FC: 132 SMRGs, 83 CBs, 36-bit IAS/OAS). */
+constexpr uint32_t kSmmuGr0Idr0                = 0x0020u;
+constexpr uint32_t kSmmuGr0Idr1                = 0x0024u;
+constexpr uint32_t kSmmuGr0Idr2                = 0x0028u;
+constexpr uint32_t kSmmuGr0Gfsr                = 0x0048u;
+constexpr uint32_t kSmmuGr0SmrBase             = 0x0800u;
+constexpr uint32_t kSmmuGr0S2crBase            = 0x0c00u;
+constexpr uint32_t kSmmuGr1CbarBase            = 0x1000u;
+constexpr uint32_t kSmmuGr1Cba2rBase           = 0x1800u;
+constexpr uint32_t kSmmuCbSctlr                = 0x000u;
+constexpr uint32_t kSmmuCbTcr2                 = 0x010u;
+constexpr uint32_t kSmmuCbTtbr0                = 0x020u;
+constexpr uint32_t kSmmuCbTtbr1                = 0x028u;
+constexpr uint32_t kSmmuCbTcr                  = 0x030u;
+constexpr uint32_t kSmmuCbMair0                = 0x038u;
+constexpr uint32_t kSmmuCbMair1                = 0x03cu;
+constexpr uint32_t kSmmuCbFsr                  = 0x058u;
+constexpr uint32_t kSmmuCbFar                  = 0x060u;
+constexpr uint32_t kSmmuCbFsynr0               = 0x068u;
+constexpr uint32_t kSmmuCbTlbiasid             = 0x610u;
+constexpr uint32_t kSmmuCbTlbsync              = 0x7f0u;
+constexpr uint32_t kSmmuCbTlbstatus            = 0x7f4u;
+constexpr uint32_t kSmmuMaxSmrg                = 132u;
+constexpr uint32_t kSmmuMinSlot                = 20u; /* Leave 0..19 for Boot/Touch/WiFi/Iris/Audio/Sensors */
+constexpr uint32_t kSmmuMinCb                  = 9u;  /* Leave CB0..8 for Boot/WiFi/Iris */
+constexpr uint32_t kSmmuPrefCbHi               = 78u; /* Leave CB79..82 for Sensors */
+constexpr uint32_t kSmmuPrefAsid               = 4u;  /* Unused (WiFi=1, Iris=2, Sensors=3) */
+constexpr uint32_t kSmmuFaultMask              = 0xc00001feu;
 
 /* Verified CAM_BIST_MCLK_CC registers (cambistmclkcc-sm8750.c). */
 constexpr uint32_t kCamBistMclk3CmdRcgr        = 0x4054u;
@@ -139,7 +199,8 @@ enum P2Win {
     P2WinCsiphy4 = 16,
     P2WinCsid0 = 17,
     P2WinVfe0 = 18,
-    P2WinCount = 19,
+    P2WinAppsSmmu = 19,
+    P2WinCount = 20,
 };
 
 constexpr uint32_t kSavedGeniRegs[11] = {
@@ -181,6 +242,20 @@ struct P2ProbeState {
     EldenCamIfeRdi ife;
 
     uint32_t timerClkHz;
+    bool pll0Ready;
+    bool pll3Ready;
+    bool pll0StartedByUs;
+    bool pll3StartedByUs;
+
+    struct {
+        bool active;
+        uint32_t slot;
+        uint32_t cb;
+        uint32_t cbOff;
+        uint32_t asid;
+        uint64_t ptPa;
+        IOBufferMemoryDescriptor *ptDesc;
+    } smmu;
 
     GeniI2c geni;
     uint32_t savedGeni[11];
@@ -235,6 +310,50 @@ static void mmioWr(const P2ProbeState *st, P2Win w, uint32_t off, uint32_t val)
     __asm__ volatile("str %w0, [%1]\n\tdsb sy" :: "r"(val), "r"(st->bases[idx] + off) : "memory");
 }
 
+static uint64_t mmioRd64(const P2ProbeState *st, P2Win w, uint32_t off)
+{
+    const unsigned idx = static_cast<unsigned>(w);
+    if (idx >= P2WinCount || (off & 7u) || off + 8u > st->sizes[idx] || !st->bases[idx]) {
+        return UINT64_MAX;
+    }
+    uint64_t v = 0;
+    __asm__ volatile("ldr %0, [%1]" : "=r"(v) : "r"(st->bases[idx] + off) : "memory");
+    return v;
+}
+
+static void mmioWr64(const P2ProbeState *st, P2Win w, uint32_t off, uint64_t val)
+{
+    const unsigned idx = static_cast<unsigned>(w);
+    if (idx >= P2WinCount || (off & 7u) || off + 8u > st->sizes[idx] || !st->bases[idx]) {
+        return;
+    }
+    __asm__ volatile("str %0, [%1]\n\tdsb sy" :: "r"(val), "r"(st->bases[idx] + off) : "memory");
+}
+
+static void cleanDcacheRange(const void *va, size_t bytes)
+{
+    if (!va || bytes == 0u) return;
+    uintptr_t p = reinterpret_cast<uintptr_t>(va) & ~static_cast<uintptr_t>(63u);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(va) + bytes;
+    while (p < end) {
+        __asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+        p += 64u;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void cleanInvalidateDcacheRange(const void *va, size_t bytes)
+{
+    if (!va || bytes == 0u) return;
+    uintptr_t p = reinterpret_cast<uintptr_t>(va) & ~static_cast<uintptr_t>(63u);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(va) + bytes;
+    while (p < end) {
+        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+        p += 64u;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
 static void delayUs(void *, unsigned us)
 {
     if (us >= 2000u) IOSleep(us / 1000u);
@@ -272,6 +391,7 @@ static bool mapWindows(P2ProbeState *st)
         [P2WinCsiphy4]      = { ELDEN_CSIPHY4_PA, ELDEN_CSIPHY_MMIO_BYTES },
         [P2WinCsid0]        = { ELDEN_CSID0_PA, ELDEN_CSID_FULL_MMIO_BYTES },
         [P2WinVfe0]         = { ELDEN_VFE0_PA, ELDEN_VFE_FULL_MMIO_BYTES },
+        [P2WinAppsSmmu]     = { kAppsSmmuBasePa, kAppsSmmuBytes },
     };
 
     for (unsigned i = 0u; i < P2WinCount; ++i) {
@@ -631,6 +751,20 @@ static int camssVoteRpmh(void)
     uint8_t mm0Vcd = 0u, mm1Vcd = 0u;
     const bool hasMm0 = (Sm8750CmdDbBcm(db, "MM0", &mm0Addr, &mm0Unit, &mm0Width, &mm0Vcd) == 0 && mm0Unit && mm0Width);
     const bool hasMm1 = (Sm8750CmdDbBcm(db, "MM1", &mm1Addr, &mm1Unit, &mm1Width, &mm1Vcd) == 0 && mm1Unit && mm1Width);
+
+    /* CSIPHY3/4 analog VRM regulators (sm8750-lenovo-elden.dts):
+     *   CSIPHY3 (Rear S5KJNS):  vreg_l1f_0p88 ("ldof1", 880 mV) + vreg_l3g_1p2 ("ldog3", 1200 mV)
+     *   CSIPHY4 (Front GC08A8): vreg_l3i_0p88 ("ldoi3", 880 mV) + vreg_l3g_1p2 ("ldog3", 1200 mV) */
+    struct { const char *name; uint32_t mv; uint32_t addr; int rc; } vrms[3] = {
+        { "ldof1",  880u, 0u, -19 },
+        { "ldog3", 1200u, 0u, -19 },
+        { "ldoi3",  880u, 0u, -19 },
+    };
+    for (unsigned i = 0u; i < 3u; ++i) {
+        if (Sm8750CmdDbVrm(db, vrms[i].name, &vrms[i].addr) != 0) {
+            vrms[i].addr = 0u;
+        }
+    }
     IOFreeData(db, sizeof(*db));
 
     IODeviceMemory *rscMem = IODeviceMemory::withRange(kRscPa, kRscSz);
@@ -666,9 +800,23 @@ static int camssVoteRpmh(void)
         const Sm8750RpmhCmd bcm0[1] = { { mm0Addr, Sm8750BcmCommand(1, 1, (uint32_t)vote, (uint32_t)vote) } };
         (void)Sm8750RpmhWriteActive(&rscIo, bcm0, 1u, 0x1u, &res);
     }
+    /* Vote CSIPHY3/4 analog VRM supplies (voltage in mV @ +0, HPM=7 @ +8, enable=1 @ +4).
+     * Never disable shared rails on teardown (shared with DSI and PCIe0/Wi-Fi). */
+    for (unsigned i = 0u; i < 3u; ++i) {
+        if (!vrms[i].addr) continue;
+        const Sm8750RpmhCmd vrmCmds[3] = {
+            { vrms[i].addr + 0x0u, vrms[i].mv },
+            { vrms[i].addr + 0x8u, 7u /* PMIC5_LDO_MODE_HPM */ },
+            { vrms[i].addr + 0x4u, 1u /* ENABLE */ },
+        };
+        vrms[i].rc = Sm8750RpmhWriteActive(&rscIo, vrmCmds, 3u, 0x7u, &res);
+    }
     OSSafeReleaseNULL(rscMap);
-    printf("ELDEN-CAM-P2: rpmh OK mxc=%#x(hlvl=%u) mmcx=%#x(hlvl=%u) mm0=%u mm1=%u\n",
-           mxc.addr, mxcHlvl, mmcx.addr, mmcxHlvl, (unsigned)hasMm0, (unsigned)hasMm1);
+    IODelay(500);
+    printf("ELDEN-CAM-P2: rpmh OK mxc=%#x(hlvl=%u) mmcx=%#x(hlvl=%u) mm0=%u mm1=%u "
+           "ldof1=%#x(%d) ldog3=%#x(%d) ldoi3=%#x(%d)\n",
+           mxc.addr, mxcHlvl, mmcx.addr, mmcxHlvl, (unsigned)hasMm0, (unsigned)hasMm1,
+           vrms[0].addr, vrms[0].rc, vrms[1].addr, vrms[1].rc, vrms[2].addr, vrms[2].rc);
     return 0;
 }
 
@@ -705,19 +853,39 @@ static void disableCbcr(const P2ProbeState *st, P2Win w, uint32_t off)
 
 static int enableGdsc(const P2ProbeState *st, uint32_t gdscrOff)
 {
+    /* Match camcc-sm8750.c: POLL_CFG_GDSCR | RETAIN_FF_ENABLE, en_rest=2, en_few=2, clk_dis=0xf. */
+    constexpr uint32_t kGdscSwColl    = 1u << 0;
+    constexpr uint32_t kGdscHwCtrl    = 1u << 1;
+    constexpr uint32_t kGdscSwOver    = 1u << 2;
+    constexpr uint32_t kGdscRetainFf  = 1u << 11;
+    constexpr uint32_t kGdscWaitMask  = 0x00fff000u;
+    constexpr uint32_t kGdscWaitVal   = 0x0022f000u; /* en_rest=2, en_few=2, clk_dis=0xf */
+    constexpr uint32_t kCfgGdscPwrUp  = 1u << 16;    /* CFG_GDSCR (+4) BIT(16) */
+
     const uint32_t cur = mmioRd(st, P2WinCamCc, gdscrOff);
     if (cur == UINT32_MAX) {
         printf("ELDEN-CAM-P2: gdsc off=%#x rd=0xffffffff\n", gdscrOff);
         return -5;
     }
-    if (cur & 1u) mmioWr(st, P2WinCamCc, gdscrOff, cur & ~1u);
-    uint32_t v = cur;
+    const uint32_t prep = (cur & ~(kGdscWaitMask | kGdscHwCtrl | kGdscSwOver)) | kGdscWaitVal;
+    if (prep != cur) mmioWr(st, P2WinCamCc, gdscrOff, prep);
+    if (prep & kGdscSwColl) mmioWr(st, P2WinCamCc, gdscrOff, prep & ~kGdscSwColl);
+
+    uint32_t cfg = 0u, gdscr = 0u;
     for (unsigned n = 0u; n < 2000u; ++n) {
-        v = mmioRd(st, P2WinCamCc, gdscrOff);
-        if (v != UINT32_MAX && (v & (1u << 31))) return 0;
+        cfg = mmioRd(st, P2WinCamCc, gdscrOff + 4u);
+        if (cfg != UINT32_MAX && (cfg & kCfgGdscPwrUp)) {
+            IODelay(1);
+            gdscr = mmioRd(st, P2WinCamCc, gdscrOff);
+            if (gdscr != UINT32_MAX && !(gdscr & kGdscRetainFf)) {
+                mmioWr(st, P2WinCamCc, gdscrOff, gdscr | kGdscRetainFf);
+            }
+            return 0;
+        }
         IODelay(5);
     }
-    printf("ELDEN-CAM-P2: gdsc timeout off=%#x init=%#x last=%#x\n", gdscrOff, cur, v);
+    gdscr = mmioRd(st, P2WinCamCc, gdscrOff);
+    printf("ELDEN-CAM-P2: gdsc timeout off=%#x init=%#x last=%#x cfg=%#x\n", gdscrOff, cur, gdscr, cfg);
     return -110;
 }
 
@@ -729,27 +897,118 @@ static void disableGdsc(const P2ProbeState *st, uint32_t gdscrOff)
     }
 }
 
+static int enableCamCcPll(const P2ProbeState *st, uint32_t pllBase,
+                          uint32_t lVal, uint32_t alphaVal, uint32_t userCtlVal,
+                          bool *startedByUsOut)
+{
+    if (startedByUsOut) *startedByUsOut = false;
+
+    const uint32_t mode = mmioRd(st, P2WinCamCc, pllBase + kPllOffMode);
+    const uint32_t opmode = mmioRd(st, P2WinCamCc, pllBase + kPllOffOpmode);
+    if (mode == UINT32_MAX || opmode == UINT32_MAX) return -5;
+
+    if ((opmode & kPllOpmodeRun) && (mode & kPllOutCtrl) && (mode & kPllLockDet)) {
+        return 0; /* Already configured, running, and locked */
+    }
+
+    /* Exact SM8750 TAYCAN_ELU sequence (clk_lucid_evo_pll_configure + alpha_pll_lucid_evo_enable,
+     * proven on TB322FC VIDEO_CC_PLL0 in EldenIrisPower.c). */
+    mmioWr(st, P2WinCamCc, pllBase + kPllOffOpmode, 0u);
+    mmioWr(st, P2WinCamCc, pllBase + kPllOffMode, mode & ~kPllOutCtrl);
+    mmioWr(st, P2WinCamCc, pllBase + kPllOffLVal, (kPllCalLVal << 16) | (lVal & 0xffffu));
+    mmioWr(st, P2WinCamCc, pllBase + kPllOffAlphaVal, alphaVal);
+    mmioWr(st, P2WinCamCc, pllBase + kPllOffConfigCtl, 0x19660387u);
+    mmioWr(st, P2WinCamCc, pllBase + kPllOffConfigCtlU, 0x098060a0u);
+    mmioWr(st, P2WinCamCc, pllBase + kPllOffConfigCtlU1, 0xb416cb20u);
+    mmioWr(st, P2WinCamCc, pllBase + kPllOffUserCtl, userCtlVal);
+    mmioWr(st, P2WinCamCc, pllBase + kPllOffUserCtlU, 0x00000002u);
+
+    const uint32_t m1 = mmioRd(st, P2WinCamCc, pllBase + kPllOffMode);
+    mmioWr(st, P2WinCamCc, pllBase + kPllOffMode, (m1 & ~kPllOutCtrl) | kPllResetN);
+    mmioWr(st, P2WinCamCc, pllBase + kPllOffOpmode, kPllOpmodeRun);
+
+    uint32_t mLock = 0u;
+    for (unsigned us = 0u; us < 2000u; ++us) {
+        mLock = mmioRd(st, P2WinCamCc, pllBase + kPllOffMode);
+        if (mLock != UINT32_MAX && (mLock & kPllLockDet)) {
+            mmioWr(st, P2WinCamCc, pllBase + kPllOffUserCtl, userCtlVal | 0x7u);
+            mmioWr(st, P2WinCamCc, pllBase + kPllOffMode, mLock | kPllOutCtrl);
+            if (startedByUsOut) *startedByUsOut = true;
+            return 0;
+        }
+        IODelay(1);
+    }
+
+    printf("ELDEN-CAM-P2: pll lock timeout base=%#x mode=%#x op=%#x state=%#x st=%#x\n",
+           pllBase, mLock,
+           mmioRd(st, P2WinCamCc, pllBase + kPllOffOpmode),
+           mmioRd(st, P2WinCamCc, pllBase + kPllOffState),
+           mmioRd(st, P2WinCamCc, pllBase + kPllOffStatus));
+    return -110;
+}
+
 static int configRcg2(const P2ProbeState *st, P2Win w, uint32_t cmdOff,
                       uint32_t srcSel, uint32_t hidDiv)
 {
-    const uint32_t cmd = mmioRd(st, w, cmdOff);
+    /* Match clk_rcg2_shared_ops: assert ROOT_EN (BIT 1) while switching CFG_RCGR + UPDATE. */
+    constexpr uint32_t kRcgUpdate  = 1u << 0;
+    constexpr uint32_t kRcgForceEn = 1u << 1;
+    constexpr uint32_t kRcgRootOff = 1u << 31;
+
+    uint32_t cmd = mmioRd(st, w, cmdOff);
     const uint32_t cfg = mmioRd(st, w, cmdOff + 4u);
     if (cmd == UINT32_MAX || cfg == UINT32_MAX) return -5;
 
+    const bool hadForce = (cmd & kRcgForceEn) != 0u;
+    if (!hadForce) {
+        mmioWr(st, w, cmdOff, cmd | kRcgForceEn);
+        bool rootOn = false;
+        for (unsigned n = 0u; n < 500u; ++n) {
+            const uint32_t v = mmioRd(st, w, cmdOff);
+            if (v != UINT32_MAX && ((v & (kRcgRootOff | kRcgForceEn)) == kRcgForceEn)) {
+                rootOn = true;
+                break;
+            }
+            IODelay(1);
+        }
+        if (!rootOn) {
+            printf("ELDEN-CAM-P2: rcg force-en timeout w=%u off=%#x cmd=%#x\n",
+                   (unsigned)w, cmdOff, mmioRd(st, w, cmdOff));
+        }
+    }
+
     const uint32_t nextCfg = (cfg & ~0x371fu) | ((srcSel & 7u) << 8) | (hidDiv & 0x1fu);
     mmioWr(st, w, cmdOff + 4u, nextCfg);
-    mmioWr(st, w, cmdOff, cmd | 1u);
+    cmd = mmioRd(st, w, cmdOff);
+    mmioWr(st, w, cmdOff, cmd | kRcgUpdate);
+
+    bool updated = false;
+    uint32_t lastCmd = 0u;
     for (unsigned n = 0u; n < 500u; ++n) {
-        const uint32_t v = mmioRd(st, w, cmdOff);
-        if (v != UINT32_MAX && !(v & 1u)) return 0;
+        lastCmd = mmioRd(st, w, cmdOff);
+        if (lastCmd != UINT32_MAX && !(lastCmd & kRcgUpdate)) {
+            updated = true;
+            break;
+        }
         IODelay(5);
     }
-    return -110;
+
+    if (!hadForce) {
+        const uint32_t cur = mmioRd(st, w, cmdOff);
+        if (cur != UINT32_MAX) mmioWr(st, w, cmdOff, cur & ~kRcgForceEn);
+    }
+
+    if (!updated) {
+        printf("ELDEN-CAM-P2: rcg update timeout w=%u off=%#x src=%u div=%u cmd=%#x cfg=%#x\n",
+               (unsigned)w, cmdOff, srcSel, hidDiv, lastCmd, mmioRd(st, w, cmdOff + 4u));
+        return -110;
+    }
+    return 0;
 }
 
 static int camssClocksBringUp(P2ProbeState *st, enum EldenCciClkProfile *profileOut)
 {
-    /* 0. Vote RPMh mxc/mmcx + MM0/MM1 BCM before ungating SM8750 GCC camera clocks. */
+    /* 0. Vote RPMh mxc/mmcx + MM0/MM1 BCM + CSIPHY3/4 VRM rails before ungating camera clocks. */
     const int rpmhRc = camssVoteRpmh();
     if (rpmhRc != 0) return rpmhRc;
 
@@ -762,18 +1021,25 @@ static int camssClocksBringUp(P2ProbeState *st, enum EldenCciClkProfile *profile
 
     (void)enableCbcr(st, P2WinCamBist, kCamBistSleepCbcr);
 
-    /* 2. CAM_CC critical branches + TITAN_TOP & TFE_0 GDSCs. */
+    /* 2. CAM_CC critical branches. */
     (void)enableCbcr(st, P2WinCamCc, kCamCcDrvAhbCbcr);
     (void)enableCbcr(st, P2WinCamCc, kCamCcDrvXoCbcr);
     (void)enableCbcr(st, P2WinCamCc, kCamCcGdscClkCbcr);
     (void)enableCbcr(st, P2WinCamCc, kCamCcSleepClkCbcr);
-    /* QDSS debug XO branch is optional/debug-only and stays halted without QDSS enable; skip wait. */
 
+    /* 3. Configure and lock CAM_CC_PLL0 (1200 MHz -> EVEN=600M, ODD=400M) and
+     *    CAM_CC_PLL3 (720.56 MHz -> EVEN=360.28M for TFE0 / VFE0). */
+    const int pll0Rc = enableCamCcPll(st, kCamCcPll0Base, 0x3eu, 0x8000u, 0x00008400u, &st->pll0StartedByUs);
+    const int pll3Rc = enableCamCcPll(st, kCamCcPll3Base, 0x25u, 0x8777u, 0x00000400u, &st->pll3StartedByUs);
+    st->pll0Ready = (pll0Rc == 0);
+    st->pll3Ready = (pll3Rc == 0);
+
+    /* 4. Power on TITAN_TOP & TFE_0 GDSCs (POLL_CFG_GDSCR | RETAIN_FF_ENABLE). */
     if (enableGdsc(st, kCamCcTitanTopGdscr) != 0 || enableGdsc(st, kCamCcTfe0Gdscr) != 0) {
         return -110;
     }
 
-    /* 2b. Now that TITAN_TOP GDSC is powered on, enable GCC camera HF/SF AXI branches.
+    /* 4b. Now that TITAN_TOP GDSC is powered on, enable GCC camera HF/SF AXI branches.
      * Note: on SM8750 GCC_CAMERA_HF/SF_AXI_CBCR use NOC_HANDSHAKE_FSM (BRANCH_HALT_DELAY in Linux). */
     {
         const uint32_t hfCur = mmioRd(st, P2WinGcc, kGccCameraHfAxiCbcr);
@@ -786,21 +1052,26 @@ static int camssClocksBringUp(P2ProbeState *st, enum EldenCciClkProfile *profile
                mmioRd(st, P2WinGcc, kGccCameraSfAxiCbcr));
     }
 
-    /* 3. Determine PLL0 availability (1200 MHz -> 400 MHz CSIPHY/CSID/timer, 37.5 MHz CCI;
-     *    fallback BI_TCXO 19.2 MHz if PLL0 is not locked). */
-    const uint32_t pll0 = mmioRd(st, P2WinCamCc, kCamCcPll0Mode);
-    const bool pll0Locked = (pll0 != UINT32_MAX) && ((pll0 & (1u << 31)) != 0u);
-    const uint32_t cciSrc   = pll0Locked ? 2u : 0u;
-    const uint32_t cciDiv   = pll0Locked ? 31u : 1u;
-    const uint32_t mainSrc  = pll0Locked ? 1u : 0u; /* P_CAM_CC_PLL0_OUT_MAIN (1200 MHz) */
-    const uint32_t div400   = pll0Locked ? 5u : 1u; /* 2*3 - 1 = 5 -> 400 MHz */
-    const uint32_t evenSrc  = pll0Locked ? 2u : 0u; /* P_CAM_CC_PLL0_OUT_EVEN (600 MHz) */
-    const uint32_t div300   = pll0Locked ? 3u : 1u; /* 2*2 - 1 = 3 -> 300 MHz */
+    /* 5. Configure CAM_CC RCGs (400 MHz CSIPHY/CSID/timer, 360.28 MHz TFE0, 300 MHz AXI/FAST_AHB,
+     *    80 MHz SLOW_AHB, 37.5 MHz CCI0/1; fallback BI_TCXO 19.2 MHz only if PLL lock failed). */
+    const bool pll0Ok     = st->pll0Ready;
+    const bool pll3Ok     = st->pll3Ready;
+    const uint32_t slowSrc = pll0Ok ? 2u : 0u; /* P_CAM_CC_PLL0_OUT_EVEN (600 MHz) */
+    const uint32_t slowDiv = pll0Ok ? 14u : 1u;/* 2*7.5 - 1 = 14 -> 80 MHz */
+    const uint32_t cciSrc  = pll0Ok ? 2u : 0u; /* P_CAM_CC_PLL0_OUT_EVEN (600 MHz) */
+    const uint32_t cciDiv  = pll0Ok ? 31u : 1u;/* 2*16 - 1 = 31 -> 37.5 MHz */
+    const uint32_t mainSrc = pll0Ok ? 1u : 0u; /* P_CAM_CC_PLL0_OUT_MAIN (1200 MHz) */
+    const uint32_t div400  = pll0Ok ? 5u : 1u; /* 2*3 - 1 = 5 -> 400 MHz */
+    const uint32_t evenSrc = pll0Ok ? 2u : 0u; /* P_CAM_CC_PLL0_OUT_EVEN (600 MHz) */
+    const uint32_t div300  = pll0Ok ? 3u : 1u; /* 2*2 - 1 = 3 -> 300 MHz */
+    const uint32_t tfe0Src = pll3Ok ? 6u : 0u; /* P_CAM_CC_PLL3_OUT_EVEN (360.28 MHz) */
+    const uint32_t tfe0Div = 1u;               /* /1 -> 360.28 MHz */
 
-    *profileOut = pll0Locked ? EldenCciClk37p5MHz : EldenCciClk19p2MHz;
-    st->timerClkHz = pll0Locked ? ELDEN_CSIPHY_DEFAULT_TIMER_CLK_HZ : 19200000u;
+    *profileOut = pll0Ok ? EldenCciClk37p5MHz : EldenCciClk19p2MHz;
+    st->timerClkHz = pll0Ok ? ELDEN_CSIPHY_DEFAULT_TIMER_CLK_HZ : 19200000u;
 
-    if (configRcg2(st, P2WinCamCc, kCamCcSlowAhbCmdRcgr, 0u, 1u) != 0 ||
+    (void)configRcg2(st, P2WinCamCc, kCamCcXoCmdRcgr, 0u, 1u);
+    if (configRcg2(st, P2WinCamCc, kCamCcSlowAhbCmdRcgr, slowSrc, slowDiv) != 0 ||
         configRcg2(st, P2WinCamCc, kCamCcFastAhbCmdRcgr, evenSrc, div300) != 0 ||
         enableCbcr(st, P2WinCamCc, kCamCcCamTopAhbCbcr) != 0 ||
         enableCbcr(st, P2WinCamCc, kCamCcCamTopFastAhbCbcr) != 0 ||
@@ -821,11 +1092,36 @@ static int camssClocksBringUp(P2ProbeState *st, enum EldenCciClkProfile *profile
         enableCbcr(st, P2WinCamCc, kCamCcCsi3PhyTimerCbcr) != 0 ||
         enableCbcr(st, P2WinCamCc, kCamCcCsiphy4Cbcr) != 0 ||
         enableCbcr(st, P2WinCamCc, kCamCcCsi4PhyTimerCbcr) != 0 ||
+        configRcg2(st, P2WinCamCc, kCamCcTfe0CmdRcgr, tfe0Src, tfe0Div) != 0 ||
         enableCbcr(st, P2WinCamCc, kCamCcTfe0MainCbcr) != 0 ||
         enableCbcr(st, P2WinCamCc, kCamCcTfe0MainFastAhbCbcr) != 0 ||
         enableCbcr(st, P2WinCamCc, kCamCcCamnocRtTfe0MainCbcr) != 0) {
         return -110;
     }
+
+    /* Best-effort parity with Linux vfe_res_8750 / camcc: core_ahb (BRANCH_HALT_DELAY),
+     * camnoc_xo, camnoc_dcd_xo, qdss_debug_xo, and cpas_vfe1/cpas_vfe2 (parked on BI_TCXO). */
+    {
+        const uint32_t coreAhb = mmioRd(st, P2WinCamCc, kCamCcCoreAhbCbcr);
+        if (coreAhb != UINT32_MAX && !(coreAhb & 1u)) {
+            mmioWr(st, P2WinCamCc, kCamCcCoreAhbCbcr, coreAhb | 1u);
+            IODelay(20);
+        }
+        (void)enableCbcr(st, P2WinCamCc, kCamCcCamnocDcdXoCbcr);
+        (void)enableCbcr(st, P2WinCamCc, kCamCcCamnocXoCbcr);
+        (void)enableCbcr(st, P2WinCamCc, kCamCcQdssDebugXoCbcr);
+        (void)configRcg2(st, P2WinCamCc, kCamCcTfe1CmdRcgr, 0u, 1u);
+        (void)configRcg2(st, P2WinCamCc, kCamCcTfe2CmdRcgr, 0u, 1u);
+        (void)enableCbcr(st, P2WinCamCc, kCamCcCamnocRtTfe1MainCbcr);
+        (void)enableCbcr(st, P2WinCamCc, kCamCcCamnocRtTfe2MainCbcr);
+    }
+
+    printf("ELDEN-CAM-P2: clks OK pll0=%u(%#x) pll3=%u(%#x) timer=%u cci=%s tfe0_cfg=%#x csid_cfg=%#x\n",
+           (unsigned)st->pll0Ready, mmioRd(st, P2WinCamCc, kCamCcPll0Base + kPllOffMode),
+           (unsigned)st->pll3Ready, mmioRd(st, P2WinCamCc, kCamCcPll3Base + kPllOffMode),
+           st->timerClkHz, pll0Ok ? "37.5M" : "19.2M",
+           mmioRd(st, P2WinCamCc, kCamCcTfe0CmdRcgr + 4u),
+           mmioRd(st, P2WinCamCc, kCamCcCsidCmdRcgr + 4u));
 
     if (applyTlmmPin(st, P2WinGpioCci0Sda, 1u, 2u, kTlmmPullUp, false, false) != 0 ||
         applyTlmmPin(st, P2WinGpioCci0Scl, 1u, 2u, kTlmmPullUp, false, false) != 0 ||
@@ -838,6 +1134,8 @@ static int camssClocksBringUp(P2ProbeState *st, enum EldenCciClkProfile *profile
 
 static void camssClocksTearDown(P2ProbeState *st)
 {
+    /* Match hardware-proven v31 teardown: gate functional CBCRs and collapse TFE_0 GDSC,
+     * leaving CAM_CC_PLL0/PLL3, CORE_AHB, and shared RCGs parked safely so CAMNOC/AHB never SError. */
     disableCbcr(st, P2WinCamBist, kCamBistMclk3Cbcr);
     disableCbcr(st, P2WinCamBist, kCamBistMclk4Cbcr);
     disableCbcr(st, P2WinCamCc, kCamCcCsiphy3Cbcr);
@@ -861,6 +1159,223 @@ static void camssClocksTearDown(P2ProbeState *st)
     (void)applyTlmmPin(st, P2WinGpioCci0Scl, 0u, 2u, kTlmmPullDown, false, false);
     (void)applyTlmmPin(st, P2WinGpioCci1Sda, 0u, 2u, kTlmmPullDown, false, false);
     (void)applyTlmmPin(st, P2WinGpioCci1Scl, 0u, 2u, kTlmmPullDown, false, false);
+}
+
+/* ==================== APPS SMMU Stage-1 1:1 Identity for SID 0x1c00 ==================== */
+
+static int smmuSyncTlbAsid(const P2ProbeState *st, uint32_t cbOff, uint32_t asid)
+{
+    __asm__ volatile("dsb sy" ::: "memory");
+    mmioWr(st, P2WinAppsSmmu, cbOff + kSmmuCbTlbiasid, asid);
+    mmioWr(st, P2WinAppsSmmu, cbOff + kSmmuCbTlbsync, 0xffffffffu);
+    for (unsigned i = 0u; i < 4096u; ++i) {
+        const uint32_t s = mmioRd(st, P2WinAppsSmmu, cbOff + kSmmuCbTlbstatus);
+        if (s == UINT32_MAX) return -5;
+        if ((s & 1u) == 0u) return 0;
+        IODelay(1);
+    }
+    return -110;
+}
+
+static int camssSmmuSetup(P2ProbeState *st)
+{
+    /* Match hardware-proven SM8750 APPS SMMU 1:1 identity pattern (EldenUsbXhciSmmu + EldenSensorsSmmu):
+     *   - SID 0x1c00 (sm8750.dtsi camss iommus = <&apps_smmu 0x1c00 0x00>; dma-coherent).
+     *   - 1-page L1 1 GiB block table covering PA 2 GiB..64 GiB (36-bit VA/PA, WB-WA Inner-Shareable). */
+    constexpr uint32_t kCbarS1BypassS2    = 0x0001f300u;
+    constexpr uint32_t kCba2rVa64         = 0x00000001u;
+    constexpr uint32_t kTcrIdentity36b    = 28u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23);
+    constexpr uint32_t kMair0Wb           = 0x000000ffu;
+    constexpr uint32_t kSctlrEnable       = 0x00001067u; /* ASIDPNE | CFIE | CFRE | AFE | TRE | M */
+    constexpr uint32_t kSctlrReqMask      = 0x00000065u;
+    constexpr uint32_t kSctlrRoTolMask    = 0x00001002u;
+    constexpr uint32_t kTcr2TbiMask       = 0x00000060u;
+
+    const uint32_t idr0 = mmioRd(st, P2WinAppsSmmu, kSmmuGr0Idr0);
+    const uint32_t idr1 = mmioRd(st, P2WinAppsSmmu, kSmmuGr0Idr1);
+    const uint32_t idr2 = mmioRd(st, P2WinAppsSmmu, kSmmuGr0Idr2);
+    if (idr0 == UINT32_MAX || idr1 == UINT32_MAX || idr2 == UINT32_MAX) return -5;
+    if (!(idr0 & (1u << 30)) || !(idr2 & (1u << 12))) return -19;
+
+    const uint32_t pages   = 1u << (((idr1 >> 28) & 7u) + 1u);
+    const uint32_t stride  = (idr1 >> 31) ? 65536u : 4096u;
+    const uint32_t numSmrg = idr0 & 0xffu;
+    const uint32_t numCb   = idr1 & 0xffu;
+    const uint32_t numS2   = (idr1 >> 16) & 0xffu;
+    const uint32_t iasCode = idr2 & 0xfu;
+    const uint32_t oasCode = (idr2 >> 4) & 0xfu;
+    if (stride != 4096u || numSmrg == 0u || numSmrg > kSmmuMaxSmrg ||
+        numCb <= kSmmuMinCb || numCb > pages || numS2 >= numCb ||
+        iasCode < 1u || oasCode < 1u || oasCode > 5u ||
+        (uint64_t)(pages + numCb) * stride > kAppsSmmuBytes) {
+        printf("ELDEN-CAM-P2: smmu bad geom idr0=%#x idr1=%#x idr2=%#x\n", idr0, idr1, idr2);
+        return -19;
+    }
+    const uint32_t cb0Off = pages * stride;
+
+    /* Phase 1 (zero writes): assert no existing SMR overlaps SID 0x1c00, pick free slot >= 20. */
+    uint32_t chosenSlot = UINT32_MAX;
+    for (uint32_t slot = 0u; slot < numSmrg; ++slot) {
+        const uint32_t smr = mmioRd(st, P2WinAppsSmmu, kSmmuGr0SmrBase + 4u * slot);
+        if (smr == UINT32_MAX) return -5;
+        if (smr & 0x80000000u) {
+            const uint32_t mask = (smr >> 16) & 0x7fffu;
+            const uint32_t id   = smr & 0x7fffu;
+            if (((id ^ ELDEN_CAMSS_SMMU_SID) & 0x7fffu & ~mask) == 0u) {
+                printf("ELDEN-CAM-P2: smmu sid 0x1c00 overlap slot=%u smr=%#x s2cr=%#x\n",
+                       slot, smr, mmioRd(st, P2WinAppsSmmu, kSmmuGr0S2crBase + 4u * slot));
+                return -16;
+            }
+        } else if (slot >= kSmmuMinSlot && chosenSlot == UINT32_MAX) {
+            chosenSlot = slot;
+        }
+    }
+    if (chosenSlot == UINT32_MAX) return -28;
+
+    /* Pick a clean disabled Stage-1 CB top-down 78..max(9, numS2). */
+    const uint32_t minCb = (numS2 > kSmmuMinCb) ? numS2 : kSmmuMinCb;
+    const uint32_t maxCb = (numCb - 1u < kSmmuPrefCbHi) ? (numCb - 1u) : kSmmuPrefCbHi;
+    uint32_t chosenCb = UINT32_MAX;
+    for (uint32_t cb = maxCb; cb >= minCb; --cb) {
+        const uint32_t cbar  = mmioRd(st, P2WinAppsSmmu, kSmmuGr1CbarBase + 4u * cb);
+        const uint32_t cba2r = mmioRd(st, P2WinAppsSmmu, kSmmuGr1Cba2rBase + 4u * cb);
+        const uint32_t off   = cb0Off + cb * stride;
+        const uint32_t sctlr = mmioRd(st, P2WinAppsSmmu, off + kSmmuCbSctlr);
+        const uint32_t fsr   = mmioRd(st, P2WinAppsSmmu, off + kSmmuCbFsr);
+        if (cbar == 0u && cba2r == 0u && !(sctlr & 1u) && !(fsr & kSmmuFaultMask)) {
+            chosenCb = cb;
+            break;
+        }
+        if (cb == 0u) break;
+    }
+    if (chosenCb == UINT32_MAX) return -28;
+
+    /* Pick an unused ASID (prefer 4). */
+    uint8_t usedAsid[256];
+    memset(usedAsid, 0, sizeof(usedAsid));
+    usedAsid[0] = 1u;
+    for (uint32_t cb = 0u; cb < numCb; ++cb) {
+        const uint32_t off = cb0Off + cb * stride;
+        const uint32_t sctlr = mmioRd(st, P2WinAppsSmmu, off + kSmmuCbSctlr);
+        if (sctlr != UINT32_MAX && (sctlr & 1u)) {
+            const uint64_t ttbr0 = mmioRd64(st, P2WinAppsSmmu, off + kSmmuCbTtbr0);
+            const uint32_t a = static_cast<uint32_t>((ttbr0 >> 48) & 0xffffu);
+            if (a < 256u) usedAsid[a] = 1u;
+        }
+    }
+    uint32_t chosenAsid = 0u;
+    if (!usedAsid[kSmmuPrefAsid]) {
+        chosenAsid = kSmmuPrefAsid;
+    } else {
+        for (uint32_t a = 1u; a < 256u; ++a) {
+            if (!usedAsid[a]) { chosenAsid = a; break; }
+        }
+    }
+    if (chosenAsid == 0u) return -28;
+
+    /* Allocate 1 contiguous 4 KB page (< 64 GiB) for 1:1 1 GiB block L1 identity table (PA 2..64 GiB). */
+    const IOOptionBits ptOpts = static_cast<IOOptionBits>(kIODirectionInOut) |
+                                static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
+    IOBufferMemoryDescriptor *ptDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, ptOpts, 4096u, 0x0000000ffffff000ULL);
+    if (!ptDesc || ptDesc->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        OSSafeReleaseNULL(ptDesc);
+        return -12;
+    }
+    IOByteCount segLen = 0;
+    const addr64_t ptPa = ptDesc->getPhysicalSegment(0, &segLen, 0);
+    auto *ptVa = static_cast<uint64_t *>(ptDesc->getBytesNoCopy());
+    if (!ptPa || !ptVa || segLen < 4096u || (ptPa & 4095ULL) || ptPa >= (1ULL << 36)) {
+        ptDesc->complete(kIODirectionInOut);
+        OSSafeReleaseNULL(ptDesc);
+        return -12;
+    }
+
+    memset(ptVa, 0, 4096u);
+    /* Entries 2..63 map 1 GiB blocks PA 2 GiB..64 GiB:
+     *   PXN|UXN(3<<53) | nG(1<<11) | AF(1<<10) | SH_IS(3<<8) | AP_RW(1<<6) | AttrIdx0(WB) | Block(1). */
+    for (uint64_t i = 2ULL; i < 64ULL; ++i) {
+        ptVa[i] = (i << 30) | (3ULL << 53) | (1ULL << 11) | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 1ULL;
+    }
+    cleanDcacheRange(ptVa, 4096u);
+
+    const uint32_t cbOff = cb0Off + chosenCb * stride;
+    const uint32_t pasize = (oasCode < iasCode) ? oasCode : iasCode;
+    const uint32_t wantTcr2 = (7u << 15) | (1u << 4) | pasize;
+    const uint64_t wantTtbr0 = (static_cast<uint64_t>(chosenAsid) << 48) | static_cast<uint64_t>(ptPa);
+    const uint64_t wantTtbr1 = (static_cast<uint64_t>(chosenAsid) << 48);
+
+    mmioWr(st, P2WinAppsSmmu, cbOff + kSmmuCbSctlr, 0u);
+    mmioWr(st, P2WinAppsSmmu, kSmmuGr1Cba2rBase + 4u * chosenCb, kCba2rVa64);
+    mmioWr(st, P2WinAppsSmmu, kSmmuGr1CbarBase + 4u * chosenCb, kCbarS1BypassS2);
+    mmioWr(st, P2WinAppsSmmu, cbOff + kSmmuCbTcr2, wantTcr2);
+    mmioWr(st, P2WinAppsSmmu, cbOff + kSmmuCbTcr, kTcrIdentity36b);
+    mmioWr64(st, P2WinAppsSmmu, cbOff + kSmmuCbTtbr0, wantTtbr0);
+    mmioWr64(st, P2WinAppsSmmu, cbOff + kSmmuCbTtbr1, wantTtbr1);
+    mmioWr(st, P2WinAppsSmmu, cbOff + kSmmuCbMair0, kMair0Wb);
+    mmioWr(st, P2WinAppsSmmu, cbOff + kSmmuCbMair1, 0u);
+    mmioWr(st, P2WinAppsSmmu, cbOff + kSmmuCbFsr, 0xffffffffu);
+
+    int rc = smmuSyncTlbAsid(st, cbOff, chosenAsid);
+    if (rc == 0) {
+        if (mmioRd(st, P2WinAppsSmmu, kSmmuGr1Cba2rBase + 4u * chosenCb) != kCba2rVa64 ||
+            mmioRd(st, P2WinAppsSmmu, kSmmuGr1CbarBase + 4u * chosenCb) != kCbarS1BypassS2 ||
+            ((mmioRd(st, P2WinAppsSmmu, cbOff + kSmmuCbTcr2) ^ wantTcr2) & ~kTcr2TbiMask) != 0u ||
+            mmioRd(st, P2WinAppsSmmu, cbOff + kSmmuCbTcr) != kTcrIdentity36b ||
+            mmioRd64(st, P2WinAppsSmmu, cbOff + kSmmuCbTtbr0) != wantTtbr0 ||
+            mmioRd(st, P2WinAppsSmmu, cbOff + kSmmuCbMair0) != kMair0Wb) {
+            rc = -5;
+        }
+    }
+    if (rc == 0) {
+        mmioWr(st, P2WinAppsSmmu, cbOff + kSmmuCbSctlr, kSctlrEnable);
+        const uint32_t obsSctlr = mmioRd(st, P2WinAppsSmmu, cbOff + kSmmuCbSctlr);
+        const uint32_t obsFsr   = mmioRd(st, P2WinAppsSmmu, cbOff + kSmmuCbFsr);
+        if ((obsSctlr & kSctlrReqMask) != kSctlrReqMask ||
+            ((obsSctlr ^ kSctlrEnable) & ~kSctlrRoTolMask) != 0u ||
+            (obsFsr & kSmmuFaultMask) != 0u) {
+            rc = -5;
+        }
+    }
+    if (rc == 0) {
+        /* Phase 2 commit: S2CR[slot] = cb BEFORE SMR[slot] = VALID | 0x1c00. */
+        const uint32_t smrVal = 0x80000000u | ELDEN_CAMSS_SMMU_SID;
+        mmioWr(st, P2WinAppsSmmu, kSmmuGr0S2crBase + 4u * chosenSlot, chosenCb);
+        if (mmioRd(st, P2WinAppsSmmu, kSmmuGr0S2crBase + 4u * chosenSlot) != chosenCb) {
+            rc = -5;
+        } else {
+            mmioWr(st, P2WinAppsSmmu, kSmmuGr0SmrBase + 4u * chosenSlot, smrVal);
+            if (mmioRd(st, P2WinAppsSmmu, kSmmuGr0SmrBase + 4u * chosenSlot) != smrVal) {
+                mmioWr(st, P2WinAppsSmmu, kSmmuGr0SmrBase + 4u * chosenSlot, 0u);
+                mmioWr(st, P2WinAppsSmmu, kSmmuGr0S2crBase + 4u * chosenSlot, 0u);
+                rc = -5;
+            }
+        }
+    }
+
+    if (rc != 0) {
+        mmioWr(st, P2WinAppsSmmu, cbOff + kSmmuCbSctlr, 0u);
+        (void)smmuSyncTlbAsid(st, cbOff, chosenAsid);
+        mmioWr(st, P2WinAppsSmmu, kSmmuGr1Cba2rBase + 4u * chosenCb, 0u);
+        mmioWr(st, P2WinAppsSmmu, kSmmuGr1CbarBase + 4u * chosenCb, 0u);
+        ptDesc->complete(kIODirectionInOut);
+        OSSafeReleaseNULL(ptDesc);
+        printf("ELDEN-CAM-P2: smmu setup fail rc=%d slot=%u cb=%u asid=%u\n",
+               rc, chosenSlot, chosenCb, chosenAsid);
+        return rc;
+    }
+
+    st->smmu.active = true;
+    st->smmu.slot   = chosenSlot;
+    st->smmu.cb     = chosenCb;
+    st->smmu.cbOff  = cbOff;
+    st->smmu.asid   = chosenAsid;
+    st->smmu.ptPa   = static_cast<uint64_t>(ptPa);
+    st->smmu.ptDesc = ptDesc;
+    printf("ELDEN-CAM-P2: smmu OK sid=0x%04x slot=%u cb=%u asid=%u pt=%#llx idr0=%#x idr2=%#x\n",
+           ELDEN_CAMSS_SMMU_SID, chosenSlot, chosenCb, chosenAsid,
+           static_cast<unsigned long long>(ptPa), idr0, idr2);
+    return 0;
 }
 
 /* ==================== MMIO & Sensor Callback Bridges ==================== */
@@ -964,15 +1479,17 @@ static void runBoundedCaptureTest(P2ProbeState *st, EldenCamSensor *sensor, Elde
     for (uint32_t i = 0u; i < ELDEN_CAM_INIT_BUF_COUNT; ++i) {
         const IOOptionBits dmaOpts = static_cast<IOOptionBits>(kIODirectionInOut) |
                                      static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
+        /* 36-bit physical mask (256-byte aligned, < 64 GiB) matches APPS SMMU 1:1 identity range. */
         dmaDesc[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-            kernel_task, dmaOpts, frameBytes, 0x000000ffffffff00ULL);
+            kernel_task, dmaOpts, frameBytes, 0x0000000fffffff00ULL);
         if (!dmaDesc[i] || dmaDesc[i]->prepare(kIODirectionInOut) != kIOReturnSuccess) {
             res->rc = -12;
             goto cleanup_dma;
         }
         IOByteCount segLen = 0;
         const addr64_t phys = dmaDesc[i]->getPhysicalSegment(0, &segLen, 0);
-        if (!phys || segLen < frameBytes || (phys & (ELDEN_CAM_DMA_ALIGN_BYTES - 1u)) != 0u) {
+        if (!phys || segLen < frameBytes || (phys & (ELDEN_CAM_DMA_ALIGN_BYTES - 1u)) != 0u ||
+            phys < (2ULL << 30) || phys + frameBytes > (64ULL << 30)) {
             res->rc = -12;
             goto cleanup_dma;
         }
@@ -982,6 +1499,7 @@ static void runBoundedCaptureTest(P2ProbeState *st, EldenCamSensor *sensor, Elde
             goto cleanup_dma;
         }
         memset(dmaVirt[i], 0, frameBytes);
+        cleanInvalidateDcacheRange(dmaVirt[i], frameBytes);
         dmaBuf[i].iova = static_cast<uint64_t>(phys);
         dmaBuf[i].size = frameBytes;
         dmaBuf[i].cookie = i;
@@ -1027,6 +1545,8 @@ static void runBoundedCaptureTest(P2ProbeState *st, EldenCamSensor *sensor, Elde
             if (rc != 0) break;
             phyEnabled = true;
             res->csiphy_settle = st->csiphy.settle_cnt;
+            /* Clear any power-up status latches before sensor stream-on so diagnostics reflect live MIPI traffic. */
+            (void)elden_csiphy_clear_irqs(&st->csiphy, nullptr);
 
             /* 5. Initialize CSID-980 + VFE-gen4 IFE0 RDI0, queue ping-pong DMA buffers, start RDI. */
             const EldenCamIfeIo ifeIo = { st, ifeCsidRd, ifeCsidWr, ifeVfeRd, ifeVfeWr, delayUs };
@@ -1088,12 +1608,58 @@ static void runBoundedCaptureTest(P2ProbeState *st, EldenCamSensor *sensor, Elde
             res->overflows = st->ife.overflows;
             res->recoveries = st->ife.recoveries;
 
+            /* 6b. Capture live register diagnostics while sensor/CSIPHY/CSID/VFE are still active. */
+            {
+                uint16_t streamReg = 0xffffu;
+                uint16_t frameCnt = 0xffffu;
+                if (mode->sensor_id == EldenCamSensorRearS5kjns) {
+                    (void)elden_cci_write_reg16_val16(cci, mode->cci_master, mode->i2c_addr,
+                                                      ELDEN_S5KJNS_REG_PAGE_SEL, ELDEN_S5KJNS_PAGE_DIRECT);
+                    (void)elden_cci_read_reg16_val16(cci, mode->cci_master, mode->i2c_addr,
+                                                     ELDEN_S5KJNS_REG_STREAM, &streamReg);
+                    uint8_t fc8 = 0xffu;
+                    if (elden_cci_read_reg16_val8(cci, mode->cci_master, mode->i2c_addr, 0x0005u, &fc8) == 0) {
+                        frameCnt = fc8;
+                    }
+                } else {
+                    uint8_t sr8 = 0xffu;
+                    if (elden_cci_read_reg16_val8(cci, mode->cci_master, mode->i2c_addr,
+                                                  ELDEN_GC08A8_REG_STREAM, &sr8) == 0) {
+                        streamReg = sr8;
+                    }
+                }
+                EldenCsiphyDiag pDiag;
+                memset(&pDiag, 0, sizeof(pDiag));
+                (void)elden_csiphy_read_diag(&st->csiphy, &pDiag);
+                EldenCamIfeDiag iDiag;
+                memset(&iDiag, 0, sizeof(iDiag));
+                (void)elden_cam_ife_read_diag(&st->ife, &iDiag);
+                const uint32_t gfsr   = mmioRd(st, P2WinAppsSmmu, kSmmuGr0Gfsr);
+                const uint32_t cbFsr  = st->smmu.active ? mmioRd(st, P2WinAppsSmmu, st->smmu.cbOff + kSmmuCbFsr) : 0u;
+                const uint64_t cbFar  = st->smmu.active ? mmioRd64(st, P2WinAppsSmmu, st->smmu.cbOff + kSmmuCbFar) : 0ULL;
+                const uint32_t cbSyn  = st->smmu.active ? mmioRd(st, P2WinAppsSmmu, st->smmu.cbOff + kSmmuCbFsynr0) : 0u;
+                printf("ELDEN-CAM-P2: diag1[%s] settle=%u sreg=%#x fcnt=%#x "
+                       "phy(or=%#x s0=%#x s1=%#x mipi=%#x) csid(rx0=%#x rdi0=%#x ctrl=%#x)\n",
+                       mode->name, static_cast<unsigned>(st->csiphy.settle_cnt),
+                       static_cast<unsigned>(streamReg), static_cast<unsigned>(frameCnt),
+                       pDiag.status_or, pDiag.common_status[0], pDiag.common_status[1], pDiag.mipi_status,
+                       iDiag.rx_cfg0, iDiag.rdi_cfg0, iDiag.rdi_ctrl);
+                printf("ELDEN-CAM-P2: diag2[%s] irq(top=%#x rx=%#x bd=%#x rdi=%#x) "
+                       "cnt(sof=%u eof=%u rup=%u frames=%u err=%u) vfe(cfg=%#x addr=%#x) "
+                       "smmu(gfsr=%#x fsr=%#x far=%#llx syn=%#x)\n",
+                       mode->name, iDiag.top_irq_seen, iDiag.rx_irq_seen, iDiag.bd_irq_seen, iDiag.rdi_irq_seen,
+                       st->ife.sof_count, st->ife.eof_count, iDiag.rup_count, captured, st->ife.frames_error,
+                       iDiag.wm_cfg, iDiag.wm_addr,
+                       gfsr, cbFsr, static_cast<unsigned long long>(cbFar), cbSyn);
+            }
+
             if (captured < ELDEN_CAM_P2_CAPTURE_FRAMES) {
                 rc = -110;
                 break;
             }
 
-            /* 7. Verify non-zero Bayer pixel variance & run diagnostic 64x48 RAW10 -> NV12 check. */
+            /* 7. Invalidate CPU cache lines on completed DMA frame before Bayer stats & NV12 check. */
+            cleanInvalidateDcacheRange(dmaVirt[lastBufIdx], frameBytes);
             EldenCamBayerStats stats;
             rc = elden_cam_raw10_bayer_stats(dmaVirt[lastBufIdx], mode->width, mode->height,
                                              stride, &stats);
@@ -1177,6 +1743,16 @@ static void cameraP2ProbeThread(void *arg, wait_result_t)
             goto cleanup_unmap;
         }
 
+        const int smmuRc = camssSmmuSetup(st);
+        if (smmuRc != 0) {
+            st->status.rear.rc = smmuRc;
+            st->status.front.rc = smmuRc;
+            printf("ELDEN-CAM-P2: camss smmu failed rc=%d\n", smmuRc);
+            (void)elden_wl2868c_shutdown_all(&st->pmic, false);
+            camssClocksTearDown(st);
+            goto cleanup_unmap;
+        }
+
         st->cci0Ctx = { st, P2WinCci0 };
         st->cci1Ctx = { st, P2WinCci1 };
         st->phy3Ctx = { st, P2WinCsiphy3 };
@@ -1216,6 +1792,8 @@ static void cameraP2ProbeThread(void *arg, wait_result_t)
         }
 
         (void)elden_wl2868c_shutdown_all(&st->pmic, false);
+        /* Keep APPS SMMU CB78 + SMR20 (4 KiB 1:1 identity table for SID 0x1c00) resident just like
+         * Iris/Wi-Fi/Sensors/XHCI: avoids tearing down CBAR/SMR registers and stays ready for Phase 3. */
         camssClocksTearDown(st);
 
         printf("ELDEN-CAM-P2: done mode=%u pmic_id=0x%02x rear(ok=%u rc=%d id=0x%04x phy=%08x csid=%08x frames=%u sof=%u min=%u max=%u var=%llu y=%u) "

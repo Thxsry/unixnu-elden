@@ -33,7 +33,7 @@ static const CsiphyLaneReg kSm8750LaneRegsV240[ELDEN_CSIPHY_V240_TABLE_LEN] = {
     { 0x00a0u, 0x00u, 0u, CsiphyParamDefault },
     { 0x0090u, 0x0fu, 0u, CsiphyParamDefault },
     { 0x0098u, 0x08u, 0u, CsiphyParamDefault },
-    { 0x0094u, 0x07u, 1u, CsiphyParamDefault },
+    { 0x0094u, 0x07u, 0xd1u, CsiphyParamDefault },
     { 0x0030u, 0x00u, 0u, CsiphyParamDefault },
     { 0x0000u, 0x8cu, 0u, CsiphyParamDefault },
     { 0x0038u, 0xfeu, 0u, CsiphyParamDefault },
@@ -56,7 +56,7 @@ static const CsiphyLaneReg kSm8750LaneRegsV240[ELDEN_CSIPHY_V240_TABLE_LEN] = {
     { 0x04a0u, 0x00u, 0u, CsiphyParamDefault },
     { 0x0490u, 0x0fu, 0u, CsiphyParamDefault },
     { 0x0498u, 0x08u, 0u, CsiphyParamDefault },
-    { 0x0494u, 0x07u, 1u, CsiphyParamDefault },
+    { 0x0494u, 0x07u, 0xd1u, CsiphyParamDefault },
     { 0x0430u, 0x00u, 0u, CsiphyParamDefault },
     { 0x0400u, 0x8cu, 0u, CsiphyParamDefault },
     { 0x0438u, 0xfeu, 0u, CsiphyParamDefault },
@@ -79,7 +79,7 @@ static const CsiphyLaneReg kSm8750LaneRegsV240[ELDEN_CSIPHY_V240_TABLE_LEN] = {
     { 0x08a0u, 0x00u, 0u, CsiphyParamDefault },
     { 0x0890u, 0x0fu, 0u, CsiphyParamDefault },
     { 0x0898u, 0x08u, 0u, CsiphyParamDefault },
-    { 0x0894u, 0x07u, 1u, CsiphyParamDefault },
+    { 0x0894u, 0x07u, 0xd1u, CsiphyParamDefault },
     { 0x0830u, 0x00u, 0u, CsiphyParamDefault },
     { 0x0800u, 0x8cu, 0u, CsiphyParamDefault },
     { 0x0838u, 0xfeu, 0u, CsiphyParamDefault },
@@ -102,7 +102,7 @@ static const CsiphyLaneReg kSm8750LaneRegsV240[ELDEN_CSIPHY_V240_TABLE_LEN] = {
     { 0x0ca0u, 0x00u, 0u, CsiphyParamDefault },
     { 0x0c90u, 0x0fu, 0u, CsiphyParamDefault },
     { 0x0c98u, 0x08u, 0u, CsiphyParamDefault },
-    { 0x0c94u, 0x07u, 1u, CsiphyParamDefault },
+    { 0x0c94u, 0x07u, 0xd1u, CsiphyParamDefault },
     { 0x0c30u, 0x00u, 0u, CsiphyParamDefault },
     { 0x0c00u, 0x8cu, 0u, CsiphyParamDefault },
     { 0x0c38u, 0xfeu, 0u, CsiphyParamDefault },
@@ -125,7 +125,7 @@ static const CsiphyLaneReg kSm8750LaneRegsV240[ELDEN_CSIPHY_V240_TABLE_LEN] = {
     { 0x0ea0u, 0x00u, 0u, CsiphyParamDefault },
     { 0x0e90u, 0x0fu, 0u, CsiphyParamDefault },
     { 0x0e98u, 0x08u, 0u, CsiphyParamDefault },
-    { 0x0e94u, 0x07u, 1u, CsiphyParamDefault },
+    { 0x0e94u, 0x07u, 0xd1u, CsiphyParamDefault },
     { 0x0e30u, 0x00u, 0u, CsiphyParamDefault },
     { 0x0e28u, 0x04u, 0u, CsiphyParamDefault },
     { 0x0e00u, 0x80u, 0u, CsiphyParamDefault },
@@ -369,6 +369,21 @@ int elden_csiphy_clear_irqs(EldenCamCsiphy *phy, uint32_t *any_irq_out)
 
     phy->irq_clear_count++;
     if (any_irq_out) *any_irq_out = acc;
+    return 0;
+}
+
+int elden_csiphy_read_diag(const EldenCamCsiphy *phy, EldenCsiphyDiag *out)
+{
+    if (!phy || !out || !phy->initialized || !phy->io.read32) return -22;
+
+    uint32_t acc = 0u;
+    for (uint32_t i = 0u; i < ELDEN_CSIPHY_IRQ_STATUS_REGS; ++i) {
+        const uint32_t st = phy->io.read32(phy->io.ctx, CSIPHY_CMN_STATUS(i)) & 0xffu;
+        out->common_status[i] = st;
+        acc |= st;
+    }
+    out->status_or = acc;
+    out->mipi_status = phy->io.read32(phy->io.ctx, CSIPHY_SM8750_MIPI_STATUS_OFFSET);
     return 0;
 }
 

@@ -44,6 +44,7 @@ extern "C" {
 
 /* SM8750 CSIPHY v2.4.0 common register block offsets. */
 #define CSIPHY_SM8750_CMN_OFFSET            0x1000u
+#define CSIPHY_SM8750_MIPI_STATUS_OFFSET    0x1058u /* Vendor csiphy_v2_4_0 MIPI status */
 #define CSIPHY_SM8750_CMN_STATUS_OFFSET     0x138u
 #define CSIPHY_CMN_CTRL(n)                  (CSIPHY_SM8750_CMN_OFFSET + 0x4u * (uint32_t)(n))
 #define CSIPHY_CMN_STATUS(n)                (CSIPHY_SM8750_CMN_OFFSET + CSIPHY_SM8750_CMN_STATUS_OFFSET + 0x4u * (uint32_t)(n))
@@ -144,6 +145,15 @@ int elden_csiphy_enable(EldenCamCsiphy *phy, const EldenCsiphyConfig *cfg);
 /* Read COMMON_STATUS0..10 (0x1138..0x1160), mirror to COMMON_CTRL22..32, strobe CTRL10,
  * and clear CTRL22..32. Returns OR-ed status bits in *any_irq_out if non-NULL. */
 int elden_csiphy_clear_irqs(EldenCamCsiphy *phy, uint32_t *any_irq_out);
+
+typedef struct {
+    uint32_t common_status[ELDEN_CSIPHY_IRQ_STATUS_REGS]; /* COMMON_STATUS0..10 (0x1138..0x1160) */
+    uint32_t status_or;                                   /* Bitwise OR of common_status[0..10] */
+    uint32_t mipi_status;                                 /* Vendor MIPI status (0x1058) */
+} EldenCsiphyDiag;
+
+/* Read-only diagnostic snapshot of CSIPHY COMMON_STATUS0..10 and MIPI status (0x1058). */
+int elden_csiphy_read_diag(const EldenCamCsiphy *phy, EldenCsiphyDiag *out);
 
 /* Clean power-down: clear pending IRQs, mask CTRL11..21, power down CTRL5 = 0 and CTRL6 = 0. */
 int elden_csiphy_disable(EldenCamCsiphy *phy);

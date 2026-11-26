@@ -3935,10 +3935,11 @@ static uint32_t scanoutCoverKey(IOSurfaceRef surface) {
  const uint32_t id=IOSurfaceGetID(surface);
  return id?id:((uint32_t)((uintptr_t)surface>>4)|0x80000000u);
 }
-// /chosen elden-scanout-seed-bump=1 (NATIVE_METAL_SCANOUT_SEED_BUMP), a diagnostic arm: after the GPU completes a render server's command
-// buffer, every screen-size IOSurface it wrote is locked and unlocked for writing (no cache sync), which moves its seed as a CPU write
-// does, before the completed handlers run. If the compositor keys its per-buffer damage history on the seed, the stale half goes away.
-static bool scanoutSeedBumpOn() {static const bool on=getenv("NATIVE_METAL_SCANOUT_SEED_BUMP")!=nullptr && isRenderServer();return on;}
+// /chosen elden-scanout-seed-bump=1 (NATIVE_METAL_SCANOUT_SEED_BUMP): after the GPU completes a command buffer, every screen-size
+// IOSurface it wrote is locked and unlocked for writing (no cache sync), which moves its seed as a CPU write does, before the completed
+// handlers run. Enabled for all processes (not just render server) so Wallpaper/PosterBoard/SpringBoard screen-size IOSurfaces also bump
+// their seed when composited into Notification Center / lock-screen transitions.
+static bool scanoutSeedBumpOn() {static const bool on=getenv("NATIVE_METAL_SCANOUT_SEED_BUMP")!=nullptr;return on;}
 static std::atomic<uint64_t> gSeedBumps{0},gSeedBumpUs{0},gSeedBumpMaxUs{0},gSeedBumpFails{0};
 static void scanoutSeedBump(NSSet *surfaces) {
  for(NBTexture *texture in surfaces) {

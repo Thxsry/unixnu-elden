@@ -21,6 +21,7 @@
 #include <libkern/c++/OSSharedPtr.h>
 #include <libkern/crypto/sha2.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <kern/sched_prim.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
@@ -310,6 +311,9 @@ struct Controller {
     volatile bool spiReady = false;
     volatile uint32_t suspendReq = 0;
     volatile uint32_t suspendAck = 0;
+    thread_call_t resumeCall = nullptr;
+    volatile uint32_t resumeInFlight = 0;
+    volatile uint32_t resumeDsiMode = 0;
     uint32_t resumeCount = 0;
     volatile uint32_t *tlmmRegs = nullptr;
     volatile uint32_t irqEvent = 0;
@@ -870,36 +874,18 @@ void bringUpThread(void *, wait_result_t) {
 }
 }  // namespace
 
-// Synchronous TDDI sleep/wake hooks invoked by EldenLcd24B156 around Dual-DSI 0x28/0x10 and 0x11/0x29.
-// NT36536 is TDDI (Touch + Display integrated): DSI 0x10 Sleep In drops internal touch SRAM, so we
-// quiesce GPIO 162 IRQ + SPI4 before 0x28/0x10 and re-upload embedded CSOT firmware after 0x11/0x29.
-extern "C" void elden_touch_suspend(unsigned dsiMode) {
-    Controller *c = __atomic_load_n(&controller, __ATOMIC_ACQUIRE);
-    if (!c || c->stopping || !__atomic_load_n(&c->spiReady, __ATOMIC_ACQUIRE)) return;
-    __atomic_store_n(&c->suspendAck, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&c->suspendReq, 1u, __ATOMIC_RELEASE);
-    elden_touch_spi4_disarm_irq(&c->bus);
-    volatile uint32_t *regs = __atomic_load_n(&c->tlmmRegs, __ATOMIC_ACQUIRE);
-    if (regs) {
-        __asm__ volatile("dmb oshst" ::: "memory");
-        regs[Controller::kTouchGpioStatusOff / 4u] = 0u;
-        __asm__ volatile("dsb oshst" ::: "memory");
+static void touchResumeWorker(thread_call_param_t p0, thread_call_param_t) {
+    auto *c = static_cast<Controller *>(p0);
+    if (!c || c->stopping || !__atomic_load_n(&c->spiReady, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&c->suspendReq, __ATOMIC_ACQUIRE) == 0u) {
+        if (c) {
+            __atomic_store_n(&c->resumeInFlight, 0u, __ATOMIC_RELEASE);
+            thread_wakeup((event_t)&c->resumeInFlight);
+        }
+        return;
     }
-    thread_wakeup((event_t)&c->irqEvent);
-    unsigned waited = 0u;
-    while (waited < 300u && __atomic_load_n(&c->suspendAck, __ATOMIC_ACQUIRE) == 0u) {
-        IOSleep(2);
-        waited += 2u;
-    }
-    printf("elden-touch: suspend ok ack=%u wait_ms=%u dsi=%u frames=%u errors=%u\n",
-           __atomic_load_n(&c->suspendAck, __ATOMIC_ACQUIRE), waited, dsiMode, c->frames, c->errors);
-}
 
-extern "C" void elden_touch_resume(unsigned dsiMode) {
-    Controller *c = __atomic_load_n(&controller, __ATOMIC_ACQUIRE);
-    if (!c || c->stopping || !__atomic_load_n(&c->spiReady, __ATOMIC_ACQUIRE)) return;
-    if (__atomic_load_n(&c->suspendReq, __ATOMIC_ACQUIRE) == 0u) return;
-
+    const unsigned dsiMode = __atomic_load_n(&c->resumeDsiMode, __ATOMIC_ACQUIRE);
     unsigned waited = 0u;
     while (waited < 100u && __atomic_load_n(&c->suspendAck, __ATOMIC_ACQUIRE) == 0u) {
         IOSleep(2);
@@ -969,6 +955,58 @@ extern "C" void elden_touch_resume(unsigned dsiMode) {
         (void)elden_touch_spi4_arm_irq(&c->bus);
     }
     thread_wakeup((event_t)&c->irqEvent);
+    __atomic_store_n(&c->resumeInFlight, 0u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&c->resumeInFlight);
+}
+
+// TDDI sleep/wake hooks invoked by EldenLcd24B156 around Dual-DSI 0x28/0x10 and 0x11/0x29.
+// NT36536 is TDDI (Touch + Display integrated): DSI 0x10 Sleep In drops internal touch SRAM, so we
+// quiesce GPIO 162 IRQ + SPI4 before 0x28/0x10 and asynchronously re-upload embedded CSOT firmware
+// after 0x11/0x29 so display wake and backlight settle are never stalled by the ~250 ms SPI upload.
+extern "C" void elden_touch_suspend(unsigned dsiMode) {
+    Controller *c = __atomic_load_n(&controller, __ATOMIC_ACQUIRE);
+    if (!c || c->stopping || !__atomic_load_n(&c->spiReady, __ATOMIC_ACQUIRE)) return;
+    unsigned rwait = 0u;
+    while (rwait < 600u && __atomic_load_n(&c->resumeInFlight, __ATOMIC_ACQUIRE) != 0u) {
+        IOSleep(5);
+        rwait += 5u;
+    }
+    __atomic_store_n(&c->suspendAck, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&c->suspendReq, 1u, __ATOMIC_RELEASE);
+    elden_touch_spi4_disarm_irq(&c->bus);
+    volatile uint32_t *regs = __atomic_load_n(&c->tlmmRegs, __ATOMIC_ACQUIRE);
+    if (regs) {
+        __asm__ volatile("dmb oshst" ::: "memory");
+        regs[Controller::kTouchGpioStatusOff / 4u] = 0u;
+        __asm__ volatile("dsb oshst" ::: "memory");
+    }
+    thread_wakeup((event_t)&c->irqEvent);
+    unsigned waited = 0u;
+    while (waited < 300u && __atomic_load_n(&c->suspendAck, __ATOMIC_ACQUIRE) == 0u) {
+        IOSleep(2);
+        waited += 2u;
+    }
+    printf("elden-touch: suspend ok ack=%u wait_ms=%u rwait=%u dsi=%u frames=%u errors=%u\n",
+           __atomic_load_n(&c->suspendAck, __ATOMIC_ACQUIRE), waited, rwait, dsiMode, c->frames, c->errors);
+}
+
+extern "C" void elden_touch_resume(unsigned dsiMode) {
+    Controller *c = __atomic_load_n(&controller, __ATOMIC_ACQUIRE);
+    if (!c || c->stopping || !__atomic_load_n(&c->spiReady, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&c->suspendReq, __ATOMIC_ACQUIRE) == 0u) return;
+
+    __atomic_store_n(&c->resumeDsiMode, dsiMode, __ATOMIC_RELEASE);
+    if (!c->resumeCall) {
+        c->resumeCall = thread_call_allocate(touchResumeWorker, c);
+    }
+    if (c->resumeCall) {
+        if (__atomic_exchange_n(&c->resumeInFlight, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            thread_call_enter(c->resumeCall);
+        }
+        return;
+    }
+    __atomic_store_n(&c->resumeInFlight, 1u, __ATOMIC_RELEASE);
+    touchResumeWorker(c, nullptr);
 }
 
 // Called on the boot thread at the end of bsd_autoconf (native_legacy_display_late_probe).

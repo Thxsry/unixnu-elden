@@ -36,6 +36,11 @@ static inline void csid_wr(const EldenCamIfeRdi *ife, uint32_t off, uint32_t val
     ife->io.csid_write32(ife->io.ctx, off, val);
 }
 
+static inline uint32_t vfe_rd(const EldenCamIfeRdi *ife, uint32_t off)
+{
+    return ife->io.vfe_read32(ife->io.ctx, off);
+}
+
 static inline void vfe_wr(const EldenCamIfeRdi *ife, uint32_t off, uint32_t val)
 {
     ife->io.vfe_write32(ife->io.ctx, off, val);
@@ -58,10 +63,12 @@ static void csid_trigger_aup(EldenCamIfeRdi *ife, uint8_t rdi)
     if (ife->is_lite) {
         ife->lite_reg_update |= CSID980_LITE_AUP_RDI(rdi);
         csid_wr(ife, CSID980_LITE_RUP_AUP_CMD, ife->lite_reg_update);
+        ife->lite_reg_update &= ~CSID980_LITE_AUP_RDI(rdi);
     } else {
         ife->aup_mask |= CSID980_FULL_RUP_AUP_RDI(rdi);
         csid_wr(ife, CSID980_FULL_AUP_CMD, ife->aup_mask);
         csid_wr(ife, CSID980_FULL_RUP_AUP_CMD, CSID980_FULL_RUP_SET);
+        ife->aup_mask &= ~CSID980_FULL_RUP_AUP_RDI(rdi);
     }
 }
 
@@ -70,10 +77,12 @@ static void csid_trigger_rup(EldenCamIfeRdi *ife, uint8_t rdi)
     if (ife->is_lite) {
         ife->lite_reg_update |= CSID980_LITE_RUP_RDI(rdi);
         csid_wr(ife, CSID980_LITE_RUP_AUP_CMD, ife->lite_reg_update);
+        ife->lite_reg_update &= ~CSID980_LITE_RUP_RDI(rdi);
     } else {
         ife->rup_mask |= CSID980_FULL_RUP_AUP_RDI(rdi);
         csid_wr(ife, CSID980_FULL_RUP_CMD, ife->rup_mask);
         csid_wr(ife, CSID980_FULL_RUP_AUP_CMD, CSID980_FULL_RUP_SET);
+        ife->rup_mask &= ~CSID980_FULL_RUP_AUP_RDI(rdi);
     }
 }
 
@@ -155,10 +164,12 @@ static void csid_program_rx_and_rdi(EldenCamIfeRdi *ife, const EldenCamIfeStream
     const uint32_t bd_bit = CSID980_BUF_DONE_RDI_BIT(lite, rdi);
     csid_wr(ife, CSID980_BUF_DONE_IRQ_CLEAR(lite), bd_bit);
     csid_wr(ife, CSID980_BUF_DONE_IRQ_MASK(lite), enable ? bd_bit : 0u);
+    csid_wr(ife, CSID980_CSI2_RX_IRQ_CLEAR(lite), 0xffffffffu);
+    csid_wr(ife, CSID980_CSI2_RX_IRQ_MASK(lite), enable ? 0xffffffffu : 0u);
     csid_wr(ife, CSID980_IRQ_CMD, CSID980_IRQ_CMD_CLEAR);
 
     /* 3. RDI packet filter (CSI2_DT_RAW10 = 0x2b, VC, PAYLOAD_ONLY) + optional H/V crop. */
-    const uint32_t dt_id = (uint32_t)(cfg->virtual_channel & 0x03u);
+    const uint32_t dt_id = (uint32_t)(rdi & 0x03u);
     uint32_t cfg0 = CSID980_RDI_CFG0_RETIME_BS |
                     CSID980_RDI_CFG0_TIMESTAMP_EN |
                     CSID980_RDI_CFG0_TIMESTAMP_STB_SEL |
@@ -378,22 +389,23 @@ int elden_cam_ife_start(EldenCamIfeRdi *ife, const EldenCamIfeStreamCfg *cfg)
     ife->frame_started = false;
     ife->active_count = 0u;
 
-    /* 1. Program VFE-gen4 Write Master geometry & prime ping-pong slots (2 buffers). */
+    /* 1. Enable VFE-gen4 Write Master & configure CSID-980 RX + RDI (still halted: RDI_CTRL=0). */
     vfe_wm_configure_and_enable(ife, cfg->rdi_index);
+    csid_program_rx_and_rdi(ife, cfg, true);
+
+    /* 2. Prime ping-pong WM slots (2 buffers): latch each buffer address with its own AUP+RUP
+     *    so buf[1] never overwrites buf[0] in VFE_BUS_WM_IMAGE_ADDR before AUP consumes buf[0]. */
     for (uint8_t k = 0u; k < ELDEN_CAM_INIT_BUF_COUNT; ++k) {
         EldenCamDmaBuf b;
         (void)pending_pop(ife, &b);
         ife->active[k] = b;
         ife->active_count++;
         vfe_wm_program_addr(ife, cfg->rdi_index, b.iova);
-    }
-
-    /* 2. Configure CSID-980 RX + RDI stream, issue AUP+RUP x 2 (CAMSS_INIT_BUF_COUNT), start RDI. */
-    csid_program_rx_and_rdi(ife, cfg, true);
-    for (uint8_t k = 0u; k < ELDEN_CAM_INIT_BUF_COUNT; ++k) {
         csid_trigger_aup(ife, cfg->rdi_index);
         csid_trigger_rup(ife, cfg->rdi_index);
     }
+
+    /* 3. Start RDI stream. */
     csid_wr(ife, CSID980_RDI_CTRL(ife->is_lite, cfg->rdi_index), CSID980_RDI_CTRL_START_CMD);
 
     ife->streaming = true;
@@ -408,16 +420,25 @@ int elden_cam_ife_poll_irq(EldenCamIfeRdi *ife, EldenCamIfeIrqEvent *ev_out)
     const uint8_t rdi = ife->cfg.rdi_index;
 
     const uint32_t top_st = csid_rd(ife, CSID980_TOP_IRQ_STATUS(lite));
+    const uint32_t rx_st  = csid_rd(ife, CSID980_CSI2_RX_IRQ_STATUS(lite));
     const uint32_t bd_st  = csid_rd(ife, CSID980_BUF_DONE_IRQ_STATUS(lite));
     const uint32_t rdi_st = csid_rd(ife, CSID980_RDIN_IRQ_STATUS(lite, rdi));
-    if (top_st == UINT32_MAX || bd_st == UINT32_MAX || rdi_st == UINT32_MAX) return -5;
+    if (top_st == UINT32_MAX || rx_st == UINT32_MAX || bd_st == UINT32_MAX || rdi_st == UINT32_MAX) {
+        return -5;
+    }
 
     if (top_st) csid_wr(ife, CSID980_TOP_IRQ_CLEAR(lite), top_st);
+    if (rx_st)  csid_wr(ife, CSID980_CSI2_RX_IRQ_CLEAR(lite), rx_st);
     if (bd_st)  csid_wr(ife, CSID980_BUF_DONE_IRQ_CLEAR(lite), bd_st);
     if (rdi_st) csid_wr(ife, CSID980_RDIN_IRQ_CLEAR(lite, rdi), rdi_st);
-    if (top_st || bd_st || rdi_st) {
+    if (top_st || rx_st || bd_st || rdi_st) {
         csid_wr(ife, CSID980_IRQ_CMD, CSID980_IRQ_CMD_CLEAR);
     }
+
+    ife->top_irq_seen |= top_st;
+    ife->rx_irq_seen  |= rx_st;
+    ife->bd_irq_seen  |= bd_st;
+    ife->rdi_irq_seen |= rdi_st;
 
     EldenCamIfeIrqEvent ev;
     ev.sof = (rdi_st & CSID980_RDI_IRQ_CAMIF_SOF) != 0u;
@@ -426,6 +447,7 @@ int elden_cam_ife_poll_irq(EldenCamIfeRdi *ife, EldenCamIfeIrqEvent *ev_out)
     ev.buf_done = (bd_st & CSID980_BUF_DONE_RDI_BIT(lite, rdi)) != 0u;
     ev.overflow = (rdi_st & CSID980_RDI_IRQ_ERR_MASK) != 0u;
     ev.top_status = top_st;
+    ev.rx_status = rx_st;
     ev.buf_done_status = bd_st;
     ev.rdi_status = rdi_st;
     ev.sof_ts = 0ULL;
@@ -437,6 +459,7 @@ int elden_cam_ife_poll_irq(EldenCamIfeRdi *ife, EldenCamIfeIrqEvent *ev_out)
     }
 
     if (ev.rup_done) {
+        ife->rup_count++;
         csid_clear_rup_aup_state(ife, rdi);
     }
 
@@ -507,14 +530,12 @@ int elden_cam_ife_recover_overflow(EldenCamIfeRdi *ife)
         return -12;
     }
 
-    /* 4. Re-enable WM, re-program active ping-pong buffers, re-program CSID & restart. */
+    /* 4. Re-enable WM, re-program CSID, latch active ping-pong buffers with AUP+RUP, & restart. */
     ife->frame_started = false;
     vfe_wm_configure_and_enable(ife, rdi);
-    for (uint8_t k = 0u; k < ife->active_count; ++k) {
-        vfe_wm_program_addr(ife, rdi, ife->active[k].iova);
-    }
     csid_program_rx_and_rdi(ife, &ife->cfg, true);
     for (uint8_t k = 0u; k < ife->active_count; ++k) {
+        vfe_wm_program_addr(ife, rdi, ife->active[k].iova);
         csid_trigger_aup(ife, rdi);
         csid_trigger_rup(ife, rdi);
     }
@@ -537,11 +558,14 @@ int elden_cam_ife_stop(EldenCamIfeRdi *ife)
         csid_wr(ife, CSID980_RDI_CFG0(lite, rdi), cfg0 & ~CSID980_RDI_CFG0_EN);
     }
     vfe_wm_stop(ife, rdi);
+    if (ife->io.delay_us) ife->io.delay_us(ife->io.ctx, 2000u);
 
     csid_wr(ife, CSID980_RDIN_IRQ_MASK(lite, rdi), 0u);
+    csid_wr(ife, CSID980_CSI2_RX_IRQ_MASK(lite), 0u);
     csid_wr(ife, CSID980_BUF_DONE_IRQ_MASK(lite), 0u);
     csid_wr(ife, CSID980_TOP_IRQ_MASK(lite), 0u);
     csid_wr(ife, CSID980_RDIN_IRQ_CLEAR(lite, rdi), 0xffffffffu);
+    csid_wr(ife, CSID980_CSI2_RX_IRQ_CLEAR(lite), 0xffffffffu);
     csid_wr(ife, CSID980_BUF_DONE_IRQ_CLEAR(lite), 0xffffffffu);
     csid_wr(ife, CSID980_TOP_IRQ_CLEAR(lite), 0xffffffffu);
     csid_wr(ife, CSID980_IRQ_CMD, CSID980_IRQ_CMD_CLEAR);
@@ -552,6 +576,33 @@ int elden_cam_ife_stop(EldenCamIfeRdi *ife)
     ife->pending_head = 0u;
     ife->pending_tail = 0u;
     ife->pending_count = 0u;
+    return 0;
+}
+
+int elden_cam_ife_read_diag(const EldenCamIfeRdi *ife, EldenCamIfeDiag *out)
+{
+    if (!ife || !out || !ife->initialized) return -22;
+
+    const bool lite = ife->is_lite;
+    const uint8_t rdi = ife->cfg.rdi_index;
+    const uint32_t wm = VFEG4_RDI_WM(lite, rdi);
+
+    out->rx_cfg0        = csid_rd(ife, CSID980_CSI2_RX_CFG0(lite));
+    out->rx_cfg1        = csid_rd(ife, CSID980_CSI2_RX_CFG1(lite));
+    out->rdi_cfg0       = csid_rd(ife, CSID980_RDI_CFG0(lite, rdi));
+    out->rdi_ctrl       = csid_rd(ife, CSID980_RDI_CTRL(lite, rdi));
+    out->top_irq_status = csid_rd(ife, CSID980_TOP_IRQ_STATUS(lite));
+    out->rx_irq_status  = csid_rd(ife, CSID980_CSI2_RX_IRQ_STATUS(lite));
+    out->bd_irq_status  = csid_rd(ife, CSID980_BUF_DONE_IRQ_STATUS(lite));
+    out->rdi_irq_status = csid_rd(ife, CSID980_RDIN_IRQ_STATUS(lite, rdi));
+    out->wm_cfg         = vfe_rd(ife, VFEG4_WM_CFG(lite, wm));
+    out->wm_addr        = vfe_rd(ife, VFEG4_WM_IMAGE_ADDR(lite, wm));
+    out->wm_frame_incr  = vfe_rd(ife, VFEG4_WM_FRAME_INCR(lite, wm));
+    out->top_irq_seen   = ife->top_irq_seen;
+    out->rx_irq_seen    = ife->rx_irq_seen;
+    out->bd_irq_seen    = ife->bd_irq_seen;
+    out->rdi_irq_seen   = ife->rdi_irq_seen;
+    out->rup_count      = ife->rup_count;
     return 0;
 }
 

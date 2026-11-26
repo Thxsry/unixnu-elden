@@ -1887,11 +1887,18 @@ static void irisSessionWorker(void *param, wait_result_t)
             }
         }
         const uint64_t now = nowUs();
-        bool startDrain = !doPsc && readyIdx < 0 && !popBs && !s->pendingBsHead &&
+        bool anyInBusy = false;
+        for (uint32_t i = 0u; i < kNumInSlots; ++i) {
+            if (s->inSlots[i].inUse) { anyInBusy = true; break; }
+        }
+        const bool allEmitted = readyIdx < 0 && !popBs && !s->pendingBsHead && !anyInBusy &&
+                                !doPsc && !s->draining && !s->pscPending && !s->opscPending &&
+                                s->framesSubmitted > 0u && s->framesEmitted >= s->framesSubmitted;
+        bool startDrain = !doPsc && readyIdx < 0 && !popBs && !s->pendingBsHead && !allEmitted &&
                           s->drainReqPending && !s->draining &&
                           !closing && !failed && (s->outputStarted || now >= s->drainDeadline);
         bool finishDrain = readyIdx < 0 && s->drainReqPending &&
-                           (closing || failed ||
+                           (closing || failed || allEmitted ||
                             (s->draining && (s->drainLast || now >= s->drainDeadline)));
         uint64_t finishDrainReplyId = 0u;
         bool finishDrainResume = false;
@@ -2646,6 +2653,15 @@ extern "C" int elden_iris_dec_drain(EldenIrisDecSession *s, uint64_t reply_id)
         IOLockUnlock(s->lock);
         return 1; /* Nothing to drain: never send HFI_CMD_DRAIN to an empty session! */
     }
+    bool anyInFlight = (s->pendingBsCount > 0u) || s->draining || s->pscPending || s->opscPending;
+    for (uint32_t i = 0u; !anyInFlight && i < kNumInSlots; ++i)
+        if (s->inSlots[i].inUse) anyInFlight = true;
+    for (uint32_t i = 0u; !anyInFlight && i < s->numOutSlots; ++i)
+        if (s->outSlots[i].readyToEmit) anyInFlight = true;
+    if (!anyInFlight && s->framesEmitted >= s->framesSubmitted) {
+        IOLockUnlock(s->lock);
+        return 1; /* All submitted frames already emitted: skip redundant HFI_CMD_DRAIN/RESUME! */
+    }
     s->drainReqPending = true;
     s->drainReplyId = reply_id;
     s->drainDeadline = nowUs() + 2000000ULL;
@@ -2703,40 +2719,59 @@ extern "C" void elden_iris_dec_close(EldenIrisDecSession *s)
     IOLockUnlock(s->lock);
 
     if (c && elden_iris_decode_ready() && !s->failed) {
+        uint64_t stopOutMs = 0u, stopInMs = 0u, closeMs = 0u;
+        bool stopOutOk = !hadOut, stopInOk = !hadIn, closeOk = false;
         if (hadOut) {
+            const uint64_t t0 = nowUs();
             (void)irisSendSessCmd(c, s->sessionId, IRIS_HFI_CMD_STOP,
                                   IRIS_HFI_HOST_INTR_REQ | IRIS_HFI_HOST_RESP_REQ | IRIS_HFI_HOST_NON_DISC,
                                   IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_NONE, nullptr, 0u);
-            const uint64_t dl = nowUs() + 1000000ULL;
+            const uint64_t dl = t0 + 1000000ULL;
             IOLockLock(s->lock);
             while (!s->stopOutDone && !s->failed && nowUs() < dl) {
                 assert_wait_timeout((event_t)&s->waitEv, THREAD_UNINT, 20u, 1000u * NSEC_PER_USEC);
                 IOLockUnlock(s->lock); thread_block(THREAD_CONTINUE_NULL); IOLockLock(s->lock);
             }
+            stopOutOk = s->stopOutDone;
             IOLockUnlock(s->lock);
+            stopOutMs = (nowUs() - t0) / 1000ULL;
         }
         if (hadIn) {
+            const uint64_t t0 = nowUs();
             (void)irisSendSessCmd(c, s->sessionId, IRIS_HFI_CMD_STOP,
                                   IRIS_HFI_HOST_INTR_REQ | IRIS_HFI_HOST_RESP_REQ | IRIS_HFI_HOST_NON_DISC,
                                   IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_NONE, nullptr, 0u);
-            const uint64_t dl = nowUs() + 1000000ULL;
+            const uint64_t dl = t0 + 1000000ULL;
             IOLockLock(s->lock);
             while (!s->stopInDone && !s->failed && nowUs() < dl) {
                 assert_wait_timeout((event_t)&s->waitEv, THREAD_UNINT, 20u, 1000u * NSEC_PER_USEC);
                 IOLockUnlock(s->lock); thread_block(THREAD_CONTINUE_NULL); IOLockLock(s->lock);
             }
+            stopInOk = s->stopInDone;
             IOLockUnlock(s->lock);
+            stopInMs = (nowUs() - t0) / 1000ULL;
         }
-        (void)irisSendSessCmd(c, s->sessionId, IRIS_HFI_CMD_CLOSE,
-                              IRIS_HFI_HOST_INTR_REQ | IRIS_HFI_HOST_RESP_REQ | IRIS_HFI_HOST_NON_DISC,
-                              IRIS_HFI_PORT_NONE, IRIS_HFI_PAYLOAD_NONE, nullptr, 0u);
-        const uint64_t dl = nowUs() + 1000000ULL;
-        IOLockLock(s->lock);
-        while (!s->closeDone && !s->failed && nowUs() < dl) {
-            assert_wait_timeout((event_t)&s->waitEv, THREAD_UNINT, 20u, 1000u * NSEC_PER_USEC);
-            IOLockUnlock(s->lock); thread_block(THREAD_CONTINUE_NULL); IOLockLock(s->lock);
+        {
+            const uint64_t t0 = nowUs();
+            (void)irisSendSessCmd(c, s->sessionId, IRIS_HFI_CMD_CLOSE,
+                                  IRIS_HFI_HOST_INTR_REQ | IRIS_HFI_HOST_RESP_REQ | IRIS_HFI_HOST_NON_DISC,
+                                  IRIS_HFI_PORT_NONE, IRIS_HFI_PAYLOAD_NONE, nullptr, 0u);
+            const uint64_t dl = t0 + 1000000ULL;
+            IOLockLock(s->lock);
+            while (!s->closeDone && !s->failed && nowUs() < dl) {
+                assert_wait_timeout((event_t)&s->waitEv, THREAD_UNINT, 20u, 1000u * NSEC_PER_USEC);
+                IOLockUnlock(s->lock); thread_block(THREAD_CONTINUE_NULL); IOLockLock(s->lock);
+            }
+            closeOk = s->closeDone;
+            IOLockUnlock(s->lock);
+            closeMs = (nowUs() - t0) / 1000ULL;
         }
-        IOLockUnlock(s->lock);
+        if (!stopOutOk || !stopInOk || !closeOk || stopOutMs >= 100u || stopInMs >= 100u || closeMs >= 100u) {
+            printf("ELDEN-IRIS: dec_close sid=%u slow/timeout stopOut=%d(%llums) stopIn=%d(%llums) close=%d(%llums)\n",
+                   s->sessionId, stopOutOk ? 1 : 0, (unsigned long long)stopOutMs,
+                   stopInOk ? 1 : 0, (unsigned long long)stopInMs,
+                   closeOk ? 1 : 0, (unsigned long long)closeMs);
+        }
     }
 
     if (c) {

@@ -73,6 +73,7 @@ extern "C" {
 #define CSID980_TOP_IRQ_MASK(lite)          ((lite) ? 0x080u : 0x088u)
 #define CSID980_TOP_IRQ_CLEAR(lite)         ((lite) ? 0x084u : 0x08cu)
 #define CSID980_TOP_IRQ_RST_DONE            (1u << 0)
+#define CSID980_TOP_IRQ_CSI2_RX             (1u << 2)
 #define CSID980_TOP_IRQ_BUF_DONE(lite)      (1u << ((lite) ? 13u : 3u))
 #define CSID980_TOP_IRQ_RDI(lite, r)        (1u << (((lite) ? 8u : 16u) + (uint32_t)(r)))
 
@@ -81,16 +82,24 @@ extern "C" {
 #define CSID980_BUF_DONE_IRQ_CLEAR(lite)    ((lite) ? 0x094u : 0x0acu)
 #define CSID980_BUF_DONE_RDI_BIT(lite, r)   (1u << (((lite) ? 1u : 16u) + (uint32_t)(r)))
 
+#define CSID980_CSI2_RX_IRQ_STATUS(lite)    ((lite) ? 0x09cu : 0x0b4u)
+#define CSID980_CSI2_RX_IRQ_MASK(lite)      ((lite) ? 0x0a0u : 0x0b8u)
+#define CSID980_CSI2_RX_IRQ_CLEAR(lite)     ((lite) ? 0x0a4u : 0x0bcu)
+
 #define CSID980_RDIN_IRQ_STATUS(lite, r)    (((lite) ? 0x0ecu : 0x114u) + 0x10u * (uint32_t)(r))
 #define CSID980_RDIN_IRQ_MASK(lite, r)      (((lite) ? 0x0f0u : 0x118u) + 0x10u * (uint32_t)(r))
 #define CSID980_RDIN_IRQ_CLEAR(lite, r)     (((lite) ? 0x0f4u : 0x11cu) + 0x10u * (uint32_t)(r))
 
-/* Per-RDI IRQ status bits. */
+/* Per-RDI IRQ status bits (SM8750 CSID-980 / camss-csid-gen3).
+ * Note: BIT(9)=INFO_INPUT_EOF, BIT(10)=INFO_SUBSPL_EOF, BIT(11)=INFO_SUBSPL_SOF,
+ * BIT(12)=INFO_INPUT_SOF are normal frame-boundary events, NEVER overflow errors. */
+#define CSID980_RDI_IRQ_CAMIF_EOF           (1u << 3)
 #define CSID980_RDI_IRQ_CAMIF_SOF           (1u << 4)
-#define CSID980_RDI_IRQ_CAMIF_EOF           (1u << 5)
-#define CSID980_RDI_IRQ_OVERFLOW            (1u << 8)
-#define CSID980_RDI_IRQ_FIFO_OVERFLOW       (1u << 9)
-#define CSID980_RDI_IRQ_CCIF_VIOLATION      (1u << 10)
+#define CSID980_RDI_IRQ_INPUT_EOF           (1u << 9)
+#define CSID980_RDI_IRQ_INPUT_SOF           (1u << 12)
+#define CSID980_RDI_IRQ_OVERFLOW            (1u << 17)
+#define CSID980_RDI_IRQ_FIFO_OVERFLOW       (1u << 18)
+#define CSID980_RDI_IRQ_CCIF_VIOLATION      (1u << 19)
 #define CSID980_RDI_IRQ_ERR_MASK            (CSID980_RDI_IRQ_OVERFLOW | CSID980_RDI_IRQ_FIFO_OVERFLOW | CSID980_RDI_IRQ_CCIF_VIOLATION)
 #define CSID980_RDI_IRQ_RUP_DONE            (1u << 23)
 
@@ -210,11 +219,31 @@ typedef struct {
     bool buf_done;
     bool overflow;
     uint32_t top_status;
+    uint32_t rx_status;
     uint32_t buf_done_status;
     uint32_t rdi_status;
     uint64_t sof_ts;
     uint64_t eof_ts;
 } EldenCamIfeIrqEvent;
+
+typedef struct {
+    uint32_t rx_cfg0;
+    uint32_t rx_cfg1;
+    uint32_t rdi_cfg0;
+    uint32_t rdi_ctrl;
+    uint32_t top_irq_status;
+    uint32_t rx_irq_status;
+    uint32_t bd_irq_status;
+    uint32_t rdi_irq_status;
+    uint32_t wm_cfg;
+    uint32_t wm_addr;
+    uint32_t wm_frame_incr;
+    uint32_t top_irq_seen;
+    uint32_t rx_irq_seen;
+    uint32_t bd_irq_seen;
+    uint32_t rdi_irq_seen;
+    uint32_t rup_count;
+} EldenCamIfeDiag;
 
 typedef struct {
     EldenCamIfeIo io;
@@ -247,11 +276,16 @@ typedef struct {
     uint32_t sequence;
     uint32_t sof_count;
     uint32_t eof_count;
+    uint32_t rup_count;
     uint32_t frames_done;
     uint32_t frames_error;
     uint32_t underruns;
     uint32_t overflows;
     uint32_t recoveries;
+    uint32_t top_irq_seen;
+    uint32_t rx_irq_seen;
+    uint32_t bd_irq_seen;
+    uint32_t rdi_irq_seen;
     bool frame_started;
     bool initialized;
     bool streaming;
@@ -293,6 +327,9 @@ int elden_cam_ife_recover_overflow(EldenCamIfeRdi *ife);
 
 /* Clean stream teardown: stop RDI + WM, mask & clear IRQs, drain queues. */
 int elden_cam_ife_stop(EldenCamIfeRdi *ife);
+
+/* Read-only diagnostic snapshot of CSID-980 RX/RDI/IRQ + VFE-gen4 WM registers & seen IRQs. */
+int elden_cam_ife_read_diag(const EldenCamIfeRdi *ife, EldenCamIfeDiag *out);
 
 /* Pure integer MIPI CSI-2 RAW10 (4 pixels / 5 bytes) line packer & unpacker. */
 int elden_cam_raw10_pack_line(const uint16_t *in_px, uint8_t *out_mipi, uint32_t width);

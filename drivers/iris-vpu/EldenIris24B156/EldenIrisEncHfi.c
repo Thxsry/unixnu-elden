@@ -589,10 +589,10 @@ uint32_t elden_iris_enc_hfi_build_rc_caps(EldenIrisHfi *hfi, uint32_t session_id
     if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_MAINTAIN_MIN_QUALITY, IRIS_HFI_PORT_BITSTREAM,
                         IRIS_HFI_PAYLOAD_U32, 0u) != 0) return 0u;
     if (is_cbr) {
-        /* 120 ms HRD VBV buffer (>= 100 ms vpu35_4v.mbn multi-pipe floor) prevents huge
-         * initial frame-0 burst on low-bitrate high-entropy streams while keeping full 4-pipe speed. */
+        /* 500 ms HRD VBV buffer (>= 100 ms vpu35_4v.mbn multi-pipe floor) allows dynamic
+         * bitrate step increases to ramp promptly while keeping full 4-pipe throughput. */
         if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_VBV_DELAY, IRIS_HFI_PORT_BITSTREAM,
-                            IRIS_HFI_PAYLOAD_U32, 120u) != 0) return 0u;
+                            IRIS_HFI_PAYLOAD_U32, 500u) != 0) return 0u;
     }
     if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_MAX_GOP_FRAMES, IRIS_HFI_PORT_RAW,
                         IRIS_HFI_PAYLOAD_U32, gop) != 0) return 0u;
@@ -608,10 +608,10 @@ uint32_t elden_iris_enc_hfi_build_rc_caps(EldenIrisHfi *hfi, uint32_t session_id
                         IRIS_HFI_PAYLOAD_32_PACKED, min_qp) != 0) return 0u;
     if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_MAX_QP_PACKED, IRIS_HFI_PORT_BITSTREAM,
                         IRIS_HFI_PAYLOAD_32_PACKED, max_qp) != 0) return 0u;
-    if (cfg->rcMode == ELDEN_IRIS_ENC_RC_OFF) {
-        if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_QP_PACKED, IRIS_HFI_PORT_RAW,
-                            IRIS_HFI_PAYLOAD_32_PACKED, init_qp) != 0) return 0u;
-    }
+    /* Supply bitrate-scaled initial I/P/B QP for all RC modes so Frame 0 starts near
+     * steady-state QP instead of blowing firmware default QP (~24) on low-bitrate streams. */
+    if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_QP_PACKED, IRIS_HFI_PORT_RAW,
+                        IRIS_HFI_PAYLOAD_32_PACKED, init_qp) != 0) return 0u;
 
     return hdr->size;
 }
