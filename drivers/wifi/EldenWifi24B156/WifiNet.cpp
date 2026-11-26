@@ -23,6 +23,9 @@
 #include <net/if_media.h>
 #include <net/if_ether.h>
 #include <net/kpi_interface.h>
+#ifndef IFNET_SCHED_MODEL_NORMAL
+#define IFNET_SCHED_MODEL_NORMAL 0
+#endif
 extern "C" {
 #include <net/bpf.h>
 }
@@ -147,6 +150,9 @@ uint32_t gRxBulkAllocations, gRxAllocRetries;
 uint32_t gRxPendingPackets, gRxPendingBytes, gRxBatches, gRxLargestBatch;
 uint32_t gRxBatchSizes[7];   // batches of 1, 2-3, 4-7, 8-15, 16-31, 32-63 and 64 frames
 uint32_t gTxRefused;         // frames the module's transmit queue did not take
+uint32_t gTxInFlight;        // frames queued in Ath12kWifi awaiting transmit/release
+uint32_t gTxStartKicks;      // if_start invocations
+bool gLinkUp;                // cached station link state for TX pull / purge
 // log-wifi=1: the time each stage of a received frame takes on the WiFi thread (mach time units) and the order of TCP segments.
 bool gRxProfile;
 struct { uint64_t alloc, copy, input; } gRxTime;
@@ -181,17 +187,20 @@ void post_event(uint32_t code, const void *payload, size_t length) {
 // link state for the network configuration: the interface's flags and the stack's own link events
 void post_link(bool up) {
   gLinkUpMs = up ? continuous_ms() : 0;
+  __atomic_store_n(&gLinkUp, up, __ATOMIC_RELEASE);
 #if SHENG_WIFI_ETHERNET
   sheng_ethernet_wifi_link(up);   // the family posts the link events and sets the interface's flags
 #else
   if (!gIf) return;
   ifnet_set_flags(gIf, up ? IFF_RUNNING : 0, IFF_RUNNING);
+  if (!up) ifnet_purge(gIf);
   struct { struct net_event_data data; } payload; memset(&payload, 0, sizeof payload);
   payload.data.if_family = IFNET_FAMILY_ETHERNET; payload.data.if_unit = 0; snprintf(payload.data.if_name, sizeof payload.data.if_name, "en");
   struct kev_msg msg; memset(&msg, 0, sizeof msg);
   msg.vendor_code = KEV_VENDOR_APPLE; msg.kev_class = KEV_NETWORK_CLASS; msg.kev_subclass = KEV_DL_SUBCLASS; msg.event_code = up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF;
   msg.dv[0].data_length = sizeof payload; msg.dv[0].data_ptr = &payload;
   sheng_kev_post(&msg);
+  if (up) { ifnet_start(gIf); sheng_wifi_wake(); }
 #endif
 }
 
@@ -479,7 +488,11 @@ const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_l
 
 // ---- the interface ----
 int mbuf_read(void *context, size_t offset, void *destination, size_t length) { return mbuf_copydata(static_cast<mbuf_t>(context), offset, length, destination); }
-void mbuf_release(void *context) { mbuf_freem(static_cast<mbuf_t>(context)); }
+void mbuf_release(void *context) {
+  mbuf_freem(static_cast<mbuf_t>(context));
+  __atomic_sub_fetch(&gTxInFlight, 1u, __ATOMIC_ACQ_REL);
+}
+#if SHENG_WIFI_ETHERNET
 errno_t if_output(ifnet_t, mbuf_t m) {
   size_t length = mbuf_pkthdr_len(m);
   if (length >= 14 && length <= 2000) {
@@ -487,17 +500,26 @@ errno_t if_output(ifnet_t, mbuf_t m) {
     // The frame's kind, read in place when its first buffer holds all of it (an acknowledgement does).
     if (mbuf_len(m) >= length) note_frame(static_cast<const uint8_t *>(mbuf_data(m)), length, true);
     else note_packet(m, length, mbuf_read, true);
+    __atomic_add_fetch(&gTxInFlight, 1u, __ATOMIC_ACQ_REL);
     // A refused frame is counted (the traffic line shows the count); the first ones are also written out.
-    if (nw_wifi_tx_packet(m, length, mbuf_read, mbuf_release)) { if (gTxRefused++ < 8) log(6, "wifi-net: a frame was dropped (queue full)"); }
-    else {ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0); sheng_wifi_wake(); return 0;}
+    if (nw_wifi_tx_packet(m, length, mbuf_read, mbuf_release)) {
+      __atomic_sub_fetch(&gTxInFlight, 1u, __ATOMIC_ACQ_REL);
+      if (gTxRefused++ < 8) log(6, "wifi-net: a frame was dropped (queue full)");
+    } else {
+      ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0); sheng_wifi_wake(); return 0;
+    }
   }
   mbuf_freem(m);
   return 0;
 }
-void if_event_stub(ifnet_t, const struct kev_msg *) {}
-#if SHENG_WIFI_ETHERNET
 int ethernet_output(mbuf_t m) { return if_output(gIf, m); }
+#else
+void if_start(ifnet_t) {
+  __atomic_add_fetch(&gTxStartKicks, 1u, __ATOMIC_RELAXED);
+  sheng_wifi_wake();
+}
 #endif
+void if_event_stub(ifnet_t, const struct kev_msg *) {}
 
 // ---- Apple80211 ----
 void fill_channel(channel &c, uint32_t mhz) {
@@ -1044,6 +1066,46 @@ void autoJoin(void *, wait_result_t) {
 
 }  // namespace
 
+// Pull a bounded batch of TX packets from XNU's classq/FQ-CoDel send queue on the Wi-Fi worker thread.
+extern "C" bool sheng_wifi_net_pull_tx(void) {
+#if SHENG_WIFI_ETHERNET
+  return false;
+#else
+  if (!gIf || !__atomic_load_n(&gLinkUp, __ATOMIC_ACQUIRE)) return false;
+  static constexpr uint32_t kTxInFlightCap = 512u;
+  static constexpr uint32_t kTxBatchMax = 64u;
+  const uint32_t inflight = __atomic_load_n(&gTxInFlight, __ATOMIC_ACQUIRE);
+  if (inflight >= kTxInFlightCap) return false;
+  const uint32_t room = kTxInFlightCap - inflight;
+  const uint32_t budget = room < kTxBatchMax ? room : kTxBatchMax;
+  mbuf_t head = nullptr, tail = nullptr;
+  u_int32_t cnt = 0, len = 0;
+  if (ifnet_dequeue_multi(gIf, budget, &head, &tail, &cnt, &len) != 0 || !head) return false;
+  bool queued = false;
+  while (head) {
+    mbuf_t m = head;
+    head = mbuf_nextpkt(m);
+    mbuf_setnextpkt(m, nullptr);
+    const size_t length = mbuf_pkthdr_len(m);
+    if (length >= 14 && length <= 2000) {
+      bpf_tap_out(gIf, DLT_EN10MB, m, nullptr, 0);
+      if (mbuf_len(m) >= length) note_frame(static_cast<const uint8_t *>(mbuf_data(m)), length, true);
+      else note_packet(m, length, mbuf_read, true);
+      __atomic_add_fetch(&gTxInFlight, 1u, __ATOMIC_ACQ_REL);
+      if (nw_wifi_tx_packet(m, length, mbuf_read, mbuf_release) == 0) {
+        ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0);
+        queued = true;
+        continue;
+      }
+      __atomic_sub_fetch(&gTxInFlight, 1u, __ATOMIC_ACQ_REL);
+      if (gTxRefused++ < 8) log(6, "wifi-net: a frame was dropped (queue full)");
+    }
+    mbuf_freem(m);
+  }
+  return queued;
+#endif
+}
+
 // Rows for the board log (none before the network side started): what the receive path handed to the stack, the sizes of its
 // batches and, with log-wifi=1, where its time on the WiFi thread went and in which order TCP segments arrived (note_order).
 extern "C" unsigned sheng_wifi_rx_rows(char rows[][120], unsigned max) {
@@ -1100,15 +1162,16 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
       mac[4], mac[5], gIf ? "attached" : "not yet named");
 #else
   struct ifnet_init_eparams p; memset(&p, 0, sizeof p);
-  p.ver = IFNET_INIT_CURRENT_VERSION; p.len = sizeof p; p.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO; p.name = "en"; p.unit = 0; p.family = IFNET_FAMILY_ETHERNET; p.subfamily = IFNET_SUBFAMILY_WIFI; p.type = IFT_ETHER;
-  p.output = if_output; p.demux = ether_demux; p.add_proto = ether_add_proto; p.del_proto = ether_del_proto; p.check_multi = ether_check_multi; p.framer = ether_frameout;
+  p.ver = IFNET_INIT_CURRENT_VERSION; p.len = sizeof p; p.flags = IFNET_INIT_NX_NOAUTO; p.name = "en"; p.unit = 0; p.family = IFNET_FAMILY_ETHERNET; p.subfamily = IFNET_SUBFAMILY_WIFI; p.type = IFT_ETHER;
+  p.start = if_start; p.output_sched_model = IFNET_SCHED_MODEL_NORMAL; p.sndq_maxlen = 1024;
+  p.demux = ether_demux; p.add_proto = ether_add_proto; p.del_proto = ether_del_proto; p.check_multi = ether_check_multi; p.framer = ether_frameout;
   p.ioctl = if_ioctl; p.event = if_event_stub; static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }; p.broadcast_addr = bcast; p.broadcast_len = 6;
   // Without NX_NOAUTO the stack puts a compatibility nexus in front of a Wi-Fi "en" interface, and its input no longer goes through the
   // interface's own input thread.
   ifnet_t ifp = nullptr; errno_t e = ifnet_allocate_extended(&p, &ifp);
   if (e || !ifp) { log(3, "wifi-net: ifnet allocation failed: %d", e); return; }
-  ifnet_set_mtu(ifp, 1500); ifnet_set_flags(ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff); ifnet_set_baudrate(ifp, 54000000ULL);
-  ifnet_set_hdrlen(ifp, 14); ifnet_set_addrlen(ifp, 6); ifnet_set_eflags(ifp, IFEF_ENQUEUE_MULTI, IFEF_ENQUEUE_MULTI);
+  ifnet_set_mtu(ifp, 1500); ifnet_set_flags(ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff); ifnet_set_baudrate(ifp, 1200000000ULL);
+  ifnet_set_hdrlen(ifp, 14); ifnet_set_addrlen(ifp, 6);
   e = ifnet_attach(ifp, nullptr);
   if (e) { log(3, "wifi-net: ifnet attach failed: %d", e); ifnet_release(ifp); return; }
   ifnet_set_lladdr(ifp, mac, 6);

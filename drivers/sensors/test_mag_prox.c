@@ -19,18 +19,18 @@ static uint32_t f32_bits(float v)
 
 static void test_mag_convert(void)
 {
-    /* 1. Default TB322FC 180-deg Z mount: ios = (-ssc_x, -ssc_y, +ssc_z) in Q16.16 uT. */
+    /* 1. Default TB322FC SSC body frame matches Apple iOS body frame: ios = (+ssc_x, +ssc_y, +ssc_z) in Q16.16 uT. */
     uint32_t raw[3] = { f32_bits(25.5f), f32_bits(-40.25f), f32_bits(48.75f) };
     int32_t out[3] = { 0, 0, 0 };
     elden_sns_convert_mag(raw, 0u, out);
-    assert(out[0] == -(int32_t)(25.5 * 65536.0));    /* -1671168 */
-    assert(out[1] ==  (int32_t)(40.25 * 65536.0));   /* +2637824 */
+    assert(out[0] ==  (int32_t)(25.5 * 65536.0));    /* +1671168 */
+    assert(out[1] == -(int32_t)(40.25 * 65536.0));   /* -2637824 */
     assert(out[2] ==  (int32_t)(48.75 * 65536.0));   /* +3194880 */
 
     /* Exact +/-1.0 uT and +/-0.0 uT. */
     uint32_t unit[3] = { 0x3f800000u, 0xbf800000u, 0x3f800000u }; /* (+1, -1, +1) */
     elden_sns_convert_mag(unit, 0u, out);
-    assert(out[0] == -65536 && out[1] == 65536 && out[2] == 65536);
+    assert(out[0] == 65536 && out[1] == -65536 && out[2] == 65536);
 
     uint32_t zeros[3] = { 0x00000000u, 0x80000000u, 0x00000001u }; /* +0, -0, subnormal */
     elden_sns_convert_mag(zeros, 0u, out);
@@ -38,33 +38,33 @@ static void test_mag_convert(void)
 
     /* 2. sns-mag-axis override bitmask (bit0..3: FLIP_X, FLIP_Y, FLIP_Z, SWAP_XY before flips). */
     uint32_t distinct[3] = { f32_bits(10.0f), f32_bits(20.0f), f32_bits(30.0f) };
-    /* Baseline (-x, -y, +z) = (-10, -20, +30) */
+    /* Baseline (+x, +y, +z) = (+10, +20, +30) */
     elden_sns_convert_mag(distinct, 0u, out);
-    assert(out[0] == -10 * 65536 && out[1] == -20 * 65536 && out[2] == 30 * 65536);
+    assert(out[0] ==  10 * 65536 && out[1] ==  20 * 65536 && out[2] ==  30 * 65536);
 
     elden_sns_convert_mag(distinct, ELDEN_SNS_AXIS_FLIP_X, out);
-    assert(out[0] ==  10 * 65536 && out[1] == -20 * 65536 && out[2] == 30 * 65536);
+    assert(out[0] == -10 * 65536 && out[1] ==  20 * 65536 && out[2] ==  30 * 65536);
 
     elden_sns_convert_mag(distinct, ELDEN_SNS_AXIS_FLIP_Y, out);
-    assert(out[0] == -10 * 65536 && out[1] ==  20 * 65536 && out[2] == 30 * 65536);
+    assert(out[0] ==  10 * 65536 && out[1] == -20 * 65536 && out[2] ==  30 * 65536);
 
     elden_sns_convert_mag(distinct, ELDEN_SNS_AXIS_FLIP_Z, out);
-    assert(out[0] == -10 * 65536 && out[1] == -20 * 65536 && out[2] == -30 * 65536);
+    assert(out[0] ==  10 * 65536 && out[1] ==  20 * 65536 && out[2] == -30 * 65536);
 
-    /* SWAP_XY swaps (-10, -20) -> (-20, -10). */
+    /* SWAP_XY swaps (+10, +20) -> (+20, +10). */
     elden_sns_convert_mag(distinct, ELDEN_SNS_AXIS_SWAP_XY, out);
-    assert(out[0] == -20 * 65536 && out[1] == -10 * 65536 && out[2] == 30 * 65536);
+    assert(out[0] ==  20 * 65536 && out[1] ==  10 * 65536 && out[2] ==  30 * 65536);
 
-    /* SWAP_XY | FLIP_X flips the post-swap X (-20 -> +20), leaving Y=-10. */
+    /* SWAP_XY | FLIP_X flips the post-swap X (+20 -> -20), leaving Y=+10. */
     elden_sns_convert_mag(distinct, ELDEN_SNS_AXIS_SWAP_XY | ELDEN_SNS_AXIS_FLIP_X, out);
-    assert(out[0] ==  20 * 65536 && out[1] == -10 * 65536 && out[2] == 30 * 65536);
+    assert(out[0] == -20 * 65536 && out[1] ==  10 * 65536 && out[2] ==  30 * 65536);
 
-    /* All 4 bits set: swap -> (-20, -10, +30), flip all -> (+20, +10, -30). */
+    /* All 4 bits set: swap -> (+20, +10, +30), flip all -> (-20, -10, -30). */
     elden_sns_convert_mag(distinct,
                           ELDEN_SNS_AXIS_SWAP_XY | ELDEN_SNS_AXIS_FLIP_X |
                           ELDEN_SNS_AXIS_FLIP_Y | ELDEN_SNS_AXIS_FLIP_Z,
                           out);
-    assert(out[0] == 20 * 65536 && out[1] == 10 * 65536 && out[2] == -30 * 65536);
+    assert(out[0] == -20 * 65536 && out[1] == -10 * 65536 && out[2] == -30 * 65536);
 
     /* 3. NaN / +Inf / -Inf -> 0 (never garbage or crash). */
     uint32_t specials[3] = { 0x7fc00000u, 0x7f800000u, 0xff800000u }; /* qNaN, +Inf, -Inf */
@@ -78,14 +78,14 @@ static void test_mag_convert(void)
     /* 4. Saturation near/above +/-32768 uT (Q16.16 INT32_MAX limit). */
     uint32_t sat_pos[3] = { f32_bits(40000.0f), f32_bits(1.0e20f), f32_bits(1.0e38f) };
     elden_sns_convert_mag(sat_pos, 0u, out);
-    assert(out[0] == -INT32_MAX);
-    assert(out[1] == -INT32_MAX);
+    assert(out[0] ==  INT32_MAX);
+    assert(out[1] ==  INT32_MAX);
     assert(out[2] ==  INT32_MAX);
 
     uint32_t sat_neg[3] = { f32_bits(-40000.0f), f32_bits(-1.0e20f), f32_bits(-1.0e38f) };
     elden_sns_convert_mag(sat_neg, 0u, out);
-    assert(out[0] ==  INT32_MAX);
-    assert(out[1] ==  INT32_MAX);
+    assert(out[0] == -INT32_MAX);
+    assert(out[1] == -INT32_MAX);
     assert(out[2] == -INT32_MAX);
 
     /* 5. ReportInterval clamping (0=pause, nonzero -> [20000, 100000] us -> [10, 50] Hz). */

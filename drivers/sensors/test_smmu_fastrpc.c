@@ -669,22 +669,28 @@ static void test_imu_math(void)
     assert(elden_sns_f32_to_iofixed(0x7fc00000u, ELDEN_SNS_SCALE_ACCEL_G_NUM, ELDEN_SNS_SCALE_ACCEL_G_SHIFT) == 0);
     assert(elden_sns_f32_to_iofixed(0x7f800000u, ELDEN_SNS_SCALE_ACCEL_G_NUM, ELDEN_SNS_SCALE_ACCEL_G_SHIFT) == 0);
 
-    /* 2. TB322FC face-up accel: raw SSC (0, 0, +9.80665) -> Apple (0, 0, -1.0 G) */
+    /* 2. TB322FC face-up & upright portrait accel: raw SSC -> Apple (-ssc / g) */
     uint32_t raw_faceup[3] = { 0x00000000u, 0x00000000u, 0x411ce80au };
     int32_t out[3] = {0};
     elden_sns_convert_accel(raw_faceup, 0u, out);
     assert(out[0] == 0 && out[1] == 0 && out[2] <= -65535 && out[2] >= -65537);
+    uint32_t raw_portrait[3] = { 0x00000000u, 0x411ce80au, 0x00000000u };
+    elden_sns_convert_accel(raw_portrait, 0u, out);
+    assert(out[0] == 0 && out[1] <= -65535 && out[1] >= -65537 && out[2] == 0);
+    uint32_t raw_land_left[3] = { 0x411ce80au, 0x00000000u, 0x00000000u };
+    elden_sns_convert_accel(raw_land_left, 0u, out);
+    assert(out[0] <= -65535 && out[0] >= -65537 && out[1] == 0 && out[2] == 0);
 
-    /* 3. TB322FC gyro: raw SSC (+1.0, -1.0, +1.0 rad/s) -> deg/s: (-57.2958, +57.2958, +57.2958) */
+    /* 3. TB322FC gyro: raw SSC (+1.0, -1.0, +1.0 rad/s) -> deg/s: (+57.2958, -57.2958, +57.2958) */
     uint32_t raw_gyro[3] = { 0x3f800000u, 0xbf800000u, 0x3f800000u };
     elden_sns_convert_gyro(raw_gyro, true, 0u, out);
     int32_t exp_deg = 3754936; /* round(57.2957795 * 65536) */
-    assert(out[0] >= -exp_deg - 4 && out[0] <= -exp_deg + 4);
-    assert(out[1] >=  exp_deg - 4 && out[1] <=  exp_deg + 4);
+    assert(out[0] >=  exp_deg - 4 && out[0] <=  exp_deg + 4);
+    assert(out[1] >= -exp_deg - 4 && out[1] <= -exp_deg + 4);
     assert(out[2] >=  exp_deg - 4 && out[2] <=  exp_deg + 4);
-    /* rad/s mode: (-1.0, +1.0, +1.0) */
+    /* rad/s mode: (+1.0, -1.0, +1.0) */
     elden_sns_convert_gyro(raw_gyro, false, 0u, out);
-    assert(out[0] == -65536 && out[1] == 65536 && out[2] == 65536);
+    assert(out[0] == 65536 && out[1] == -65536 && out[2] == 65536);
 
     /* 4. Integer Hz -> IEEE-754 float32 bits */
     assert(elden_sns_hz_to_f32bits(100u) == 0x42c80000u);

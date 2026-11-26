@@ -238,7 +238,7 @@ unsigned nw_wifi_wait_ms(unsigned maximum) {
 void nw_wifi_set_platform(const struct lx_platform *p) { lx_plat = p; }
 int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) {
   lx_plat = p; nw_board = b; ath12k_debug_mask = 0; /* Keep info/warnings and counters; skip HTT/WMI debug formatting in normal traffic. */
-  nw_wifi_buffer_pool_configure(1024 * 1024);
+  nw_wifi_buffer_pool_configure(4 * 1024 * 1024);
   lx_root_init(); lx_log_tap = log_tap; nw_qrtr_init();
   int r = nw_mainline_init(); lx_log(3, "ELDEN_INIT nw_wifi.c:1 nw_mainline_init rc=%d", r); if (r) goto fail;
   r = lx_init_cfg80211_init(); lx_log(3, "ELDEN_INIT nw_wifi.c:2 lx_init_cfg80211_init rc=%d", r); if (r) goto fail;
@@ -286,7 +286,7 @@ static void receive_report(void) {
 /* Returns nonzero while traffic moves (frames arrived or frames wait to be sent): the board then calls again at once instead of sleeping.
  * lx_pump's own result is no guide, every handler is offered a look on each call. */
 int nw_wifi_step(void) {
-  static unsigned last_frames; nw_wifi_control_poll(); lx_pump(); nw_mainline_run(); wmi_stuck();
+  static unsigned last_frames; nw_wifi_control_poll(); nw_mainline_run(); lx_pump(); wmi_stuck();
   static u64 next_signal;
   if (g_hw && lx_now_ms() >= next_signal) {
     next_signal = lx_now_ms() + 1000;

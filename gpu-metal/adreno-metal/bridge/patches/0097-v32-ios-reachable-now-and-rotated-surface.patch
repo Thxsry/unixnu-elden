@@ -1,0 +1,310 @@
+diff --git a/crates/metal2vulkan-runtime/src/buffer_texture.rs b/crates/metal2vulkan-runtime/src/buffer_texture.rs
+index ec9cf2b..3b97c80 100644
+--- a/crates/metal2vulkan-runtime/src/buffer_texture.rs
++++ b/crates/metal2vulkan-runtime/src/buffer_texture.rs
+@@ -1514,7 +1514,13 @@ fn shape_over(
+     }
+     let rotation = match u8::try_from(descriptor.rotation) {
+         Ok(0) => None,
+-        Ok(rotation) => Some(turned_plane(call, &texture, rotation, &buffer)?),
++        Ok(rotation) => Some(turned_plane_for(
++            call,
++            &texture,
++            rotation,
++            &buffer,
++            descriptor.framebuffer_only,
++        )?),
+         Err(_) => return Err(internal("a rotation past the descriptor's check")),
+     };
+     let shape = |kind| Shape {
+@@ -1575,6 +1581,16 @@ pub(super) fn turned_plane(
+     texture: &BufferTexture,
+     rotation: u8,
+     buffer: &BufferFacts,
++) -> Result<(u8, Placed), Error> {
++    turned_plane_for(call, texture, rotation, buffer, false)
++}
++
++pub(super) fn turned_plane_for(
++    call: &'static str,
++    texture: &BufferTexture,
++    rotation: u8,
++    buffer: &BufferFacts,
++    framebuffer_only: bool,
+ ) -> Result<(u8, Placed), Error> {
+     let measured = texture.offset.is_multiple_of(LINEAR_ALIGNMENT)
+         && texture.bytes_per_row.is_multiple_of(LINEAR_ALIGNMENT)
+@@ -1583,7 +1599,14 @@ pub(super) fn turned_plane(
+     if !measured {
+         return Err(Error::NotImplemented(RuntimeGap::RotatedTexture));
+     }
+-    covers_its_row(texture).map_err(|problem| refusal_error(call, problem.into()))?;
++    // iPadOS QuartzCore creates landscape scanout textures (e.g. 2432x1520, rotation=3,
++    // framebufferOnly=YES) over a portrait IOSurface (1520x2432, bytesPerRow=6080). Its
++    // stored extent is checked below by `plan_buffer_texture(&stored, buffer)`; the rotated
++    // render pass accesses the plane solely via `RotatedCopies`, while `check_rotated_reach`
++    // refuses overlapping unrotated rows on CPU/blit paths.
++    if !(framebuffer_only && rotated::quarter(rotation)) {
++        covers_its_row(texture).map_err(|problem| refusal_error(call, problem.into()))?;
++    }
+     let [width, height, depth] = texture.layout.extent;
+     let [width, height] = rotated::stored_extent(rotation, [width, height]);
+     let stored = BufferTexture {
+diff --git a/crates/metal2vulkan-runtime/src/host_memory.rs b/crates/metal2vulkan-runtime/src/host_memory.rs
+index 20edba6..ad91d22 100644
+--- a/crates/metal2vulkan-runtime/src/host_memory.rs
++++ b/crates/metal2vulkan-runtime/src/host_memory.rs
+@@ -925,18 +925,18 @@ pub(super) fn mapped_writable(start: u64, end: u64) -> bool {
+ /// there frees or remaps memory under a no-copy buffer it still holds (Core Animation's render
+ /// server, whose buffers outlive their memory in its caches), which Metal keeps no address of
+ /// after it wired the pages.
+-#[cfg(target_os = "macos")]
+-pub(super) fn reachable_now(start: u64, end: u64, writes: bool) -> bool {
++#[cfg(any(target_os = "macos", target_os = "ios"))]
++pub(crate) fn reachable_now(start: u64, end: u64, writes: bool) -> bool {
+     let needs = match writes {
+         true => libc::VM_PROT_READ | libc::VM_PROT_WRITE,
+         false => libc::VM_PROT_READ,
+     };
+     mapped_with(start, end, needs)
+ }
+-/// [`reachable_now`] off macOS: the pages stay mapped until their release runs
++/// [`reachable_now`] off macOS/iOS: the pages stay mapped until their release runs
+ /// (`HostMemory::new`), and no comparison asks.
+-#[cfg(not(target_os = "macos"))]
+-pub(super) fn reachable_now(_start: u64, _end: u64, _writes: bool) -> bool {
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
++pub(crate) fn reachable_now(_start: u64, _end: u64, _writes: bool) -> bool {
+     true
+ }
+ /// Whether the regions of this task over `[start, end)` cover it without a gap, each with all of
+diff --git a/crates/metal2vulkan-runtime/src/host_ram/copy.rs b/crates/metal2vulkan-runtime/src/host_ram/copy.rs
+index 2a1a798..c1a7980 100644
+--- a/crates/metal2vulkan-runtime/src/host_ram/copy.rs
++++ b/crates/metal2vulkan-runtime/src/host_ram/copy.rs
+@@ -736,10 +736,26 @@ impl StagedGather {
+         let device = command_buffer.device().clone();
+         let region = (command_buffer.state().uploads).unset(&device, self.length)?;
+         let started = Instant::now();
++        let all_readable = span_reachable(
++            self.pieces.iter().map(|&(host, length, _)| (host, length)),
++            false,
++        );
+         for &(host, length, at) in &self.pieces {
+-            // SAFETY: the piece's host bytes lie in the RAM's ranges (`pieces`), which stay
+-            // mapped and readable while `ram` holds the RAM (`HostRam::new`); the region is
+-            // memory of the runtime's own, apart from them.
++            if length == 0 {
++                continue;
++            }
++            if !all_readable {
++                let reachable = host
++                    .checked_add(length)
++                    .is_some_and(|end| crate::host_memory::reachable_now(host, end, false));
++                if !reachable {
++                    region.zero(at, length);
++                    continue;
++                }
++            }
++            // SAFETY: the piece's host bytes lie in the RAM's ranges (`pieces`) and were checked
++            // readable right before this copy (`reachable_now`); the region is memory of the
++            // runtime's own, apart from them.
+             unsafe { region.copy_in(at, host as *const u8, length) };
+         }
+         let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+@@ -807,11 +823,25 @@ impl StagedScatter {
+         let region = (self.region.get())
+             .ok_or_else(|| internal("a staged scatter drained before its staging"))?;
+         let started = Instant::now();
++        let all_writable = span_reachable(
++            self.pieces.iter().map(|&(host, length, _)| (host, length)),
++            true,
++        );
+         for &(host, length, at) in &self.pieces {
+-            // SAFETY: the piece's host bytes lie in the RAM's ranges (`pieces`), which stay
+-            // mapped, readable and writable while `_ram` holds the RAM (`HostRam::new`); the
+-            // region is memory of the runtime's own, apart from them, and no command writes it
+-            // any more.
++            if length == 0 {
++                continue;
++            }
++            if !all_writable {
++                let reachable = host
++                    .checked_add(length)
++                    .is_some_and(|end| crate::host_memory::reachable_now(host, end, true));
++                if !reachable {
++                    continue;
++                }
++            }
++            // SAFETY: the piece's host bytes lie in the RAM's ranges (`pieces`) and were checked
++            // writable right before this copy (`reachable_now`); the region is memory of the
++            // runtime's own, apart from them, and no command writes it any more.
+             unsafe { region.copy_out(at, host as *mut u8, length) };
+         }
+         let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+@@ -820,6 +850,26 @@ impl StagedScatter {
+     }
+ }
+ 
++fn span_reachable(pieces: impl Iterator<Item = (u64, u64)>, writes: bool) -> bool {
++    let mut bounds: Option<(u64, u64)> = None;
++    for (host, length) in pieces {
++        if length == 0 {
++            continue;
++        }
++        let Some(end) = host.checked_add(length) else {
++            return false;
++        };
++        bounds = Some(match bounds {
++            Some((lo, hi)) => (lo.min(host), hi.max(end)),
++            None => (host, end),
++        });
++    }
++    match bounds {
++        Some((lo, hi)) => crate::host_memory::reachable_now(lo, hi, writes),
++        None => true,
++    }
++}
++
+ /// The side of a staged copy that is not the RAM, as the GPU's copy between it and the region of
+ /// the arena takes it ([`StagedGather`], [`StagedScatter`]).
+ pub(crate) enum Target {
+diff --git a/crates/metal2vulkan-runtime/src/shadow_splice.rs b/crates/metal2vulkan-runtime/src/shadow_splice.rs
+index e6e7a31..3852a32 100644
+--- a/crates/metal2vulkan-runtime/src/shadow_splice.rs
++++ b/crates/metal2vulkan-runtime/src/shadow_splice.rs
+@@ -75,6 +75,7 @@
+ use super::buffer::Buffer;
+ use super::encoder::RecordedSegment;
+ use super::error::{internal, Error};
++use super::host_memory;
+ use super::in_place::{Access, InPlaceChecks, PagesClass, RowEnds, Verdict};
+ use super::row_copies::RowCopies;
+ use super::shadow_merge::ShadowMerge;
+@@ -607,13 +608,46 @@ pub(super) struct MergeDrain {
+     pub(super) pieces: Vec<(u64, u64, u64)>,
+ }
+ 
++fn span_writable(pieces: impl Iterator<Item = (u64, u64)>) -> bool {
++    let mut bounds: Option<(u64, u64)> = None;
++    for (host, length) in pieces {
++        if length == 0 {
++            continue;
++        }
++        let Some(end) = host.checked_add(length) else {
++            return false;
++        };
++        bounds = Some(match bounds {
++            Some((lo, hi)) => (lo.min(host), hi.max(end)),
++            None => (host, end),
++        });
++    }
++    match bounds {
++        Some((lo, hi)) => host_memory::reachable_now(lo, hi, true),
++        None => true,
++    }
++}
++
+ impl MergeDrain {
+     /// Store each byte of each piece whose changed byte differs from its kept one
+     /// ([`store_differing`]): the CPU's writes to every other byte of the pages meanwhile stay.
+     /// The bytes compared.
+     fn run(&self) -> u64 {
++        let all_writable =
++            span_writable(self.pieces.iter().map(|&(host, _, length)| (host, length)));
+         let mut compared = 0;
+         for &(host, at, length) in &self.pieces {
++            if length == 0 {
++                continue;
++            }
++            if !all_writable {
++                let reachable = host
++                    .checked_add(length)
++                    .is_some_and(|end| host_memory::reachable_now(host, end, true));
++                if !reachable {
++                    continue;
++                }
++            }
+             // SAFETY: both hold `length` bytes from there (the merge's scratch, a `Shared` buffer
+             // the merge holds, mapped while it lives), which the GPU's copies wrote before the
+             // batches this step follows completed, and which no command writes any more.
+@@ -623,10 +657,9 @@ impl MergeDrain {
+                     std::slice::from_raw_parts((self.changed + at) as *const u8, length as usize),
+                 )
+             };
+-            // SAFETY: the piece's host bytes lie in the truth's pages, which stay mapped until the
+-            // command buffer completes, after this step (it holds the texture over them until
+-            // then, [`ShadowSplices`]); another thread may write them meanwhile, with stores of
+-            // its own.
++            // SAFETY: the piece's host bytes lie in the truth's pages and were checked writable
++            // right before this store (`reachable_now`); another thread may write them meanwhile,
++            // with stores of its own.
+             unsafe { store_differing(host as *mut u8, kept, changed) };
+             compared += length;
+         }
+@@ -663,12 +696,23 @@ impl ShadowSplices {
+         for write in &self.0 {
+             match write {
+                 HostWrite::Splice(drain) => {
++                    let all_writable =
++                        span_writable(drain.pieces.iter().map(|&(host, length, _)| (host, length)));
+                     for &(host, length, at) in &drain.pieces {
+-                        // SAFETY: the piece's host bytes lie in the truth's pages (its texels'
+-                        // bytes, `image` and `staged`), which stay mapped until the command buffer
+-                        // completes, after this step (it holds the texture over them until then);
+-                        // the region is memory of the runtime's own, apart from them, and no
+-                        // command writes it any more.
++                        if length == 0 {
++                            continue;
++                        }
++                        if !all_writable {
++                            let reachable = host
++                                .checked_add(length)
++                                .is_some_and(|end| host_memory::reachable_now(host, end, true));
++                            if !reachable {
++                                continue;
++                            }
++                        }
++                        // SAFETY: the piece's host bytes lie in the truth's pages and were checked
++                        // writable right before this copy (`reachable_now`); the region is memory
++                        // of the runtime's own, apart from them, and no command writes it any more.
+                         unsafe { drain.region.copy_out(at, host as *mut u8, length) };
+                     }
+                 }
+diff --git a/crates/metal2vulkan-runtime/src/texture/rotation.rs b/crates/metal2vulkan-runtime/src/texture/rotation.rs
+index 8701414..6b3bb78 100644
+--- a/crates/metal2vulkan-runtime/src/texture/rotation.rs
++++ b/crates/metal2vulkan-runtime/src/texture/rotation.rs
+@@ -98,7 +98,7 @@ impl Texture {
+     /// access and blits address them, run past its buffer (the module docs).
+     pub(crate) fn check_rotated_reach(&self) -> Result<(), Error> {
+         match self.buffer_texels() {
+-            Some(texels) if !texels.reached() => {
++            Some(texels) if !texels.reached() || texels.plane_rows_overlap() => {
+                 Err(Error::NotImplemented(RuntimeGap::RotatedTexture))
+             }
+             _ => Ok(()),
+diff --git a/crates/metal2vulkan-runtime/src/upload.rs b/crates/metal2vulkan-runtime/src/upload.rs
+index 0c0bce3..6f450c9 100644
+--- a/crates/metal2vulkan-runtime/src/upload.rs
++++ b/crates/metal2vulkan-runtime/src/upload.rs
+@@ -394,6 +394,19 @@ impl Upload {
+         }
+     }
+ 
++    /// Zero `len` bytes of the region from its byte `at`, cut to the region.
++    pub(super) fn zero(&self, at: u64, len: u64) {
++        let Some(mapped) = self.buffer.mapped_contents() else {
++            unreachable!("upload chunks are Shared buffers")
++        };
++        let len = len.min(self.len.saturating_sub(at)) as usize;
++        // SAFETY: `[offset + at, offset + at + len)` lies inside the region, which no other
++        // region overlaps and no submitted command reads yet.
++        unsafe {
++            std::ptr::write_bytes(mapped.as_ptr().add((self.offset + at) as usize), 0, len);
++        }
++    }
++
+     /// Copy the `len` bytes of the region from its byte `at` to `to`: a staged scatter's bytes
+     /// into the pages, by a host step (`host_ram/copy.rs`). A copy past the region is cut to it.
+     ///

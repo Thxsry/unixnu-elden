@@ -51,6 +51,10 @@ extern volatile int native_owner_data_status;
 
 namespace {
 
+static int gAlsOverrideLux = -1;
+static uint64_t gAlsOverrideLastAbs = 0u;
+static int32_t gAlsOverrideLastVal = -1;
+
 constexpr uint32_t kLocalNode       = 1u;
 constexpr uint32_t kLocatorPort     = 1u;
 constexpr uint32_t kSscClientPort   = 2u;
@@ -1603,7 +1607,7 @@ static void sensorsMainThread(void *arg, wait_result_t)
             }
         }
 
-        /* Drain latest Ambient Light sample. */
+        /* Drain latest Ambient Light sample (or root-only kern.elden_als_override test lux). */
         AlsSampleItem alsItem = {};
         bool haveAls = false;
         IOLockLock(st->sampleLock);
@@ -1613,7 +1617,28 @@ static void sensorsMainThread(void *arg, wait_result_t)
             haveAls = true;
         }
         IOLockUnlock(st->sampleLock);
-        if (haveAls) {
+        int32_t alsOv = __atomic_load_n(&gAlsOverrideLux, __ATOMIC_ACQUIRE);
+        if (alsOv >= 0) {
+            uint64_t nowAbs = mach_absolute_time();
+            uint64_t dtNs = 0;
+            absolutetime_to_nanoseconds(nowAbs - gAlsOverrideLastAbs, &dtNs);
+            if (gAlsOverrideLastAbs == 0u || dtNs >= 250000000ull || alsOv != gAlsOverrideLastVal) {
+                bool ovChanged = (alsOv != gAlsOverrideLastVal);
+                gAlsOverrideLastAbs = nowAbs;
+                gAlsOverrideLastVal = alsOv;
+                uint32_t lux = (uint32_t)alsOv;
+                if (lux > ELDEN_ALS_MAX_LUX) lux = ELDEN_ALS_MAX_LUX;
+                if (st->alsSvc) {
+                    (void)elden_als_service_dispatch(st->alsSvc, lux, lux, nowAbs);
+                }
+                if (loggedAls < 10u || ovChanged || (loggedAls % 16u) == 0u) {
+                    printf("ELDEN-SNS-P2: als#%u override lux=%u\n", loggedAls, lux);
+                }
+                ++loggedAls;
+            }
+        } else if (haveAls) {
+            gAlsOverrideLastAbs = 0u;
+            gAlsOverrideLastVal = -1;
             drained = true;
             uint32_t lux = elden_sns_f32_to_u32_clamped(alsItem.luxBits, ELDEN_ALS_MAX_LUX);
             uint32_t adc = elden_sns_f32_to_u32_clamped(alsItem.adcBits, UINT32_MAX);
@@ -1741,6 +1766,11 @@ static void sensorsMainThread(void *arg, wait_result_t)
 }
 
 } // namespace
+
+extern "C" void elden_als_set_override(int32_t lux)
+{
+    __atomic_store_n(&gAlsOverrideLux, lux, __ATOMIC_RELEASE);
+}
 
 extern "C" void elden_sensors_probe(void)
 {

@@ -122,12 +122,15 @@ static inline int32_t elden_sns_neg_i32(int32_t v)
 }
 
 /* Convert raw TB322FC SSC accelerometer IEEE-754 float32 triplet (m/s^2) to Apple IOHIDEvent IOFixed (G):
- *   TB322FC 180-deg Z mount (-x, -y, +z) combined with Apple gravity negation (-iio / g):
- *     ios_x = +ssc_x / 9.80665, ios_y = +ssc_y / 9.80665, ios_z = -ssc_z / 9.80665. */
+ *   TB322FC SSC outputs standard Android body frame (upright Portrait = (0, +g, 0), FaceUp = (0, 0, +g)).
+ *   Apple IOHIDEvent uses gravity-aligned G (upright Portrait = (0, -1, 0), FaceUp = (0, 0, -1)):
+ *     ios_x = -ssc_x / 9.80665, ios_y = -ssc_y / 9.80665, ios_z = -ssc_z / 9.80665. */
 static inline void elden_sns_convert_accel(const uint32_t raw_bits[3], uint32_t axis_mask, int32_t out_fixed[3])
 {
-    int32_t x =  elden_sns_f32_to_iofixed(raw_bits[0], ELDEN_SNS_SCALE_ACCEL_G_NUM, ELDEN_SNS_SCALE_ACCEL_G_SHIFT);
-    int32_t y =  elden_sns_f32_to_iofixed(raw_bits[1], ELDEN_SNS_SCALE_ACCEL_G_NUM, ELDEN_SNS_SCALE_ACCEL_G_SHIFT);
+    int32_t x =  elden_sns_neg_i32(
+                 elden_sns_f32_to_iofixed(raw_bits[0], ELDEN_SNS_SCALE_ACCEL_G_NUM, ELDEN_SNS_SCALE_ACCEL_G_SHIFT));
+    int32_t y =  elden_sns_neg_i32(
+                 elden_sns_f32_to_iofixed(raw_bits[1], ELDEN_SNS_SCALE_ACCEL_G_NUM, ELDEN_SNS_SCALE_ACCEL_G_SHIFT));
     int32_t z =  elden_sns_neg_i32(
                  elden_sns_f32_to_iofixed(raw_bits[2], ELDEN_SNS_SCALE_ACCEL_G_NUM, ELDEN_SNS_SCALE_ACCEL_G_SHIFT));
 
@@ -142,14 +145,15 @@ static inline void elden_sns_convert_accel(const uint32_t raw_bits[3], uint32_t 
 }
 
 /* Convert raw TB322FC SSC gyroscope IEEE-754 float32 triplet (rad/s) to Apple IOHIDEvent IOFixed (deg/s or rad/s):
- *   TB322FC 180-deg Z rotation (det=+1 pseudovector): ios_gx = -ssc_gx, ios_gy = -ssc_gy, ios_gz = +ssc_gz. */
+ *   TB322FC SSC body frame matches Apple iOS body frame (+X right, +Y up, +Z out of screen):
+ *     ios_gx = +ssc_gx, ios_gy = +ssc_gy, ios_gz = +ssc_gz. */
 static inline void elden_sns_convert_gyro(const uint32_t raw_bits[3], bool to_deg, uint32_t axis_mask, int32_t out_fixed[3])
 {
     int64_t num = to_deg ? ELDEN_SNS_SCALE_GYRO_DEG_NUM   : ELDEN_SNS_SCALE_GYRO_RAD_NUM;
     int     sh  = to_deg ? ELDEN_SNS_SCALE_GYRO_DEG_SHIFT : ELDEN_SNS_SCALE_GYRO_RAD_SHIFT;
 
-    int32_t x = elden_sns_neg_i32(elden_sns_f32_to_iofixed(raw_bits[0], num, sh));
-    int32_t y = elden_sns_neg_i32(elden_sns_f32_to_iofixed(raw_bits[1], num, sh));
+    int32_t x = elden_sns_f32_to_iofixed(raw_bits[0], num, sh);
+    int32_t y = elden_sns_f32_to_iofixed(raw_bits[1], num, sh);
     int32_t z = elden_sns_f32_to_iofixed(raw_bits[2], num, sh);
 
     if (axis_mask & ELDEN_SNS_AXIS_SWAP_XY)  { int32_t t = x; x = y; y = t; }
@@ -169,12 +173,12 @@ static inline void elden_sns_convert_gyro(const uint32_t raw_bits[3], bool to_de
 
 /* Convert raw TB322FC SSC magnetometer IEEE-754 float32 triplet (uT) to Apple IOHIDEvent IOFixed (uT):
  *   locationd CLMagnetometer expects Q16.16 directly in uT (scale 1.0 = 1<<30 >> 30).
- *   TB322FC 180-deg Z mount (matching gyro, det=+1): ios_mx = -ssc_mx, ios_my = -ssc_my, ios_mz = +ssc_mz.
+ *   TB322FC SSC body frame matches Apple iOS body frame: ios_mx = +ssc_mx, ios_my = +ssc_my, ios_mz = +ssc_mz.
  *   Optional sns-mag-axis override bitmask (bit0..3: FLIP_X/Y/Z, SWAP_XY before flips). Zero FP ops! */
 static inline void elden_sns_convert_mag(const uint32_t raw_bits[3], uint32_t axis_mask, int32_t out_fixed[3])
 {
-    int32_t x = elden_sns_neg_i32(elden_sns_f32_to_iofixed(raw_bits[0], ELDEN_SNS_SCALE_MAG_UT_NUM, ELDEN_SNS_SCALE_MAG_UT_SHIFT));
-    int32_t y = elden_sns_neg_i32(elden_sns_f32_to_iofixed(raw_bits[1], ELDEN_SNS_SCALE_MAG_UT_NUM, ELDEN_SNS_SCALE_MAG_UT_SHIFT));
+    int32_t x = elden_sns_f32_to_iofixed(raw_bits[0], ELDEN_SNS_SCALE_MAG_UT_NUM, ELDEN_SNS_SCALE_MAG_UT_SHIFT);
+    int32_t y = elden_sns_f32_to_iofixed(raw_bits[1], ELDEN_SNS_SCALE_MAG_UT_NUM, ELDEN_SNS_SCALE_MAG_UT_SHIFT);
     int32_t z = elden_sns_f32_to_iofixed(raw_bits[2], ELDEN_SNS_SCALE_MAG_UT_NUM, ELDEN_SNS_SCALE_MAG_UT_SHIFT);
 
     if (axis_mask & ELDEN_SNS_AXIS_SWAP_XY) { int32_t t = x; x = y; y = t; }

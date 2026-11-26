@@ -284,7 +284,7 @@ void nw_mainline_signal_update(const u8 *bssid, int signal) {
 static int queue_packet(struct tx_packet *packet) {
   unsigned length = packet->length; packet->next = NULL;
   lx_shared_spin_lock(&boundary_lock);
-  if (stopping || status.state != NW_STA_UP || tx_count >= 256 || tx_bytes + length > 512 * 1024) {
+  if (stopping || status.state != NW_STA_UP || tx_count >= 1024 || tx_bytes + length > 2048 * 1024) {
     lx_shared_spin_unlock(&boundary_lock); lx_free(packet); return -ENOBUFS;
   }
   packet->epoch = epoch;
@@ -306,7 +306,7 @@ int nw_wifi_tx_packet(void *context, size_t length, nw_packet_reader reader, voi
 }
 static void transmit(void) {
   u64 started = lx_now_ns();
-  for (unsigned budget = 0; budget < 64; budget++) {
+  for (unsigned budget = 0; budget < 128; budget++) {
     lx_shared_spin_lock(&boundary_lock); struct tx_packet *item = tx_head;
     bool allowed = !stopping && status.state == NW_STA_UP && item && item->epoch == epoch;
     if (item) { tx_head = item->next; if (!tx_head) tx_tail = NULL; tx_count--; tx_bytes -= item->length; }
@@ -329,7 +329,7 @@ static void transmit(void) {
     }
     if (item->release) item->release(item->context);
     lx_free(item);
-    if (lx_now_ns() - started >= 2000000ULL) return;
+    if (lx_now_ns() - started >= 4000000ULL) return;
   }
 }
 void nw_mainline_run(void) {

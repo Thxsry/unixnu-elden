@@ -69,10 +69,14 @@ int elden_wifi_dma_arena_alloc(EldenWifiDmaArena *a,const void *token,uint64_t e
 }
 static const EldenWifiDmaBlock *range(const EldenWifiDmaArena *a,uint64_t offset,size_t bytes) {
     if(offset<4096||offset>=a->bytes||!bytes||bytes>a->bytes-offset)return 0;
-    for(uint32_t i=0;i<a->count;i++) {
-        const EldenWifiDmaBlock *b=&a->blocks[i];
-        if(b->used&&offset>=b->offset&&offset-b->offset<b->requested&&
-           bytes<=b->requested-(offset-b->offset))return b;
+    uint32_t lo=0,hi=a->count;
+    while(lo<hi) {
+        uint32_t mid=lo+((hi-lo)>>1);
+        const EldenWifiDmaBlock *b=&a->blocks[mid];
+        if(offset<b->offset)hi=mid;
+        else if(offset>=(uint64_t)b->offset+b->bytes)lo=mid+1;
+        else return (b->used&&offset-b->offset<b->requested&&
+                     bytes<=b->requested-(offset-b->offset))?b:0;
     }
     return 0;
 }
@@ -82,20 +86,26 @@ int elden_wifi_dma_arena_free(EldenWifiDmaArena *a,const void *token,uint64_t ep
     uintptr_t p=(uintptr_t)cpu,base=(uintptr_t)a->cpu;
     if(p<base||p-base>=a->bytes)return -22;
     uint32_t offset=(uint32_t)(p-base);
-    for(uint32_t i=0;i<a->count;i++) {
-        EldenWifiDmaBlock *b=&a->blocks[i];
-        if(!b->used||b->offset!=offset)continue;
-        if((bytes&&bytes!=b->requested)||(bus&&bus!=a->iova+offset))return -22;
-        a->used-=b->bytes;a->live--;b->used=0;b->requested=0;
-        if(i+1<a->count&&!a->blocks[i+1].used) {
-            b->bytes+=a->blocks[i+1].bytes;
-            memmove(&a->blocks[i+1],&a->blocks[i+2],(a->count-i-2)*sizeof(*b));a->count--;
+    uint32_t lo=0,hi=a->count;
+    while(lo<hi) {
+        uint32_t mid=lo+((hi-lo)>>1);
+        EldenWifiDmaBlock *b=&a->blocks[mid];
+        if(offset<b->offset)hi=mid;
+        else if(offset>b->offset)lo=mid+1;
+        else {
+            if(!b->used)return -22;
+            if((bytes&&bytes!=b->requested)||(bus&&bus!=a->iova+offset))return -22;
+            a->used-=b->bytes;a->live--;b->used=0;b->requested=0;
+            if(mid+1<a->count&&!a->blocks[mid+1].used) {
+                b->bytes+=a->blocks[mid+1].bytes;
+                memmove(&a->blocks[mid+1],&a->blocks[mid+2],(a->count-mid-2)*sizeof(*b));a->count--;
+            }
+            if(mid&&!a->blocks[mid-1].used) {
+                a->blocks[mid-1].bytes+=b->bytes;
+                memmove(&a->blocks[mid],&a->blocks[mid+1],(a->count-mid-1)*sizeof(*b));a->count--;
+            }
+            return 0;
         }
-        if(i&&!a->blocks[i-1].used) {
-            a->blocks[i-1].bytes+=b->bytes;
-            memmove(&a->blocks[i],&a->blocks[i+1],(a->count-i-1)*sizeof(*b));a->count--;
-        }
-        return 0;
     }
     return -22;
 }

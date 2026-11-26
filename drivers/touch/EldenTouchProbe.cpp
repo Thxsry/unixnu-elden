@@ -39,6 +39,7 @@ extern const uint8_t elden_touch_firmware[];
 extern const uint32_t elden_touch_firmware_size;
 extern int (*elden_usb_input_hook)(const char *);
 extern int elden_buttons_inject_usage(uint32_t usage, uint32_t pressed);
+extern void elden_als_set_override(int32_t lux) __attribute__((weak_import));
 extern void elden_bind_ncc0(unsigned core);
 extern IOReturn armcpu_spi_share(uint32_t intid, void (*handler)(void *), void *context) __attribute__((weak_import));
 }
@@ -538,6 +539,25 @@ EldenInputRequest pendingInput;
 
 // Called with the USB console lock held. Only parse and publish the request here.
 int queueInput(const char *line) {
+    if (!strncmp(line, "als ", 4)) {
+        const char *p = line + 4;
+        bool neg = (*p == '-');
+        if (neg) ++p;
+        if (*p < '0' || *p > '9') return 0;
+        int32_t v = 0;
+        while (*p >= '0' && *p <= '9') {
+            if (v < 100000) v = v * 10 + (*p - '0');
+            ++p;
+        }
+        if (*p != '\0') return 0;
+        if (neg) v = -1;
+        else if (v > 100000) v = 100000;
+        if (&elden_als_set_override) {
+            elden_als_set_override(v);
+            return 1;
+        }
+        return 0;
+    }
     EldenInputRequest request{};
     if (!eldenInputParse(line, request)) return 0;
     unsigned idle = InputIdle;

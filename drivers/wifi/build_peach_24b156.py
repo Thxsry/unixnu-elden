@@ -28,7 +28,7 @@ LINUX_ARCHIVE = WIFI_ROOT / 'linux-runtime-export/linux.tar.gz'
 SUPPLICANT_ARCHIVE = WIFI_ROOT / 'wpa_supplicant-2.12.tar.gz'
 BACKPORT_DIR = WIFI_ROOT / 'prepared-peach'
 LLVM_BIN = Path('/opt/homebrew/opt/llvm/bin')
-KERNEL_REF = Path(os.environ.get('ELDEN_KERNEL_REF', './build/kernel/kernel.macho'))
+KERNEL_REF = Path('<ELDEN_REPO>/drivers/.24b156-home-direct.v3/out/elden/ipados-27.2.1-24B156/elden-ufs_ipados27_display/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf')
 TRIPLE = 'arm64e-apple-ios27.0'
 
 
@@ -453,6 +453,52 @@ def stage_component(out: Path) -> Path:
     )
     mainline_c.write_text(ml_txt)
 
+    # 9) Wi-Fi TX throughput & backpressure fixes (Tier 2):
+    #    - Run nw_mainline_run() before lx_pump() so TX frames submit before completion/RX polling
+    #    - Grow DMA SKB buffer pool from 1 MiB to 4 MiB for high-rate TCP bursts
+    #    - Grow boundary TX queue (256/512 KiB -> 1024/2048 KiB) and transmit() burst budget (64/2ms -> 128/4ms)
+    #    - Skip redundant lx_dma_sync() on DMA_TO_DEVICE unmap (device-read-only TX completion)
+    nwwifi_c = module / 'src/nw_wifi.c'
+    nww_txt = nwwifi_c.read_text()
+    pool_target = '  nw_wifi_buffer_pool_configure(1024 * 1024);'
+    assert nww_txt.count(pool_target) == 1, 'nw_wifi buffer pool target mismatch'
+    nww_txt = nww_txt.replace(pool_target, '  nw_wifi_buffer_pool_configure(4 * 1024 * 1024);', 1)
+    step_target = '  static unsigned last_frames; nw_wifi_control_poll(); lx_pump(); nw_mainline_run(); wmi_stuck();'
+    assert nww_txt.count(step_target) == 1, 'nw_wifi step order target mismatch'
+    nww_txt = nww_txt.replace(
+        step_target,
+        '  static unsigned last_frames; nw_wifi_control_poll(); nw_mainline_run(); lx_pump(); wmi_stuck();',
+        1,
+    )
+    nwwifi_c.write_text(nww_txt)
+
+    ml_txt = mainline_c.read_text()
+    q_target = '  if (stopping || status.state != NW_STA_UP || tx_count >= 256 || tx_bytes + length > 512 * 1024) {'
+    assert ml_txt.count(q_target) == 1, 'nw_mainline queue_packet limit mismatch'
+    ml_txt = ml_txt.replace(
+        q_target,
+        '  if (stopping || status.state != NW_STA_UP || tx_count >= 1024 || tx_bytes + length > 2048 * 1024) {',
+        1,
+    )
+    bud_target = '  for (unsigned budget = 0; budget < 64; budget++) {'
+    assert ml_txt.count(bud_target) == 1, 'nw_mainline transmit budget mismatch'
+    ml_txt = ml_txt.replace(bud_target, '  for (unsigned budget = 0; budget < 128; budget++) {', 1)
+    ns_target = '    if (lx_now_ns() - started >= 2000000ULL) return;'
+    assert ml_txt.count(ns_target) == 1, 'nw_mainline transmit time budget mismatch'
+    ml_txt = ml_txt.replace(ns_target, '    if (lx_now_ns() - started >= 4000000ULL) return;', 1)
+    mainline_c.write_text(ml_txt)
+
+    lxos_h = module / 'shim/include/lx_os.h'
+    lxos_txt = lxos_h.read_text()
+    unmap_target = '#define dma_unmap_single(d, h, n, dir) lx_dma_sync(d, h, n, dir)'
+    assert lxos_txt.count(unmap_target) == 1, 'lx_os dma_unmap_single target mismatch'
+    lxos_txt = lxos_txt.replace(
+        unmap_target,
+        '#define dma_unmap_single(d, h, n, dir) ((dir) == DMA_TO_DEVICE ? (void)0 : lx_dma_sync((d), (h), (n), (dir)))',
+        1,
+    )
+    lxos_h.write_text(lxos_txt)
+
     (module / 'out/elden-24b156-prepared.json').write_text(json.dumps(identity, indent=2) + '\n')
     print('[stage] prepared Peach HW2.0 component tree cleanly')
     return module
@@ -584,7 +630,7 @@ def build_kernel_runtime(module: Path, out: Path) -> Path:
     external = sorted(undef - defined)
     kernel_syms = set()
     if KERNEL_REF.is_file():
-        kr = subprocess.check_output([str(LLVM_BIN / 'llvm-nm'), '-g', '--defined-only', str(KERNEL_REF)], text=True)
+        kr = subprocess.check_output(['xcrun', 'nm', '-g', '--defined-only', str(KERNEL_REF)], text=True)
         for line in kr.splitlines():
             parts = line.split()
             if len(parts) == 3:

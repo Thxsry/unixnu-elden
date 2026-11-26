@@ -198,6 +198,7 @@ struct WifiPlatform {
     uint64_t wlanEpoch = 0;
     bool rootPowerReady = false, endpointConfirmed = false, msiReady = false;
     volatile uint32_t msiWakeToken = 0;
+    volatile uint32_t msiWaiting = 0;
 
     /* APPS SMMU + 128 MiB NC/WC DMA Arena */
     MmioWin smmuWin;
@@ -923,8 +924,9 @@ int msiMaskCb(void *, uint32_t id, bool mask)
 void msiWakeCb(void *ctx)
 {
     auto *p = static_cast<WifiPlatform *>(ctx);
-    __atomic_store_n(&p->msiWakeToken, 1u, __ATOMIC_RELEASE);
-    thread_wakeup((event_t)&p->msiWakeToken);
+    __atomic_store_n(&p->msiWakeToken, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&p->msiWaiting, __ATOMIC_SEQ_CST))
+        thread_wakeup((event_t)&p->msiWakeToken);
 }
 
 /* ---------------- SMMU Callbacks ---------------- */
@@ -1208,19 +1210,27 @@ int rtMsiTarget(uint32_t *lo, uint32_t *hi, uint32_t *data)
 void rtMsiWait(WifiPlatform *p, unsigned ms)
 {
     if (!ms) return;
-    if (__atomic_exchange_n(&p->msiWakeToken, 0u, __ATOMIC_ACQ_REL)) return;
+    if (__atomic_exchange_n(&p->msiWakeToken, 0u, __ATOMIC_SEQ_CST)) return;
+    __atomic_store_n(&p->msiWaiting, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_exchange_n(&p->msiWakeToken, 0u, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&p->msiWaiting, 0u, __ATOMIC_RELEASE);
+        return;
+    }
     assert_wait_timeout((event_t)&p->msiWakeToken, THREAD_UNINT, ms, NSEC_PER_MSEC);
-    if (__atomic_exchange_n(&p->msiWakeToken, 0u, __ATOMIC_ACQ_REL)) {
+    if (__atomic_exchange_n(&p->msiWakeToken, 0u, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&p->msiWaiting, 0u, __ATOMIC_RELEASE);
         clear_wait(current_thread(), THREAD_AWAKENED);
         return;
     }
     thread_block(THREAD_CONTINUE_NULL);
+    __atomic_store_n(&p->msiWaiting, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&p->msiWakeToken, 0u, __ATOMIC_RELEASE);
 }
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiNet.cpp");
 void sheng_wifi_net_start(const uint8_t mac[6]);
+bool sheng_wifi_net_pull_tx(void);
 }
 
 struct ControlClient { uint64_t session; uint32_t unit; };
@@ -1412,10 +1422,13 @@ void runPhase2(WifiPlatform *p, unsigned mode)
         uint64_t scanDoneAt = 0;
         uint64_t nextStatus = rtNowMs() + 3000ull;
         const uint64_t deadline = rtNowMs() + 45000ull;
+        unsigned busyStreak = 0;
 
         while (mode >= 3u || rtNowMs() < deadline) {
             rtPoll();
+            bool pulled = sheng_wifi_net_pull_tx();
             const int busy = nw_wifi_step();
+            if (!busy && !pulled) pulled = sheng_wifi_net_pull_tx();
             const uint64_t now = rtNowMs();
 
             if (!scanTriggered && nw_wifi_stats.stage >= 4u) {
@@ -1489,10 +1502,11 @@ void runPhase2(WifiPlatform *p, unsigned mode)
                 }
             }
 
-            if (!busy) {
+            if (!busy && !pulled) {
+                busyStreak = 0;
                 const unsigned waitMs = nw_wifi_wait_ms(200u);
                 if (waitMs) rtMsiWait(p, waitMs);
-            } else {
+            } else if ((++busyStreak & 7u) == 0u) {
                 thread_yield_to_preemption();
             }
         }
