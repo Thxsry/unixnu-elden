@@ -455,10 +455,10 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                             const uint64_t until_idle=(eff_now_us>=ref_after &&
                                 (eff_now_us-ref_after)<NativeAdrenoSubmitHighContentionUs)
                                 ?(NativeAdrenoSubmitHighContentionUs-(eff_now_us-ref_after)):1000u;
-                            uint64_t want_us=1000u;
+                            uint64_t want_us=4000u;
                             if(within_pace_interval) {
                                 const uint64_t pace_rem=eff_pace_us-(eff_now_us-pacing->last_submit_us);
-                                want_us=pace_rem<8000u?pace_rem:8000u;
+                                want_us=pace_rem<16000u?pace_rem:16000u;
                             }
                             if(want_us>until_idle)want_us=until_idle;
                             if(want_us<350u)want_us=350u;

@@ -288,7 +288,7 @@ static void startPassTrace() {
   uint32_t (*passRead)(uint32_t,PassTraceRec *,uint32_t,uint32_t *)=nullptr;
   uint32_t from=0;
   static PassTraceRec recs[128];
-  for(;;usleep(50000)) {
+  for(;;usleep(15000)) {
    if(!passRead) {
     if(gLoaderPath.empty())continue;
     void *turnip=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD);
@@ -1884,9 +1884,13 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
  }
  return true;
 }
+static std::mutex gStandingSeedLock;
 @implementation NBTexture {
  uint8_t _purgeCounted;   // as NBBuffer's
  std::atomic<uint32_t> _gpuHolds;   // command buffers that name the texture and have not completed (purgeHold: pairs)
+@public
+ std::atomic<uint64_t> _standingState;   // (1ull << 32) | last verified IOSurface seed, or 0 when unverified
+ bool _externalStanding;   // rotated framebufferOnly IOSurface texture opted into seed-verified shadow standing
 }
 - (BOOL)purgeHold:(BOOL)hold {
  if(hold){_gpuHolds.fetch_add(1);return nmb_texture_hold(_handle);}
@@ -1975,6 +1979,11 @@ NB_RESOURCE_SPI
   [self replacePvrtcRegion:r mipmapLevel:level slice:slice withBytes:bytes length:pvrtcLevelBytes((uint32_t)r.size.width,(uint32_t)r.size.height,
    _pvrtc==160 || _pvrtc==161 || _pvrtc==164 || _pvrtc==165)];
   return;
+ }
+ if(_externalStanding) {
+  std::lock_guard<std::mutex> guard(gStandingSeedLock);
+  _standingState.store(0,std::memory_order_release);
+  nmb_texture_invalidate_standing(_handle);
  }
  if(!nmb_texture_replace(_handle,region,level,slice,bytes,row,image,length))NBLOG(@"native-metal: replaceRegion refused: %@",lastError());
 }
@@ -3984,14 +3993,38 @@ static uint32_t scanoutCoverKey(IOSurfaceRef surface) {
 // their seed when composited into Notification Center / lock-screen transitions.
 static bool scanoutSeedBumpOn() {static const bool on=getenv("NATIVE_METAL_SCANOUT_SEED_BUMP")!=nullptr;return on;}
 static std::atomic<uint64_t> gSeedBumps{0},gSeedBumpUs{0},gSeedBumpMaxUs{0},gSeedBumpFails{0};
+static void nbVerifyStanding(NBTexture *texture) {
+ if(!texture || !texture->_externalStanding || !texture.surface)return;
+ std::lock_guard<std::mutex> guard(gStandingSeedLock);
+ const uint32_t seed=IOSurfaceGetSeed(texture.surface);
+ const uint64_t want=(1ull<<32)|seed;
+ if(texture->_standingState.load(std::memory_order_acquire)!=want) {
+  nmb_texture_invalidate_standing(texture.handle);
+  texture->_standingState.store(want,std::memory_order_release);
+ }
+}
 static void scanoutSeedBump(NSSet *surfaces) {
  for(NBTexture *texture in surfaces) {
   IOSurfaceRef surface=texture.surface;
   if(!surface || (uint64_t)IOSurfaceGetWidth(surface)*IOSurfaceGetHeight(surface)<2000000)continue;
   const uint64_t began=nowUs();
   uint32_t seed=0;
-  if(IOSurfaceLock(surface,kIOSurfaceLockAvoidSync,&seed)!=0){gSeedBumpFails++;continue;}
-  IOSurfaceUnlock(surface,kIOSurfaceLockAvoidSync,&seed);
+  if(texture->_externalStanding) {
+   std::lock_guard<std::mutex> guard(gStandingSeedLock);
+   const uint32_t seedPre=IOSurfaceGetSeed(surface);
+   if(IOSurfaceLock(surface,kIOSurfaceLockAvoidSync,&seed)!=0){texture->_standingState.store(0,std::memory_order_release);gSeedBumpFails++;continue;}
+   IOSurfaceUnlock(surface,kIOSurfaceLockAvoidSync,&seed);
+   const uint32_t seedPost=IOSurfaceGetSeed(surface);
+   if(seedPost==seedPre+1u) {
+    uint64_t expected=(1ull<<32)|seedPre;
+    texture->_standingState.compare_exchange_strong(expected,(1ull<<32)|seedPost,std::memory_order_acq_rel);
+   } else if(seedPost!=seedPre) {
+    texture->_standingState.store(0,std::memory_order_release);
+   }
+  } else {
+   if(IOSurfaceLock(surface,kIOSurfaceLockAvoidSync,&seed)!=0){gSeedBumpFails++;continue;}
+   IOSurfaceUnlock(surface,kIOSurfaceLockAvoidSync,&seed);
+  }
   const uint64_t took=nowUs()-began;
   gSeedBumps++;gSeedBumpUs+=took;
   uint64_t seen=gSeedBumpMaxUs.load();while(took>seen && !gSeedBumpMaxUs.compare_exchange_weak(seen,took)){}
@@ -5627,14 +5660,14 @@ static char kUserDictionaryKey;
   const unsigned attachmentIndex=traceAttachment++;
   if(!a.texture)return true;
   if(![(id)a.texture isKindOfClass:[NBTexture class]])return false;
-  NBTexture *texture=(NBTexture *)a.texture;if(texture.surface)[_surfaces addObject:texture];
+  NBTexture *texture=(NBTexture *)a.texture;if(texture.surface){[_surfaces addObject:texture];nbVerifyStanding(texture);}
   [self own:texture];
   const size_t copiesBefore=resolveCopies.size();
   out.texture=texture.handle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
   if(a.resolveTexture) {
    if(![(id)a.resolveTexture isKindOfClass:[NBTexture class]])return false;
    NBTexture *resolve=(NBTexture *)a.resolveTexture;
-   [self own:resolve];if(resolve.surface)[_surfaces addObject:resolve];
+   [self own:resolve];if(resolve.surface){[_surfaces addObject:resolve];nbVerifyStanding(resolve);}
    const bool resolves=a.storeAction==MTLStoreActionMultisampleResolve || a.storeAction==MTLStoreActionStoreAndMultisampleResolve;
    if(singleSample()) {
     if(resolves) {
@@ -5968,6 +6001,7 @@ static char kUserDictionaryKey;
   frontStage(traceNumber,self.commitIndex,4);
   const uint64_t flushed=flushSurfaces(_surfaces);
   frontStage(traceNumber,self.commitIndex,5,flushed,(uint32_t)_surfaces.count);
+  for(NBTexture *texture in _surfaces)nbVerifyStanding(texture);
   if(gLogTextures)dumpSurfacesOnce(_surfaces,_resourceOwners);
   for(WatchedSource &source:watched){source.hash=hashSource(source.bytes,source.length);gSourcesWatched[source.surface]++;}
   // Completion owns this reference; the runtime orders the non-owning scheduled callback before it.
@@ -7381,7 +7415,13 @@ static uint64_t sandboxSafePhysicalMemory() {
   const uint32_t n=++others;
   if(n<=8){char tag[24];snprintf(tag,sizeof tag,"otex#%u",n);kernelPlane(tag,surface,plane,(uint32_t)d.pixelFormat);}
  }
- gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);texture.surfacePlane=plane;return (id<MTLTexture>)texture;
+ gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);texture.surfacePlane=plane;
+ if(texture.descriptor.framebuffer_only && texture.descriptor.rotation!=0) {
+  nmb_texture_enable_external_standing(texture.handle);
+  texture->_externalStanding=true;
+  texture->_standingState.store((1ull<<32)|IOSurfaceGetSeed(surface),std::memory_order_release);
+ }
+ return (id<MTLTexture>)texture;
 }
 - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
  const void *bytes=nullptr;size_t size=0;dispatch_data_t mapped=dispatch_data_create_map(data,&bytes,&size);

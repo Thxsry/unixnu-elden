@@ -229,6 +229,8 @@ bool nmb_texture_replace(NmbTexture *, const uint64_t region[6], uint64_t level,
                          uint64_t bytes_per_image, uint64_t length);
 bool nmb_texture_get_bytes(const NmbTexture *, void *bytes, uint64_t bytes_per_row, uint64_t bytes_per_image, uint64_t length,
                            const uint64_t region[6], uint64_t level, uint64_t slice);
+void nmb_texture_enable_external_standing(const NmbTexture *);
+void nmb_texture_invalidate_standing(const NmbTexture *);
 
 /* A metallib (a universal one gives its AIR64 slice), or with air set bare AIR bitcode. */
 NmbLibrary *nmb_library_new(NmbDevice *, const void *bytes, size_t length, bool air);

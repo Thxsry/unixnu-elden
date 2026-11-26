@@ -1,0 +1,477 @@
+--- a/crates/metal2vulkan-runtime/src/buffer_descriptor.rs
++++ b/crates/metal2vulkan-runtime/src/buffer_descriptor.rs
+@@ -627,6 +627,9 @@
+         let unit = (shared.host_import.as_ref()).map_or(1, Importer::unit);
+         let end = start.saturating_add(length);
+         let imports = (shared.aliases).remapped(start, end, unit);
++        if imports > 0 {
++            shared.standings.invalidate_all();
++        }
+         shared.counts.host_range_remapped(imports);
+         // The images parked over those pages go: a texture made over the new pages asks their
+         // source (`dma_buf/parked.rs`).
+--- a/crates/metal2vulkan-runtime/src/buffer_texture.rs
++++ b/crates/metal2vulkan-runtime/src/buffer_texture.rs
+@@ -105,7 +105,7 @@
+ use metal2vulkan::vk::{Format, ImageAspectFlags};
+ use std::collections::HashMap;
+ use std::ops::Range;
+-use std::sync::atomic::AtomicU64;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex};
+ 
+ /// A texture's texels in a buffer's bytes, where Metal lays them out.
+@@ -170,6 +170,10 @@
+     /// byte on, that slice's first byte (`linear_plan::Placed::kept`). The tail holds the texels'
+     /// bytes from here.
+     kept: u64,
++    /// Opt-in flag enabling caller-guarded cross-command-buffer standing for rotated shadows over
++    /// these texels (shared with `turned(...)` so enabling before or after twin creation takes
++    /// effect immediately).
++    external_standing: Arc<AtomicBool>,
+ }
+ 
+ /// Where a texture's texels past the bytes they keep in place lie ([`Texels::past`]): the
+@@ -1971,11 +1975,18 @@
+             allow_gpu_optimized_contents: self.allow_gpu_optimized_contents,
+             ..TextureDescriptor::default()
+         };
+-        Texels::new(self.buffer.clone(), layout, self.texel_bytes, &descriptor)
++        let mut turned = Texels::new(self.buffer.clone(), layout, self.texel_bytes, &descriptor)
+             .with_options(self.options)
+-            .over_surface(self.surface)
++            .over_surface(self.surface);
++        turned.external_standing = Arc::clone(&self.external_standing);
++        turned
+     }
+ 
++    /// Enable caller-guarded cross-command-buffer standing for rotated shadows over these texels.
++    pub(super) fn enable_external_standing(&self) {
++        self.external_standing.store(true, Ordering::Release);
++    }
++
+     /// These texels' buffer's bytes `span` as one row of `unit`-byte texels, of these texels'
+     /// options: a depth or stencil texture's tiled twin's (`texture/surface_depth.rs`), whose
+     /// bytes are Metal's tiles there.
+@@ -2081,7 +2092,10 @@
+             backing: self.backing(),
+             merge_scratch: ScratchSpares::default(),
+             stood: AtomicU64::new(0),
+-            standing: Default::default(),
++            standing: StandingAcross::over_external_guarded(
++                &self.buffer,
++                Arc::clone(&self.external_standing),
++            ),
+         })
+     }
+ 
+@@ -2291,6 +2305,7 @@
+             surface: false,
+             tail: None,
+             kept: buffer.texel_reach(),
++            external_standing: Arc::new(AtomicBool::new(false)),
+             buffer,
+         }
+     }
+@@ -2856,7 +2871,15 @@
+         host.pack(bytes, &mut packed);
+         let (start, inside) = self.region_layout(region, host);
+         if let Some(past) = self.past() {
+-            return self.write_past(call, (start, &inside), &packed, past);
++            let result = self.write_past(call, (start, &inside), &packed, past);
++            if result.is_ok() {
++                self.buffer
++                    .generation()
++                    .shared()
++                    .standings
++                    .written_apart(self.buffer.identity().key);
++            }
++            return result;
+         }
+         // A row's bytes past a BC texture's texels in place lie in no byte: dropped, as the x86
+         // Macs' blits drop them (a texture with a tail holds whole rows: no BC texture keeps
+@@ -2881,6 +2904,11 @@
+         let at = target as u64;
+         self.buffer.wrote_host(at..at + (end - start));
+         self.buffer.modified(start..end);
++        self.buffer
++            .generation()
++            .shared()
++            .standings
++            .written_apart(self.buffer.identity().key);
+         Ok(())
+     }
+ 
+--- a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+@@ -2068,40 +2068,47 @@
+             };
+             let decided = standing.map(|copies| self.stands(state, encoder, copies));
+             let stands = decided.and_then(Result::ok);
+-            let raw = self.record_raw(state, |state, buffer| {
+-                match &work {
+-                    // SAFETY: the command buffer is recording; the texture is live (its encoder's
+-                    // command buffer holds it), in `GENERAL`, and its batch's updates applied.
+-                    Deferred::SparseScrub(scrub) => {
+-                        let held = unsafe { scrub.record(device, buffer) }?;
+-                        if !held.is_empty() {
+-                            state.retained.push(Box::new(held));
++            let skip_raw = matches!(
++                &work,
++                Deferred::GatedCopyIn(copy) if copy.is_standing_noop(stands)
++            );
++            state.recorded[encoder].segments[at].recorded = Some(if skip_raw {
++                RecordedSegment::submitted(Vec::new())
++            } else {
++                let raw = self.record_raw(state, |state, buffer| {
++                    match &work {
++                        // SAFETY: the command buffer is recording; the texture is live (its encoder's
++                        // command buffer holds it), in `GENERAL`, and its batch's updates applied.
++                        Deferred::SparseScrub(scrub) => {
++                            let held = unsafe { scrub.record(device, buffer) }?;
++                            if !held.is_empty() {
++                                state.retained.push(Box::new(held));
++                            }
+                         }
+-                    }
+-                    // SAFETY: the command buffer is recording, outside a render pass; the
+-                    // shadowed texture is live (its encoder's command buffer holds it), its
+-                    // image in `GENERAL`.
+-                    Deferred::GatedCopyIn(copy) => unsafe {
+-                        copy.record(device.shared().vk(), buffer, stands)
+-                    },
+-                    // SAFETY: the command buffer is recording, outside a render pass; the merge,
+-                    // its images and its scratch are held until it completes (its pass's encoder
+-                    // retains them, and the segment its copies), and the images rest in
+-                    // `GENERAL`.
+-                    Deferred::RunMerge(merge) => {
+-                        unsafe { merge.record(device.shared().vk(), buffer) };
+-                        let counts = &device.shared().counts;
+-                        match merge.shadow() {
+-                            Some(copy) => count_shadow_copies(counts, std::slice::from_ref(copy)),
+-                            None => counts.linear_merge_recorded(),
++                        // SAFETY: the command buffer is recording, outside a render pass; the
++                        // shadowed texture is live (its encoder's command buffer holds it), its
++                        // image in `GENERAL`.
++                        Deferred::GatedCopyIn(copy) => unsafe {
++                            copy.record(device.shared().vk(), buffer, stands)
++                        },
++                        // SAFETY: the command buffer is recording, outside a render pass; the merge,
++                        // its images and its scratch are held until it completes (its pass's encoder
++                        // retains them, and the segment its copies), and the images rest in
++                        // `GENERAL`.
++                        Deferred::RunMerge(merge) => {
++                            unsafe { merge.record(device.shared().vk(), buffer) };
++                            let counts = &device.shared().counts;
++                            match merge.shadow() {
++                                Some(copy) => count_shadow_copies(counts, std::slice::from_ref(copy)),
++                                None => counts.linear_merge_recorded(),
++                            }
+                         }
++                        _ => {}
+                     }
+-                    _ => {}
+-                }
+-                Ok(())
+-            })?;
+-            state.recorded[encoder].segments[at].recorded =
+-                Some(RecordedSegment::submitted(vec![raw]));
++                    Ok(())
++                })?;
++                RecordedSegment::submitted(vec![raw])
++            });
+             if let (Some(decided), Deferred::GatedCopyIn(copy)) = (decided, &work) {
+                 let counts = &device.shared().counts;
+                 let (texels, moved) = (copy.texels(), copy.texels_moved(stands));
+--- a/crates/metal2vulkan-runtime/src/rotated.rs
++++ b/crates/metal2vulkan-runtime/src/rotated.rs
+@@ -547,6 +547,9 @@
+                         &shape,
+                     );
+                     device.cmd_dispatch(command_buffer, groups[0], groups[1], 1);
++                }
++                if turn != Turn::Store {
++                    crate::pass_runs::note_rotated_into(1);
+                 }
+                 true
+             }
+@@ -620,6 +623,9 @@
+                         shadow::record_back(device, command_buffer, (staging, bytes), back);
+                     }
+                 }
++                if into {
++                    crate::pass_runs::note_rotated_into(1);
++                }
+                 true
+             }
+         }
+--- a/crates/metal2vulkan-runtime/src/shader_cache/store.rs
++++ b/crates/metal2vulkan-runtime/src/shader_cache/store.rs
+@@ -976,12 +976,21 @@
+             if !path.is_dir() {
+                 continue;
+             }
++            let is_own = build.file_name().to_str() == Some(own.as_str());
++            let is_content = path == content;
++            // In a shared public system cache (`m2v-sys`, filled by the active system build),
++            // obsolete build directories outside `own` and cross-build `content` are unreachable
++            // once a new build boots; prune them immediately so dead builds never crowd the cap.
++            if unused_builds && directory.public && !is_own && !is_content {
++                let _ = fs::remove_dir_all(&path);
++                continue;
++            }
+             let start = entries.len();
+             let newest = survey(&path, now, &mut entries, stop);
+             let unused = now.duration_since(newest).unwrap_or_default() >= UNUSED_BUILD;
+-            if unused_builds && unused && build.file_name().to_str() != Some(own.as_str()) {
++            if unused_builds && unused && !is_own {
+                 entries.truncate(start);
+-                content_removed |= path == content;
++                content_removed |= is_content;
+                 let _ = fs::remove_dir_all(&path);
+             }
+         }
+--- a/crates/metal2vulkan-runtime/src/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/shadow.rs
+@@ -1071,11 +1071,6 @@
+         )
+     }
+ 
+-    /// Whether this shadow is a rotated pass twin (`ShadowTarget::Rotated`), for diagnostics.
+-    pub(super) fn is_rotated(&self) -> bool {
+-        matches!(self.target(), Some(ShadowTarget::Rotated { .. }))
+-    }
+-
+     /// Whether a command that writes every texel of the boxes `covered` writes every texel the
+     /// shadow holds: a one-level, one-slice 2D texture's image over a buffer's bytes, laid out
+     /// in rows or in Metal's tiles of a heap's bytes (`heap_tiled.rs`), its one region inside one
+@@ -1124,6 +1119,13 @@
+                 target: ShadowTarget::Image { regions, .. },
+                 ..
+             } => regions.iter().map(buffer_copy_texels).sum(),
++            ShadowSource::Bytes {
++                target: ShadowTarget::Rotated { turn, .. },
++                ..
++            } => {
++                let [w, h] = turn.extent();
++                u64::from(w) * u64::from(h)
++            }
+             ShadowSource::Bytes { .. }
+             | ShadowSource::Converted { .. }
+             | ShadowSource::YCbCrWrite { .. } => 0,
+@@ -1375,7 +1377,7 @@
+             ShadowSource::Bytes { .. } | ShadowSource::Image { .. }
+         );
+         truth
+-            && self.only_commands_write()
++            && (self.only_commands_write() || self.standing.externally_guarded())
+             && self.writes_reach_truth()
+             && self.standing.may_stand()
+     }
+@@ -1773,6 +1775,12 @@
+         }
+     }
+ 
++    /// Whether a standing-gated copy in moves nothing at submission, so no `VkCommandBuffer`
++    /// needs to be allocated or recorded for it.
++    pub(super) fn is_standing_noop(&self, stands: Option<Option<[u32; 4]>>) -> bool {
++        matches!(self.gate, CopyGate::Standing) && self.standing_copy(stands).is_none()
++    }
++
+     /// The texels it moves where its standing decides it as `stands` says
+     /// ([`record`](Self::record)).
+     pub(super) fn texels_moved(&self, stands: Option<Option<[u32; 4]>>) -> u64 {
+@@ -1957,21 +1965,30 @@
+     /// The texels a copy in or back of a 2D texture's image over a buffer's bytes moves, as
+     /// `record` cuts its region: 0 for any other shadow.
+     fn image_texels(&self) -> u64 {
+-        let Some(ShadowTarget::Image {
+-            regions,
+-            staging,
+-            texel,
+-            ..
+-        }) = self.copies.target()
+-        else {
+-            return 0;
+-        };
+-        // As `record` cuts the region.
+-        match (self.area, staging, regions.as_slice(), texel) {
+-            (Some(area), None, [region], Some(texel)) => part_of(region, area, *texel)
+-                .as_ref()
+-                .map_or(0, buffer_copy_texels),
+-            _ => regions.iter().map(buffer_copy_texels).sum(),
++        match self.copies.target() {
++            Some(ShadowTarget::Image {
++                regions,
++                staging,
++                texel,
++                ..
++            }) => match (self.area, staging, regions.as_slice(), texel) {
++                (Some(area), None, [region], Some(texel)) => part_of(region, area, *texel)
++                    .as_ref()
++                    .map_or(0, buffer_copy_texels),
++                _ => regions.iter().map(buffer_copy_texels).sum(),
++            },
++            Some(ShadowTarget::Rotated { turn, .. }) => {
++                let [w, h] = turn.extent();
++                match self.area.filter(|_| !turn.loads_apart()) {
++                    Some([x0, y0, x1, y1]) => {
++                        let x1 = x1.min(w);
++                        let y1 = y1.min(h);
++                        u64::from(x1.saturating_sub(x0)) * u64::from(y1.saturating_sub(y0))
++                    }
++                    None => u64::from(w) * u64::from(h),
++                }
++            }
++            _ => 0,
+         }
+     }
+ }
+@@ -4651,7 +4668,6 @@
+                         entry.held = (!shadow.copies.covers(Some(target))).then_some(target);
+                         if strip_count > 0 {
+                             crate::pass_runs::note_rotated_strip_fill(strip_count as u64);
+-                            crate::pass_runs::note_rotated_into(strip_count as u64);
+                         }
+                         continue;
+                     }
+@@ -4689,9 +4705,6 @@
+             let took = carried && cause.is_none() && !overwrites;
+             if let Some(cause) = cause {
+                 if !overwrites {
+-                    if shadow.copies.is_rotated() {
+-                        crate::pass_runs::note_rotated_into(1);
+-                    }
+                     copies.push(ShadowCopy {
+                         copies: Arc::clone(&shadow.copies),
+                         step: Step::Into,
+--- a/crates/metal2vulkan-runtime/src/shadow_standing.rs
++++ b/crates/metal2vulkan-runtime/src/shadow_standing.rs
+@@ -184,6 +184,13 @@
+     Buffer(Arc<AtomicBool>),
+     /// An image of the runtime's own, whose `VkImage` it tells (`Texture::vk_image`).
+     Image(Arc<dyn ImageTruth>),
++    /// A host/IOSurface buffer whose external modifications are guarded by the caller (e.g.
++    /// kernel IOSurface seed verification), opted in through `enabled`, until its `VkBuffer` is
++    /// handed out.
++    ExternalGuarded {
++        handed_out: Arc<AtomicBool>,
++        enabled: Arc<AtomicBool>,
++    },
+ }
+ 
+ /// The writes counted against each of a shadow's keys, and the unnamed ones, as it stood; and
+@@ -222,6 +229,35 @@
+             handle: stands.then_some(Handle::Image(image)),
+             missed: AtomicU8::new(Missed::Unmet as u8),
+         }
++    }
++
++    /// The standing of a rotated shadow over `buffer`'s bytes whose external writes the caller
++    /// guards via `Texture::enable_external_standing` / `Texture::invalidate_standing`: may stand
++    /// while `enabled` is set, the buffer is tracked and not in a heap, and its `VkBuffer` was
++    /// never handed out.
++    pub(super) fn over_external_guarded(
++        buffer: &Buffer,
++        enabled: Arc<AtomicBool>,
++    ) -> StandingAcross {
++        let tracked = buffer.hazard_tracking_mode() == HazardTrackingMode::Tracked;
++        let unheaped = buffer.heap().is_none();
++        StandingAcross {
++            stood: Mutex::new(None),
++            handle: (tracked && unheaped).then(|| Handle::ExternalGuarded {
++                handed_out: buffer.handed_out(),
++                enabled,
++            }),
++            missed: AtomicU8::new(Missed::Unmet as u8),
++        }
++    }
++
++    /// Whether the shadow is opted into caller-guarded external standing (over host/IOSurface
++    /// pages whose external writes the caller reports via `Standings::written_apart`).
++    pub(super) fn externally_guarded(&self) -> bool {
++        matches!(
++            &self.handle,
++            Some(Handle::ExternalGuarded { enabled, .. }) if enabled.load(Ordering::Acquire)
++        )
+     }
+ 
+     /// Whether the shadow may stand at all: its buffer's `VkBuffer`, or its image's `VkImage`,
+@@ -230,6 +266,10 @@
+         match &self.handle {
+             Some(Handle::Buffer(out)) => !out.load(Ordering::Acquire),
+             Some(Handle::Image(image)) => !image.handed_out(),
++            Some(Handle::ExternalGuarded {
++                handed_out,
++                enabled,
++            }) => enabled.load(Ordering::Acquire) && !handed_out.load(Ordering::Acquire),
+             None => false,
+         }
+     }
+@@ -241,7 +281,12 @@
+     /// Note `why` a command buffer's end did not leave the shadow standing, where it may stand
+     /// (the module docs).
+     pub(super) fn missed(&self, why: Missed) {
+-        if self.handle.is_some() {
++        let active = match &self.handle {
++            Some(Handle::ExternalGuarded { enabled, .. }) => enabled.load(Ordering::Relaxed),
++            Some(_) => true,
++            None => false,
++        };
++        if active {
+             self.missed.store(why as u8, Ordering::Relaxed);
+         }
+     }
+@@ -298,13 +343,20 @@
+     /// buffer's first copy in of each shadow over those bytes moves what the other API wrote. The
+     /// caller makes the call while no command of the runtime's that uses the buffer is in flight
+     /// (`exported_memory.rs`), so every batch submitted after it reads those writes.
+-    #[cfg(unix)]
+     pub(super) fn written_apart(&self, key: ResourceKey) {
+         if let Some(known) = self.watched().keys.get_mut(&key) {
+             known.written += 1;
+         }
+     }
+ 
++    /// Let go of every standing currently recorded (e.g. when a host address range is remapped).
++    pub(super) fn invalidate_all(&self) {
++        let mut watched = self.watched();
++        if !watched.keys.is_empty() {
++            watched.unnamed += 1;
++        }
++    }
++
+     /// A batch whose encoders' `summaries` these are was submitted: each key its tracked uses
+     /// write, of those a standing was recorded against, counts one write more, and every one
+     /// counts where the batch's command buffer may reach memory no use names (`unnamed`). Then
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -6962,8 +6962,28 @@
+     pub fn device(&self) -> Device {
+         let _held = self.hold();
+         self.generation().clone()
++    }
++
++    /// Opt a rotated `framebufferOnly` IOSurface texture into cross-command-buffer shadow standing
++    /// guarded externally by the caller (e.g. kernel IOSurface seed verification).
++    pub fn enable_external_standing(&self) {
++        let presented = self.0.record.presented;
++        if presented.rotation != 0 && presented.framebuffer_only {
++            if let Some(texels) = self.buffer_texels() {
++                texels.enable_external_standing();
++            }
++        }
+     }
+ 
++    /// Notify the runtime that the external host/IOSurface bytes backing this texture may have
++    /// changed outside this device's command buffers, dropping any standing shadow over them so
++    /// the next command buffer reloads the truth.
++    pub fn invalidate_standing(&self) {
++        if let Some(key) = self.bytes_key() {
++            self.generation().shared().standings.written_apart(key);
++        }
++    }
++
+     /// The generation handle [`device`](Self::device) answers a clone of, borrowed for the
+     /// runtime's own reads: a caller's handle is `device`'s, as a recovery lets go of the
+     /// object's handle of a lost generation at that generation's rest (`device/carry.rs`).
