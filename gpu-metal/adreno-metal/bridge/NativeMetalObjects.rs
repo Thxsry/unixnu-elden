@@ -640,15 +640,15 @@ pub extern "C" fn nmb_device_texture_counts_ext(device: *const NmbDevice, out: *
     })
 }
 
-/// Rotated pass-run and host-image placement diagnostics into the caller's eight words.
+/// Rotated pass-run and host-image placement diagnostics into the caller's sixteen words.
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_pass_run_counts(out: *mut u64) -> bool {
     guard(false, || {
         if out.is_null() {
             return Err("null counts".into());
         }
-        // SAFETY: the header's eight words.
-        let out = unsafe { std::slice::from_raw_parts_mut(out, 8) };
+        // SAFETY: the header's sixteen words.
+        let out = unsafe { std::slice::from_raw_parts_mut(out, 16) };
         out.copy_from_slice(&metal2vulkan_runtime::pass_run_diagnostics());
         Ok(true)
     })

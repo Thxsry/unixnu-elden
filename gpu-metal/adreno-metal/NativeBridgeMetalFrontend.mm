@@ -8867,10 +8867,13 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
   if(nmb_device_texture_counts_ext(gDevice,tce))
    row("Lb rw %llu pl %llu ex %llu lz %llu/%llu ap %llu st %llu/%llu",(ull)tce[0],(ull)tce[1],(ull)tce[2],
     (ull)tce[3],(ull)tce[4],(ull)tce[5],(ull)tce[6],(ull)tce[7]);
-  uint64_t prc[8]={};
-  if(nmb_device_pass_run_counts(prc))
+  uint64_t prc[16]={};
+  if(nmb_device_pass_run_counts(prc)) {
    row("Lr rot %llu/%llu/%llu cmp %llu/%llu rej %llx pl %llu/%llu",(ull)prc[0],(ull)prc[1],(ull)prc[2],
     (ull)prc[3],(ull)prc[4],(ull)prc[5],(ull)prc[6],(ull)prc[7]);
+   row("Lrb end %llu/%llu/%llu/%llu m%llx stp %llu ut %llu in %llu",(ull)prc[8],(ull)prc[9],(ull)prc[10],
+    (ull)prc[11],(ull)prc[12],(ull)prc[13],(ull)prc[14],(ull)prc[15]);
+  }
   // Textures over host pages at rows or offsets this GPU's linear images cannot take: how many, MiB, the largest and who made it.
   {
    std::lock_guard<std::mutex> lock(gUnalignedLock);

@@ -1,0 +1,729 @@
+diff --git a/crates/metal2vulkan-runtime/src/pass_runs.rs b/crates/metal2vulkan-runtime/src/pass_runs.rs
+--- a/crates/metal2vulkan-runtime/src/pass_runs.rs
++++ b/crates/metal2vulkan-runtime/src/pass_runs.rs
+@@ -141,6 +141,14 @@
+ static ROTATED_REJECT_MASK: AtomicU64 = AtomicU64::new(0);
+ static PLACED_FAIL_ALIGN: AtomicU64 = AtomicU64::new(0);
+ static PLACED_FAIL_SIZE: AtomicU64 = AtomicU64::new(0);
++static ROTATED_END_NOT_FOLLOWS: AtomicU64 = AtomicU64::new(0);
++static ROTATED_END_TOUCHES: AtomicU64 = AtomicU64::new(0);
++static ROTATED_END_GO_ON_LOST: AtomicU64 = AtomicU64::new(0);
++static ROTATED_END_COMMIT: AtomicU64 = AtomicU64::new(0);
++static ROTATED_TOUCH_MASK: AtomicU64 = AtomicU64::new(0);
++static ROTATED_STRIP_FILLS: AtomicU64 = AtomicU64::new(0);
++static ROTATED_UNTOUCHED_PASSED: AtomicU64 = AtomicU64::new(0);
++static ROTATED_INTO_COPIES: AtomicU64 = AtomicU64::new(0);
+ 
+ pub(crate) fn note_rotated_seen() {
+     ROTATED_SEEN.fetch_add(1, Ordering::Relaxed);
+@@ -160,9 +168,21 @@
+ pub(crate) fn note_placed_fail_size() {
+     PLACED_FAIL_SIZE.fetch_add(1, Ordering::Relaxed);
+ }
++pub(crate) fn note_rotated_go_on_lost() {
++    ROTATED_END_GO_ON_LOST.fetch_add(1, Ordering::Relaxed);
++}
++pub(crate) fn note_rotated_touch_mask(mask: u64) {
++    ROTATED_TOUCH_MASK.fetch_or(mask, Ordering::Relaxed);
++}
++pub(crate) fn note_rotated_strip_fill(strips: u64) {
++    ROTATED_STRIP_FILLS.fetch_add(strips, Ordering::Relaxed);
++}
++pub(crate) fn note_rotated_into(n: u64) {
++    ROTATED_INTO_COPIES.fetch_add(n, Ordering::Relaxed);
++}
+ 
+ /// Process-wide diagnostics for rotated pass runs and host-image placement checks.
+-pub fn pass_run_diagnostics() -> [u64; 8] {
++pub fn pass_run_diagnostics() -> [u64; 16] {
+     [
+         ROTATED_SEEN.load(Ordering::Relaxed),
+         ROTATED_JOINED.load(Ordering::Relaxed),
+@@ -172,6 +192,14 @@
+         ROTATED_REJECT_MASK.load(Ordering::Relaxed),
+         PLACED_FAIL_ALIGN.load(Ordering::Relaxed),
+         PLACED_FAIL_SIZE.load(Ordering::Relaxed),
++        ROTATED_END_NOT_FOLLOWS.load(Ordering::Relaxed),
++        ROTATED_END_TOUCHES.load(Ordering::Relaxed),
++        ROTATED_END_GO_ON_LOST.load(Ordering::Relaxed),
++        ROTATED_END_COMMIT.load(Ordering::Relaxed),
++        ROTATED_TOUCH_MASK.load(Ordering::Relaxed),
++        ROTATED_STRIP_FILLS.load(Ordering::Relaxed),
++        ROTATED_UNTOUCHED_PASSED.load(Ordering::Relaxed),
++        ROTATED_INTO_COPIES.load(Ordering::Relaxed),
+     ]
+ }
+ 
+@@ -454,6 +482,14 @@
+                     ended.extend(run.left.map(|(held, _)| held));
+                 }
+                 _ if !follows || touches(&run.joining.key, run.joining.bytes) => {
++                    let is_rotated = matches!(run.left, Some((RunHeld::Rotated(_), _)));
++                    if is_rotated {
++                        if !follows {
++                            ROTATED_END_NOT_FOLLOWS.fetch_add(1, Ordering::Relaxed);
++                        } else {
++                            ROTATED_END_TOUCHES.fetch_add(1, Ordering::Relaxed);
++                        }
++                    }
+                     ended.extend(run.left.map(|(held, _)| held));
+                 }
+                 _ => {
+@@ -529,12 +565,42 @@
+         ended
+     }
+ 
++    /// An untouched render pass that recorded no GPU commands (`render::untouched`): advance
++    /// `passed` on every open run that follows `now` so its `Recorded` entry does not break
++    /// subsequent `follows()` checks.
++    pub(super) fn pass_untouched(&mut self, now: RunPoint) -> Vec<RunHeld> {
++        let mut ended = Vec::new();
++        let mut open = Vec::with_capacity(self.open.len());
++        for mut run in self.open.drain(..) {
++            if run.follows(now) {
++                run.passed += 1;
++                if matches!(run.left, Some((RunHeld::Rotated(_), _))) {
++                    ROTATED_UNTOUCHED_PASSED.fetch_add(1, Ordering::Relaxed);
++                }
++                open.push(run);
++            } else {
++                if matches!(run.left, Some((RunHeld::Rotated(_), _))) {
++                    ROTATED_END_NOT_FOLLOWS.fetch_add(1, Ordering::Relaxed);
++                }
++                ended.extend(run.left.map(|(held, _)| held));
++            }
++        }
++        self.open = open;
++        ended
++    }
++
+     /// End every open run as the command buffer commits, after which none goes on: what each
+     /// holds, to let go of ([`RunHeld::end`]).
+     pub(super) fn close(&mut self) -> Vec<RunHeld> {
+         self.open
+             .drain(..)
+-            .filter_map(|run| run.left.map(|(held, _)| held))
++            .filter_map(|run| {
++                let (held, _) = run.left?;
++                if matches!(held, RunHeld::Rotated(_)) {
++                    ROTATED_END_COMMIT.fetch_add(1, Ordering::Relaxed);
++                }
++                Some(held)
++            })
+             .collect()
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -4712,8 +4712,9 @@
+             false => None,
+         };
+         // Whether a command of the pass may read an attachment's bytes it did not name.
+-        let unnamed_reads =
+-            self.barrier_inside || self.reaches_unnamed || !self.executions.is_empty();
++        let barrier_inside = self.barrier_inside;
++        let reaches_unnamed_pass = self.reaches_unnamed || !self.executions.is_empty();
++        let unnamed_reads = barrier_inside || reaches_unnamed_pass;
+         let rate_mapped = self.rate_map.is_some();
+         let RenderLowering {
+             mut core,
+@@ -4878,6 +4879,16 @@
+         }
+         if grouped.is_none() && untouched::changes_nothing(&layout, called, &instances) {
+             core.device().shared().counts.untouched_pass_skipped();
++            if !core.encodes_again() && !crate::replay::is_replaying() {
++                let ended = {
++                    let mut state = core.command_buffer().state();
++                    let now = state.run_point();
++                    state.pass_runs().pass_untouched(now)
++                };
++                for held in ended {
++                    held.end();
++                }
++            }
+             let targets: Vec<Texture> = (layout.colors.iter().flatten())
+                 .map(|color| color.target.texture.clone())
+                 .chain(layout.depth_stencil.iter().flat_map(|ds| {
+@@ -5444,16 +5455,21 @@
+             let resident_heaps = core.used_resident_heaps();
+             let fenced = core.uses().fenced();
+             let single_part = core.uses().parts() == 1;
+-            let other_quiet = pending.is_empty()
++            let other_quiet_pass = pending.is_empty()
+                 && dispatches.is_empty()
+                 && grouped.is_none()
+-                && !resolves
+                 && reload_at.is_empty()
+                 && layout.visibility.is_none()
+                 && !rate_mapped;
++            let other_quiet = other_quiet_pass && !resolves;
+             let quiet_non_heap = !unnamed_reads
+                 && !resident_heaps
+                 && other_quiet
++                && !fenced
++                && single_part;
++            let quiet_non_heap_pass = !unnamed_reads
++                && !resident_heaps
++                && other_quiet_pass
+                 && !fenced
+                 && single_part;
+             let quiet = quiet_non_heap && !reached_heaps;
+@@ -5470,12 +5486,20 @@
+                 })
+             };
+             // The keys and images of the pass's attachments: their textures', their stand-ins'
+-            // and their planes'; and the shadows among them.
++            // and their planes'; and the shadows among them. Resolve targets are tracked
++            // separately for `touches` so an offscreen MSAA resolve pass into an unrelated
++            // texture passes an open rotated run without breaking it.
+             let mut attached: Vec<(ResourceKey, Option<vk::Image>)> = Vec::new();
+             let mut attached_shadows: Vec<Arc<ShadowCopies>> = Vec::new();
++            let mut resolve_attached: Vec<(ResourceKey, Option<vk::Image>)> = Vec::new();
++            let mut resolve_shadows: Vec<Arc<ShadowCopies>> = Vec::new();
+             let mut attach = |texture: &Texture| {
+                 attached.push((texture.use_key(), texture.raw_image().ok()));
+                 attached_shadows.extend(texture.shadow().cloned());
++            };
++            let mut attach_resolve = |texture: &Texture| {
++                resolve_attached.push((texture.use_key(), texture.raw_image().ok()));
++                resolve_shadows.extend(texture.shadow().cloned());
+             };
+             for c in layout.colors.iter().flatten() {
+                 attach(&c.target.texture);
+@@ -5485,6 +5509,15 @@
+                 if let Some(planes) = &c.planes {
+                     attach(&planes.texture);
+                 }
++                if let Some(r) = &c.resolve {
++                    attach_resolve(&r.attachment.texture);
++                    if let Some(copy_to) = &r.copy_to {
++                        attach_resolve(&copy_to.texture);
++                    }
++                }
++                if let Some(copy_to) = &c.copied_resolve {
++                    attach_resolve(&copy_to.texture);
++                }
+             }
+             if let Some(ds) = &layout.depth_stencil {
+                 attach(&ds.target.texture);
+@@ -5493,6 +5526,14 @@
+                 }
+                 for target in ds.separate.iter().flat_map(Separate::targets) {
+                     attach(&target.texture);
++                }
++                if let Some(r) = &ds.resolve {
++                    for (resolve, _) in r.written() {
++                        attach_resolve(&resolve.attachment.texture);
++                        if let Some(copy_to) = &resolve.copy_to {
++                            attach_resolve(&copy_to.texture);
++                        }
++                    }
+                 }
+             }
+             // None of its attachments lies over host pages but the run's own bytes, which every
+@@ -5657,19 +5698,39 @@
+                     RunKey::Linear { .. } => false,
+                     RunKey::Shadow(shadow) => over(copies, shadow, bytes),
+                 };
++                let bytes_in_heap = !device.shared().heap_keys.among([bytes]).is_empty();
+                 let is_quiet = match *key {
+                     RunKey::Linear { .. } => quiet,
+-                    RunKey::Shadow(_) if device.shared().heap_keys.among([bytes]).is_empty() => {
+-                        quiet_non_heap
+-                    }
+-                    RunKey::Shadow(_) => quiet,
++                    RunKey::Shadow(_) if !bytes_in_heap => quiet_non_heap_pass,
++                    RunKey::Shadow(_) => quiet_non_heap_pass && !reached_heaps,
+                 };
+-                !is_quiet
+-                    || named.contains(&bytes)
+-                    || host_overlap(bytes)
+-                    || attached.iter().any(attached_over)
+-                    || attached_shadows.iter().any(|copies| shadow_over(&copies))
+-                    || drawn_shadows.iter().any(shadow_over)
++                let hits_named = named.contains(&bytes) || host_overlap(bytes);
++                let hits_attached = attached.iter().any(attached_over)
++                    || resolve_attached.iter().any(attached_over);
++                let hits_attached_shadow = attached_shadows.iter().any(|copies| shadow_over(&copies))
++                    || resolve_shadows.iter().any(|copies| shadow_over(&copies));
++                let hits_drawn_shadow = drawn_shadows.iter().any(shadow_over);
++                let touched = !is_quiet
++                    || hits_named
++                    || hits_attached
++                    || hits_attached_shadow
++                    || hits_drawn_shadow;
++                if touched && matches!(*key, RunKey::Shadow(_)) {
++                    let mut mask = 0u64;
++                    if barrier_inside { mask |= 1 << 0; }
++                    if reaches_unnamed_pass { mask |= 1 << 1; }
++                    if resident_heaps { mask |= 1 << 2; }
++                    if fenced { mask |= 1 << 3; }
++                    if !single_part { mask |= 1 << 4; }
++                    if !other_quiet_pass { mask |= 1 << 5; }
++                    if hits_named { mask |= 1 << 6; }
++                    if hits_attached { mask |= 1 << 7; }
++                    if hits_attached_shadow { mask |= 1 << 8; }
++                    if hits_drawn_shadow { mask |= 1 << 9; }
++                    if bytes_in_heap && reached_heaps { mask |= 1 << 10; }
++                    crate::pass_runs::note_rotated_touch_mask(mask);
++                }
++                touched
+             };
+             let (joined, ended) = core
+                 .command_buffer()
+@@ -5719,6 +5780,7 @@
+                             run.on_rotated = Some(last);
+                         } else {
+                             // Carry was lost (e.g. fence wait); still open a fresh rotated run.
++                            crate::pass_runs::note_rotated_go_on_lost();
+                             run.opens = true;
+                         }
+                     }
+diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
+--- a/crates/metal2vulkan-runtime/src/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/shadow.rs
+@@ -1061,6 +1061,21 @@
+         self.cuts() && self.target().is_some()
+     }
+ 
++    /// Whether `beyond_held` can load `target \ held` directly through non-overlapping
++    /// `Step::Into` strips without first flushing dirty `held` texels back to the linear buffer:
++    /// direct rotated copies whose compute shader clips every `imageStore` strictly to its rect.
++    pub(super) fn can_strip_fill(&self) -> bool {
++        matches!(
++            self.target(),
++            Some(ShadowTarget::Rotated { turn, .. }) if turn.cuts()
++        )
++    }
++
++    /// Whether this shadow is a rotated pass twin (`ShadowTarget::Rotated`), for diagnostics.
++    pub(super) fn is_rotated(&self) -> bool {
++        matches!(self.target(), Some(ShadowTarget::Rotated { .. }))
++    }
++
+     /// Whether a command that writes every texel of the boxes `covered` writes every texel the
+     /// shadow holds: a one-level, one-slice 2D texture's image over a buffer's bytes, laid out
+     /// in rows or in Metal's tiles of a heap's bytes (`heap_tiled.rs`), its one region inside one
+@@ -3689,6 +3704,35 @@
+     }
+ }
+ 
++/// Decompose `outer \ inner` (assuming `inner` is contained in `outer`, each `[x0, y0, x1, y1)`)
++/// into up to four non-overlapping, non-empty axis-aligned rectangles whose disjoint union with
++/// `inner` equals `outer`.
++pub(super) fn rect_diff(outer: [u32; 4], inner: [u32; 4]) -> ([Option<[u32; 4]>; 4], usize) {
++    let [ox0, oy0, ox1, oy1] = outer;
++    let [ix0, iy0, ix1, iy1] = inner;
++    let mut out = [None; 4];
++    let mut n = 0;
++    let mut push = |r: [u32; 4]| {
++        if r[0] < r[2] && r[1] < r[3] {
++            out[n] = Some(r);
++            n += 1;
++        }
++    };
++    if oy0 < iy0 {
++        push([ox0, oy0, ox1, iy0]);
++    }
++    if iy1 < oy1 {
++        push([ox0, iy1, ox1, oy1]);
++    }
++    if ox0 < ix0 {
++        push([ox0, iy0, ix0, iy1]);
++    }
++    if ix1 < ox1 {
++        push([ix1, iy0, ox1, iy1]);
++    }
++    (out, n)
++}
++
+ /// Whether an image holding the buffer's texels inside `held` (`None` every texel) holds those
+ /// inside `needs` (`None` every texel).
+ fn holds(held: Option<[u32; 4]>, needs: Option<[u32; 4]>) -> bool {
+@@ -4554,6 +4598,65 @@
+             let entry = &self.entries[i];
+             let beyond_held =
+                 entry.standing == Standing::Current && !overwrites && !holds(entry.held, needs);
++            // For a direct rotated pass run (`can_strip_fill`), every texel written by earlier
++            // passes lies inside `entry.held`, so every texel outside `entry.held` is still
++            // untouched in the linear plane. Fill only the 1..4 complementary strips of
++            // `target \ held` directly into the shadow image instead of flushing `held` back to
++            // the plane and re-loading the whole frame.
++            let can_strip = beyond_held
++                && entry.merge.is_none()
++                && !two_ways
++                && entry.stale.is_none()
++                && shadow.copies.cuts_back()
++                && shadow.copies.can_strip_fill()
++                && entry
++                    .held
++                    .is_some_and(|held| !entry.dirty || holds(Some(held), entry.area));
++            if can_strip {
++                if let (Some(held_rect), Some(whole_rect)) =
++                    (entry.held, shadow.copies.whole_area())
++                {
++                    let held_clamped = [
++                        held_rect[0].max(whole_rect[0]),
++                        held_rect[1].max(whole_rect[1]),
++                        held_rect[2].min(whole_rect[2]),
++                        held_rect[3].min(whole_rect[3]),
++                    ];
++                    if held_clamped[0] < held_clamped[2] && held_clamped[1] < held_clamped[3] {
++                        let target = match needs {
++                            Some(n) => bounding(Some(held_clamped), Some(n)).unwrap_or(whole_rect),
++                            None => whole_rect,
++                        };
++                        let target = [
++                            target[0].max(whole_rect[0]),
++                            target[1].max(whole_rect[1]),
++                            target[2].min(whole_rect[2]),
++                            target[3].min(whole_rect[3]),
++                        ];
++                        let (strips, strip_count) = rect_diff(target, held_clamped);
++                        for strip in strips.into_iter().take(strip_count).flatten() {
++                            copies.push(ShadowCopy {
++                                copies: Arc::clone(&shadow.copies),
++                                step: Step::Into,
++                                kept: shadow.kept,
++                                area: Some(strip),
++                                cause: Some(CopyCause::BeyondHeld),
++                                moves: None,
++                                later: None,
++                                clear: None,
++                            });
++                        }
++                        let entry = &mut self.entries[i];
++                        entry.carried = false;
++                        entry.held = (!shadow.copies.covers(Some(target))).then_some(target);
++                        if strip_count > 0 {
++                            crate::pass_runs::note_rotated_strip_fill(strip_count as u64);
++                            crate::pass_runs::note_rotated_into(strip_count as u64);
++                        }
++                        continue;
++                    }
++                }
++            }
+             // A pass of a run of passes that needs texels beyond those takes every texel in, so
+             // the run's later passes need none beyond them (`pass_runs.rs`).
+             let needs = match beyond_held && entry.run {
+@@ -4586,6 +4689,9 @@
+             let took = carried && cause.is_none() && !overwrites;
+             if let Some(cause) = cause {
+                 if !overwrites {
++                    if shadow.copies.is_rotated() {
++                        crate::pass_runs::note_rotated_into(1);
++                    }
+                     copies.push(ShadowCopy {
+                         copies: Arc::clone(&shadow.copies),
+                         step: Step::Into,
+diff --git a/crates/metal2vulkan-runtime/src/tests/shadow.rs b/crates/metal2vulkan-runtime/src/tests/shadow.rs
+--- a/crates/metal2vulkan-runtime/src/tests/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/tests/shadow.rs
+@@ -2072,6 +2072,114 @@
+     assert!(runs.is_empty());
+ }
+ 
++/// Complementary strip decomposition (`shadow::rect_diff`) covers `outer \ inner` with zero
++/// overlap against `inner` and exact disjoint coverage of every pixel outside `inner`.
++#[test]
++fn rect_diff_decomposes_complement_into_disjoint_strips() {
++    use crate::shadow::rect_diff;
++    let cases: &[([u32; 4], [u32; 4], usize)] = &[
++        // Identical: 0 strips
++        ([0, 0, 20, 20], [0, 0, 20, 20], 0),
++        // Expand right only: 1 strip
++        ([0, 0, 20, 10], [0, 0, 8, 10], 1),
++        // Expand bottom only: 1 strip
++        ([0, 0, 10, 20], [0, 0, 10, 7], 1),
++        // Expand right + bottom (L-shape): 2 strips
++        ([0, 0, 20, 20], [0, 0, 8, 7], 2),
++        // Interior rect surrounded on all 4 sides: 4 strips
++        ([0, 0, 20, 20], [4, 5, 13, 15], 4),
++        // Non-zero outer origin: 4 strips
++        ([3, 2, 19, 17], [6, 5, 12, 11], 4),
++    ];
++    for &(outer, inner, expected_n) in cases {
++        let (strips, n) = rect_diff(outer, inner);
++        assert_eq!(n, expected_n, "outer={outer:?} inner={inner:?} strips={strips:?}");
++        let mut grid = vec![0u8; 25 * 25];
++        for y in inner[1]..inner[3] {
++            for x in inner[0]..inner[2] {
++                grid[(y * 25 + x) as usize] += 1;
++            }
++        }
++        for strip in strips.into_iter().take(n).flatten() {
++            assert!(strip[0] < strip[2] && strip[1] < strip[3]);
++            for y in strip[1]..strip[3] {
++                for x in strip[0]..strip[2] {
++                    grid[(y * 25 + x) as usize] += 1;
++                }
++            }
++        }
++        for y in 0..25u32 {
++            for x in 0..25u32 {
++                let want = u8::from(x >= outer[0] && x < outer[2] && y >= outer[1] && y < outer[3]);
++                assert_eq!(
++                    grid[(y * 25 + x) as usize],
++                    want,
++                    "pixel ({x},{y}) mismatch for outer={outer:?} inner={inner:?}"
++                );
++            }
++        }
++    }
++}
++
++/// An untouched render pass (`PassRuns::pass_untouched`) advances `passed` so a subsequent pass
++/// on the same rotated texture continues the run instead of failing `follows()`.
++#[test]
++fn pass_runs_preserved_across_untouched_render_pass() {
++    use crate::pass_runs::{Joined, Joining, PassRuns, RunHeld, RunKey, RunMerge, RunPoint, RunWork};
++    let plane = ResourceKey::new();
++    let copies = Arc::new({
++        let mut s = Arc::into_inner(surface_shadow(plane)).expect("one holder");
++        s.backing = Backing::PrivateBuffer;
++        s
++    });
++    let mut enc = ShadowSync::<Boxed>::default();
++    let u = ShadowUse {
++        writes: true,
++        loads: Some([0, 0, 100, 100]),
++        area: Some([0, 0, 100, 100]),
++        tile_stores: false,
++        ..through(&copies, true).0
++    };
++    let _ = enc.before(std::slice::from_ref(&u), &[], |_, _, _| unreachable!()).unwrap();
++    enc.after(std::slice::from_ref(&u), &[], &[]);
++    let back = enc.leave_rotated_back(&copies).unwrap();
++    let copy = ShadowCopy {
++        copies: back.copies,
++        step: Step::Back,
++        kept: back.kept,
++        area: back.area,
++        cause: back.cause,
++        moves: back.moves,
++        later: back.later,
++        clear: back.clear,
++    };
++    let mut runs = PassRuns::default();
++    let joining = Joining {
++        key: RunKey::Shadow(copies.shadow_key),
++        bytes: plane,
++        area: [0; 4],
++    };
++    let merge = RunMerge::new(RunWork::Shadow(copy), None);
++    runs.open(
++        joining,
++        RunHeld::Rotated(Some([0, 0, 100, 100])),
++        merge,
++        RunPoint { ended: 0, batches: 1, signals: false },
++    );
++    let closed = runs.pass_untouched(RunPoint { ended: 1, batches: 1, signals: false });
++    assert!(closed.is_empty());
++    let (joined, ended) = runs.end_of(
++        RunPoint { ended: 2, batches: 1, signals: false },
++        &[joining],
++        |_, _| false,
++    );
++    assert!(ended.is_empty());
++    assert!(matches!(
++        joined.as_slice(),
++        [Joined::On { held: RunHeld::Rotated(Some([0, 0, 100, 100])), .. }]
++    ));
++}
++
+ /// The texels of a 3840x2160 surface.
+ const SURFACE_TEXELS: u64 = 3840 * 2160;
+ 
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3081,6 +3081,8 @@
+             identity: Identity::new(hazard, false),
+             device_copy,
+             why,
++            rotated_stored: None,
++            drops_writes: false,
+         })))
+     }
+ 
+@@ -3101,6 +3103,8 @@
+             identity,
+             device_copy,
+             ref why,
++            ref rotated_stored,
++            drops_writes,
+         } = *recipe;
+         let texels = Arc::clone(texels);
+         let plan = plan.clone();
+@@ -3161,7 +3165,11 @@
+             view.ok().map(|view| UnormView { view, read })
+         });
+         let views = (words, unorm);
+-        let copies = texels.shadow_copies(image.raw.get(), image.identity, aspects, views)?;
++        let copy_texels = rotated_stored.as_ref().unwrap_or(&texels);
++        let mut copies = copy_texels.shadow_copies(image.raw.get(), image.identity, aspects, views)?;
++        if drops_writes {
++            copies.drops_writes = true;
++        }
+         // A tiled texture of more than one level is a copy of the bytes taken at use, its later
+         // levels made from its first as `generate_mipmaps` makes them for its format: the
+         // device's blit chain, the compute filter or the integer picks
+@@ -3176,12 +3184,30 @@
+         };
+         // Its copies keep its own image, which it presents again once the bytes lie in pages. A
+         // tiled texture's image is its own copy, presenting none while they are detached.
+-        if levels == 1 {
++        if levels == 1 && rotated_stored.is_none() {
+             self.stand_in_while_detached(&texels.buffer, &image)?;
+         }
+         // A device copy degrades nothing: it holds the bytes wherever a command reads them.
+         if device_copy {
+             self.shared().counts.device_copy_texture();
++            return Ok(Storage::Shadow {
++                image: image.shared(),
++                texels,
++                copies: Arc::new(copies),
++            });
++        }
++        if rotated_stored.is_some() {
++            if crate::shadow_log::enabled() {
++                crate::shadow_log::made(self, call, (descriptor, layout), copy_texels, why);
++            }
++            self.degrade(Degradation::ShadowedTexture, || {
++                let [width, height, _] = layout.extent;
++                let object = format!(
++                    "a {width}x{height} {:?} rotated texture over an IOSurface plane",
++                    layout.pixel_format
++                );
++                (object, why.clone())
++            });
+             return Ok(Storage::Shadow {
+                 image: image.shared(),
+                 texels,
+diff --git a/crates/metal2vulkan-runtime/src/texture/lazy_shadow.rs b/crates/metal2vulkan-runtime/src/texture/lazy_shadow.rs
+--- a/crates/metal2vulkan-runtime/src/texture/lazy_shadow.rs
++++ b/crates/metal2vulkan-runtime/src/texture/lazy_shadow.rs
+@@ -74,6 +74,11 @@
+     pub(in crate::texture) device_copy: bool,
+     /// Why the texture is a shadow: its notice's reason.
+     pub(in crate::texture) why: String,
++    /// For a rotated texture's stored-frame shader shadow (`texture/rotation.rs`): the stored-frame
++    /// texels copied when a shader binds the texture (while `texels` holds the plane's pass/CPU rows).
++    pub(in crate::texture) rotated_stored: Option<Arc<Texels>>,
++    /// Whether writes through the materialized shadow image are dropped (`ShadowCopies::drops_writes`).
++    pub(in crate::texture) drops_writes: bool,
+ }
+ 
+ /// What a texture over a buffer is made over (`Device::storage_over_buffer`): its storage, or the
+diff --git a/crates/metal2vulkan-runtime/src/texture/rotation.rs b/crates/metal2vulkan-runtime/src/texture/rotation.rs
+--- a/crates/metal2vulkan-runtime/src/texture/rotation.rs
++++ b/crates/metal2vulkan-runtime/src/texture/rotation.rs
+@@ -51,7 +51,10 @@
+ use super::super::values::ResourceOptions;
+ use super::super::view_plan::{ViewRecord, ViewRequest};
+ use super::super::Device;
+-use super::{image_error, texture_aspects, IdUse, Image, Storage, Texture, VkView};
++use super::{
++    image_error, texture_aspects, IdUse, Image, LazyShadow, ShadowRecipe, Storage, StorageCell,
++    Texture, VkView,
++};
+ use metal2vulkan::metal::format::is_depth_stencil;
+ use metal2vulkan::metal::{PixelFormat, TextureType};
+ use metal2vulkan::vk::{ComponentMapping, ImageAspectFlags, ImageUsageFlags, ImageViewType};
+@@ -208,14 +211,94 @@
+         (layout, rotation): (&TextureLayout, u8),
+         id_use: IdUse,
+     ) -> Result<Texture, Error> {
++        let record = ViewRecord::of_descriptor(layout, descriptor);
++        // Framebuffer-only rotated IOSurface textures (such as display scanout targets) only
++        // render through their pass twin (`pass_texture` -> `rotated_storage`) and are never
++        // bound to shaders. Defer allocating the unused stored-frame shadow `VkImage` until a
++        // reach actually asks for `Texture::storage()`, saving 14.8 MiB VRAM per scanout slot
++        // and removing a heavy image allocation from the IOSurface import critical path.
++        if descriptor.framebuffer_only {
++            let recipe = self.rotated_frame_recipe(
++                call,
++                (Arc::new(rows), Arc::new(stored)),
++                descriptor,
++                (layout, rotation),
++            )?;
++            self.shared().counts.shadow_left_unmade();
++            let storage = StorageCell::Lazy(Box::new(LazyShadow::new(recipe)));
++            return Ok(Texture::made_with_planes(
++                self,
++                (storage, None, None),
++                record,
++                None,
++                id_use,
++            ));
++        }
+         let storage = self.rotated_frame(
+             call,
+             (Arc::new(rows), &stored),
+             descriptor,
+             (layout, rotation),
+         )?;
+-        let record = ViewRecord::of_descriptor(layout, descriptor);
+         Ok(Texture::made(self, storage, record, None, id_use))
++    }
++
++    /// Plan and validate a rotated texture's stored-frame shader shadow (`rotated_frame`) without
++    /// eagerly allocating its `VkImage`, so framebuffer-only scanout textures that only ever use
++    /// `pass_texture()` pay zero VRAM and zero image allocation on import.
++    fn rotated_frame_recipe(
++        &self,
++        call: &'static str,
++        (rows, stored): (Arc<Texels>, Arc<Texels>),
++        descriptor: &TextureDescriptor,
++        (layout, rotation): (&TextureLayout, u8),
++    ) -> Result<ShadowRecipe, Error> {
++        let [width, height, depth] = layout.extent;
++        let [stored_width, stored_height] = rotated::stored_extent(rotation, [width, height]);
++        let frame = TextureLayout {
++            extent: [stored_width, stored_height, depth],
++            ..*layout
++        };
++        let facts = self
++            .shared()
++            .textures
++            .facts(self.compile_device().profile());
++        let usage = texture_usage(descriptor.usage, descriptor.swizzle);
++        let plan = plan_image(&frame, usage, false, &facts)
++            .map_err(|refusal| image_error(call, refusal))?;
++        let plan = self.with_undeclared_usage(plan, &frame, usage, &facts)?;
++        if !plan
++            .usage
++            .contains(ImageUsageFlags::TRANSFER_SRC | ImageUsageFlags::TRANSFER_DST)
++        {
++            return Err(Error::NotImplemented(RuntimeGap::RotatedTexture));
++        }
++        let hazard = rows.options().hazard_tracking_mode()?;
++        let private = TextureDescriptor {
++            resource_options: ResourceOptions::private(),
++            ..*descriptor
++        };
++        let aspects = texture_aspects(&plan);
++        let why = format!(
++            "a texture of rotation {rotation}: its functions read an image of the plane's \
++             {stored_width}x{stored_height} stored frame, copied in before each command that \
++             uses it, whose writes are dropped as Metal drops them"
++        );
++        Ok(ShadowRecipe {
++            call,
++            texels: rows,
++            descriptor: private,
++            layout: frame,
++            plan,
++            views: (None, None),
++            aspects,
++            start: None,
++            identity: Identity::new(hazard, false),
++            device_copy: false,
++            why,
++            rotated_stored: Some(stored),
++            drops_writes: true,
++        })
+     }
+ 
+     /// The storage of a rotated texture of `descriptor` (checked as `layout`, the frame's extent)

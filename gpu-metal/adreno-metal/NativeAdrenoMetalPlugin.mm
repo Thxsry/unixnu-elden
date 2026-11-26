@@ -159,7 +159,7 @@ static bool gTablePerfFirst;
 static void framesFirst(char *table, size_t size) {
     // In this order, each prefix's rows in the table's own order; the kernel keeps the first 64 rows, so the least needed go last.
     static const char *const kFirst[] = {"SCV", "FG", "PT", "BK ", "PS ", "RM ", "ML ", "TH", "P0", "P1", "SR", "W ", "S c", "SA ", "G ", "H ", "J ", "K ", "Kb ",
-                                         "T ", "VP ", "V ", "SD", "SC", "PR", "CM ", "FL ", "N ", "L ", "Lb ", "Lr "};
+                                         "T ", "VP ", "V ", "SD", "SC", "PR", "CM ", "FL ", "N ", "L ", "Lb ", "Lr ", "Lrb "};
     constexpr size_t kGroups = sizeof kFirst / sizeof kFirst[0];
     std::string groups[kGroups + 1];
     for (const char *line = table; *line;) {

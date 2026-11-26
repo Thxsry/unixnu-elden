@@ -63,7 +63,8 @@ PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / name for name in [
     '0097-v32-ios-reachable-now-and-rotated-surface.patch',
     '0098-v32-rotated-landscape-fast-path.patch',
     '0099-v32-rotated-pass-runs-and-cache-gc.patch',
-    '0100-v32-pass-runs-across-non-render-and-unzeroed-rotated.patch']]
+    '0100-v32-pass-runs-across-non-render-and-unzeroed-rotated.patch',
+    '0101-v32-rotated-runs-strip-fill-and-lazy-frame.patch']]
 
 
 def git_tree(*steps):
