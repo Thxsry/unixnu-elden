@@ -178,3 +178,5 @@ elden-24b156-present-trace-default-on.patch
 elden-24b156-v30-reboot-sysctls-xnupost.patch
 # DEV v30: retain 7 USB-Host closure KPI symbols against LTO/dead-stripping (IOSerialFamily / IOAccessoryManager).
 elden-24b156-v30-usb-host-exports.patch
+# DEV v31: exclude DEVELOPMENT-only vm_parameter_validation_kern fuzz sysctl test (~151 KiB __TEXT_EXEC reclaimed for Camera P1/P2 + DP Alt-Mode).
+elden-24b156-v31-drop-vm-param-validation-test.patch

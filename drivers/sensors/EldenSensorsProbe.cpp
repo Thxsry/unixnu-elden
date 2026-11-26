@@ -1006,7 +1006,7 @@ static void sscClientCb(void *ctx, QcomQrtr *, uint32_t, uint32_t, uint32_t,
                     thread_wakeup((event_t)&st->sampleWake);
                 }
             }
-        } else if (evs.has_suid && ev.msg_id != SSC_MSG_PHYSICAL_CONFIG_EVENT) {
+        } else if (evs.has_suid && ev.msg_id != SSC_MSG_PHYSICAL_CONFIG_EVENT && ev.msg_id != SSC_MSG_CAL_EVENT) {
             bool isAls  = st->hasAlsSuid  && ssc_suid_equal(&evs.suid, &st->alsSuid);
             bool isHall = st->hasHallSuid && ssc_suid_equal(&evs.suid, &st->hallSuid);
             bool isMag  = st->hasMagSuid  && ssc_suid_equal(&evs.suid, &st->magSuid);
@@ -1494,16 +1494,23 @@ static void sensorsMainThread(void *arg, wait_result_t)
 
     /* 7. Steady-state sample dispatch + dynamic setProperties("ReportInterval") re-rate loop. */
     uint32_t loggedAccel = 0u, loggedGyro = 0u, loggedAls = 0u, loggedHall = 0u, loggedMag = 0u, loggedProx = 0u;
+    uint32_t loggedAccelRate = 0u, loggedGyroRate = 0u;
     for (;;) {
         uint32_t wakeBefore = __atomic_load_n(&st->sampleWake, __ATOMIC_ACQUIRE);
         uint32_t dirty = __atomic_exchange_n(&st->rateDirtyMask, 0u, __ATOMIC_ACQ_REL);
         if ((dirty & kRateDirtyAccel) && st->hasAccelSuid) {
             uint32_t us = __atomic_load_n(&st->accelIntervalUs, __ATOMIC_ACQUIRE);
-            (void)sendSscRateConfig(st, sscNode, sscPort, &st->accelSuid, us);
+            int rc = sendSscRateConfig(st, sscNode, sscPort, &st->accelSuid, us);
+            if (++loggedAccelRate <= 12u) {
+                printf("ELDEN-SNS-P2: accel rate #%u us=%u rc=%d\n", loggedAccelRate, us, rc);
+            }
         }
         if ((dirty & kRateDirtyGyro) && st->hasGyroSuid) {
             uint32_t us = __atomic_load_n(&st->gyroIntervalUs, __ATOMIC_ACQUIRE);
-            (void)sendSscRateConfig(st, sscNode, sscPort, &st->gyroSuid, us);
+            int rc = sendSscRateConfig(st, sscNode, sscPort, &st->gyroSuid, us);
+            if (++loggedGyroRate <= 12u) {
+                printf("ELDEN-SNS-P2: gyro rate #%u us=%u rc=%d\n", loggedGyroRate, us, rc);
+            }
         }
         if ((dirty & kRateDirtyAls) && st->hasAlsSuid) {
             uint32_t us = __atomic_load_n(&st->alsIntervalUs, __ATOMIC_ACQUIRE);
@@ -1512,11 +1519,17 @@ static void sensorsMainThread(void *arg, wait_result_t)
                 int rc = sendSscEmptyReq(st, sscNode, sscPort, &st->alsSuid, SSC_MSG_DISABLE_REQ, SSC_DELIVERY_NO_WAKEUP);
                 printf("ELDEN-SNS-P2: als pause(10) rc=%d\n", rc);
             } else {
+                const bool wasPaused = st->alsPaused;
                 st->alsPaused = false;
+                int rc = 0;
                 if (st->alsSubscribedOnChange) {
-                    (void)sendSscEmptyReq(st, sscNode, sscPort, &st->alsSuid, SSC_MSG_ON_CHANGE_CONFIG, SSC_DELIVERY_NO_WAKEUP);
+                    rc = sendSscEmptyReq(st, sscNode, sscPort, &st->alsSuid, SSC_MSG_ON_CHANGE_CONFIG, SSC_DELIVERY_NO_WAKEUP);
                 } else {
-                    (void)sendSscAlsRateConfig(st, sscNode, sscPort, &st->alsSuid, us);
+                    rc = sendSscAlsRateConfig(st, sscNode, sscPort, &st->alsSuid, us);
+                }
+                if (wasPaused) {
+                    printf("ELDEN-SNS-P2: als resume(%s) us=%u rc=%d\n",
+                           st->alsSubscribedOnChange ? "on-change" : "rate", us, rc);
                 }
             }
         }

@@ -544,6 +544,10 @@ static int enableCbcr(const CamProbeState *st, CamWin w, uint32_t off)
     const uint32_t cur = mmioRd(st, w, off);
     if (cur == UINT32_MAX) return -5;
     if (!(cur & 1u)) mmioWr(st, w, off, cur | 1u);
+    if (cur & (1u << 1)) {
+        IODelay(200);
+        return 0;
+    }
     for (unsigned n = 0; n < 1000u; ++n) {
         const uint32_t v = mmioRd(st, w, off);
         if (v != UINT32_MAX && !(v & (1u << 31))) return 0;
@@ -803,7 +807,7 @@ done:
 extern "C" void elden_cam_probe(void)
 {
     const unsigned mode = readConfigU32("elden-cam", 0u);
-    if (mode == 0u) return;
+    if (mode == 0u || mode >= 3u) return;
     if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL) != 0u) return;
 
     auto *st = static_cast<CamProbeState *>(IOMallocZeroData(sizeof(CamProbeState)));

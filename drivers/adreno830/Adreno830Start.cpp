@@ -2081,6 +2081,14 @@ IOReturn stageMetal(Adreno830Device *d,Adreno830Failure *f)
                     icpu[3]=kMagic;
                     icpu[4]=hdrWait;
                     const NativeAdrenoSubmitBuffer ib={ibHandle,ibIova,20};
+                    /* Hold OOB_GPU across S9 direct TTBR0 probe submits while IFPC is active
+                     * (S8 released OOB_GPU on exit, and d->submit.submit bypasses publish power acquire). */
+                    bool heldS9Oob=false;
+                    if(b->knobs.ifpc && !adreno830_bringup_lite()) {
+                        uint32_t s9OobAck=0;
+                        if(d->gmu.oobSet(&s9OobAck)==kIOReturnSuccess)heldS9Oob=true;
+                        else __atomic_fetch_add(&elden_a830_pwr_ifpc_fail,1u,__ATOMIC_RELAXED);
+                    }
                     auto runMode=[&](unsigned mode) -> bool {
                         *tcpu=0x11223344u;
                         __asm__ volatile("dsb sy" ::: "memory");
@@ -2107,6 +2115,7 @@ IOReturn stageMetal(Adreno830Device *d,Adreno830Failure *f)
                     if(!passed) {
                         if(runMode(1)) {passed=true;activeMode=1;}
                     }
+                    if(heldS9Oob)d->gmu.oobClear();
                 }
                 const unsigned probeAsid=probe->asid();
                 const uint64_t probeTtbr0=probe->ttbr0();

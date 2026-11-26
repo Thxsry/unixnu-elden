@@ -31,16 +31,14 @@
 #define AP_TLMM_IO_OUT        (1u << 1)
 
 /* SoundWire slave DPn registers (sdw_registers.h). */
-#define SDW_DP_PORTCTRL(n)    (uint16_t)(0x0002u + 0x100u * (n))
-#define SDW_DP_BLOCKCTRL1(n)  (uint16_t)(0x0003u + 0x100u * (n))
-#define SDW_DP_PREPARECTRL(n) (uint16_t)(0x0005u + 0x100u * (n))
-#define SDW_DP_CHEN(n, b)     (uint16_t)(0x0020u + 0x100u * (n) + 0x10u * (b))
-#define SDW_DP_SAMP1(n, b)    (uint16_t)(0x0022u + 0x100u * (n) + 0x10u * (b))
-#define SDW_DP_SAMP2(n, b)    (uint16_t)(0x0023u + 0x100u * (n) + 0x10u * (b))
-#define SDW_DP_OFF1(n, b)     (uint16_t)(0x0024u + 0x100u * (n) + 0x10u * (b))
-#define SDW_DP_OFF2(n, b)     (uint16_t)(0x0025u + 0x100u * (n) + 0x10u * (b))
-#define SDW_DP_HCTRL(n, b)    (uint16_t)(0x0026u + 0x100u * (n) + 0x10u * (b))
-#define SDW_DP_LANE(n, b)     (uint16_t)(0x0028u + 0x100u * (n) + 0x10u * (b))
+#define SDW_DP_PORTCTRL(n)      (uint16_t)(0x0002u + 0x100u * (n))
+#define SDW_DP_BLOCKCTRL1(n)    (uint16_t)(0x0003u + 0x100u * (n))
+#define SDW_DP_PREPARESTATUS(n) (uint16_t)(0x0004u + 0x100u * (n))
+#define SDW_DP_PREPARECTRL(n)   (uint16_t)(0x0005u + 0x100u * (n))
+#define SDW_DP_CHEN(n, b)       (uint16_t)(0x0020u + 0x100u * (n) + 0x10u * (b))
+#define SDW_DP_SAMP1(n, b)      (uint16_t)(0x0022u + 0x100u * (n) + 0x10u * (b))
+#define SDW_DP_OFF1(n, b)       (uint16_t)(0x0024u + 0x100u * (n) + 0x10u * (b))
+#define SDW_DP_LANE(n, b)       (uint16_t)(0x0028u + 0x100u * (n) + 0x10u * (b))
 
 static uint32_t rd(const EldenWcd9395 *w, enum EldenWcdWin win, uint32_t off)
 {
@@ -215,7 +213,7 @@ static int rsc_send_active(EldenWcd9395 *w, const RpmhCmd *cmds, unsigned n)
 int elden_wcd_enable_rails(EldenWcd9395 *w)
 {
     if (!w) return -22;
-    uint32_t a_ldo = 0, a_bob = 0;
+    uint32_t a_ldo = 0, a_bob = 0, a_ldoi2 = 0;
     int rc = cmddb_find_vrm(w, "ldob15", &a_ldo);
     if (rc != 0) return rc;
 
@@ -224,10 +222,13 @@ int elden_wcd_enable_rails(EldenWcd9395 *w)
         cmddb_find_vrm(w, "bob1", &a_bob) != 0) {
         (void)cmddb_find_vrm(w, "B1b", &a_bob);
     }
+    /* Optional vdd-px-supply (1.2 V IO rail on TB322FC DTS: vreg_l2i_1p2 = "ldoi2"). */
+    (void)cmddb_find_vrm(w, "ldoi2", &a_ldoi2);
     w->vrm_ldob15 = a_ldo;
     w->vrm_bob1 = a_bob;
+    w->vrm_ldoi2 = a_ldoi2;
 
-    RpmhCmd cmds[6];
+    RpmhCmd cmds[9];
     unsigned n = 0;
     /* ldob15: 1.800 V, PMIC5_LDO_MODE_HPM (7), enable (1). */
     cmds[n++] = (RpmhCmd){ a_ldo + 8u, 7u };
@@ -238,6 +239,12 @@ int elden_wcd_enable_rails(EldenWcd9395 *w)
         cmds[n++] = (RpmhCmd){ a_bob + 8u, 7u };
         cmds[n++] = (RpmhCmd){ a_bob + 0u, 3296u };
         cmds[n++] = (RpmhCmd){ a_bob + 4u, 1u };
+    }
+    /* ldoi2 (vdd-px-supply): 1.200 V, PMIC5_LDO_MODE_HPM (7), enable (1). */
+    if (a_ldoi2) {
+        cmds[n++] = (RpmhCmd){ a_ldoi2 + 8u, 7u };
+        cmds[n++] = (RpmhCmd){ a_ldoi2 + 0u, 1200u };
+        cmds[n++] = (RpmhCmd){ a_ldoi2 + 4u, 1u };
     }
 
     if (w->io.rpmh_lock(w->io.ctx, true) != 0) return -16;
@@ -293,17 +300,33 @@ static int swr_wait_wr_avail(const EldenWcd9395 *w)
     return -110;
 }
 
+static int swr_wait_wr_done(const EldenWcd9395 *w)
+{
+    for (unsigned i = 0; i < 100u; ++i) {
+        uint32_t st = rd(w, EldenWcdWinSwr2, ELDEN_SWRM_FIFO_STATUS);
+        if (st == UINT32_MAX) return -5;
+        if (((st >> 8) & 0x1fu) == 0u) return 0;
+        udelay(w, 500u);
+    }
+    return -110;
+}
+
 int elden_wcd_swr_write(EldenWcd9395 *w, uint8_t dev, uint16_t reg, uint8_t val)
 {
-    if (!w || !dev || dev > 11u) return -22;
+    if (!w || !dev || (dev > 11u && dev != ELDEN_WCD_SWR_BROADCAST_DEV)) return -22;
     int rc = swr_wait_wr_avail(w);
     if (rc != 0) {
         ++w->swr_timeouts;
         return rc;
     }
-    const uint8_t id = swr_next_id(w);
+    const bool is_bcast = (dev == ELDEN_WCD_SWR_BROADCAST_DEV);
+    const uint8_t id = is_bcast ? ELDEN_WCD_SWR_BROADCAST_ID : swr_next_id(w);
     wr(w, EldenWcdWinSwr2, ELDEN_SWRM_WR_CMD, elden_swr_pack(val, dev, id, reg));
     ++w->swr_writes;
+    if (is_bcast) {
+        (void)swr_wait_wr_done(w);
+        udelay(w, 10000u); /* Allow SoundWire broadcast bank switch frame to complete */
+    }
     return 0;
 }
 
@@ -533,52 +556,79 @@ int elden_wcd_codec_configure(EldenWcd9395 *w, uint8_t channels, uint8_t adc_gai
     }
     if (rc) return -5;
 
-    /* 4. SoundWire Slave DP1 (ADC1..4) -> Master Port 2 (TX SWR_INPUT 0..3):
-     *    Force DP2..DP4 off so channel alignment matches ch_mask exactly (HiFi.conf critical invariant). */
+    /* 4. SoundWire Slave DP1 (ADC1..4, SDW_DPN_SIMPLE) -> Master Port 2 (TX SWR_INPUT 0..3):
+     *    Program the INACTIVE bank, poll PREPARESTATUS(1) == 0, and execute a MIPI SoundWire 1.2
+     *    Broadcast Bank Switch (dev=15, cmd_id=15, SCP_FRAMECTRL_B0/B1) so WCD9395 actually activates
+     *    PDM TX on Lane 2! Never write HCTRL/SAMP2/OFF2 on SDW_DPN_SIMPLE DP1 (matches stream.c). */
+    const uint8_t cur_bank = (uint8_t)(rd(w, EldenWcdWinSwr2, ELDEN_SWRM_MCP_STATUS) & 1u);
+    const uint8_t next_bank = (uint8_t)(cur_bank ^ 1u);
+
     for (uint8_t dp = 2u; dp <= 4u; ++dp) {
-        rc |= elden_wcd_swr_write(w, dev, SDW_DP_CHEN(dp, 0u), 0x00u);
-        rc |= elden_wcd_swr_write(w, dev, SDW_DP_CHEN(dp, 1u), 0x00u);
+        rc |= elden_wcd_swr_write(w, dev, SDW_DP_CHEN(dp, next_bank), 0x00u);
     }
-    for (uint8_t b = 0u; b < 2u; ++b) {
-        rc |= elden_wcd_swr_write(w, dev, SDW_DP_SAMP1(1u, b), 0x01u); /* si=1 (interval=2) */
-        rc |= elden_wcd_swr_write(w, dev, SDW_DP_SAMP2(1u, b), 0x00u);
-        rc |= elden_wcd_swr_write(w, dev, SDW_DP_OFF1(1u, b),  0x00u);
-        rc |= elden_wcd_swr_write(w, dev, SDW_DP_OFF2(1u, b),  0x00u);
-        rc |= elden_wcd_swr_write(w, dev, SDW_DP_HCTRL(1u, b), 0xffu);
-        rc |= elden_wcd_swr_write(w, dev, SDW_DP_LANE(1u, b),  0x02u); /* Lane 2 */
+    rc |= elden_wcd_swr_write(w, dev, SDW_DP_PORTCTRL(1u),           0x00u); /* Isoch, Normal */
+    rc |= elden_wcd_swr_write(w, dev, SDW_DP_BLOCKCTRL1(1u),         0x00u); /* 1-bit PDM (bps-1=0) */
+    rc |= elden_wcd_swr_write(w, dev, SDW_DP_SAMP1(1u, next_bank),   0x01u); /* si=1 (interval=2) */
+    rc |= elden_wcd_swr_write(w, dev, SDW_DP_OFF1(1u, next_bank),    0x00u); /* off1=0 */
+    rc |= elden_wcd_swr_write(w, dev, SDW_DP_LANE(1u, next_bank),    0x02u); /* Lane 2 */
+    rc |= elden_wcd_swr_write(w, dev, SDW_DP_PREPARECTRL(1u),        ch_mask);
+    if (rc) return -5;
+
+    for (unsigned i = 0; i < 50u; ++i) {
+        uint8_t pst = 0xffu;
+        if (elden_wcd_swr_read(w, dev, SDW_DP_PREPARESTATUS(1u), &pst) == 0 && (pst & ch_mask) == 0u) {
+            break;
+        }
+        udelay(w, 1000u);
     }
-    rc |= elden_wcd_swr_write(w, dev, SDW_DP_PORTCTRL(1u),   0x00u);   /* Isoch, Normal */
-    rc |= elden_wcd_swr_write(w, dev, SDW_DP_BLOCKCTRL1(1u), 0x00u);   /* 1-bit PDM */
-    rc |= elden_wcd_swr_write(w, dev, SDW_DP_PREPARECTRL(1u), ch_mask);
-    for (uint8_t b = 0u; b < 2u; ++b) {
-        rc |= elden_wcd_swr_write(w, dev, SDW_DP_CHEN(1u, b), ch_mask);
-    }
+    rc |= elden_wcd_swr_write(w, dev, SDW_DP_CHEN(1u, next_bank), ch_mask);
     if (rc) return -5;
 
     /* Master Port 2 (sm8750.dtsi swr2 + qcom,tx-port-mapping = <2 2 3 4>): si=1, off=0, lane=2, hctrl=0xf0. */
-    for (uint32_t b = 0u; b < 2u; ++b) {
-        wr(w, EldenWcdWinSwr2, ELDEN_SWRM_DP_CTRL(2u, b),  0x01u | ((uint32_t)ch_mask << 24));
-        wr(w, EldenWcdWinSwr2, ELDEN_SWRM_DP_CTRL2(2u, b), 0x02u);
-        wr(w, EldenWcdWinSwr2, ELDEN_SWRM_DP_HCTRL(2u, b), 0xf0u);
-    }
     wr(w, EldenWcdWinSwr2, ELDEN_SWRM_DP_BCTRL1(2u), 0x00u);
+    wr(w, EldenWcdWinSwr2, ELDEN_SWRM_DP_CTRL(2u, next_bank),  0x01u | ((uint32_t)ch_mask << 24));
+    wr(w, EldenWcdWinSwr2, ELDEN_SWRM_DP_CTRL2(2u, next_bank), 0x02u);
+    wr(w, EldenWcdWinSwr2, ELDEN_SWRM_DP_HCTRL(2u, next_bank), 0xf0u);
+
+    /* Pre-bank-switch (qcom_swrm_pre_bank_switch) + MIPI Broadcast Bank Switch (sdw_bank_switch). */
+    const uint8_t frame_val = (uint8_t)((1u << 3) | 7u); /* 50 rows (idx 1) x 16 cols (idx 7) = 0x0f */
+    reg_rmw(w, EldenWcdWinSwr2, ELDEN_SWRM_FRAME_CTRL(next_bank), 0xffu, frame_val);
+    wr(w, EldenWcdWinSwr2, ELDEN_SWRM_IRQ_CLEAR, ELDEN_SWRM_IRQ_SPECIAL_CMD_DONE);
+    rc = elden_wcd_swr_write(w, ELDEN_WCD_SWR_BROADCAST_DEV,
+                             next_bank ? ELDEN_WCD_REG_SCP_FRAMECTRL_B1 : ELDEN_WCD_REG_SCP_FRAMECTRL_B0,
+                             frame_val);
+    if (rc) return -5;
+    for (unsigned i = 0; i < 50u; ++i) {
+        uint8_t bank_now = (uint8_t)(rd(w, EldenWcdWinSwr2, ELDEN_SWRM_MCP_STATUS) & 1u);
+        if (bank_now == next_bank) break;
+        udelay(w, 1000u);
+    }
+    w->swr_bank = (uint8_t)(rd(w, EldenWcdWinSwr2, ELDEN_SWRM_MCP_STATUS) & 1u);
 
     /* 5. LPASS TX Macro (0x06ae0000): DEC0 <- SWR_MIC0 (ADC1/AMIC1), DEC1 <- SWR_MIC1 (ADC2/AMIC4).
-     *    48 kHz (rate=4), 150 Hz HPF (2<<5), 0 dB digital vol (0x00 signed S8), CLK_EN, start muted! */
+     *    Exact lpass-tx-macro.c order: MUX + CFG0 -> 48 kHz + MUTE + CLK_EN -> HPF SEC2 latch (6 ms)
+     *    -> TX_VOL_CTL AFTER CLK_EN (signed S8, 0x00 = 0 dB). */
     reg_rmw(w, EldenWcdWinTx, 0x100u, 0x0fu, 1u);   /* ADC_MUX0_CFG0 = SWR_MIC0 (idx 1) */
     reg_rmw(w, EldenWcdWinTx, 0x104u, 0x03u, 1u);   /* ADC_MUX0_CFG1 = SWR_MIC  (idx 1) */
     reg_rmw(w, EldenWcdWinTx, 0x404u, (3u << 5) | (3u << 1), 2u << 5); /* 150 Hz HPF, ADC_DEFAULT */
-    wr(w, EldenWcdWinTx, 0x40cu, 0x00u);            /* TX0_TX_VOL_CTL = 0 dB (signed 8-bit) */
     reg_rmw(w, EldenWcdWinTx, 0x400u, 0x3fu, 4u | 0x10u); /* 48 kHz + PGA_MUTE */
     reg_rmw(w, EldenWcdWinTx, 0x400u, 0x20u, 0x20u);      /* CLK_EN */
+    reg_rmw(w, EldenWcdWinTx, 0x418u, 0x03u, 0x02u);      /* TX0_TX_PATH_SEC2 HPF_F_CHANGE */
+    reg_rmw(w, EldenWcdWinTx, 0x418u, 0x03u, 0x01u);      /* TX0_TX_PATH_SEC2 HPF_ZERO_GATE */
 
     if (channels == 2u) {
         reg_rmw(w, EldenWcdWinTx, 0x108u, 0x0fu, 2u); /* ADC_MUX1_CFG0 = SWR_MIC1 (idx 2) */
         reg_rmw(w, EldenWcdWinTx, 0x10cu, 0x03u, 1u); /* ADC_MUX1_CFG1 = SWR_MIC  (idx 1) */
         reg_rmw(w, EldenWcdWinTx, 0x484u, (3u << 5) | (3u << 1), 2u << 5);
-        wr(w, EldenWcdWinTx, 0x48cu, 0x00u);          /* TX1_TX_VOL_CTL = 0 dB (signed 8-bit) */
         reg_rmw(w, EldenWcdWinTx, 0x480u, 0x3fu, 4u | 0x10u);
         reg_rmw(w, EldenWcdWinTx, 0x480u, 0x20u, 0x20u);
+        reg_rmw(w, EldenWcdWinTx, 0x498u, 0x03u, 0x02u);  /* TX1_TX_PATH_SEC2 HPF_F_CHANGE */
+        reg_rmw(w, EldenWcdWinTx, 0x498u, 0x03u, 0x01u);  /* TX1_TX_PATH_SEC2 HPF_ZERO_GATE */
+    }
+    udelay(w, 6000u); /* 6 ms HW spec for TX Macro HPF settling */
+    wr(w, EldenWcdWinTx, 0x40cu, 0x00u); /* TX0_TX_VOL_CTL = 0 dB AFTER CLK_EN */
+    if (channels == 2u) {
+        wr(w, EldenWcdWinTx, 0x48cu, 0x00u); /* TX1_TX_VOL_CTL = 0 dB AFTER CLK_EN */
     }
 
     w->ch_mask = ch_mask;

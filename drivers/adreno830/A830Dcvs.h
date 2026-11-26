@@ -240,12 +240,12 @@ private:
     uint8_t sustainLevel_=1;            /* the highest level a burst reaches (A830DcvsConfig::sustainKhz) */
     uint16_t down_=0,saturated_=0;      /* qualifying windows in a row: down rule, sustain rule */
     bool raisedLast_=false,idle_=false;
-    uint64_t wakeUntil_=0,touchUntil_=0,lateUntil_=0,retryAt_=0;
+    uint64_t wakeUntil_=0,touchUntil_=0,touchStart_=0,lateUntil_=0,retryAt_=0;
     uint8_t lateLevel_=0;
     uint32_t lastBusyPermille_=0;
     /* hooks */
-    uint32_t submits_=0,seenSubmits_=0,windowSubmits_=0,vsyncs_=0,windowVsyncs_=0,late_=0,seenLate_=0,underrunTotal_=0,
-             seenUnderruns_=0;
+    uint32_t submits_=0,seenSubmits_=0,windowSubmits_=0,vsyncs_=0,windowVsyncs_=0,late_=0,seenLate_=0,lateMaxUs_=0,
+             underrunTotal_=0,seenUnderruns_=0;
     uint64_t lastSubmitNs_=0,lastVsyncNs_=0,lastWindow_=0;
     uint32_t seenSeqno_=0,hookedSubmits_=0;   /* ring seqno seen, hook count at that time (submissions without the hook) */
     uint32_t touchSeen_=0,parked_=0;

@@ -91,6 +91,7 @@ INCLUDES = [
     '-I', P2_DIR,
     '-I', P1_DIR,
     '-I', BL_DIR,
+    '-I', '<ELDEN_REPO>/drivers/a830-board-build/src/platform/sm8750',
     '-I', XNU_OSFMK,
     '-I', XNU_LIBKERN,
     '-idirafter', sdk_kernel,

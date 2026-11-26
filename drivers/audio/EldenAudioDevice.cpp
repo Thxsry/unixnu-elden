@@ -271,6 +271,7 @@ public:
     void getVol(uint32_t *step, bool *muted) const;
     uint64_t clientOutPos() const;
     uint64_t clientInPos() const;
+    uint32_t micSource() const;
 };
 
 OSDefineMetaClassAndStructors(EldenAudioDevice, IOAudio2Device)
@@ -632,12 +633,16 @@ IOReturn EldenAudioDevice::requestStreamFormatChange(uint32_t streamID, IOAudio2
     IOReturn ir = (streamID == expectId && size == sizeof(IOAudio2Format) && fmt &&
         fmt->mSampleRateQ32_32 == kRate48kQ32_32 &&
         fmt->mFormatID == 0x6c70636du &&
+        fmt->mFormatFlags == 0xcu &&
+        fmt->mBytesPerPacket == 4u &&
+        fmt->mFramesPerPacket == 1u &&
+        fmt->mBytesPerFrame == 4u &&
         fmt->mChannelsPerFrame == 2u &&
         fmt->mBitsPerChannel == 16u) ? kIOReturnSuccess : kIOReturnBadArgument;
-    printf("ELDEN-AUDIO-DEV[%s]: fmtChange id=%u sz=%llu fmt=%#x ch=%u bits=%u ir=%#x\n",
+    printf("ELDEN-AUDIO-DEV[%s]: fmtChange id=%u sz=%llu fmt=%#x flg=%#x bpf=%u ch=%u bits=%u ir=%#x\n",
            tag(), (unsigned)streamID, (unsigned long long)size,
-           fmt ? fmt->mFormatID : 0u, fmt ? fmt->mChannelsPerFrame : 0u,
-           fmt ? fmt->mBitsPerChannel : 0u, (unsigned)ir);
+           fmt ? fmt->mFormatID : 0u, fmt ? fmt->mFormatFlags : 0u, fmt ? fmt->mBytesPerFrame : 0u,
+           fmt ? fmt->mChannelsPerFrame : 0u, fmt ? fmt->mBitsPerChannel : 0u, (unsigned)ir);
     return ir;
 }
 
@@ -815,4 +820,15 @@ extern "C" uint64_t elden_audio_device_client_pos(void)
 extern "C" uint64_t elden_audio_device_client_in_pos(void)
 {
     return gMicDev ? gMicDev->clientInPos() : 0u;
+}
+
+uint32_t EldenAudioDevice::micSource() const
+{
+    const uint32_t cnt = __atomic_load_n(&mMicSrcCount, __ATOMIC_ACQUIRE);
+    return (cnt == 1u) ? __atomic_load_n(&mMicSrcs[0], __ATOMIC_ACQUIRE) : 0u;
+}
+
+extern "C" uint32_t elden_audio_device_mic_source(void)
+{
+    return gMicDev ? gMicDev->micSource() : 0u;
 }

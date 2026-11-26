@@ -8,15 +8,16 @@ Target OS: **iPadOS 27.2.1 (`24B156`, `arm64e`, 4 KiB native XNU + prelinked `MH
 ### 1. Display, 10-bit P3 Color & Panel Power Management
 - **Panel:** CSOT 8.8" 1904×3040 @ 120 Hz LCD, Dual-DSI video/command link, Awinic AW99706 I2C backlight controller.
 - **Scanout Pipeline:** GPU direct-flip (`elden-direct-flip=2`, `fb-gpu=1`, `elden-flip=1`), 10-bit Display P3 output (`fb-half=2`, `elden-scanout-10bit=2`, `elden-canvas=1`).
-- **Sleep / Wake:** Lock-screen panel sleep via AW99706 shutdown + Dual-DSI DCS `0x28` (Display Off) / `0x10` (Sleep In) ↔ `0x11` (Sleep Out) / `0x29` (Display On), controlled by `/chosen` `elden-dsi-sleep=2`.
+- **Sleep / Wake & Brightness (`DEV v31` Verified):** Lock-screen panel sleep via AW99706 shutdown + Dual-DSI DCS `0x28` (Display Off) / `0x10` (Sleep In) ↔ `0x11` (Sleep Out) / `0x29` (Display On), controlled by `/chosen` `elden-dsi-sleep=2`. Includes `CoreBrightness` `SyncDBV=false` 1-instruction fixup (`dyld_shared_cache_arm64e.38`, `0x22ca3fd54`) restoring exact post-wake brightness & 60 Hz GCD fades, plus AW99706 Clear-on-Read (`COR`) 20 ms settle re-inspection for post-wake transient `flags=0x08` (`Root-510`/`Root-511`: 3/3 consecutive lock/wake cycles + CC drag DOWN/UP verified, 0 `-1003` errors, 75,279 host model checks).
 
 ### 2. Adreno 830 GPU (Metal / Vulkan / OpenGL ES / MPSGraph)
 - **Kernel Driver (`drivers/adreno830/`):** Native SM8750P GMU/HFI boot, 4K Stage-1 SMMU per-process contexts (`elden-a830-va=16`), ZAP shader bring-up, priority submission queues, fast-ramp DCVS (touch-boost + OPP table up to OPP 13), IFPC + ScreenSlumber CxKeep (`elden-a830-pwr=3`).
-- **Userspace Stack (`gpu-metal/`):** `AdrenoMetal` plugin → `metal2vulkan` translator (pinned `46e7cc96` + patches `0065..0092`, including GLIR OpenGL ES decoder and v28 Apple4 cooperative compute imageblock) → Mesa `Turnip` Vulkan Darwin KMD (`85fda3b3` + 37 patches).
-- **Verified Benchmarks (`DEV v30`):**
-  - GPU & Hardware Conformance Suite (`EldenGpuSuiteV29`): **134 PASS / 0 FAIL / 0 TIMEOUT** (`Root-499`: Metal Tier 1 / Apple4-5 / WebGPU / Vulkan / GLES / MPSGraph / Iris VPU35 H.264 & HEVC HW Encode / Audio / BT / Haptics) + `v30b` smoothness regression (`Root-502`, 0 WPTR retries)
-  - 14-Scenario 120 Hz System Gesture Smoothness (`Root-501` warm): **89.3%** (`1336/1496`, **+7.4%** over `81.9%` `Root-476`), GPU hitches `129 → 38` (**-70.5%**), `PTa` `1255 → 575 µs` (**-54.2%**), `fence-over-8ms` `123 → 59` (**-52%**), `wptr_retry` `30,823 → 12` (**2,568×** reduction)
-  - Apple4/Apple5 Metal Tier 1 (`elden-ca-debug=16`): **-53% render passes**, shared `m2v-sys` shader cache (`SDb 6K`), `web/webgpu-native` **PASS**.
+- **Userspace Stack (`gpu-metal/`):** `AdrenoMetal` plugin → `metal2vulkan` translator (pinned `46e7cc96` + patches `0065..0095`, including GLIR OpenGL ES decoder, Apple4 cooperative compute imageblock, and `v31` GPU memory/cache budgets) → Mesa `Turnip` Vulkan Darwin KMD (`85fda3b3` + 37 patches).
+- **Verified Benchmarks (`DEV v31`):**
+  - GPU & Hardware Conformance Suite (`EldenGpuSuiteV29`, `Root-509`): **137 PASS / 0 FAIL / 0 TIMEOUT** (Metal Tier 1 & Tier 2 `Apple4`–`Apple9`/`Metal3`, `stress/large-buffers` `64/256/512/1024 MB`, `stress/post-spike-map` `4608 MiB`, `stress/alloc-until-fail-then-recover` `4544 MiB`, `display/cametallayer-pacing` `8.33 ms` median / `8.34 ms` p99, `display/webkit-raf-120` `120.0 fps`, WebGPU, Vulkan, GLES, MPSGraph, Iris VPU35 H.264 & HEVC HW Encode, Audio, BT, Haptics)
+  - Memory Footprint (`Root-509` / `Root-511`): **0 memory watermarks** (`SpringBoard` `150.9–158.8 MB`, peak `205.9–212.7 MB`; `backboardd` `262.3 MB`; `free_mb` `7.8–8.1 GiB`)
+  - 14-Scenario 120 Hz System Gesture Smoothness: **89.3%** warm (`Root-501`: `1336/1496`, **+7.4%** over `81.9%`, GPU hitches `-70.5%`, `PTa` `1255 → 575 µs` `-54.2%`, `wptr_retry` `30,823 → 12`) / **87.6%** full `v31` stack (`Root-509`: `1359/1551`)
+  - Apple4–Apple9 Metal Tier 1/2 (`elden-ca-debug=16`): **-53% render passes**, shared `m2v-sys` shader cache (`SDb 6K`), `web/webgpu-native` **PASS**.
 
 ### 3. Novatek NT36536 TDDI Touchscreen
 - **Transport:** QUPv3 SPI4 + GSI / SE-DMA (`elden-touch=11`, `elden-touch-dma=0xd1000000`, `elden-touch-sedma=1`).

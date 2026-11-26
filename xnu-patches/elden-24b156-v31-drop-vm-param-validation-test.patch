@@ -1,0 +1,37 @@
+Exclude Apple's internal vm_parameter_validation_kern DEVELOPMENT-only fuzz
+sysctl test (150.9 KiB of __TEXT_EXEC, absent from RELEASE, zero kext or
+runtime callers) so the 54-kext MH_FILESET prelink retains >100 KiB of
+__TEXT_EXEC headroom for board drivers (Dual Camera P1/P2 + DP Alt-Mode).
+
+--- a/osfmk/tests/vm_parameter_validation_kern.c
++++ b/osfmk/tests/vm_parameter_validation_kern.c
+@@ -1,4 +1,5 @@
++#if 0 /* Excluded on elden DEV to preserve 54-kext prelink __TEXT_EXEC headroom */
+ #include <kern/zalloc.h>
+ #include <kern/thread_test_context.h>
+ 
+ #include "vm_parameter_validation.h"
+@@ -2173,4 +2174,7 @@
+ 
+ // The "_v2" suffix is here because sysctl "vm_parameter_validation_kern" was an
+ // older version of this test that used incompatibly different sysctl parameters.
+ SYSCTL_TEST_REGISTER(vm_parameter_validation_kern_v2, vm_parameter_validation_kern_test);
++#else
++typedef int _elden_unused_vm_parameter_validation_kern;
++#endif
+--- a/bsd/tests/vm_parameter_validation_kern_bsd.c
++++ b/bsd/tests/vm_parameter_validation_kern_bsd.c
+@@ -1,4 +1,5 @@
++#if 0 /* Excluded on elden DEV to preserve 54-kext prelink __TEXT_EXEC headroom */
+ #include <sys/cdefs.h>
+ #include <sys/proc_internal.h>
+ #include <sys/vnode_internal.h>
+ #include <sys/ubc_internal.h>
+@@ -94,4 +95,7 @@
+ 	if (info.vp != NULL) {
+ 		(void)vnode_put(info.vp);
+ 	}
+ }
++#else
++typedef int _elden_unused_vm_parameter_validation_kern_bsd;
++#endif

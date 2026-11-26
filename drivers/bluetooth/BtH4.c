@@ -121,7 +121,8 @@ int pb_h4_filter_rx(const uint8_t *f, uint32_t bytes)
         return f[1] == PbEvtVendor ? PbFilterDrop : PbFilterPass;
     case PbH4Acl:
         if (bytes < 5) return PbFilterBad;
-        return (uint32_t)(f[1] | (uint32_t)f[2] << 8) == PbDebugHandle ? PbFilterDrop : PbFilterPass;
+        return ((uint32_t)(f[1] | (uint32_t)f[2] << 8) & 0x0fffu) == (PbDebugHandle & 0x0fffu)
+            ? PbFilterDrop : PbFilterPass;
     case PbH4Sco:
         return PbFilterPass;
     default:

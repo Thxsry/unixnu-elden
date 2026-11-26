@@ -175,6 +175,8 @@ uint64_t nmb_heap_used_size(const NmbHeap *);
 uint64_t nmb_heap_allocated_size(const NmbHeap *);
 uint64_t nmb_heap_max_available_size(const NmbHeap *, uint64_t alignment);
 uint64_t nmb_heap_set_purgeable_state(const NmbHeap *, uint64_t state);
+bool nmb_heap_hold(const NmbHeap *);
+void nmb_heap_unhold(const NmbHeap *);
 NmbBuffer *nmb_heap_new_buffer(const NmbHeap *, uint64_t length, uint64_t options, uint64_t offset);
 NmbTexture *nmb_heap_new_texture(const NmbHeap *, const struct NmbTextureDescriptor *, uint64_t offset);
 bool nmb_device_heap_texture_size_and_align(const NmbDevice *, const struct NmbTextureDescriptor *, uint64_t out[2]); /* size, align */
@@ -374,6 +376,10 @@ size_t nmb_command_buffer_error(const NmbCommandBuffer *, char *out, size_t size
 // Metal's MTLCommandBufferError code, or 0 for no error / a translation-runtime refusal.
 uint64_t nmb_command_buffer_metal_error_code(const NmbCommandBuffer *);
 double nmb_command_buffer_gpu_time(const NmbCommandBuffer *, bool end);
+/* Calibrated hardware GPU start/end timestamps in monotonic nanoseconds (out[0]=start, out[1]=end). */
+bool nmb_command_buffer_gpu_time_nanos(const NmbCommandBuffer *, uint64_t out[2]);
+/* Simultaneous CPU & GPU hardware timestamps in nanoseconds (VK_KHR_calibrated_timestamps / CP_ALWAYS_ON_COUNTER). */
+bool nmb_device_sample_timestamps(const NmbDevice *, uint64_t *cpu_ns, uint64_t *gpu_ns);
 // Runtime-clock ns: first submission begins, last submission begins, settled device start/end, completion turn.
 bool nmb_command_buffer_scanout_timing(const NmbCommandBuffer *, uint64_t times[5]);
 bool nmb_command_buffer_track_scanout_submission(const NmbCommandBuffer *);
@@ -418,7 +424,7 @@ NmbEncoder *nmb_render_encoder_new(NmbCommandBuffer *, const struct NmbRenderPas
 bool nmb_encoder_end(NmbEncoder *);
 void nmb_encoder_discard(NmbEncoder *);
 
-/* stage: 0 compute, 1 vertex, 2 fragment */
+/* stage: 0 compute, 1 vertex, 2 fragment, 3 tile, 4 object, 5 mesh */
 bool nmb_encoder_set_buffer(NmbEncoder *, uint32_t stage, NmbBuffer *, uint64_t offset, uint32_t index);
 bool nmb_encoder_set_buffer_offset(NmbEncoder *, uint32_t stage, uint64_t offset, uint32_t index);
 bool nmb_encoder_set_bytes(NmbEncoder *, uint32_t stage, const void *bytes, size_t length, uint32_t index);
@@ -555,6 +561,8 @@ bool nmb_icb_compute_command(NmbIcb *, uint64_t at, const struct NmbIcbCommand *
 bool nmb_encoder_execute_icb(NmbEncoder *, NmbIcb *, uint64_t location, uint64_t length);
 /* useResource: kind 0 NmbBuffer, 1 NmbTexture, 2 NmbIcb; stages 0 = vertex|fragment (render encoders). */
 bool nmb_encoder_use_resource(NmbEncoder *, uint32_t kind, void *resource, uint64_t usage, uint64_t stages);
+/* useHeap: stages 0 = vertex|fragment (render encoders), ignored on compute encoders. */
+bool nmb_encoder_use_heap(NmbEncoder *, NmbHeap *heap, uint64_t stages);
 
 /* Additional binary functions, function handles, and visible function tables (MTLVisibleFunctionTable / MTLFunctionHandle). */
 NmbComputePipeline *nmb_compute_pipeline_add_binary_functions(const NmbComputePipeline *, NmbFunction *const *functions, uint64_t count);
@@ -596,6 +604,37 @@ bool nmb_rate_map_physical_size(const NmbRateMap *, uint64_t layer, uint64_t out
 bool nmb_rate_map_screen_to_physical(const NmbRateMap *, float x, float y, uint64_t layer, float out[2]);
 bool nmb_rate_map_physical_to_screen(const NmbRateMap *, float x, float y, uint64_t layer, float out[2]);
 bool nmb_rate_map_copy_parameters(const NmbRateMap *, NmbBuffer *, uint64_t offset);
+
+/* Mesh & object render pipelines (MTLMeshRenderPipelineDescriptor) and mesh draws. */
+struct NmbMeshPipelineDescriptor {
+    NmbFunction *object, *mesh, *fragment;
+    struct NmbColorAttachment colors[8];
+    uint64_t depth_format, stencil_format, samples, rasterization;
+    uint64_t alpha_to_coverage, alpha_to_one, indirect;
+    uint64_t max_threads_object, max_threads_mesh, max_groups_mesh_grid;
+    uint64_t object_multiple_of_width, mesh_multiple_of_width;
+    uint64_t payload_memory_length, max_vertex_amplification_count;
+    uint64_t required_object_tg[3], required_mesh_tg[3];
+    NmbFunction *const *object_linked; uint64_t object_linked_count;
+    NmbFunction *const *object_private_linked; uint64_t object_private_linked_count;
+    NmbFunction *const *object_binary_linked; uint64_t object_binary_linked_count;
+    NmbFunction *const *mesh_linked; uint64_t mesh_linked_count;
+    NmbFunction *const *mesh_private_linked; uint64_t mesh_private_linked_count;
+    NmbFunction *const *mesh_binary_linked; uint64_t mesh_binary_linked_count;
+    NmbFunction *const *fragment_linked; uint64_t fragment_linked_count;
+    NmbFunction *const *fragment_private_linked; uint64_t fragment_private_linked_count;
+    NmbFunction *const *fragment_binary_linked; uint64_t fragment_binary_linked_count;
+};
+NmbRenderPipeline *nmb_mesh_pipeline_new(NmbDevice *, const struct NmbMeshPipelineDescriptor *, const struct NmbPipelineOptions *);
+NmbReflection *nmb_mesh_pipeline_reflection(const struct NmbMeshPipelineDescriptor *);
+bool nmb_binary_archive_add_mesh(NmbBinaryArchive *, const struct NmbMeshPipelineDescriptor *);
+/* out: max_obj_tg, max_mesh_tg, obj_exec_w, mesh_exec_w, max_mesh_grid, req_obj[3], req_mesh[3] */
+bool nmb_render_pipeline_mesh_info(const NmbRenderPipeline *, uint64_t out[11]);
+bool nmb_render_set_object_threadgroup_memory(NmbEncoder *, uint32_t length, uint32_t index);
+bool nmb_render_draw_mesh_threadgroups(NmbEncoder *, const uint64_t grid[3], const uint64_t object_tg[3], const uint64_t mesh_tg[3]);
+bool nmb_render_draw_mesh_threads(NmbEncoder *, const uint64_t threads[3], const uint64_t object_tg[3], const uint64_t mesh_tg[3]);
+bool nmb_render_draw_mesh_threadgroups_indirect(NmbEncoder *, NmbBuffer *indirect, uint64_t offset, const uint64_t object_tg[3],
+                                                const uint64_t mesh_tg[3]);
 
 #ifdef __cplusplus
 }

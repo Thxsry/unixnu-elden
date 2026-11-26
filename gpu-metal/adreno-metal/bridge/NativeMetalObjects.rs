@@ -14,8 +14,9 @@ use metal2vulkan::metal::{
     TextureSwizzle, TextureSwizzleChannels, TriangleFillMode, VertexFormat, VertexStepFunction, Winding,
 };
 use metal2vulkan::pipeline::{
-    ColorAttachmentDescriptor, ComputePipelineDescriptor, DynamicLibraries, LinkedFunction, LinkedFunctions, RenderPipelineDescriptor, StageSource,
-    TessellationDescriptor, TileRenderPipelineDescriptor, VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
+    ColorAttachmentDescriptor, ComputePipelineDescriptor, DynamicLibraries, LinkedFunction, LinkedFunctions, MeshPipelineDescriptor,
+    RenderPipelineDescriptor, StageSource, TessellationDescriptor, TileRenderPipelineDescriptor, VertexAttributeDescriptor,
+    VertexBufferLayoutDescriptor, VertexDescriptor,
 };
 use metal2vulkan_runtime::{
     ArgumentEncoder, Coordinate2D, DrawPrimitiveType, DynamicLibrary, FunctionDescriptor, FunctionHandle, IndirectCommandBuffer, IndirectCommandBufferDescriptor, RasterizationRateMap, RenderPipelineFunctionsDescriptor, ResourceRef,
@@ -289,6 +290,23 @@ fn flow_bits() -> u32 {
     })
 }
 
+/// Whether the current process is the Apple display compositor (`backboardd` / `WindowServer`).
+fn is_render_server() -> bool {
+    static RENDER_SERVER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RENDER_SERVER.get_or_init(|| {
+        unsafe extern "C" {
+            fn getprogname() -> *const c_char;
+        }
+        // SAFETY: `getprogname` returns a static process-lifetime NUL-terminated string (or NULL).
+        let ptr = unsafe { getprogname() };
+        if ptr.is_null() {
+            return false;
+        }
+        let name = unsafe { CStr::from_ptr(ptr) }.to_bytes();
+        name == b"backboardd" || name == b"WindowServer"
+    })
+}
+
 /// # Safety
 /// `loader` and `cache` are C strings.
 #[unsafe(no_mangle)]
@@ -299,9 +317,12 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         }
         // SAFETY: the caller's contract.
         let (loader, cache) = unsafe { (CStr::from_ptr(loader), CStr::from_ptr(cache)) };
+        let render_server = is_render_server();
         let mut options = DeviceOptions::default();
         options.loader = Some(PathBuf::from(loader.to_string_lossy().into_owned()));
-        options.shader_cache = metal2vulkan_runtime::ShaderCacheOptions::in_directory(cache.to_string_lossy().into_owned());
+        let mut shader_cache = metal2vulkan_runtime::ShaderCacheOptions::in_directory(cache.to_string_lossy().into_owned());
+        shader_cache.memory_capacity = if render_server { 64 << 20 } else { 24 << 20 };
+        options.shader_cache = shader_cache;
         options.messages = Some(MessageSink::new(observe_message));
         // Render imported surfaces and padded buffers directly under the board policy.
         options.policy.host_page_textures = metal2vulkan::device::HostPageTexturePolicy::InPlaceWrites;
@@ -329,10 +350,12 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         // No caller moves or detaches the pages of a no-copy buffer (the frontend has no rebind or detach): the encoders log no calls
         // to encode again and hold no surface's buffer per command, which every frame of the render server paid for.
         device.refuse_rebinds();
-        // What this program made in earlier processes is made again in the background, below every other making. The shader cache's own
-        // capacity bounds the data, so the pass takes no budget of its own.
+        // What this program made in earlier processes is made again in the background, below every other making.
+        // Keep the render server's warm pass unbounded so compositor shaders stay hot; bound regular client processes
+        // to 24 MiB so background warming does not bloat per-process footprint.
         if let Some(records) = records {
-            device.warm(records.take_earlier(), u64::MAX);
+            let warm_budget = if render_server { u64::MAX } else { 24 << 20 };
+            device.warm(records.take_earlier(), warm_budget);
         }
         let purge = Purge::new(&device);
         Ok(boxed(NmbDevice(device, std::sync::OnceLock::new(), std::sync::Mutex::default(), purge)))
@@ -1543,7 +1566,7 @@ pub extern "C" fn nmb_heap_used_size(heap: *const NmbHeap) -> u64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_heap_allocated_size(heap: *const NmbHeap) -> u64 {
-    guard(0, || Ok(get(heap)?.0.bytes()))
+    guard(0, || Ok(get(heap)?.0.peek().map_or(0, |heap| heap.current_allocated_size())))
 }
 
 #[unsafe(no_mangle)]
@@ -1569,6 +1592,19 @@ pub extern "C" fn nmb_heap_set_purgeable_state(heap: *const NmbHeap, state: u64)
     guard(0, || {
         let state = PurgeableState::from_raw(state).map_err(e("purgeable state"))?;
         get(heap)?.0.set_state(state)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_heap_hold(heap: *const NmbHeap) -> bool {
+    guard(false, || Ok(get(heap)?.0.hold()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_heap_unhold(heap: *const NmbHeap) {
+    guard((), || {
+        get(heap)?.0.unhold();
+        Ok(())
     })
 }
 
@@ -3290,6 +3326,176 @@ pub extern "C" fn nmb_command_buffer_gpu_time(command_buffer: *const NmbCommandB
     })
 }
 
+/// Return calibrated hardware GPU start/end timestamps in monotonic nanoseconds (`out[0] = start`, `out[1] = end`).
+///
+/// # Safety
+/// `out` holds two writable 64-bit words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_command_buffer_gpu_time_nanos(
+    command_buffer: *const NmbCommandBuffer,
+    out: *mut [u64; 2],
+) -> bool {
+    guard(false, || {
+        // SAFETY: caller supplies two writable u64 words.
+        let out = unsafe { out.as_mut() }.ok_or("null GPU time nanos")?;
+        let cb = &get(command_buffer)?.0;
+        let scanout = cb.scanout_timing_nanos();
+        if scanout[2] > 0 && scanout[3] >= scanout[2] {
+            *out = [scanout[2], scanout[3]];
+            return Ok(true);
+        }
+        let start = cb.gpu_start_time().map_err(e("GPU start time"))?;
+        let end = cb.gpu_end_time().map_err(e("GPU end time"))?;
+        if start > 0.0 && end >= start {
+            let s = (start * 1e9).round() as u64;
+            let e_ns = ((end * 1e9).round() as u64).max(s);
+            *out = [s, e_ns];
+            return Ok(true);
+        }
+        Ok(false)
+    })
+}
+
+fn read_host_clock(clock: libc::clockid_t) -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid writable timespec.
+    if unsafe { libc::clock_gettime(clock, &mut ts) } == 0 {
+        (ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64)
+    } else {
+        0
+    }
+}
+
+fn read_host_base_nanos() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        read_host_clock(libc::CLOCK_UPTIME_RAW)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        read_host_clock(libc::CLOCK_MONOTONIC_RAW)
+    }
+}
+
+fn signed_tick_delta(to: u64, from: u64, valid_bits: u32) -> i64 {
+    if valid_bits == 0 || valid_bits >= 64 {
+        return to.wrapping_sub(from) as i64;
+    }
+    let modulus = 1u64 << valid_bits;
+    let diff = to.wrapping_sub(from) & (modulus - 1);
+    if diff >= modulus / 2 {
+        diff as i64 - modulus as i64
+    } else {
+        diff as i64
+    }
+}
+
+#[repr(C)]
+struct VkCalibratedTimestampInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    time_domain: i32,
+}
+
+static GPU_TS_ANCHOR: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
+
+/// Sample CPU and GPU hardware timestamps simultaneously in monotonic nanoseconds, aligned to the runtime's GPU clock base.
+///
+/// # Safety
+/// `cpu_ns` and `gpu_ns` are nullable or writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_device_sample_timestamps(
+    device: *const NmbDevice,
+    cpu_ns: *mut u64,
+    gpu_ns: *mut u64,
+) -> bool {
+    guard(false, || {
+        let dev = &get(device)?.0;
+        let host_now = read_host_base_nanos();
+        let mut gpu_now = host_now;
+
+        let pfn = dev
+            .device_proc_addr(c"vkGetCalibratedTimestampsKHR")
+            .or_else(|| dev.device_proc_addr(c"vkGetCalibratedTimestampsEXT"));
+        if let Some(pfn) = pfn {
+            type GetCalibrated = unsafe extern "system" fn(
+                u64,
+                u32,
+                *const VkCalibratedTimestampInfo,
+                *mut u64,
+                *mut u64,
+            ) -> i32;
+            // SAFETY: Vulkan device handles stay live for the duration of `dev.raw()`'s borrow; `pfn` matches the KHR/EXT ABI.
+            let (vk_dev, period, valid_bits) = unsafe {
+                let raw = dev.raw();
+                let props = raw.instance.get_physical_device_properties(raw.physical_device);
+                let qf = raw.instance.get_physical_device_queue_family_properties(raw.physical_device);
+                let bits = qf.get(raw.queue_family as usize).map_or(48, |q| q.timestamp_valid_bits).min(64);
+                let vk_dev: u64 = std::mem::transmute(raw.device.handle());
+                (vk_dev, f64::from(props.limits.timestamp_period), bits)
+            };
+            if period > 0.0 && period.is_finite() {
+                // VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR = 1000184000, DEVICE = 0, MONOTONIC_RAW = 2, MONOTONIC = 1
+                let get_calibrated: GetCalibrated = unsafe { std::mem::transmute(pfn) };
+                let mut timestamps = [0u64; 2];
+                let mut max_dev = 0u64;
+                let mut ok_domain = 0i32;
+                for domain in [2i32, 1i32] {
+                    let infos = [
+                        VkCalibratedTimestampInfo { s_type: 1000184000, p_next: std::ptr::null(), time_domain: 0 },
+                        VkCalibratedTimestampInfo { s_type: 1000184000, p_next: std::ptr::null(), time_domain: domain },
+                    ];
+                    // SAFETY: valid Vulkan device and properly initialized KHR/EXT info structs.
+                    if unsafe { get_calibrated(vk_dev, 2, infos.as_ptr(), timestamps.as_mut_ptr(), &mut max_dev) } == 0 {
+                        ok_domain = domain;
+                        break;
+                    }
+                }
+                if ok_domain != 0 {
+                    let gpu_ticks = timestamps[0];
+                    let domain_host = timestamps[1];
+                    let aligned_host = if cfg!(target_os = "macos") || ok_domain == 1 {
+                        let c_id = if ok_domain == 2 { libc::CLOCK_MONOTONIC_RAW } else { libc::CLOCK_MONOTONIC };
+                        let d_now = read_host_clock(c_id);
+                        let b_now = read_host_base_nanos();
+                        let shifted = i128::from(domain_host) + (i128::from(b_now) - i128::from(d_now));
+                        u64::try_from(shifted.max(1)).unwrap_or(b_now)
+                    } else {
+                        domain_host
+                    };
+                    if let Ok(mut anchor) = GPU_TS_ANCHOR.lock() {
+                        gpu_now = match *anchor {
+                            Some((ref_ticks, ref_host)) => {
+                                let delta_ticks = signed_tick_delta(gpu_ticks, ref_ticks, valid_bits);
+                                let placed = i128::from(ref_host) + (delta_ticks as f64 * period).round() as i128;
+                                if placed > 0 && placed.abs_diff(i128::from(aligned_host)) <= 50_000_000 {
+                                    placed as u64
+                                } else {
+                                    *anchor = Some((gpu_ticks, aligned_host));
+                                    aligned_host
+                                }
+                            }
+                            None => {
+                                *anchor = Some((gpu_ticks, aligned_host));
+                                aligned_host
+                            }
+                        };
+                    }
+                }
+            }
+        }
+
+        // SAFETY: caller pointers are valid when non-null.
+        if !cpu_ns.is_null() {
+            unsafe { *cpu_ns = host_now; }
+        }
+        if !gpu_ns.is_null() {
+            unsafe { *gpu_ns = gpu_now; }
+        }
+        Ok(host_now > 0 && gpu_now > 0)
+    })
+}
+
 /// Return the runtime's existing command-buffer timestamps without new GPU work or waits.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nmb_command_buffer_scanout_timing(
@@ -3640,6 +3846,9 @@ const VERTEX: u32 = 1;
 const FRAGMENT: u32 = 2;
 /// The tile stage of a render encoder (`setTileBuffer:` and its kin).
 const TILE: u32 = 3;
+/// The object and mesh stages of a render encoder (`setObject*` / `setMesh*`).
+const OBJECT: u32 = 4;
+const MESH: u32 = 5;
 
 fn bad_stage(stage: u32) -> String {
     format!("stage {stage} does not fit this encoder")
@@ -3655,6 +3864,8 @@ pub extern "C" fn nmb_encoder_set_buffer(encoder: *mut NmbEncoder, stage: u32, b
             (NmbEncoder::Render(r), VERTEX) => r.set_vertex_buffer(buffer, offset, index),
             (NmbEncoder::Render(r), FRAGMENT) => r.set_fragment_buffer(buffer, offset, index),
             (NmbEncoder::Render(r), TILE) => r.set_tile_buffer(buffer, offset, index),
+            (NmbEncoder::Render(r), OBJECT) => r.set_object_buffer(buffer, offset, index),
+            (NmbEncoder::Render(r), MESH) => r.set_mesh_buffer(buffer, offset, index),
             _ => return Err(bad_stage(stage)),
         }
         .map_err(e("set buffer"))?;
@@ -3670,6 +3881,8 @@ pub extern "C" fn nmb_encoder_set_buffer_offset(encoder: *mut NmbEncoder, stage:
             (NmbEncoder::Render(r), VERTEX) => r.set_vertex_buffer_offset(offset, index),
             (NmbEncoder::Render(r), FRAGMENT) => r.set_fragment_buffer_offset(offset, index),
             (NmbEncoder::Render(r), TILE) => r.set_tile_buffer_offset(offset, index),
+            (NmbEncoder::Render(r), OBJECT) => r.set_object_buffer_offset(offset, index),
+            (NmbEncoder::Render(r), MESH) => r.set_mesh_buffer_offset(offset, index),
             _ => return Err(bad_stage(stage)),
         }
         .map_err(e("set buffer offset"))?;
@@ -3693,6 +3906,8 @@ pub unsafe extern "C" fn nmb_encoder_set_bytes(encoder: *mut NmbEncoder, stage: 
             (NmbEncoder::Render(r), VERTEX) => r.set_vertex_bytes(bytes, index),
             (NmbEncoder::Render(r), FRAGMENT) => r.set_fragment_bytes(bytes, index),
             (NmbEncoder::Render(r), TILE) => r.set_tile_bytes(bytes, index),
+            (NmbEncoder::Render(r), OBJECT) => r.set_object_bytes(bytes, index),
+            (NmbEncoder::Render(r), MESH) => r.set_mesh_bytes(bytes, index),
             _ => return Err(bad_stage(stage)),
         }
         .map_err(e("set bytes"))?;
@@ -3710,6 +3925,8 @@ pub extern "C" fn nmb_encoder_set_texture(encoder: *mut NmbEncoder, stage: u32, 
             (NmbEncoder::Render(r), VERTEX) => r.set_vertex_texture(texture, index),
             (NmbEncoder::Render(r), FRAGMENT) => r.set_fragment_texture(texture, index),
             (NmbEncoder::Render(r), TILE) => r.set_tile_texture(texture, index),
+            (NmbEncoder::Render(r), OBJECT) => r.set_object_texture(texture, index),
+            (NmbEncoder::Render(r), MESH) => r.set_mesh_texture(texture, index),
             _ => return Err(bad_stage(stage)),
         }
         .map_err(e("set texture"))?;
@@ -3726,6 +3943,8 @@ pub extern "C" fn nmb_encoder_set_sampler(encoder: *mut NmbEncoder, stage: u32, 
             (NmbEncoder::Render(r), VERTEX) => r.set_vertex_sampler_state(sampler, index),
             (NmbEncoder::Render(r), FRAGMENT) => r.set_fragment_sampler_state(sampler, index),
             (NmbEncoder::Render(r), TILE) => r.set_tile_sampler_state(sampler, index),
+            (NmbEncoder::Render(r), OBJECT) => r.set_object_sampler_state(sampler, index),
+            (NmbEncoder::Render(r), MESH) => r.set_mesh_sampler_state(sampler, index),
             _ => return Err(bad_stage(stage)),
         }
         .map_err(e("set sampler"))?;
@@ -4648,6 +4867,28 @@ pub extern "C" fn nmb_encoder_use_resource(encoder: *mut NmbEncoder, kind: u32, 
     })
 }
 
+/// `useHeap:` / `useHeap:stages:`: registers the heap directly in `metal2vulkan-runtime`'s `Residency` tracker.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_encoder_use_heap(encoder: *mut NmbEncoder, heap: *mut NmbHeap, stages: u64) -> bool {
+    guard(false, || {
+        let heap = get(heap)?.0.live()?;
+        match get_mut(encoder)? {
+            NmbEncoder::Compute(c) => c.use_heap(&heap),
+            NmbEncoder::Render(e) => {
+                let stages = if stages == 0 {
+                    RenderStages::VERTEX.union(RenderStages::FRAGMENT)
+                } else {
+                    raw::<RenderStages>(stages, "render stages")?
+                };
+                e.use_heap(&heap, stages)
+            }
+            NmbEncoder::Blit(_) => return Ok(true),
+        }
+        .map_err(e("use heap"))?;
+        Ok(true)
+    })
+}
+
 // ---- Additional binary functions, Function handles & Visible function tables -------------------------------------------------------
 
 fn function_vec(functions: *const *mut NmbFunction, count: u64) -> Result<Vec<Function>, String> {
@@ -5009,6 +5250,259 @@ pub extern "C" fn nmb_rate_map_copy_parameters(map: *const NmbRateMap, buffer: *
     guard(false, || {
         let buffer = get(buffer)?.0.live()?;
         get(map)?.0.copy_parameter_data_to_buffer(&buffer, offset).map_err(e("copy rate map parameters"))?;
+        Ok(true)
+    })
+}
+
+// ---- Mesh & object render pipelines (MTLMeshRenderPipelineDescriptor) and mesh draws -----------------------------------------------
+
+#[repr(C)]
+pub struct NmbMeshPipelineDescriptor {
+    pub object: *mut NmbFunction,
+    pub mesh: *mut NmbFunction,
+    pub fragment: *mut NmbFunction,
+    pub colors: [NmbColorAttachment; 8],
+    pub depth_format: u64,
+    pub stencil_format: u64,
+    pub samples: u64,
+    pub rasterization: u64,
+    pub alpha_to_coverage: u64,
+    pub alpha_to_one: u64,
+    pub indirect: u64,
+    pub max_threads_object: u64,
+    pub max_threads_mesh: u64,
+    pub max_groups_mesh_grid: u64,
+    pub object_multiple_of_width: u64,
+    pub mesh_multiple_of_width: u64,
+    pub payload_memory_length: u64,
+    pub max_vertex_amplification_count: u64,
+    pub required_object_tg: [u64; 3],
+    pub required_mesh_tg: [u64; 3],
+    pub object_linked: *const *mut NmbFunction,
+    pub object_linked_count: u64,
+    pub object_private_linked: *const *mut NmbFunction,
+    pub object_private_linked_count: u64,
+    pub object_binary_linked: *const *mut NmbFunction,
+    pub object_binary_linked_count: u64,
+    pub mesh_linked: *const *mut NmbFunction,
+    pub mesh_linked_count: u64,
+    pub mesh_private_linked: *const *mut NmbFunction,
+    pub mesh_private_linked_count: u64,
+    pub mesh_binary_linked: *const *mut NmbFunction,
+    pub mesh_binary_linked_count: u64,
+    pub fragment_linked: *const *mut NmbFunction,
+    pub fragment_linked_count: u64,
+    pub fragment_private_linked: *const *mut NmbFunction,
+    pub fragment_private_linked_count: u64,
+    pub fragment_binary_linked: *const *mut NmbFunction,
+    pub fragment_binary_linked_count: u64,
+}
+
+fn opt_tg_size(dims: [u64; 3], what: &'static str) -> Result<Option<[u32; 3]>, String> {
+    if dims == [0, 0, 0] {
+        return Ok(None);
+    }
+    Ok(Some([
+        u32::try_from(dims[0]).map_err(e(what))?,
+        u32::try_from(dims[1]).map_err(e(what))?,
+        u32::try_from(dims[2]).map_err(e(what))?,
+    ]))
+}
+
+fn mesh_descriptor(descriptor: *const NmbMeshPipelineDescriptor) -> Result<MeshPipelineDescriptor, String> {
+    let d = get(descriptor)?;
+    let stage_linked = |functions, count, private, private_count, binary, binary_count| -> Result<LinkedFunctions, String> {
+        let mut linked = LinkedFunctions::new();
+        linked.functions = linked_list(functions, count)?;
+        linked.private_functions = linked_list(private, private_count)?;
+        linked.binary_functions = linked_list(binary, binary_count)?;
+        Ok(linked)
+    };
+    let mesh = get(d.mesh)?.0.function_descriptor().with_linked(stage_linked(
+        d.mesh_linked, d.mesh_linked_count, d.mesh_private_linked, d.mesh_private_linked_count, d.mesh_binary_linked, d.mesh_binary_linked_count,
+    )?);
+    let mut out = MeshPipelineDescriptor::new(StageSource::Function(mesh));
+    if !d.object.is_null() {
+        let object = get(d.object)?.0.function_descriptor().with_linked(stage_linked(
+            d.object_linked, d.object_linked_count, d.object_private_linked, d.object_private_linked_count, d.object_binary_linked,
+            d.object_binary_linked_count,
+        )?);
+        out.object = Some(StageSource::Function(object));
+    }
+    if !d.fragment.is_null() {
+        let fragment = get(d.fragment)?.0.function_descriptor().with_linked(stage_linked(
+            d.fragment_linked, d.fragment_linked_count, d.fragment_private_linked, d.fragment_private_linked_count, d.fragment_binary_linked,
+            d.fragment_binary_linked_count,
+        )?);
+        out.fragment = Some(StageSource::Function(fragment));
+    }
+    for (slot, c) in out.color_attachments.iter_mut().zip(d.colors.iter()) {
+        if c.format == 0 {
+            continue;
+        }
+        let mut a = ColorAttachmentDescriptor::new(raw::<PixelFormat>(c.format, "color format")?);
+        a.write_mask = raw::<ColorWriteMask>(c.write_mask, "write mask")?;
+        a.blending_enabled = c.blending != 0;
+        a.source_rgb_blend_factor = raw::<BlendFactor>(c.source_rgb, "blend factor")?;
+        a.destination_rgb_blend_factor = raw::<BlendFactor>(c.destination_rgb, "blend factor")?;
+        a.rgb_blend_operation = raw::<BlendOperation>(c.rgb_operation, "blend operation")?;
+        a.source_alpha_blend_factor = raw::<BlendFactor>(c.source_alpha, "blend factor")?;
+        a.destination_alpha_blend_factor = raw::<BlendFactor>(c.destination_alpha, "blend factor")?;
+        a.alpha_blend_operation = raw::<BlendOperation>(c.alpha_operation, "blend operation")?;
+        *slot = Some(a);
+    }
+    out.depth_format = optional_format(d.depth_format)?;
+    out.stencil_format = optional_format(d.stencil_format)?;
+    out.raster_sample_count = d.samples.max(1) as u32;
+    out.rasterization_enabled = d.rasterization != 0;
+    out.alpha_to_coverage = d.alpha_to_coverage != 0;
+    out.alpha_to_one = d.alpha_to_one != 0;
+    out.support_indirect_command_buffers = d.indirect != 0;
+    out.max_total_threads_per_object_threadgroup = if d.max_threads_object == 0 {
+        None
+    } else {
+        Some(u32::try_from(d.max_threads_object).map_err(e("object max threads"))?)
+    };
+    out.max_total_threads_per_mesh_threadgroup = if d.max_threads_mesh == 0 {
+        None
+    } else {
+        Some(u32::try_from(d.max_threads_mesh).map_err(e("mesh max threads"))?)
+    };
+    out.max_total_threadgroups_per_mesh_grid = if d.max_groups_mesh_grid == 0 {
+        None
+    } else {
+        Some(u32::try_from(d.max_groups_mesh_grid).map_err(e("mesh max grid"))?)
+    };
+    out.object_threadgroup_size_is_multiple_of_thread_execution_width = d.object_multiple_of_width != 0;
+    out.mesh_threadgroup_size_is_multiple_of_thread_execution_width = d.mesh_multiple_of_width != 0;
+    out.payload_memory_length = if d.payload_memory_length == 0 {
+        None
+    } else {
+        Some(u32::try_from(d.payload_memory_length).map_err(e("payload memory length"))?)
+    };
+    out.max_vertex_amplification_count = u32::try_from(d.max_vertex_amplification_count.max(1)).map_err(e("vertex amplification"))?;
+    out.required_threads_per_object_threadgroup = opt_tg_size(d.required_object_tg, "required object threadgroup")?;
+    out.required_threads_per_mesh_threadgroup = opt_tg_size(d.required_mesh_tg, "required mesh threadgroup")?;
+    Ok(out)
+}
+
+/// # Safety
+/// `options` is null or a valid record with a counted array of live archive handles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_mesh_pipeline_new(
+    device: *mut NmbDevice,
+    descriptor: *const NmbMeshPipelineDescriptor,
+    options: *const NmbPipelineOptions,
+) -> *mut NmbRenderPipeline {
+    guard(std::ptr::null_mut(), || {
+        let resolved = unsafe { pipeline_options(options)? };
+        let state = get(device)?.0.new_mesh_render_pipeline_state(&mesh_descriptor(descriptor)?, &resolved)
+            .map_err(e("mesh pipeline"))?;
+        Ok(boxed(NmbRenderPipeline(state)))
+    })
+}
+
+/// Reflection of a mesh pipeline descriptor: `{"object":[...],"mesh":[...],"fragment":[...]}`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_mesh_pipeline_reflection(descriptor: *const NmbMeshPipelineDescriptor) -> *mut NmbReflection {
+    guard(std::ptr::null_mut(), || {
+        let budget = metal2vulkan::Budget::with_deadline(None);
+        let reflection = mesh_descriptor(descriptor)?.reflection(&budget).map_err(e("mesh pipeline reflection"))?;
+        let mut json = String::from("{");
+        reflection_json::stage(&mut json, "object", reflection.object_bindings());
+        json.push(',');
+        reflection_json::stage(&mut json, "mesh", reflection.mesh_bindings());
+        json.push(',');
+        reflection_json::stage(&mut json, "fragment", reflection.fragment_bindings());
+        json.push('}');
+        reflection_handle(json)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_binary_archive_add_mesh(archive: *mut NmbBinaryArchive, descriptor: *const NmbMeshPipelineDescriptor) -> bool {
+    guard(false, || {
+        get(archive)?.0.add_mesh_render_pipeline_functions(&mesh_descriptor(descriptor)?).map_err(e("archive mesh pipeline"))?;
+        Ok(true)
+    })
+}
+
+/// `[max_obj_tg, max_mesh_tg, obj_exec_w, mesh_exec_w, max_mesh_grid, req_obj_w, req_obj_h, req_obj_d, req_mesh_w, req_mesh_h, req_mesh_d]`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_pipeline_mesh_info(pipeline: *const NmbRenderPipeline, out: *mut u64) -> bool {
+    guard(false, || {
+        if out.is_null() {
+            return Err("null mesh info out".into());
+        }
+        let p = &get(pipeline)?.0;
+        let ro = p.required_threads_per_object_threadgroup();
+        let rm = p.required_threads_per_mesh_threadgroup();
+        let values = [
+            u64::from(p.max_total_threads_per_object_threadgroup()),
+            u64::from(p.max_total_threads_per_mesh_threadgroup()),
+            u64::from(p.object_thread_execution_width()),
+            u64::from(p.mesh_thread_execution_width()),
+            u64::from(p.max_total_threadgroups_per_mesh_grid()),
+            ro.width, ro.height, ro.depth,
+            rm.width, rm.height, rm.depth,
+        ];
+        // SAFETY: caller supplies 11 writable words per header contract.
+        unsafe { std::slice::from_raw_parts_mut(out, 11) }.copy_from_slice(&values);
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_object_threadgroup_memory(encoder: *mut NmbEncoder, length: u32, index: u32) -> bool {
+    guard(false, || {
+        render(encoder)?.set_object_threadgroup_memory_length(length, index).map_err(e("object threadgroup memory"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_draw_mesh_threadgroups(
+    encoder: *mut NmbEncoder,
+    grid: *const u64,
+    object_tg: *const u64,
+    mesh_tg: *const u64,
+) -> bool {
+    guard(false, || {
+        render(encoder)?
+            .draw_mesh_threadgroups(size(grid)?, size(object_tg)?, size(mesh_tg)?)
+            .map_err(e("draw mesh threadgroups"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_draw_mesh_threads(
+    encoder: *mut NmbEncoder,
+    threads: *const u64,
+    object_tg: *const u64,
+    mesh_tg: *const u64,
+) -> bool {
+    guard(false, || {
+        render(encoder)?
+            .draw_mesh_threads(size(threads)?, size(object_tg)?, size(mesh_tg)?)
+            .map_err(e("draw mesh threads"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_draw_mesh_threadgroups_indirect(
+    encoder: *mut NmbEncoder,
+    indirect: *mut NmbBuffer,
+    offset: u64,
+    object_tg: *const u64,
+    mesh_tg: *const u64,
+) -> bool {
+    guard(false, || {
+        let indirect = get(indirect)?.0.live()?;
+        render(encoder)?
+            .draw_mesh_threadgroups_indirect(&indirect, offset, size(object_tg)?, size(mesh_tg)?)
+            .map_err(e("draw mesh threadgroups indirect"))?;
         Ok(true)
     })
 }

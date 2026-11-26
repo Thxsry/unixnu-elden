@@ -32,6 +32,13 @@ struct DpProbeState {
     IOMemoryMap *maps[EldenDpWinCount];
     uintptr_t    bases[EldenDpWinCount];
     uint32_t     sizes[EldenDpWinCount];
+    IOMemoryMap *gccMap;
+    uintptr_t    gccBase;
+
+    bool allowMdssAhb;
+    bool allowDpAux;
+    bool allowDpLink;
+    bool allowQmpPhy;
 
     EldenDpHw              hw;
     EldenDpPhySurvey       survey;
@@ -74,6 +81,8 @@ static void unmapWindows(DpProbeState *st)
         st->bases[i] = 0;
         st->sizes[i] = 0;
     }
+    OSSafeReleaseNULL(st->gccMap);
+    st->gccBase = 0;
 }
 
 static bool mapWindows(DpProbeState *st)
@@ -109,7 +118,28 @@ static bool mapWindows(DpProbeState *st)
         st->bases[i] = va + kWinDesc[i].pageOff;
         st->sizes[i] = kWinDesc[i].winBytes;
     }
+
+    IODeviceMemory *gccMem = IODeviceMemory::withRange(ELDEN_GCC_PA, ELDEN_GCC_BYTES);
+    IOMemoryMap *gccMap = gccMem ? gccMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    OSSafeReleaseNULL(gccMem);
+    const uintptr_t gccVa = gccMap ? gccMap->getVirtualAddress() : 0;
+    if (!gccVa || (gccVa & 3u) || gccMap->getPhysicalAddress() != ELDEN_GCC_PA ||
+        gccMap->getLength() < ELDEN_GCC_BYTES) {
+        OSSafeReleaseNULL(gccMap);
+        unmapWindows(st);
+        return false;
+    }
+    st->gccMap  = gccMap;
+    st->gccBase = gccVa;
     return true;
+}
+
+static uint32_t gccRead32(const DpProbeState *st, uint32_t off)
+{
+    if (!st->gccBase || (off & 3u) || off + 4u > ELDEN_GCC_BYTES) return UINT32_MAX;
+    uint32_t v = 0;
+    __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(st->gccBase + off) : "memory");
+    return v;
 }
 
 static uint32_t hwRead32(void *ctx, enum EldenDpWin w, uint32_t off)
@@ -118,6 +148,13 @@ static uint32_t hwRead32(void *ctx, enum EldenDpWin w, uint32_t off)
     const unsigned idx = (unsigned)w;
     if (idx >= EldenDpWinCount || (off & 3u) || off + 4u > st->sizes[idx] || !st->bases[idx]) {
         return UINT32_MAX;
+    }
+    /* Guard against SError / NOC hang when surveying unclocked DP / QMP domains in read-only mode. */
+    if (st->mode == 1u) {
+        if ((w == EldenDpWinMdssTop || w == EldenDpWinDpAhb) && !st->allowMdssAhb) return 0xdeadc101u;
+        if (w == EldenDpWinDpAux && !st->allowDpAux) return 0xdeadc102u;
+        if ((w == EldenDpWinDpLink || w == EldenDpWinDpP0) && !st->allowDpLink) return 0xdeadc103u;
+        if (w == EldenDpWinQmpPhy && !st->allowQmpPhy) return 0xdeadc104u;
     }
     uint32_t v = 0;
     __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(st->bases[idx] + off) : "memory");
@@ -202,10 +239,32 @@ static void runProbeThread(void *arg, wait_result_t)
         return;
     }
 
-    /* Step 1: Strictly read-only hardware survey (mode >= 1). */
+    /* Step 1: Strictly read-only clock-gate check BEFORE touching MDSS DP0 or QMP PHY MMIO. */
+    const uint32_t dispGdsc   = hwRead32(st, EldenDpWinDispcc, ELDEN_DISPCC_MDSS_GDSCR);
+    const uint32_t dispAhb    = hwRead32(st, EldenDpWinDispcc, ELDEN_DISPCC_MDSS_AHB_CBCR);
+    const uint32_t dispAux    = hwRead32(st, EldenDpWinDispcc, ELDEN_DISPCC_DPTX0_AUX_CBCR);
+    const uint32_t dispLink   = hwRead32(st, EldenDpWinDispcc, ELDEN_DISPCC_DPTX0_LINK_CBCR);
+    const uint32_t gccPhyGdsc = gccRead32(st, ELDEN_GCC_USB3_PHY_GDSCR);
+    const uint32_t gccComAux  = gccRead32(st, ELDEN_GCC_USB3_PRIM_PHY_COM_AUX_CBCR);
+    const uint32_t gccAux     = gccRead32(st, ELDEN_GCC_USB3_PRIM_PHY_AUX_CBCR);
+
+    st->allowMdssAhb = (dispGdsc != UINT32_MAX) && ((dispGdsc & ELDEN_GDSCR_PWR_ON) != 0u) &&
+                       (dispAhb != UINT32_MAX) && ((dispAhb & ELDEN_CBCR_CLK_OFF) == 0u);
+    st->allowDpAux   = st->allowMdssAhb && (dispAux != UINT32_MAX) && ((dispAux & ELDEN_CBCR_CLK_OFF) == 0u);
+    st->allowDpLink  = st->allowMdssAhb && (dispLink != UINT32_MAX) && ((dispLink & ELDEN_CBCR_CLK_OFF) == 0u);
+    st->allowQmpPhy  = (gccPhyGdsc != UINT32_MAX) && ((gccPhyGdsc & ELDEN_GDSCR_PWR_ON) != 0u) &&
+                       (gccComAux != UINT32_MAX) && ((gccComAux & ELDEN_CBCR_CLK_OFF) == 0u);
+
+    printf("ELDEN-DP: clk-gates mdss_ahb=%u dp_aux=%u dp_link=%u qmp_phy=%u "
+           "(gcc_phy_gdsc=%08x com_aux=%08x aux=%08x)\n",
+           (unsigned)st->allowMdssAhb, (unsigned)st->allowDpAux,
+           (unsigned)st->allowDpLink, (unsigned)st->allowQmpPhy,
+           gccPhyGdsc, gccComAux, gccAux);
+
+    /* Step 1b: Strictly read-only hardware survey (mode >= 1). */
     sum.survey_rc = elden_dp_phy_read_survey(&st->hw, &st->survey);
     sum.dp_hw_version = st->survey.dp_hw_version;
-    sum.hpd_state = elden_dp_aux_read_hpd_state(&st->hw);
+    sum.hpd_state = st->allowDpAux ? elden_dp_aux_read_hpd_state(&st->hw) : DP_HPD_STATE_DISCONNECTED;
 
     const enum EldenDpOrientation orient = chooseOrientation(st->orientOverride, st->survey.detected_orient);
     const enum EldenDpPinAssignment pin  = choosePinAssignment(st->pinOverride);

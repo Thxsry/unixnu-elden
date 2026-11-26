@@ -104,6 +104,7 @@ protected:
         if (!setProperty("HIDDefaultBehavior", kOSBooleanTrue)) return false;
         if (!setProperty("PrimaryUsagePage", (unsigned long long)ELDEN_HID_PAGE_CONSUMER, 32)) return false;
         if (!setProperty("PrimaryUsage", (unsigned long long)ELDEN_HID_USAGE_CONSUMER, 32)) return false;
+        if (!setProperty(kIOHIDDeviceUsagePairsKey, usagePairs)) return false;
         return true;
     }
 

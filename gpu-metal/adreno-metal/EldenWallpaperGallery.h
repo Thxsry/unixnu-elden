@@ -249,3 +249,26 @@ static void eldenInstallWallpaperGallery(void (*report)(const char *)) {
         if (eldenWallpaperGalleryReport) eldenWallpaperGalleryReport("installed stock local fallback");
     });
 }
+
+static void eldenInstallWallpaperScreenClassMatch(void) {
+    Class bundleCls = NSClassFromString(@"WKWallpaperBundle");
+    if (!bundleCls) return;
+    SEL sel = NSSelectorFromString(@"shouldLoadWallpaperBundleAtURL:displayContext:");
+    Method method = class_getClassMethod(bundleCls, sel);
+    if (!method || method_getNumberOfArguments(method) != 4) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        using ShouldLoad = BOOL (*)(id, SEL, NSURL *, id);
+        ShouldLoad original = reinterpret_cast<ShouldLoad>(method_getImplementation(method));
+        method_setImplementation(method, imp_implementationWithBlock(^BOOL(id selfCls, NSURL *url, id displayContext) {
+            if (original(selfCls, sel, url, displayContext)) return YES;
+            if (!url) return NO;
+            // Keep artwork-device-subtype=0x8da (8.8" icon grid), while matching the 1032w-1376h@2x~ipad
+            // stock iPadOS_17 collection (PNG-overlaid in system.gpuaddon) without loading duplicate 834w sets.
+            NSURL *plistUrl = [url URLByAppendingPathComponent:@"Wallpaper.plist"];
+            NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:plistUrl];
+            id cls = [info isKindOfClass:[NSDictionary class]] ? info[@"logicalScreenClass"] : nil;
+            return [cls isKindOfClass:[NSString class]] && [cls isEqualToString:@"1032w-1376h@2x~ipad"];
+        }));
+    });
+}

@@ -26,6 +26,10 @@ static volatile uint32_t gImpersonating = 0;
 static volatile uint32_t gSetCalls = 0;
 static volatile uint32_t gUnknownCalls = 0;
 static volatile uint32_t gLastGoal = 0;
+static volatile uint32_t gSetSeq = 0;
+static volatile uint32_t gEpochUnknownBudget = 32;
+static volatile uint32_t gEpochNitsBudget = 24;
+static IOLock *gPublishLock = nullptr;
 
 static uint32_t levelForNits(int32_t fixed)
 {
@@ -162,6 +166,7 @@ public:
         setProperty("NativeSandboxGrantProcess", "backboardd");
         setProperty("backlight-control", true);
         publishCalibration();
+        __atomic_store_n(&gLastGoal, initialLevel, __ATOMIC_RELEASE);
         publishLevel(initialLevel);
         registerService(kIOServiceSynchronous);
         const bool conforms = metaCast("AppleARMBacklight") != nullptr;
@@ -229,29 +234,87 @@ public:
             raw = static_cast<int32_t>(brt->unsigned32BitValue());
             goal = raw < 0 ? 0u : (static_cast<uint32_t>(raw) > kMaxLevel ? kMaxLevel : static_cast<uint32_t>(raw));
             kind = "raw";
+        // Never hide post-lock/post-wake non-nits updates (DisplayBrightness, DisplayBrightnessSliderPosition, etc.):
+        // reset a fresh 32-entry telemetry window on wake/zero transitions while keeping steady-state logs quiet.
         } else {
             const uint32_t u = __atomic_fetch_add(&gUnknownCalls, 1u, __ATOMIC_RELAXED) + 1u;
-            if (u <= 8u) {
+            uint32_t budget = __atomic_load_n(&gEpochUnknownBudget, __ATOMIC_RELAXED);
+            bool shouldLog = false;
+            while (budget > 0u) {
+                if (__atomic_compare_exchange_n(&gEpochUnknownBudget, &budget, budget - 1u, false,
+                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                    shouldLog = true;
+                    break;
+                }
+            }
+            if (shouldLog) {
                 const OSSymbol *k0 = nullptr;
                 if (OSCollectionIterator *it = OSCollectionIterator::withCollection(dict)) {
                     k0 = OSDynamicCast(OSSymbol, it->getNextObject());
                     it->release();
                 }
-                IOLog("ELDEN_LCD setProperties stored #%u count=%u key0=%s\n",
-                      u, dict->getCount(), k0 ? k0->getCStringNoCopy() : "(none)");
+                OSObject *v0 = k0 ? dict->getObject(k0) : nullptr;
+                const char *vtype = v0 ? v0->getMetaClass()->getClassName() : "null";
+                if (OSNumber *num = OSDynamicCast(OSNumber, v0)) {
+                    IOLog("ELDEN_LCD setProperties stored #%u count=%u key0=%s type=%s val=0x%llx\n",
+                          u, dict->getCount(), k0 ? k0->getCStringNoCopy() : "(none)",
+                          vtype, static_cast<unsigned long long>(num->unsigned64BitValue()));
+                } else if (OSDictionary *sub = OSDynamicCast(OSDictionary, v0)) {
+                    OSNumber *sbrt = OSDynamicCast(OSNumber, sub->getObject("Brightness"));
+                    OSNumber *snits = OSDynamicCast(OSNumber, sub->getObject("Nits"));
+                    IOLog("ELDEN_LCD setProperties stored #%u count=%u key0=%s type=%s sub=%u brt=0x%llx nits=0x%llx\n",
+                          u, dict->getCount(), k0 ? k0->getCStringNoCopy() : "(none)",
+                          vtype, sub->getCount(),
+                          sbrt ? static_cast<unsigned long long>(sbrt->unsigned64BitValue()) : 0ULL,
+                          snits ? static_cast<unsigned long long>(snits->unsigned64BitValue()) : 0ULL);
+                } else {
+                    IOLog("ELDEN_LCD setProperties stored #%u count=%u key0=%s type=%s\n",
+                          u, dict->getCount(), k0 ? k0->getCStringNoCopy() : "(none)", vtype);
+                }
             }
             return kIOReturnSuccess;
         }
 
         const uint32_t n = __atomic_fetch_add(&gSetCalls, 1u, __ATOMIC_RELAXED) + 1u;
-        __atomic_store_n(&gLastGoal, goal, __ATOMIC_RELEASE);
-        if (n <= 4u || (n % 60u) == 0u) {
-            IOLog("ELDEN_LCD setProperties #%u kind=%s raw=%d -> level=%u\n", n, kind, raw, goal);
+        const uint32_t prevGoal = __atomic_exchange_n(&gLastGoal, goal, __ATOMIC_ACQ_REL);
+        __atomic_fetch_add(&gSetSeq, 1u, __ATOMIC_RELEASE);
+        if (goal == 0u) {
+            __atomic_store_n(&gEpochUnknownBudget, 32u, __ATOMIC_RELAXED);
+            __atomic_store_n(&gEpochNitsBudget, 16u, __ATOMIC_RELAXED);
+        }
+        uint32_t nitsBudget = __atomic_load_n(&gEpochNitsBudget, __ATOMIC_RELAXED);
+        bool logNits = false;
+        while (nitsBudget > 0u) {
+            if (__atomic_compare_exchange_n(&gEpochNitsBudget, &nitsBudget, nitsBudget - 1u, false,
+                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                logNits = true;
+                break;
+            }
+        }
+        if (logNits || goal == 0u || (prevGoal == 0u && goal != 0u) || (n % 60u) == 0u) {
+            IOLog("ELDEN_LCD setProperties #%u kind=%s raw=%d -> level=%u (prev=%u)\n",
+                  n, kind, raw, goal, prevGoal);
         }
         // Never block backboardd's brightness thread on I2C: hand off to EldenLcd24B156's worker.
         elden_lcd_24b156_request_level(goal);
+        if (gPublishLock) IOLockLock(gPublishLock);
         publishLevel(goal);
+        if (gPublishLock) IOLockUnlock(gPublishLock);
         return kIOReturnSuccess;
+    }
+
+    void syncHardwareLevel(uint32_t level, uint32_t expectedSeq)
+    {
+        if (gPublishLock) IOLockLock(gPublishLock);
+        const bool current = (__atomic_load_n(&gSetSeq, __ATOMIC_ACQUIRE) == expectedSeq);
+        if (current) {
+            __atomic_store_n(&gLastGoal, level, __ATOMIC_RELEASE);
+            publishLevel(level);
+        }
+        if (gPublishLock) IOLockUnlock(gPublishLock);
+        __atomic_store_n(&gEpochUnknownBudget, 32u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gEpochNitsBudget, 16u, __ATOMIC_RELAXED);
+        IOLog("ELDEN_LCD backlight: sync readback level=%u applied=%u\n", level, unsigned(current));
     }
 };
 
@@ -285,6 +348,8 @@ extern "C" bool elden_backlight_service_publish(uint16_t initialLevel)
         svc->release();
         return false;
     }
+    if (!gPublishLock)
+        gPublishLock = IOLockAlloc();
     if (!svc->publishInitial(initialLevel)) {
         svc->detach(platform);
         svc->release();
@@ -293,4 +358,13 @@ extern "C" bool elden_backlight_service_publish(uint16_t initialLevel)
     __atomic_store_n(&gPublishedService, svc, __ATOMIC_RELEASE);
     svc->release();
     return true;
+}
+
+extern "C" void elden_backlight_service_sync_level(uint16_t level)
+{
+    const uint32_t seq = __atomic_load_n(&gSetSeq, __ATOMIC_ACQUIRE);
+    EldenBacklightService *svc = __atomic_load_n(&gPublishedService, __ATOMIC_ACQUIRE);
+    if (!svc || level == 0u)
+        return;
+    svc->syncHardwareLevel(level, seq);
 }

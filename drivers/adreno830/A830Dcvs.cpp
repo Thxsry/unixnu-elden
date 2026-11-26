@@ -267,7 +267,12 @@ void A830Dcvs::noteVsync()
     else if(power_->screenSlept() && power_->phase()==A830PowerSlumber)env_.wake(env_.context);
 }
 
-void A830Dcvs::noteLateFrame(uint32_t) {__atomic_fetch_add(&late_,1u,__ATOMIC_RELAXED);}
+void A830Dcvs::noteLateFrame(uint32_t lateUs)
+{
+    __atomic_fetch_add(&late_,1u,__ATOMIC_RELAXED);
+    uint32_t prev=__atomic_load_n(&lateMaxUs_,__ATOMIC_RELAXED);
+    while(lateUs>prev && !__atomic_compare_exchange_n(&lateMaxUs_,&prev,lateUs,true,__ATOMIC_RELEASE,__ATOMIC_RELAXED)){}
+}
 
 void A830Dcvs::noteUnderruns(uint32_t total) {__atomic_store_n(&underrunTotal_,total,__ATOMIC_RELAXED);}
 
@@ -374,8 +379,11 @@ void A830Dcvs::sampleTouch(uint64_t now)
     /* The screen rule: touches on the dark display neither boost nor pre-wake (A830PowerState::noteTouch ignores them too). */
     if(power_->config().screenSlumber!=A830SlumberOff && power_->screenOff())return;
     ++stats_.touches;
-    if(now>=touchUntil_)++stats_.touchBoosts;
-    touchUntil_=now+ms(config_.touchHoldMs);   /* held until 300 ms after the last touch */
+    if(now>=touchUntil_) {
+        ++stats_.touchBoosts;
+        touchStart_=now;
+    }
+    touchUntil_=now+ms(config_.touchHoldMs);   /* held until touchHoldMs after the last touch */
     power_->noteTouch();
 }
 
@@ -419,22 +427,32 @@ void A830Dcvs::window(uint64_t now)
     ++stats_.windows;
     account(now);
     sampleThermal(now);
-    /* Late frame: the display missed a TE while this window was more than half busy. */
+    /* Late frame: use lateMaxUs_ severity (v31) so a missed 120 Hz frame (>=8ms) jumps straight to touchBoost/high OPP. */
     const uint32_t late=__atomic_load_n(&late_,__ATOMIC_RELAXED);
     if(late!=seenLate_) {
         stats_.lateFrames+=late-seenLate_;
         seenLate_=late;
-        if(busy>250u) {
-            /* Uncapped from sustainLevel_ (v30b): +2 levels if loaded on late frame, else +1 (thermal cap still enforced). */
+        const uint32_t lateUs=__atomic_exchange_n(&lateMaxUs_,0u,__ATOMIC_ACQ_REL);
+        if(busy>250u || lateUs>=8000u) {
             const uint8_t base=max8(policy_,level_);
-            const uint8_t step=(busy>config_.lateBusyPermille)?2u:1u;
-            lateLevel_=min8(uint8_t(base+step),ceiling());
-            lateUntil_=now+ms(config_.lateHoldMs);
+            const uint8_t step=(lateUs>=8000u || busy>config_.lateBusyPermille)?2u:1u;
+            uint8_t target=min8(uint8_t(base+step),ceiling());
+            if(lateUs>=8000u)target=min8(max8(target,levelAtLeast(config_.touchBoostKhz)),ceiling());
+            lateLevel_=target;
+            const uint32_t holdMs=(lateUs>=8000u && config_.lateHoldMs<450u)?450u:config_.lateHoldMs;
+            lateUntil_=now+ms(holdMs);
             ++stats_.lateBoosts;
         }
     }
     const bool submitted=__atomic_load_n(&submits_,__ATOMIC_RELAXED)!=windowSubmits_;
     windowSubmits_=__atomic_load_n(&submits_,__ATOMIC_RELAXED);
+    /* Keep interactive animation tails (1.5-2.0s NC/CC/App transitions) boosted while actively submitting, capped at 1.8s from touch. */
+    if((submitted || power_->inFlight()) && now<touchUntil_ && touchStart_ && now<touchStart_+ms(1800)) {
+        const uint64_t ext=now+ms(160);
+        const uint64_t cap=touchStart_+ms(1800);
+        const uint64_t nextTouch=ext<cap?ext:cap;
+        if(nextTouch>touchUntil_)touchUntil_=nextTouch;
+    }
     policy_=decide(now,busy,submitted || power_->inFlight());
 }
 

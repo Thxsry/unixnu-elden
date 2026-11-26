@@ -339,8 +339,9 @@ int elden_cci_read(EldenCamCci *cci, uint8_t master, uint8_t addr7,
     }
 
     /* Exact mainline i2c-qcom-cci.c FIFO unpacking:
-     * Word 0 yields 3 bytes in bits [23:0] (LS byte = first read byte),
-     * every subsequent word yields 4 bytes in bits [31:0]. */
+     * Word 0 holds the I2C read-address byte ((addr7<<1)|1) in bits [7:0] and the first
+     * 3 payload bytes in bits [15:8], [23:16], [31:24]; subsequent words hold 4 payload
+     * bytes in bits [31:0]. */
     size_t index = 0;
     bool first = true;
     for (uint32_t w = 0; w < words_read; ++w) {
@@ -350,8 +351,7 @@ int elden_cci_read(EldenCamCci *cci, uint8_t master, uint8_t addr7,
                 first = false;
                 continue;
             }
-            data[index++] = (uint8_t)(val & 0xffu);
-            val >>= 8;
+            data[index++] = (uint8_t)((val >> (i * 8u)) & 0xffu);
         }
     }
 

@@ -154,17 +154,22 @@ static void mock_cci_init(MockCci *m, uint8_t slave_addr)
     m->slave_present = true;
 }
 
-static void mock_cci_pack_rx(MockCci *m, uint8_t master, const uint8_t *bytes, size_t len)
+static void mock_cci_pack_rx(MockCci *m, uint8_t master, uint8_t addr7, const uint8_t *bytes, size_t len)
 {
-    /* Pack in exact Qualcomm CCI FIFO format matching Linux i2c-qcom-cci.c:
-     * Word 0 holds up to 3 bytes in bits [23:0]; subsequent words hold up to 4 bytes in [31:0]. */
+    /* Pack in exact Qualcomm SM8750 CCI FIFO format matching Linux i2c-qcom-cci.c and live silicon:
+     * Word 0 holds the I2C read-address byte ((addr7<<1)|1) in bits [7:0] and up to 3 data bytes
+     * in bits [15:8], [23:16], [31:24]; subsequent words hold up to 4 data bytes in [31:0]. */
     const uint32_t words = (uint32_t)(len / 4u + 1u);
     memset(m->rx_fifo[master], 0, sizeof(m->rx_fifo[master]));
     size_t idx = 0;
     for (uint32_t w = 0; w < words; ++w) {
         uint32_t word = 0u;
-        const unsigned slots = (w == 0u) ? 3u : 4u;
-        for (unsigned s = 0; s < slots && idx < len; ++s) {
+        unsigned start_slot = 0u;
+        if (w == 0u) {
+            word = (uint32_t)(((addr7 & 0x7fu) << 1) | 1u);
+            start_slot = 1u;
+        }
+        for (unsigned s = start_slot; s < 4u && idx < len; ++s) {
             word |= ((uint32_t)bytes[idx++]) << (8u * s);
         }
         m->rx_fifo[master][w] = word;
@@ -237,7 +242,7 @@ static void mock_cci_exec_queue(MockCci *m, uint8_t master, uint8_t queue)
                 uint16_t src = (uint16_t)(m->slave_reg_ptr + k);
                 out[k] = (src < sizeof(m->slave_mem)) ? m->slave_mem[src] : 0xffu;
             }
-            mock_cci_pack_rx(m, master, out, len);
+            mock_cci_pack_rx(m, master, cur_addr, out, len);
             m->irq_status_0 |= (master == 0u) ? CCI_IRQ_M0_RD_DONE : CCI_IRQ_M1_RD_DONE;
         } else if (op == CCI_CMD_REPORT) {
             if (w & CCI_CMD_REPORT_IRQ_EN) {

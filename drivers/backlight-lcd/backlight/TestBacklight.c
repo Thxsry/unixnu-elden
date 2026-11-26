@@ -764,12 +764,61 @@ static void set_level_and_pm_race(void)
     check_released(&bl);
 }
 
+static void set_level_post_wake_cor_fault(void)
+{
+    /* Transient post-wake COR flag (flags=0x01, open=0, short=0) clears after 20ms re-inspect. */
+    EldenBacklight bl = {.platform = setup()};
+    EldenBacklightReading reading = {0};
+    machine.allow_level_writes = true;
+    machine.chip[0x10] = 0x01;
+    machine.clear_on_settle = true;
+    CHECK(!elden_24b156_backlight_set_level(&bl, 3069u, &reading, wait_for_settle, &machine));
+    CHECK(machine.waits == 1 && machine.settle_ms == 20u);
+    CHECK(bl.diagnostics.initial_result == EldenBlFault && bl.diagnostics.initial.flags == 0x01);
+    CHECK(bl.diagnostics.settled_attempted && bl.diagnostics.settled_result == 0);
+    CHECK(reading.level == 3069u && reading.enabled && bl.inherited.level == 3069u);
+    check_released(&bl);
+
+    /* Persistent non-short fault must still fail with zero chip writes. */
+    bl = (EldenBacklight){.platform = setup()};
+    reading = (EldenBacklightReading){.level = 123u, .enabled = true};
+    machine.allow_level_writes = true;
+    machine.chip[0x10] = 0x04;
+    machine.clear_on_settle = false;
+    CHECK(elden_24b156_backlight_set_level(&bl, 2000u, &reading, wait_for_settle, &machine) == EldenBlFault);
+    CHECK(machine.waits == 1 && machine.settle_ms == 20u);
+    CHECK(bl.diagnostics.settled_attempted && bl.diagnostics.settled_result == EldenBlFault);
+    CHECK(machine.chip_writes == 0 && reading.level == 123u);
+    check_released(&bl);
+
+    /* LED short (0x13 != 0) must NEVER retry or write brightness. */
+    bl = (EldenBacklight){.platform = setup()};
+    reading = (EldenBacklightReading){.level = 123u, .enabled = true};
+    machine.allow_level_writes = true;
+    machine.chip[0x13] = 0x04;
+    machine.clear_on_settle = true;
+    CHECK(elden_24b156_backlight_set_level(&bl, 2000u, &reading, wait_for_settle, &machine) == EldenBlFault);
+    CHECK(machine.waits == 0 && !bl.diagnostics.settled_attempted && machine.chip_writes == 0);
+    check_released(&bl);
+
+    /* run_settled (pm op=off) also recovers from a transient post-wake COR flag. */
+    bl = (EldenBacklight){.platform = setup()};
+    reading = (EldenBacklightReading){0};
+    machine.chip[0x10] = 0x01;
+    machine.clear_on_settle = true;
+    CHECK(!elden_24b156_backlight_run_settled(&bl, EldenBacklightDisable, &reading, wait_for_settle, &machine));
+    CHECK(machine.waits == 1 && machine.settle_ms == 20u);
+    CHECK(bl.diagnostics.settled_attempted && bl.diagnostics.settled_result == 0);
+    CHECK(!reading.enabled && machine.chip[0x0d] == 0x78 && machine.chip_writes == 1);
+    check_released(&bl);
+}
+
 int main(void){
     power_cycle();initially_disabled();chip_refusal();verify_failure();lost_readback();quarantined_lease();
     refusal();failure();shared_clock();lost_vote_readback();secondary_event();
     partial_chip_diagnostics();busy_diagnostics();primary_rx_irq();late_primary_rx_irq();
     release_late_rx_irq();release_rx_irq_guards();release_rx_irq_readback();
     settled_diagnostics();settled_operation();interrupted_diagnostics();
-    set_level_and_pm_race();
+    set_level_and_pm_race();set_level_post_wake_cor_fault();
     printf("Elden 24B156 backlight and GENI host model: %u checks passed\n",checks);
 }

@@ -31,14 +31,23 @@ static int run(EldenBacklight *backlight, EldenBacklightOperation operation,
     /* Keep this lease through the follow-up so the next transfer can
      * account for an RX completion belonging to the first inspection.
      * On cold handoff AW99706 can present transient flags 0x08 or 0x09 with open=0x3c
-     * that clear to 0/0 after 100ms (observed on Root-304 & Root-305). */
-    if (wait && result == EldenBlFault && chip->open == 0x3c && !chip->shorted &&
-        (chip->flags == 0x08 || chip->flags == 0x09) && wait(context, 100)) {
-        diagnostics->settled_attempted = true;
-        diagnostics->settled_result = elden_aw99706_inspect(platform, &diagnostics->settled);
-        if (!diagnostic_only) {
-            chip = &diagnostics->settled;
-            result = diagnostics->settled_result;
+     * that clear to 0/0 after 100ms (observed on Root-304 & Root-305).
+     * AW99706 fault registers (0x10 Flags, 0x12 Open) are Clear-on-Read (COR):
+     * re-enabling LED output (0x0d: 0x78 -> 0xf8) after sleep can also latch a
+     * transient non-short fault bit cleared by the initial inspection. For active
+     * operations (!diagnostic_only), verify any non-short fault with one bounded
+     * re-inspection under the same SE2 lease; persistent faults and shorts still fail. */
+    const bool cold_transient = chip->open == 0x3c && (chip->flags == 0x08 || chip->flags == 0x09);
+    if (wait && result == EldenBlFault && !chip->shorted &&
+        (cold_transient || !diagnostic_only)) {
+        const unsigned settle_ms = cold_transient ? 100u : 20u;
+        if (wait(context, settle_ms)) {
+            diagnostics->settled_attempted = true;
+            diagnostics->settled_result = elden_aw99706_inspect(platform, &diagnostics->settled);
+            if (!diagnostic_only) {
+                chip = &diagnostics->settled;
+                result = diagnostics->settled_result;
+            }
         }
     }
     if (!diagnostic_only && !result) {
@@ -121,12 +130,20 @@ int elden_24b156_backlight_set_level(EldenBacklight *backlight, uint16_t level,
     diagnostics->initial_attempted = true;
     result = elden_aw99706_inspect(platform, &diagnostics->initial);
     diagnostics->initial_result = result;
-    if (wait && result == EldenBlFault && chip->open == 0x3c && !chip->shorted &&
-        (chip->flags == 0x08 || chip->flags == 0x09) && wait(context, 100)) {
-        diagnostics->settled_attempted = true;
-        diagnostics->settled_result = elden_aw99706_inspect(platform, &diagnostics->settled);
-        chip = &diagnostics->settled;
-        result = diagnostics->settled_result;
+    /* AW99706 fault registers (0x10 Flags, 0x12 Open) are Clear-on-Read (COR).
+     * Re-enabling LED output (0x0d: 0x78 -> 0xf8) after sleep or on cold handoff
+     * can latch transient startup/open/OVP bits cleared by the initial inspect.
+     * Never retry an LED short (0x13 != 0); re-inspect once under the same SE2
+     * lease and proceed only if the chip proves completely fault-free (0/0/0). */
+    if (wait && result == EldenBlFault && !chip->shorted) {
+        const unsigned settle_ms =
+            (chip->open == 0x3c && (chip->flags == 0x08 || chip->flags == 0x09)) ? 100u : 20u;
+        if (wait(context, settle_ms)) {
+            diagnostics->settled_attempted = true;
+            diagnostics->settled_result = elden_aw99706_inspect(platform, &diagnostics->settled);
+            chip = &diagnostics->settled;
+            result = diagnostics->settled_result;
+        }
     }
     if (!result) {
         result = elden_aw99706_set_level(platform, chip, level, &diagnostics->readback);

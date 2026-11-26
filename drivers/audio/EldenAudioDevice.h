@@ -47,6 +47,8 @@ void elden_audio_device_update_in_status(uint64_t sample_time, uint64_t host_tim
 void elden_audio_device_get_vol(uint32_t *raw_step, bool *muted);
 uint64_t elden_audio_device_client_pos(void);
 uint64_t elden_audio_device_client_in_pos(void);
+/* Returns currently selected mic source FourCC ('imic'=top/ch0, 'smic'=back/ch1, 0=stereo/both). */
+uint32_t elden_audio_device_mic_source(void);
 
 #ifdef __cplusplus
 }

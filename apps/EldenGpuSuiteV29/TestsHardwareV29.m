@@ -149,14 +149,17 @@ void GSRegisterHardwareV29Tests(void) {
 
         BOOL inputAvail = session.isInputAvailable;
         double sampleRate = session.sampleRate;
+        NSInteger inputCh = session.inputNumberOfChannels;
+        NSInteger maxInputCh = session.maximumInputNumberOfChannels;
         if (actOk) {
             [session setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
         }
 
         GSResult *r = nil;
         if (foundBuiltInMic) {
-            r = [GSResult pass:[NSString stringWithFormat:@"BuiltInMic visible (%@, %lu input(s), %.0f Hz)",
-                                builtInName ?: @"BuiltInMic", (unsigned long)inputs.count, sampleRate]];
+            r = [GSResult pass:[NSString stringWithFormat:@"BuiltInMic visible (%@, %lu input(s), %ld ch / max %ld, %.0f Hz)",
+                                builtInName ?: @"BuiltInMic", (unsigned long)inputs.count,
+                                (long)inputCh, (long)maxInputCh, sampleRate]];
         } else {
             r = [GSResult fail:[NSString stringWithFormat:@"BuiltInMic not found in AVAudioSession.availableInputs (count=%lu inputAvailable=%@ catErr=%@ actErr=%@)",
                                 (unsigned long)inputs.count, inputAvail ? @"YES" : @"NO",
@@ -169,6 +172,8 @@ void GSRegisterHardwareV29Tests(void) {
         if (actErr) r.details[@"active_error"] = actErr.localizedDescription ?: @"";
         r.details[@"input_available"] = @(inputAvail);
         r.details[@"sample_rate"] = @(sampleRate);
+        r.details[@"input_channels"] = @(inputCh);
+        r.details[@"max_input_channels"] = @(maxInputCh);
         r.details[@"input_count"] = @(inputs.count);
         r.details[@"builtin_mic_found"] = @(foundBuiltInMic);
         r.details[@"inputs"] = inputSummary;

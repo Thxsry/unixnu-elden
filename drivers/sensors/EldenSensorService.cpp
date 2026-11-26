@@ -206,6 +206,7 @@ protected:
         if (!setProperty("LocationID", (unsigned long long)ELDEN_SNS_LOCATION_ACCEL, 32)) return false;
         if (!setProperty("PrimaryUsagePage", (unsigned long long)ELDEN_HID_PAGE_APPLE_VENDOR, 32)) return false;
         if (!setProperty("PrimaryUsage", (unsigned long long)ELDEN_HID_USAGE_APPLE_ACCEL, 32)) return false;
+        if (!setProperty(kIOHIDDeviceUsagePairsKey, usagePairs)) return false;
         if (!setProperty("ReportInterval", (unsigned long long)reportIntervalUs, 32)) return false;
         if (!setProperty("BatchInterval", 0ull, 32)) return false;
         if (!setProperty("SensorPropertySupported", 3ull, 32)) return false;
@@ -335,6 +336,7 @@ protected:
         if (!setProperty("LocationID", (unsigned long long)ELDEN_SNS_LOCATION_GYRO, 32)) return false;
         if (!setProperty("PrimaryUsagePage", (unsigned long long)ELDEN_HID_PAGE_APPLE_VENDOR, 32)) return false;
         if (!setProperty("PrimaryUsage", (unsigned long long)ELDEN_HID_USAGE_APPLE_GYRO, 32)) return false;
+        if (!setProperty(kIOHIDDeviceUsagePairsKey, usagePairs)) return false;
         if (!setProperty("ReportInterval", (unsigned long long)reportIntervalUs, 32)) return false;
         if (!setProperty("BatchInterval", 0ull, 32)) return false;
         if (!setProperty("SensorPropertySupported", 3ull, 32)) return false;
@@ -500,6 +502,13 @@ protected:
         if (!setProperty("ReportInterval", (unsigned long long)reportIntervalUs, 32)) return false;
         if (!setProperty("BatchInterval", 0ull, 32)) return false;
         if (!setProperty("SensorPropertySupported", 3ull, 32)) return false;
+        /* CoreBrightness CBALSNode::initALSProperties / AABC::registerService metadata (front internal ALS). */
+        if (!setProperty("Orientation", 1ull, 32)) return false;
+        if (!setProperty("Placement", 1ull, 32)) return false;
+        if (!setProperty("ALSSensorType", 1ull, 32)) return false;
+        if (!setProperty("ALSFastIntegrationTime", 100000ull, 32)) return false;
+        if (!setProperty("ALSSuperFastIntegrationTime", 100000ull, 32)) return false;
+        if (!setProperty("ALSSlowIntegrationTime", 250000ull, 32)) return false;
         return true;
     }
 
@@ -604,9 +613,18 @@ public:
     IOWorkLoop *getWorkLoop() const override { return inputLoop; }
 
     IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching, IOOptionBits options) override {
-        (void)matching;
         (void)options;
         if (type != ELDEN_HID_EVENT_TYPE_KEYBOARD || !stateLock) return nullptr;
+        /* backboardd BKSmartCoverHIDEventProcessor::_probeCoverSensorsFromContext probes 6 usages
+         * (0x01..0x04, 0x10, 0x20) on page 0xFF09. Only claim usage 0x0001 so supportedSensors == 0x01
+         * (single-sensor branch) rather than 0x1D (4-sensor branch that permanently blocks lock/wake). */
+        if (matching) {
+            const uint32_t up = static_cast<uint32_t>(matching->getIntegerValue(0x30000u));
+            const uint32_t u  = static_cast<uint32_t>(matching->getIntegerValue(0x30001u));
+            if (up != ELDEN_HID_PAGE_SMART_COVER || u != ELDEN_HID_USAGE_SMART_COVER_STATE) {
+                return nullptr;
+            }
+        }
         bool closed = false;
         uint64_t ts = 0;
         IOLockLock(stateLock);

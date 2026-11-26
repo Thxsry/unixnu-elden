@@ -56,6 +56,12 @@ struct MockWcdHw {
     unsigned rpmh_cmd_count;
     unsigned swr_wr_ops;
     unsigned swr_rd_ops;
+    unsigned swr_bcast_ops;
+    unsigned dp1_prep_polls;
+    bool     dp1_hctrl_written;
+    bool     vol_written_before_clk;
+    bool     sec2_saw_change;
+    bool     sec2_saw_zero_gate;
 };
 
 static void mock_wcd_setup_cmddb(struct MockWcdHw *m, const char *bob_name)
@@ -185,7 +191,13 @@ static void mock_wcd_wr(void *ctx, enum EldenWcdWin win, uint32_t off, uint32_t 
         if (off < sizeof(m->va_regs)) m->va_regs[off / 4] = val;
         break;
     case EldenWcdWinTx:
-        if (off < sizeof(m->tx_regs)) m->tx_regs[off / 4] = val;
+        if (off < sizeof(m->tx_regs)) {
+            if (off == 0x40cu && !(m->tx_regs[0x400 / 4] & 0x20u)) m->vol_written_before_clk = true;
+            if (off == 0x48cu && !(m->tx_regs[0x480 / 4] & 0x20u)) m->vol_written_before_clk = true;
+            if (off == 0x418u && (val & 3u) == 2u) m->sec2_saw_change = true;
+            if (off == 0x418u && (val & 3u) == 1u) m->sec2_saw_zero_gate = true;
+            m->tx_regs[off / 4] = val;
+        }
         break;
     case EldenWcdWinSwr2:
         if (off == ELDEN_SWRM_COMP_CFG && val == 3u) {
@@ -193,16 +205,32 @@ static void mock_wcd_wr(void *ctx, enum EldenWcdWin win, uint32_t off, uint32_t 
             m->swr_regs[ELDEN_SWRM_MCP_SLV_STATUS / 4] = (1u << 2); /* dev 1 attached */
         } else if (off == ELDEN_SWRM_WR_CMD) {
             uint16_t reg = (uint16_t)(val & 0xffffu);
+            uint8_t  id  = (uint8_t)((val >> 16) & 0xfu);
             uint8_t  dev = (uint8_t)((val >> 20) & 0xfu);
             uint8_t  dat = (uint8_t)(val >> 24);
-            assert(dev == 1u);
-            if (reg < sizeof(m->wcd_regs)) m->wcd_regs[reg] = dat;
+            if (dev == ELDEN_WCD_SWR_BROADCAST_DEV) {
+                assert(id == ELDEN_WCD_SWR_BROADCAST_ID);
+                ++m->swr_bcast_ops;
+                if (reg == ELDEN_WCD_REG_SCP_FRAMECTRL_B1) {
+                    m->swr_regs[ELDEN_SWRM_MCP_STATUS / 4] = 1u;
+                } else if (reg == ELDEN_WCD_REG_SCP_FRAMECTRL_B0) {
+                    m->swr_regs[ELDEN_SWRM_MCP_STATUS / 4] = 0u;
+                }
+            } else {
+                assert(dev == 1u);
+                if (reg == 0x126u || reg == 0x136u || reg == 0x123u || reg == 0x133u ||
+                    reg == 0x125u || reg == 0x135u) {
+                    m->dp1_hctrl_written = true;
+                }
+                if (reg < sizeof(m->wcd_regs)) m->wcd_regs[reg] = dat;
+            }
             ++m->swr_wr_ops;
         } else if (off == ELDEN_SWRM_RD_CMD) {
             uint16_t reg = (uint16_t)(val & 0xffffu);
             uint8_t  id  = (uint8_t)((val >> 16) & 0xfu);
             uint8_t  dev = (uint8_t)((val >> 20) & 0xfu);
             assert(dev == 1u);
+            if (reg == 0x104u) ++m->dp1_prep_polls;
             uint8_t  dat = (reg < sizeof(m->wcd_regs)) ? m->wcd_regs[reg] : 0u;
             m->rd_fifo_val = (uint32_t)dat | ((uint32_t)id << 8);
             m->rd_fifo_valid = true;
@@ -273,16 +301,18 @@ static void test_wcd9395_full_stereo_bringup(void)
     assert(m.wcd_regs[ELDEN_WCD_REG_SWR_TX_CLK_RATE] == 0x11u); /* 4.8 MHz both banks */
     assert((m.wcd_regs[ELDEN_WCD_REG_ANA_TX_CH1] & 0x1fu) == 15u);
     assert((m.wcd_regs[ELDEN_WCD_REG_ANA_TX_CH2] & 0x7fu) == 15u); /* HPF1/2 init cleared, gain=15 */
-    /* SoundWire DP1 enabled with ch_mask=0x03 on both banks; DP2..4 forced off */
-    assert(m.wcd_regs[0x120] == 0x03u && m.wcd_regs[0x130] == 0x03u);
-    assert(m.wcd_regs[0x122] == 0x01u && m.wcd_regs[0x128] == 0x02u);
-    assert(m.wcd_regs[0x220] == 0x00u && m.wcd_regs[0x320] == 0x00u && m.wcd_regs[0x420] == 0x00u);
-    /* Master Port 2 (0x1224/0x1264): si=1 | ch_mask<<24, lane=2, hctrl=0xf0 */
-    assert(m.swr_regs[ELDEN_SWRM_DP_CTRL(2, 0) / 4] == (0x01u | (0x03u << 24)));
+    /* SoundWire DP1 enabled on bank 1 (switched via broadcast!) with ch_mask=0x03; DP2..4 forced off */
+    assert(w.swr_bank == 1u && m.swr_bcast_ops == 1u);
+    assert(m.dp1_prep_polls >= 1u && !m.dp1_hctrl_written);
+    assert(m.wcd_regs[0x130] == 0x03u);
+    assert(m.wcd_regs[0x132] == 0x01u && m.wcd_regs[0x138] == 0x02u);
+    assert(m.wcd_regs[0x230] == 0x00u && m.wcd_regs[0x330] == 0x00u && m.wcd_regs[0x430] == 0x00u);
+    /* Master Port 2 bank 1 (0x1264): si=1 | ch_mask<<24, lane=2, hctrl=0xf0 */
     assert(m.swr_regs[ELDEN_SWRM_DP_CTRL(2, 1) / 4] == (0x01u | (0x03u << 24)));
-    assert(m.swr_regs[ELDEN_SWRM_DP_CTRL2(2, 0) / 4] == 0x02u);
-    assert(m.swr_regs[ELDEN_SWRM_DP_HCTRL(2, 0) / 4] == 0xf0u);
-    /* TX Macro DEC0 (SWR_MIC0=1) + DEC1 (SWR_MIC1=2), 48kHz(4), 0dB(0x00), CLK_EN(0x20), muted(0x10) */
+    assert(m.swr_regs[ELDEN_SWRM_DP_CTRL2(2, 1) / 4] == 0x02u);
+    assert(m.swr_regs[ELDEN_SWRM_DP_HCTRL(2, 1) / 4] == 0xf0u);
+    /* TX Macro DEC0 (SWR_MIC0=1) + DEC1 (SWR_MIC1=2), 48kHz(4), 0dB(0x00) AFTER CLK_EN, HPF SEC2 latch */
+    assert(!m.vol_written_before_clk && m.sec2_saw_change && m.sec2_saw_zero_gate);
     assert((m.tx_regs[0x100 / 4] & 0xfu) == 1u && (m.tx_regs[0x104 / 4] & 3u) == 1u);
     assert((m.tx_regs[0x108 / 4] & 0xfu) == 2u && (m.tx_regs[0x10c / 4] & 3u) == 1u);
     assert((m.tx_regs[0x400 / 4] & 0x3fu) == (0x20u | 0x10u | 4u));

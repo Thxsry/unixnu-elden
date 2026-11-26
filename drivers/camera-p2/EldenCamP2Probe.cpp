@@ -19,6 +19,7 @@
 #include "EldenWl2868c.h"
 #include "EldenBacklightResources.h"
 #include "GeniI2c.h"
+#include "Sm8750Rpmh.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -76,7 +77,6 @@ constexpr uint32_t kCamCcCsidCbcr              = 0x112d8u;
 constexpr uint32_t kCamCcCamnocRtAxiCmdRcgr    = 0x112e8u;
 constexpr uint32_t kCamCcCamnocRtAxiCbcr       = 0x11300u;
 constexpr uint32_t kCamCcCamnocNrtAxiCbcr      = 0x11310u;
-constexpr uint32_t kCamCcQdssDebugXoCbcr       = 0x11348u;
 constexpr uint32_t kCamCcTitanTopGdscr         = 0x1134cu;
 constexpr uint32_t kCamCcGdscClkCbcr           = 0x1137cu;
 constexpr uint32_t kCamCcSleepClkCbcr          = 0x11398u;
@@ -569,16 +569,129 @@ static int pmicSetReset(void *ctx, bool assertReset)
 
 /* ==================== CAM_CC / CAMSS Clock & GDSC Control ==================== */
 
+static uint32_t rpmhMapRd(void *ctx, uint32_t off)
+{
+    const uintptr_t base = *static_cast<const uintptr_t *>(ctx);
+    uint32_t v = 0;
+    __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(base + off) : "memory");
+    return v;
+}
+
+static void rpmhMapWr(void *ctx, uint32_t off, uint32_t val)
+{
+    const uintptr_t base = *static_cast<const uintptr_t *>(ctx);
+    __asm__ volatile("str %w0, [%1]\n\tdsb sy" :: "r"(val), "r"(base + off) : "memory");
+}
+
+static int camssVoteRpmh(void)
+{
+    constexpr uint64_t kCmdDbPa = 0x81c60000ULL;
+    constexpr uint32_t kCmdDbSz = 0x00020000u;
+    constexpr uint64_t kRscPa   = 0x16520000ULL;
+    constexpr uint32_t kRscSz   = 0x00010000u;
+
+    auto *db = static_cast<Sm8750CmdDb *>(IOMallocZeroData(sizeof(Sm8750CmdDb)));
+    if (!db) return -12;
+
+    IODeviceMemory *dbMem = IODeviceMemory::withRange(kCmdDbPa, kCmdDbSz);
+    IOMemoryMap *dbMap = dbMem ? dbMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    OSSafeReleaseNULL(dbMem);
+    if (!dbMap || !dbMap->getVirtualAddress()) {
+        OSSafeReleaseNULL(dbMap);
+        IOFreeData(db, sizeof(*db));
+        return -12;
+    }
+    uintptr_t dbVa = dbMap->getVirtualAddress();
+    Sm8750RpmhIo dbIo = { &dbVa, rpmhMapRd, nullptr, nullptr };
+    int rc = Sm8750CmdDbCopy(&dbIo, db);
+    OSSafeReleaseNULL(dbMap);
+    if (rc != 0) {
+        printf("ELDEN-CAM-P2: rpmh cmd-db copy fail rc=%d\n", rc);
+        IOFreeData(db, sizeof(*db));
+        return rc;
+    }
+
+    Sm8750RpmhArc mxc = {}, mmcx = {};
+    unsigned mxcCnt = 0u, mmcxCnt = 0u;
+    if (Sm8750CmdDbArc(db, "mxc.lvl", &mxc.addr, mxc.vlvl, &mxcCnt) != 0 ||
+        Sm8750CmdDbArc(db, "mmcx.lvl", &mmcx.addr, mmcx.vlvl, &mmcxCnt) != 0) {
+        printf("ELDEN-CAM-P2: rpmh cmd-db mxc/mmcx lookup fail\n");
+        IOFreeData(db, sizeof(*db));
+        return -19;
+    }
+    mxc.count = (uint8_t)mxcCnt; mxc.present = 1u;
+    mmcx.count = (uint8_t)mmcxCnt; mmcx.present = 1u;
+
+    uint32_t mxcHlvl = 0u, mmcxHlvl = 0u;
+    if (Sm8750RpmhArcLevel(&mxc, 0x100u, &mxcHlvl) != 0) Sm8750RpmhArcTop(&mxc, &mxcHlvl);
+    if (Sm8750RpmhArcLevel(&mmcx, 0x100u, &mmcxHlvl) != 0) Sm8750RpmhArcTop(&mmcx, &mmcxHlvl);
+
+    uint32_t mm0Addr = 0u, mm0Unit = 0u, mm1Addr = 0u, mm1Unit = 0u;
+    uint16_t mm0Width = 0u, mm1Width = 0u;
+    uint8_t mm0Vcd = 0u, mm1Vcd = 0u;
+    const bool hasMm0 = (Sm8750CmdDbBcm(db, "MM0", &mm0Addr, &mm0Unit, &mm0Width, &mm0Vcd) == 0 && mm0Unit && mm0Width);
+    const bool hasMm1 = (Sm8750CmdDbBcm(db, "MM1", &mm1Addr, &mm1Unit, &mm1Width, &mm1Vcd) == 0 && mm1Unit && mm1Width);
+    IOFreeData(db, sizeof(*db));
+
+    IODeviceMemory *rscMem = IODeviceMemory::withRange(kRscPa, kRscSz);
+    IOMemoryMap *rscMap = rscMem ? rscMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    OSSafeReleaseNULL(rscMem);
+    if (!rscMap || !rscMap->getVirtualAddress()) {
+        OSSafeReleaseNULL(rscMap);
+        return -12;
+    }
+    uintptr_t rscVa = rscMap->getVirtualAddress();
+    Sm8750RpmhIo rscIo = { &rscVa, rpmhMapRd, rpmhMapWr, delayUs };
+    Sm8750RpmhResult res = {};
+    const Sm8750RpmhCmd railCmds[2] = { { mxc.addr, mxcHlvl }, { mmcx.addr, mmcxHlvl } };
+    rc = Sm8750RpmhWriteActive(&rscIo, railCmds, 2u, 0x3u, &res);
+    if (rc != 0) {
+        printf("ELDEN-CAM-P2: rpmh rails fail rc=%d step=%u tcs=%u st=%#x\n", rc, res.step, res.tcs, res.status);
+        OSSafeReleaseNULL(rscMap);
+        return rc;
+    }
+    if (hasMm1) {
+        uint64_t peak = (15000000ULL * mm1Width) / 32ULL;
+        uint64_t vote = (peak * 1000ULL) / mm1Unit;
+        if (vote < 1ULL) vote = 1ULL;
+        if (vote > 0x3fffULL) vote = 0x3fffULL;
+        const Sm8750RpmhCmd bcm1[1] = { { mm1Addr, Sm8750BcmCommand(1, 1, (uint32_t)vote, (uint32_t)vote) } };
+        (void)Sm8750RpmhWriteActive(&rscIo, bcm1, 1u, 0x1u, &res);
+    }
+    if (hasMm0) {
+        uint64_t peak = (15000000ULL * mm0Width) / 32ULL;
+        uint64_t vote = (peak * 1000ULL) / mm0Unit;
+        if (vote < 1ULL) vote = 1ULL;
+        if (vote > 0x3fffULL) vote = 0x3fffULL;
+        const Sm8750RpmhCmd bcm0[1] = { { mm0Addr, Sm8750BcmCommand(1, 1, (uint32_t)vote, (uint32_t)vote) } };
+        (void)Sm8750RpmhWriteActive(&rscIo, bcm0, 1u, 0x1u, &res);
+    }
+    OSSafeReleaseNULL(rscMap);
+    printf("ELDEN-CAM-P2: rpmh OK mxc=%#x(hlvl=%u) mmcx=%#x(hlvl=%u) mm0=%u mm1=%u\n",
+           mxc.addr, mxcHlvl, mmcx.addr, mmcxHlvl, (unsigned)hasMm0, (unsigned)hasMm1);
+    return 0;
+}
+
 static int enableCbcr(const P2ProbeState *st, P2Win w, uint32_t off)
 {
     const uint32_t cur = mmioRd(st, w, off);
-    if (cur == UINT32_MAX) return -5;
+    if (cur == UINT32_MAX) {
+        printf("ELDEN-CAM-P2: cbcr w=%u off=%#x rd=0xffffffff\n", (unsigned)w, off);
+        return -5;
+    }
     if (!(cur & 1u)) mmioWr(st, w, off, cur | 1u);
+    /* Qualcomm BRANCH_HALT_VOTED / HW_CTL (bit 1): hardware gates CLK_OFF dynamically on demand. */
+    if (cur & (1u << 1)) {
+        IODelay(200);
+        return 0;
+    }
+    uint32_t v = cur;
     for (unsigned n = 0u; n < 1000u; ++n) {
-        const uint32_t v = mmioRd(st, w, off);
+        v = mmioRd(st, w, off);
         if (v != UINT32_MAX && !(v & (1u << 31))) return 0;
         IODelay(5);
     }
+    printf("ELDEN-CAM-P2: cbcr timeout w=%u off=%#x init=%#x last=%#x\n", (unsigned)w, off, cur, v);
     return -110;
 }
 
@@ -593,13 +706,18 @@ static void disableCbcr(const P2ProbeState *st, P2Win w, uint32_t off)
 static int enableGdsc(const P2ProbeState *st, uint32_t gdscrOff)
 {
     const uint32_t cur = mmioRd(st, P2WinCamCc, gdscrOff);
-    if (cur == UINT32_MAX) return -5;
+    if (cur == UINT32_MAX) {
+        printf("ELDEN-CAM-P2: gdsc off=%#x rd=0xffffffff\n", gdscrOff);
+        return -5;
+    }
     if (cur & 1u) mmioWr(st, P2WinCamCc, gdscrOff, cur & ~1u);
+    uint32_t v = cur;
     for (unsigned n = 0u; n < 2000u; ++n) {
-        const uint32_t v = mmioRd(st, P2WinCamCc, gdscrOff);
+        v = mmioRd(st, P2WinCamCc, gdscrOff);
         if (v != UINT32_MAX && (v & (1u << 31))) return 0;
         IODelay(5);
     }
+    printf("ELDEN-CAM-P2: gdsc timeout off=%#x init=%#x last=%#x\n", gdscrOff, cur, v);
     return -110;
 }
 
@@ -631,12 +749,14 @@ static int configRcg2(const P2ProbeState *st, P2Win w, uint32_t cmdOff,
 
 static int camssClocksBringUp(P2ProbeState *st, enum EldenCciClkProfile *profileOut)
 {
-    /* 1. GCC camera AHB / XO / HF & SF AXI branches. */
+    /* 0. Vote RPMh mxc/mmcx + MM0/MM1 BCM before ungating SM8750 GCC camera clocks. */
+    const int rpmhRc = camssVoteRpmh();
+    if (rpmhRc != 0) return rpmhRc;
+
+    /* 1. GCC camera AHB / XO branches first (HF_AXI & SF_AXI wait on TITAN_TOP GDSC handshake). */
     if (enableCbcr(st, P2WinGcc, kGccCamBistMclkAhbCbcr) != 0 ||
         enableCbcr(st, P2WinGcc, kGccCameraAhbCbcr) != 0 ||
-        enableCbcr(st, P2WinGcc, kGccCameraXoCbcr) != 0 ||
-        enableCbcr(st, P2WinGcc, kGccCameraHfAxiCbcr) != 0 ||
-        enableCbcr(st, P2WinGcc, kGccCameraSfAxiCbcr) != 0) {
+        enableCbcr(st, P2WinGcc, kGccCameraXoCbcr) != 0) {
         return -19;
     }
 
@@ -647,10 +767,23 @@ static int camssClocksBringUp(P2ProbeState *st, enum EldenCciClkProfile *profile
     (void)enableCbcr(st, P2WinCamCc, kCamCcDrvXoCbcr);
     (void)enableCbcr(st, P2WinCamCc, kCamCcGdscClkCbcr);
     (void)enableCbcr(st, P2WinCamCc, kCamCcSleepClkCbcr);
-    (void)enableCbcr(st, P2WinCamCc, kCamCcQdssDebugXoCbcr);
+    /* QDSS debug XO branch is optional/debug-only and stays halted without QDSS enable; skip wait. */
 
     if (enableGdsc(st, kCamCcTitanTopGdscr) != 0 || enableGdsc(st, kCamCcTfe0Gdscr) != 0) {
         return -110;
+    }
+
+    /* 2b. Now that TITAN_TOP GDSC is powered on, enable GCC camera HF/SF AXI branches.
+     * Note: on SM8750 GCC_CAMERA_HF/SF_AXI_CBCR use NOC_HANDSHAKE_FSM (BRANCH_HALT_DELAY in Linux). */
+    {
+        const uint32_t hfCur = mmioRd(st, P2WinGcc, kGccCameraHfAxiCbcr);
+        if (hfCur != UINT32_MAX && !(hfCur & 1u)) mmioWr(st, P2WinGcc, kGccCameraHfAxiCbcr, hfCur | 1u);
+        const uint32_t sfCur = mmioRd(st, P2WinGcc, kGccCameraSfAxiCbcr);
+        if (sfCur != UINT32_MAX && !(sfCur & 1u)) mmioWr(st, P2WinGcc, kGccCameraSfAxiCbcr, sfCur | 1u);
+        IODelay(200);
+        printf("ELDEN-CAM-P2: post-gdsc axi hf=%#x sf=%#x\n",
+               mmioRd(st, P2WinGcc, kGccCameraHfAxiCbcr),
+               mmioRd(st, P2WinGcc, kGccCameraSfAxiCbcr));
     }
 
     /* 3. Determine PLL0 availability (1200 MHz -> 400 MHz CSIPHY/CSID/timer, 37.5 MHz CCI;
@@ -1085,15 +1218,25 @@ static void cameraP2ProbeThread(void *arg, wait_result_t)
         (void)elden_wl2868c_shutdown_all(&st->pmic, false);
         camssClocksTearDown(st);
 
-        printf("ELDEN-CAM-P2: done mode=%u rear(ok=%u rc=%d frames=%u sof=%u var=%llu) "
-               "front(ok=%u rc=%d frames=%u sof=%u var=%llu)\n",
-               st->mode,
+        printf("ELDEN-CAM-P2: done mode=%u pmic_id=0x%02x rear(ok=%u rc=%d id=0x%04x phy=%08x csid=%08x frames=%u sof=%u min=%u max=%u var=%llu y=%u) "
+               "front(ok=%u rc=%d id=0x%04x phy=%08x csid=%08x frames=%u sof=%u min=%u max=%u var=%llu y=%u)\n",
+               st->mode, static_cast<unsigned>(st->status.pmic_id),
                static_cast<unsigned>(st->status.rear.passed), st->status.rear.rc,
+               static_cast<unsigned>(st->status.rear.chip_id),
+               st->status.rear.csiphy_hw_ver, st->status.rear.csid_hw_ver,
                st->status.rear.frames_done, st->status.rear.sof_count,
+               static_cast<unsigned>(st->status.rear.bayer_min),
+               static_cast<unsigned>(st->status.rear.bayer_max),
                static_cast<unsigned long long>(st->status.rear.bayer_variance_q8),
+               static_cast<unsigned>(st->status.rear.nv12_center_y),
                static_cast<unsigned>(st->status.front.passed), st->status.front.rc,
+               static_cast<unsigned>(st->status.front.chip_id),
+               st->status.front.csiphy_hw_ver, st->status.front.csid_hw_ver,
                st->status.front.frames_done, st->status.front.sof_count,
-               static_cast<unsigned long long>(st->status.front.bayer_variance_q8));
+               static_cast<unsigned>(st->status.front.bayer_min),
+               static_cast<unsigned>(st->status.front.bayer_max),
+               static_cast<unsigned long long>(st->status.front.bayer_variance_q8),
+               static_cast<unsigned>(st->status.front.nv12_center_y));
     }
 
 cleanup_unmap:

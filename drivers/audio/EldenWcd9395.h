@@ -53,6 +53,7 @@ extern "C" {
 #define ELDEN_SWRM_ENUM_DEV_ID2(d) (0x0534u + 8u * (d))
 #define ELDEN_SWRM_FRAME_CTRL(b)  (0x101cu + 0x40u * (b))
 #define ELDEN_SWRM_MCP_CFG        0x1048u
+#define ELDEN_SWRM_MCP_STATUS     0x104cu
 #define ELDEN_SWRM_MCP_SLV_STATUS 0x1090u
 #define ELDEN_SWRM_DP_CTRL(p, b)  (0x1124u + 0x100u * ((p) - 1u) + 0x40u * (b))
 #define ELDEN_SWRM_DP_CTRL2(p, b) (0x1128u + 0x100u * ((p) - 1u) + 0x40u * (b))
@@ -61,6 +62,7 @@ extern "C" {
 #define ELDEN_SWRM_IRQ_STATUS     0x5000u
 #define ELDEN_SWRM_IRQ_CPU_EN     0x5004u
 #define ELDEN_SWRM_IRQ_CLEAR      0x5008u
+#define ELDEN_SWRM_IRQ_SPECIAL_CMD_DONE (1u << 10)
 #define ELDEN_SWRM_WR_CMD         0x5020u
 #define ELDEN_SWRM_RD_CMD         0x5024u
 #define ELDEN_SWRM_RD_FIFO        0x5040u
@@ -68,9 +70,14 @@ extern "C" {
 #define ELDEN_SWRM_CLK_CTRL       0x5060u
 #define ELDEN_SWRM_LINK_STATUS    0x5064u
 
+#define ELDEN_WCD_SWR_BROADCAST_DEV      0x0fu
+#define ELDEN_WCD_SWR_BROADCAST_ID       0x0fu
+
 /* Key WCD9395 registers (sound/soc/codecs/wcd939x.h). */
 #define ELDEN_WCD_REG_SCP_DEVID0         0x0050u
 #define ELDEN_WCD_REG_SCP_DEVID1         0x0051u
+#define ELDEN_WCD_REG_SCP_FRAMECTRL_B0   0x0060u
+#define ELDEN_WCD_REG_SCP_FRAMECTRL_B1   0x0070u
 #define ELDEN_WCD_REG_SCP_CLK_DIV2_B0    0x00e0u
 #define ELDEN_WCD_REG_SCP_CLK_DIV2_B1    0x00f0u
 #define ELDEN_WCD_REG_ANA_BIAS           0x3001u
@@ -111,7 +118,7 @@ extern "C" {
 #define ELDEN_WCD_MICBIAS_2P0V_CTL       0x14u  /* (2000 - 1000) / 50 = 20 */
 #define ELDEN_WCD_ADC_MODE_LP            0x05u  /* Matches HiFi.conf TX0/1 MODE = ADC_LP */
 #define ELDEN_WCD_SWR_RATE_4P8M          0x11u  /* 4.8 MHz both banks for ADC_MODE_LP */
-#define ELDEN_WCD_DEFAULT_ADC_GAIN       15u    /* 1..20 (0 is mute; 12=vendor default) */
+#define ELDEN_WCD_DEFAULT_ADC_GAIN       20u    /* 1..20 (30 dB, matches TB322FC HiFi.conf) */
 
 enum EldenWcdWin {
     EldenWcdWinCmdDb = 0,
@@ -136,6 +143,7 @@ typedef struct {
     EldenWcdIo io;
     uint32_t vrm_ldob15;
     uint32_t vrm_bob1;
+    uint32_t vrm_ldoi2;
     uint32_t rpmh_tcs;
     uint32_t swr_ver;
     uint32_t swr_link_status;
@@ -144,6 +152,7 @@ typedef struct {
     uint32_t swr_dev_id2;
     uint8_t  swr_dev_num;
     uint8_t  swr_cmd_id;
+    uint8_t  swr_bank;
     uint8_t  efuse0;
     uint8_t  chip_id0;
     uint8_t  chip_id1;

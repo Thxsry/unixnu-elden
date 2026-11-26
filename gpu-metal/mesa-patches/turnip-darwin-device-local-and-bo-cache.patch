@@ -1,0 +1,375 @@
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+index f91467a..130b733 100644
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -136,6 +136,8 @@ struct tu_physical_device
+    uint64_t va_size;
+ 
+    bool has_cached_coherent_memory;
++   /* Expose a non-HOST_VISIBLE DEVICE_LOCAL memory type so GPU-only allocations skip CPU mapping. */
++   bool has_device_local_only_memory;
+    /* The kernel pins host pages as BOs (VK_EXT_external_memory_host). */
+    bool has_host_import;
+    /* The most bytes the Darwin kernel backend lets one BO have (its Query reply's max_bo_bytes), 0 where unknown or on another backend:
+@@ -528,6 +530,9 @@ struct tu_device_memory
+ 
+    uint32_t refcnt;
+ 
++   /* Whether the chosen Vulkan memory type carries VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT. */
++   bool host_visible;
++
+    /* For lazy memory */
+    bool lazy;
+    bool lazy_initialized;
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 3560e2d..dce291c 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -1795,6 +1795,12 @@ tu_physical_device_init(struct tu_physical_device *device,
+       device->memory.type_count++;
+    }
+ 
++   if (device->has_device_local_only_memory) {
++      device->memory.types[device->memory.type_count] =
++         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++      device->memory.type_count++;
++   }
++
+    device->memory.non_lazy_type_count = device->memory.type_count;
+    if (device->has_lazy_bos) {
+       device->memory.types[device->memory.type_count] =
+@@ -3581,6 +3587,7 @@ tu_create_memory(struct tu_device *device,
+    mem->vk.size = size;
+    mem->size = size;
+    mem->refcnt = 1;
++   mem->host_visible = !!(mem_property & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+ 
+    VkResult result = _tu_init_memory(device, mem, mem_property, alloc_flags,
+                                      size, 0, name);
+@@ -3701,8 +3708,16 @@ tu_AllocateMemory(VkDevice _device,
+       return VK_SUCCESS;
+    }
+ 
++   if (pAllocateInfo->memoryTypeIndex >= device->physical_device->memory.type_count) {
++      vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
++      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   }
++
+    mem->size = pAllocateInfo->allocationSize;
+    mem->refcnt = 1;
++   mem->host_visible =
++      !!(device->physical_device->memory.types[pAllocateInfo->memoryTypeIndex] &
++         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+ 
+    BITMASK_ENUM(tu_bo_alloc_flags) alloc_flags = TU_BO_ALLOC_NO_FLAGS;
+ 
+@@ -3947,6 +3962,9 @@ tu_MapMemory2KHR(VkDevice _device, const VkMemoryMapInfoKHR *pMemoryMapInfo, voi
+       return VK_SUCCESS;
+    }
+ 
++   if (!mem->host_visible || !mem->bo)
++      return vk_error(device, VK_ERROR_MEMORY_MAP_FAILED);
++
+    void *placed_addr = NULL;
+    if (pMemoryMapInfo->flags & VK_MEMORY_MAP_PLACED_BIT_EXT) {
+       const VkMemoryMapPlacedInfoEXT *placed_info =
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index 8b0aef1..1c8fabb 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -1147,12 +1147,23 @@ tu_get_image_memory_requirements(struct tu_device *dev, struct tu_image *image,
+       alignment = 65536;
+ 
+    /* Only expose the lazy memory type for images with TRANSIENT_ATTACHMENT
+-    * usage.
++    * usage. Images that Turnip maps on the CPU during bind (HOST_TRANSFER or
++    * FRAGMENT_DENSITY_MAP) must only advertise HOST_VISIBLE memory types.
+     */
+    uint32_t type_count =
+       (image->vk.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) ?
+       dev->physical_device->memory.type_count :
+       dev->physical_device->memory.non_lazy_type_count;
++   uint32_t memory_type_bits = (1u << type_count) - 1;
++   if (image->vk.usage & (VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT |
++                          VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT)) {
++      uint32_t host_visible_bits = 0;
++      for (uint32_t i = 0; i < dev->physical_device->memory.non_lazy_type_count; i++) {
++         if (dev->physical_device->memory.types[i] & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
++            host_visible_bits |= (1u << i);
++      }
++      memory_type_bits &= host_visible_bits;
++   }
+ 
+    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) {
+       /* Due to how we fake the sparse tile size, the real size may not be
+@@ -1161,7 +1172,7 @@ tu_get_image_memory_requirements(struct tu_device *dev, struct tu_image *image,
+        */
+       .size = align64(image->total_size, alignment),
+       .alignment = alignment,
+-      .memoryTypeBits = (1 << type_count) - 1,
++      .memoryTypeBits = memory_type_bits,
+    };
+ 
+    vk_foreach_struct(ext, pMemoryRequirements->pNext) {
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index d960c36..b6a6a62 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -685,25 +685,101 @@ darwin_free_iova(struct tu_device *dev, uint64_t iova, uint64_t size)
+    pthread_mutex_unlock(&darwin_process_va_lock);
+ }
+ 
++/* Compositor processes keep a larger BO cache for steady 120 Hz frame reuse; regular apps and
++ * daemons keep a compact budget so idle RSS/VA stay low under XNU dynamic GPU memory accounting. */
++static bool
++darwin_is_compositor(void)
++{
++   static bool compositor;
++   static pthread_once_t once = PTHREAD_ONCE_INIT;
++   pthread_once(&once, [] {
++      const char *prog = getprogname();
++      compositor = prog && (!strcmp(prog, "backboardd") || !strcmp(prog, "WindowServer"));
++   });
++   return compositor;
++}
++
++static uint64_t
++darwin_bo_cache_budget(void)
++{
++   static uint64_t budget;
++   static pthread_once_t once = PTHREAD_ONCE_INIT;
++   pthread_once(&once, [] {
++      const int64_t default_mb = darwin_is_compositor() ? 64 : 16;
++      budget = (uint64_t)debug_get_num_option("TU_DARWIN_BO_CACHE_MB", default_mb) << 20;
++   });
++   return budget;
++}
++
++/* One-shot background trim so retired and cached BOs drain promptly when a process goes idle
++ * instead of waiting for future Vulkan submits. Guarded by darwin_idle_lock across device teardown. */
++static pthread_mutex_t darwin_idle_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct tu_device *darwin_idle_dev;
++static uint32_t darwin_idle_armed;
++static void darwin_arm_idle_trim(void);
++
++static void
++darwin_idle_trim_cb(void *ctx)
++{
++   (void)ctx;
++   p_atomic_set(&darwin_idle_armed, 0);
++   bool rearm = false;
++   pthread_mutex_lock(&darwin_idle_lock);
++   struct tu_device *dev = darwin_idle_dev;
++   if (dev && dev->darwin_retire && dw.open) {
++      (void)darwin_collect_retired(dev, false);
++      struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
++      pthread_mutex_lock(&retire->lock);
++      rearm = (retire->cache_count > 0 || retire->count > 0) && retire->failure == VK_SUCCESS;
++      pthread_mutex_unlock(&retire->lock);
++   }
++   pthread_mutex_unlock(&darwin_idle_lock);
++   if (rearm)
++      darwin_arm_idle_trim();
++}
++
++static void
++darwin_arm_idle_trim(void)
++{
++   if (p_atomic_cmpxchg(&darwin_idle_armed, 0, 1) != 0)
++      return;
++   dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 2LL * (int64_t)NSEC_PER_SEC),
++                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
++                    NULL, darwin_idle_trim_cb);
++}
++
++/* Releases only the CPU view and lease of a BO while keeping the BO handle and GPU IOVA intact.
++ * Called under retire->lock. */
++static VkResult
++darwin_unmap_cpu_locked(struct tu_device *dev, struct darwin_retire_state *retire, uint64_t handle,
++                        void **mapping, uint32_t *token)
++{
++   if (!*token)
++      return VK_SUCCESS;
++   if (*mapping) {
++      kern_return_t kr = IOConnectUnmapMemory64(dw.conn, *token, mach_task_self(),
++                                                (mach_vm_address_t)(uintptr_t)*mapping);
++      if (kr != KERN_SUCCESS)
++         return retire->failure = vk_device_set_lost(&dev->vk, "deferred CPU unmap failed: 0x%x", kr);
++      *mapping = NULL;
++   }
++   NativeAdrenoAbiBoCpuUnmap undo = {.handle = handle, .token = *token};
++   kern_return_t kr = dw_call(NativeAdrenoMethodBoCpuUnmap, &undo, sizeof(undo), NULL, 0);
++   if (kr != KERN_SUCCESS)
++      return retire->failure = vk_device_set_lost(&dev->vk, "deferred CPU lease release failed: 0x%x", kr);
++   *token = 0;
++   return VK_SUCCESS;
++}
++
+ /* Hands the CPU lease, the kernel allocation and the GPU range of a BO back. VK_NOT_READY: the kernel still holds it (retry later);
+  * anything else is final (an unexpected kernel status loses the device). Called under retire->lock. */
+ static VkResult
+ darwin_release_native(struct tu_device *dev, struct darwin_retire_state *retire, uint64_t handle, uint64_t iova,
+                       uint64_t size, void **mapping, uint32_t *token)
+ {
+-   if (*token) {
+-      if (*mapping) {
+-         kern_return_t kr = IOConnectUnmapMemory64(dw.conn, *token, mach_task_self(), (mach_vm_address_t)(uintptr_t)*mapping);
+-         if (kr != KERN_SUCCESS)
+-            return retire->failure = vk_device_set_lost(&dev->vk, "deferred CPU unmap failed: 0x%x", kr);
+-         *mapping = NULL;
+-      }
+-      NativeAdrenoAbiBoCpuUnmap undo = {.handle = handle, .token = *token};
+-      kern_return_t kr = dw_call(NativeAdrenoMethodBoCpuUnmap, &undo, sizeof(undo), NULL, 0);
+-      if (kr != KERN_SUCCESS)
+-         return retire->failure = vk_device_set_lost(&dev->vk, "deferred CPU lease release failed: 0x%x", kr);
+-      *token = 0;
+-   }
++   VkResult unmapped = darwin_unmap_cpu_locked(dev, retire, handle, mapping, token);
++   if (unmapped != VK_SUCCESS)
++      return unmapped;
+    NativeAdrenoAbiBoFree release = {.handle = handle};
+    kern_return_t kr = dw_call(NativeAdrenoMethodBoFree, &release, sizeof(release), NULL, 0);
+    if (kr == kIOReturnBusy)
+@@ -752,8 +828,17 @@ darwin_cache_evict(struct tu_device *dev, struct darwin_retire_state *retire, un
+ 
+ /* Called under retire->lock with a BO whose fence completed. True: the cache took it whole. */
+ static bool
+-darwin_cache_put(struct tu_device *dev, struct darwin_retire_state *retire, const struct darwin_retired_bo *bo)
++darwin_cache_put(struct tu_device *dev, struct darwin_retire_state *retire, struct darwin_retired_bo *bo)
+ {
++   const uint64_t budget = darwin_bo_cache_budget();
++   if (bo->size > budget)
++      return false;
++   /* Unmap large BOs (>= 4 MiB) before caching so idle cached BOs do not hold CPU VA or
++    * XNU task_ledgers.iokit_mapped footprint; host-visible reuse re-maps cleanly via tu_bo_map. */
++   if (bo->size >= (4ull << 20) && bo->token) {
++      if (darwin_unmap_cpu_locked(dev, retire, bo->handle, &bo->mapping, &bo->token) != VK_SUCCESS)
++         return false;
++   }
+    if (retire->cache_count == retire->cache_capacity) {
+       const unsigned capacity = retire->cache_capacity ? retire->cache_capacity * 2 : 64;
+       struct darwin_cached_bo *cache = (struct darwin_cached_bo *)realloc(retire->cache, capacity * sizeof(*cache));
+@@ -768,11 +853,8 @@ darwin_cache_put(struct tu_device *dev, struct darwin_retire_state *retire, cons
+    if (retire->cache_bytes > retire->cache_stats.bytes_peak)
+       retire->cache_stats.bytes_peak = retire->cache_bytes;
+    ++retire->cache_stats.inserts;
+-   /* The cache keeps each BO's CPU view too, and a task's address space is bounded (about 7.4 GiB for an app without the extended
+-    * virtual addressing entitlement): a program that freed several GiB left them all cached and mapped, and its next buffer of
+-    * another size class could not be mapped (VK_ERROR_MEMORY_MAP_FAILED). The cache holds at most TU_DARWIN_BO_CACHE_MB (512 by
+-    * default); the oldest go first. A BO the kernel still holds (VK_NOT_READY) stays. */
+-   static const uint64_t budget = (uint64_t)debug_get_num_option("TU_DARWIN_BO_CACHE_MB", 512) << 20;
++   /* Keep cached bytes within TU_DARWIN_BO_CACHE_MB (default 64 MiB for compositor, 16 MiB for
++    * regular processes); oldest entries evict first. A BO the kernel still holds (VK_NOT_READY) stays. */
+    while (retire->cache_bytes > budget && retire->cache_count) {
+       unsigned oldest = 0;
+       for (unsigned i = 1; i < retire->cache_count; ++i)
+@@ -781,22 +863,33 @@ darwin_cache_put(struct tu_device *dev, struct darwin_retire_state *retire, cons
+       if (darwin_cache_evict(dev, retire, oldest) != VK_SUCCESS)
+          break;
+    }
++   if (retire->cache_count)
++      darwin_arm_idle_trim();
+    return true;
+ }
+ 
+ /* The most recently cached BO of a class (its pages are the warmest). A BO the caller needs zeroed must have a CPU view to zero it by. */
+ static bool
+-darwin_cache_get(struct darwin_retire_state *retire, uint64_t size, bool read_only, bool need_mapping, struct darwin_cached_bo *out)
++darwin_cache_get(struct darwin_retire_state *retire, uint64_t size, bool read_only, bool need_mapping,
++                 bool want_mapping, struct darwin_cached_bo *out)
+ {
+    ++retire->cache_stats.lookups;
+    int best = -1;
+    for (unsigned i = 0; i < retire->cache_count; ++i) {
+       const struct darwin_cached_bo *e = &retire->cache[i];
+-      /* The class asked for, or a BO up to a quarter larger (the smallest such, then the most recent). */
+-      if (e->size >= size && e->size - size <= size / 4 && e->read_only == read_only && (!need_mapping || e->mapping) &&
+-          (best < 0 || e->size < retire->cache[best].size ||
+-           (e->size == retire->cache[best].size && e->stamp > retire->cache[best].stamp)))
+-         best = (int)i;
++      /* The class asked for, or a BO up to a quarter larger (smallest, then mapping match, then warmest). */
++      if (e->size >= size && e->size - size <= size / 4 && e->read_only == read_only && (!need_mapping || e->mapping)) {
++         if (best < 0) {
++            best = (int)i;
++            continue;
++         }
++         const struct darwin_cached_bo *b = &retire->cache[best];
++         const bool e_match = (e->mapping != NULL) == want_mapping;
++         const bool b_match = (b->mapping != NULL) == want_mapping;
++         if (e->size < b->size ||
++             (e->size == b->size && (e_match != b_match ? e_match : e->stamp > b->stamp)))
++            best = (int)i;
++      }
+    }
+    if (best >= 0) {
+       *out = retire->cache[best];
+@@ -1045,6 +1138,8 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+    /* A lazy BO lies at its sparse VMA's range (darwin_sparse_vma_init) and goes back with that range, never to the cache. */
+    const bool cacheable = cache_enabled && !(flags & TU_BO_ALLOC_REPLAYABLE) && !lazy_vma;
+    const bool read_only = !!(flags & TU_BO_ALLOC_GPU_READ_ONLY);
++   const bool want_mapping =
++      !!(mem_property & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) || !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE);
+    uint64_t alloc_size = cacheable ? darwin_size_class(size) : size;
+ 
+    uint64_t iova = 0, handle = 0;
+@@ -1065,14 +1160,20 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+       pthread_mutex_lock(&retire->lock);
+       VkResult swept = retire->failure;
+       reused = swept == VK_SUCCESS &&
+-               darwin_cache_get(retire, alloc_size, read_only, !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE), &hit);
++               darwin_cache_get(retire, alloc_size, read_only, !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE),
++                                want_mapping, &hit);
+       if (swept == VK_SUCCESS && !reused && retire->count) {
+          swept = darwin_reap_locked(dev, retire);
+          if (swept == VK_SUCCESS) {
+             darwin_cache_trim(dev, retire);
+-            reused = darwin_cache_get(retire, alloc_size, read_only, !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE), &hit);
++            reused = darwin_cache_get(retire, alloc_size, read_only, !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE),
++                                      want_mapping, &hit);
+          }
+       }
++      if (swept == VK_SUCCESS && reused && !want_mapping && hit.token) {
++         /* A non-HOST_VISIBLE DEVICE_LOCAL allocation must never retain an earlier CPU mapping. */
++         swept = darwin_unmap_cpu_locked(dev, retire, hit.handle, &hit.mapping, &hit.token);
++      }
+       pthread_mutex_unlock(&retire->lock);
+       if (swept != VK_SUCCESS)
+          return swept;
+@@ -1387,6 +1488,8 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+       ++retire->count;
+       ++retire->enqueued;
+       darwin_reap_locked(dev, retire);
++      if (retire->count || retire->cache_count)
++         darwin_arm_idle_trim();
+    } else if (retire->failure == VK_SUCCESS) {
+       /* No reusable range is reported on error. The kernel still owns the handle
+        * and view; connection teardown must drain them, even if this record cannot fit. */
+@@ -2128,6 +2231,9 @@ darwin_device_init(struct tu_device *dev)
+    }
+    dev->darwin_retire = retire;
+    darwin_stats_state = retire;
++   pthread_mutex_lock(&darwin_idle_lock);
++   darwin_idle_dev = dev;
++   pthread_mutex_unlock(&darwin_idle_lock);
+    darwin_watch_memory_pressure();
+    retire->pressure_seen = p_atomic_read(&darwin_memory_pressure);
+    return VK_SUCCESS;
+@@ -2136,6 +2242,10 @@ darwin_device_init(struct tu_device *dev)
+ static void
+ darwin_device_finish(struct tu_device *dev)
+ {
++   pthread_mutex_lock(&darwin_idle_lock);
++   if (darwin_idle_dev == dev)
++      darwin_idle_dev = NULL;
++   pthread_mutex_unlock(&darwin_idle_lock);
+    /* Closing the connection makes the kernel drain the GPU and free every object this client created. */
+    dw_close_connection();
+    struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
+@@ -2327,6 +2437,7 @@ tu_knl_darwin_load(struct tu_instance *instance)
+    device->has_preemption = false;
+    device->is_perf_cntr_selectable = false;
+    device->has_cached_coherent_memory = !!(info->flags & NativeAdrenoDeviceCachedCoherent);
++   device->has_device_local_only_memory = true;
+    device->has_host_import = !!(dw.params.flags & NativeAdrenoParamsHostImport);
+    device->max_bo_bytes = dw.params.max_bo_bytes;
+    device->submitqueue_priority_count = 1;

@@ -35,6 +35,7 @@
 #include "CacheExport.h"
 #if !TARGET_OS_OSX
 #include "PrimeShaders.h"
+#include "EldenWallpaperGallery.h"
 #endif
 #include "ExceptionDiag.h"
 
@@ -336,6 +337,16 @@ static id clientDevice(unsigned port) {
             gpu->mark(0x6820u + chosen);
         }
         gClientPort = port;
+#if !TARGET_OS_OSX
+        if (bootArgSet("elden-wallpaper-class-d=1")) {
+            if (!strcmp(getprogname(), "PosterBoard")) {
+                eldenInstallWallpaperGallery([](const char *message) {
+                    clientFailure(gClientPort, "gallery", message);
+                });
+            }
+            eldenInstallWallpaperScreenClassMatch();
+        }
+#endif
         native_bridge_metal_problem_hook = [](const char *problem) {clientFailure(gClientPort, "problem", problem);};
         // The frontend's kernel-log lines (scheduling watchdog): one text row ended by '\n', which the kernel prints with the process name.
         native_bridge_metal_kernel_line_hook = [](const char *line) {

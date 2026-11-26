@@ -42,6 +42,9 @@ BT_DIR = ARTIFACTS_24B156 / 'bluetooth'
 BT_P2_DIR = ARTIFACTS_24B156 / 'bluetooth-p2/kernel'
 USBH_P1_DIR = ARTIFACTS_24B156 / 'usbc-host'
 USBH_P2_DIR = ARTIFACTS_24B156 / 'usbc-host-p2'
+CAM_P1_DIR = ARTIFACTS_24B156 / 'camera'
+CAM_P2_DIR = ARTIFACTS_24B156 / 'camera-p2'
+DP_DIR = ARTIFACTS_24B156 / 'dp-altmode'
 BACKLIGHT_DIR = ARTIFACTS_24B156 / 'backlight'
 PMIC_DIR = DEVICE / 'package/EldenBattery24B156/pmic'
 WCN_INC = DEVICE / 'package/EldenWifi24B156/hw/wcn'
@@ -146,6 +149,9 @@ MEMBERS = [
     'EldenUsbHostHw.o', 'EldenUsbTypecRole.o', 'EldenUsbXhciSmmu.o',
     'EldenUsbXhciDevice.late.o', 'elden-xhci-bindings.o', 'elden-xhci-addresses.o',
     'EldenUsbXhciProbe.o',
+    'EldenWl2868c.o', 'EldenCamCci.o', 'EldenCamSensor.o', 'EldenCamProbe.o',
+    'EldenCamModes.o', 'EldenCamCsiphy.o', 'EldenCamIfeRdi.o', 'EldenCamP2Probe.o',
+    'EldenDpPhy.o', 'EldenDpAux.o', 'EldenDpLink.o', 'EldenDpProbe.o',
 ]
 existing = run(['xcrun', 'ar', 't', ARCHIVE], text=True).split()
 drop = [m for m in MEMBERS if m in existing]
@@ -178,6 +184,15 @@ usbh_inc = ['-I', str(USBH_P2_DIR), '-I', str(USBH_P1_DIR),
             '-I', str(ROOT / '.cache/xnu-work/osfmk'),
             '-I', str(ROOT / '.cache/xnu-work/libkern'),
             '-idirafter', str(sdk_kernel)]
+cam_inc = ['-I', str(CAM_P2_DIR), '-I', str(CAM_P1_DIR), '-I', str(BACKLIGHT_DIR),
+           '-I', '<ELDEN_REPO>/drivers/a830-board-build/src/platform/sm8750',
+           '-I', str(ROOT / '.cache/xnu-work/osfmk'),
+           '-I', str(ROOT / '.cache/xnu-work/libkern'),
+           '-idirafter', str(sdk_kernel)]
+dp_inc = ['-I', str(DP_DIR),
+          '-I', str(ROOT / '.cache/xnu-work/osfmk'),
+          '-I', str(ROOT / '.cache/xnu-work/libkern'),
+          '-idirafter', str(sdk_kernel)]
 
 run(recipe_cmd(rec_c, BTN_DIR / 'EldenButtonsCore.c', WORK / 'EldenButtonsCore.o') + c_common + btn_inc, cwd=rec_c['directory'])
 run(recipe_cmd(rec_cpp, BTN_DIR / 'EldenButtonsService.cpp', WORK / 'EldenButtonsService.o') + cpp_common + btn_inc, cwd=rec_cpp['directory'])
@@ -214,6 +229,19 @@ for src in ('EldenUsbTypecRole.c', 'EldenUsbXhciSmmu.c'):
     run(recipe_cmd(rec_c, USBH_P2_DIR / src, WORK / (Path(src).stem + '.o')) + c_common + usbh_inc, cwd=rec_c['directory'])
 for src in ('EldenUsbXhciDevice.cpp', 'EldenUsbXhciProbe.cpp'):
     run(recipe_cmd(rec_cpp, USBH_P2_DIR / src, WORK / (Path(src).stem + '.o')) + cpp_common + ['-mgeneral-regs-only'] + usbh_inc, cwd=rec_cpp['directory'])
+
+# Dual Camera Phase 1 (WL2868C + CCI + S5KJNS/GC08A8) + Phase 2 (Modes + CSIPHY + CSID/IFE RDI + RAW10->NV12)
+for src in ('EldenWl2868c.c', 'EldenCamCci.c', 'EldenCamSensor.c'):
+    run(recipe_cmd(rec_c, CAM_P1_DIR / src, WORK / (Path(src).stem + '.o')) + c_common + cam_inc, cwd=rec_c['directory'])
+run(recipe_cmd(rec_cpp, CAM_P1_DIR / 'EldenCamProbe.cpp', WORK / 'EldenCamProbe.o') + cpp_common + ['-mgeneral-regs-only'] + cam_inc, cwd=rec_cpp['directory'])
+for src in ('EldenCamModes.c', 'EldenCamCsiphy.c', 'EldenCamIfeRdi.c'):
+    run(recipe_cmd(rec_c, CAM_P2_DIR / src, WORK / (Path(src).stem + '.o')) + c_common + cam_inc, cwd=rec_c['directory'])
+run(recipe_cmd(rec_cpp, CAM_P2_DIR / 'EldenCamP2Probe.cpp', WORK / 'EldenCamP2Probe.o') + cpp_common + ['-mgeneral-regs-only'] + cam_inc, cwd=rec_cpp['directory'])
+
+# USB-C DisplayPort Alt-Mode Phase 1 (QMP v8 Combo PHY + MDSS DP0 AUX/EDID + DP 1.4 CR/EQ Link Training)
+for src in ('EldenDpPhy.c', 'EldenDpAux.c', 'EldenDpLink.c'):
+    run(recipe_cmd(rec_c, DP_DIR / src, WORK / (Path(src).stem + '.o')) + c_common + dp_inc, cwd=rec_c['directory'])
+run(recipe_cmd(rec_cpp, DP_DIR / 'EldenDpProbe.cpp', WORK / 'EldenDpProbe.o') + cpp_common + ['-mgeneral-regs-only'] + dp_inc, cwd=rec_cpp['directory'])
 
 # PAC vtable audit for EldenButtonsService against hid-event-service-24B156.json (219 slots)
 svc_abi = json.loads(SVC_ABI_PATH.read_text())
@@ -404,7 +432,7 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_EldenUsbXhciDevice.cpp',
      WORK / 'EldenUsbXhciDevice.o', WORK / 'EldenUsbXhciDevice.late.o'])
 
-for name in ('EldenButtonsProbe.o', 'EldenAudioProbe.o', 'EldenSensorsProbe.o', 'EldenHapticsSysctl.o', 'EldenHapticsProbe.o', 'UartBackend.o', 'EldenBtPhase1Probe.o', 'EldenBtHost24B156.o', 'EldenUsbXhciProbe.o'):
+for name in ('EldenButtonsProbe.o', 'EldenAudioProbe.o', 'EldenSensorsProbe.o', 'EldenHapticsSysctl.o', 'EldenHapticsProbe.o', 'UartBackend.o', 'EldenBtPhase1Probe.o', 'EldenBtHost24B156.o', 'EldenUsbXhciProbe.o', 'EldenCamProbe.o', 'EldenCamP2Probe.o', 'EldenDpProbe.o'):
     assert all('__GLOBAL__sub_I_' not in n for n, _, _, _ in object_symbols((WORK / name).read_bytes())), f'{name} has static init'
 
 out_objs = [WORK / m for m in MEMBERS]

@@ -23,6 +23,7 @@ volatile uint32_t pagani_screen_state = 0;
 IOReturn elden_stock_framebuffer_user_power(const void *client, uint32_t state);
 #endif
 bool elden_backlight_service_publish(uint16_t initialLevel);
+void elden_backlight_service_sync_level(uint16_t level);
 void elden_display_set_sleep(int sleeping);
 void elden_touch_suspend(unsigned dsiMode);
 void elden_touch_resume(unsigned dsiMode);
@@ -584,8 +585,19 @@ static void handlePmRequest(unsigned lcdMode, unsigned dsiMode, EldenLcdPm::Requ
                 };
                 EldenBacklightReading reading = {};
                 const int rc = elden_24b156_backlight_set_level(&backlight, savedLevel, &reading, wait, nullptr);
-                IOLog("ELDEN_LCD mode=%u source=pm-wake op=on result=%d target=%u level=%u enabled=%u\n",
-                      lcdMode, rc, unsigned(savedLevel), unsigned(reading.level), unsigned(reading.enabled));
+                const auto &diag = backlight.diagnostics;
+                if (rc != 0 || diag.settled_attempted) {
+                    if (diag.initial_attempted)
+                        logBacklightRegisters("pm-wake-initial", diag.initial, diag.initial_result);
+                    if (diag.settled_attempted)
+                        logBacklightRegisters("pm-wake-settled", diag.settled, diag.settled_result);
+                }
+                IOLog("ELDEN_LCD mode=%u source=pm-wake op=on result=%d target=%u level=%u enabled=%u settled=%u\n",
+                      lcdMode, rc, unsigned(savedLevel), unsigned(reading.level), unsigned(reading.enabled),
+                      unsigned(diag.settled_attempted));
+                if (rc == 0 && backlightPublished &&
+                    !(__atomic_load_n(&pendingLevel, __ATOMIC_ACQUIRE) & (1u << 31)))
+                    elden_backlight_service_sync_level(reading.level ? reading.level : savedLevel);
                 if (rc != 0 && backlight.platform.quarantined)
                     qualified = false;
             } else if (!runBacklight(lcdMode, "pm", EldenBacklightEnable) && backlight.platform.quarantined) {
@@ -670,10 +682,18 @@ static void runWorker(thread_call_param_t, thread_call_param_t)
             };
             EldenBacklightReading reading = {};
             const int rc = elden_24b156_backlight_set_level(&backlight, target, &reading, wait, nullptr);
+            const auto &diag = backlight.diagnostics;
             const uint32_t n = ++levelWrites;
-            if (rc != 0 || n <= 8u || (n % 20u) == 0u) {
-                IOLog("ELDEN_LCD set_level #%u target=%u result=%d level=%u enabled=%u\n",
-                      n, unsigned(target), rc, unsigned(reading.level), unsigned(reading.enabled));
+            if (rc != 0 || diag.settled_attempted) {
+                if (diag.initial_attempted)
+                    logBacklightRegisters("set-initial", diag.initial, diag.initial_result);
+                if (diag.settled_attempted)
+                    logBacklightRegisters("set-settled", diag.settled, diag.settled_result);
+            }
+            if (rc != 0 || diag.settled_attempted || n <= 8u || (n % 20u) == 0u) {
+                IOLog("ELDEN_LCD set_level #%u target=%u result=%d level=%u enabled=%u settled=%u\n",
+                      n, unsigned(target), rc, unsigned(reading.level), unsigned(reading.enabled),
+                      unsigned(diag.settled_attempted));
             }
             if (rc != 0 && backlight.platform.quarantined)
                 qualified = false;

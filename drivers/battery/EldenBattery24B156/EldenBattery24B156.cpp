@@ -145,6 +145,43 @@ public:
         if (data && key) setPSProperty(key, data);
         OSSafeReleaseNULL(data);
         OSSafeReleaseNULL(key);
+        if (OSDictionary *bd = OSDictionary::withCapacity(6)) {
+            if (OSNumber *n = OSNumber::withNumber((unsigned long long)s.percent, 32)) { bd->setObject("StateOfCharge", n); n->release(); }
+            if ((s.optional & EldenBatteryCyclesKnown) != 0) {
+                if (OSNumber *n = OSNumber::withNumber((unsigned long long)s.cycles, 32)) { bd->setObject("CycleCount", n); n->release(); }
+            }
+            if ((s.optional & EldenBatteryDesignKnown) != 0) {
+                if (OSNumber *n = OSNumber::withNumber((unsigned long long)s.design_mah, 32)) { bd->setObject("DesignCapacity", n); n->release(); }
+            }
+            if ((s.optional & EldenBatteryFullKnown) != 0) {
+                if (OSNumber *n = OSNumber::withNumber((unsigned long long)s.full_mah, 32)) { bd->setObject("WeightedRa", n); n->release(); }
+            }
+            if (OSNumber *n = OSNumber::withNumber((unsigned long long)s.voltage_mv, 32)) { bd->setObject("Voltage", n); n->release(); }
+            if (const OSSymbol *bk = OSSymbol::withCString("BatteryData")) {
+                setPSProperty(bk, bd);
+                bk->release();
+            }
+            bd->release();
+        }
+        if (s.external) {
+            const uint32_t usbMv = raw.value[EldenChargeUsbVoltage].raw / 1000u;
+            const int32_t usbMa = (int32_t)(raw.value[EldenChargeUsbCurrent].signed_value / 1000);
+            const uint32_t absMa = (uint32_t)(usbMa < 0 ? -usbMa : usbMa);
+            const uint32_t watts = (usbMv && absMa) ? ((uint64_t)usbMv * absMa + 500000ULL) / 1000000ULL : 0u;
+            if (OSDictionary *ad = OSDictionary::withCapacity(5)) {
+                if (OSNumber *n = OSNumber::withNumber((unsigned long long)usbMv, 32)) { ad->setObject("Voltage", n); n->release(); }
+                if (OSNumber *n = OSNumber::withNumber((unsigned long long)absMa, 32)) { ad->setObject("Current", n); n->release(); }
+                if (OSNumber *n = OSNumber::withNumber((unsigned long long)(watts ? watts : 5u), 32)) { ad->setObject("Watts", n); n->release(); }
+                ad->setObject("IsWireless", kOSBooleanFalse);
+                if (const OSSymbol *ak = OSSymbol::withCString("AdapterDetails")) {
+                    setPSProperty(ak, ad);
+                    ak->release();
+                }
+                ad->release();
+            }
+        } else {
+            removeKey("AdapterDetails");
+        }
         updateStatus();
         if (!published_) {
             published_ = true;
