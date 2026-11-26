@@ -1487,9 +1487,9 @@ static bool querySurfaceVmKey(void *base,size_t bytes,NBSurfVmKey &out) {
 // Returns true if any caller-dropped entry remains in the 1 s idle grace window so the caller can arm a one-shot idle trim.
 static bool pruneHeldImports(bool all,std::vector<NBBuffer *> &gone) {
  const bool rs=isRenderServer();
- const size_t kMaxIdleEntries=rs?64:24;
- const uint64_t kMaxIdleBytes=rs?(160ull<<20):(64ull<<20);
- const uint64_t kIdleTtlUs=rs?15000000ull:5000000ull; // 15 s (rs) / 5 s (apps); pressure still evicts immediately
+ const size_t kMaxIdleEntries=rs?192:32;
+ const uint64_t kMaxIdleBytes=rs?(256ull<<20):(64ull<<20);
+ const uint64_t kIdleTtlUs=rs?120000000ull:15000000ull; // 120 s (rs) / 15 s (apps); pressure & purge still evict immediately
  if(all) {
   while(!gImportCache.lru.empty()) {
    gImportCache.eraseLocked(std::prev(gImportCache.lru.end()),gone);
@@ -1546,7 +1546,7 @@ static bool pruneHeldImports(bool all,std::vector<NBBuffer *> &gone) {
 static std::atomic<bool> gImportIdleTrimArmed{false};
 static void armImportIdleTrim() {
  if(gImportIdleTrimArmed.exchange(true,std::memory_order_acq_rel))return;
- const int64_t trimMs=isRenderServer()?5050:2050;
+ const int64_t trimMs=isRenderServer()?15050:5050;
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,trimMs*NSEC_PER_MSEC),
                 dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
   gImportIdleTrimArmed.store(false,std::memory_order_release);

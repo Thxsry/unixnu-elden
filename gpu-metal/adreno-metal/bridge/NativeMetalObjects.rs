@@ -349,7 +349,11 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         let mut options = DeviceOptions::default();
         options.loader = Some(PathBuf::from(loader.to_string_lossy().into_owned()));
         let mut shader_cache = metal2vulkan_runtime::ShaderCacheOptions::in_directory(cache.to_string_lossy().into_owned());
-        shader_cache.capacity = 512 << 20;
+        // The shared system shader cache (`m2v-sys`, filled by backboardd) holds cross-build driver
+        // pipeline chunks plus per-build translated functions across all apps and system UI; a 512 MiB
+        // cap fills across boots and triggers LRU evictions of hot render-server functions. Give the
+        // render server 2 GiB headroom while keeping per-app caches at 512 MiB.
+        shader_cache.capacity = if render_server { 2 << 30 } else { 512 << 20 };
         shader_cache.memory_capacity = if render_server { 64 << 20 } else { 24 << 20 };
         options.shader_cache = shader_cache;
         options.messages = Some(MessageSink::new(observe_message));

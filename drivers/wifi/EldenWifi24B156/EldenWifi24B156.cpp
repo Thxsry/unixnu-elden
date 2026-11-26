@@ -1485,27 +1485,41 @@ void runPhase2(WifiPlatform *p, unsigned mode)
             if (mode == 2u && apsLogged && now >= scanDoneAt + 3000ull)
                 break;
 
-            if (now >= nextStatus) {
-                nextStatus = now + (mode >= 3u ? 10000ull : 5000ull);
-                struct nw_control_stats cs = {};
-                nw_wifi_control_stats_get(&cs);
-                struct nw_wifi_status st = {};
-                nw_wifi_status_get(&st);
-                uint32_t lnk = 0, mhistat = 0;
-                (void)p->pcieWin[EldenPcieConfig].rd32Checked(0x80u, &lnk);
-                if (p->bar0Win.va) (void)p->bar0Win.rd32Checked(0x48u, &mhistat);
-                printf("ELDEN-WIFI-P%u: tick t=%llums stage=%u st=%u bss=%d scans=%u frames=%u err=%d msi=%u lnk=%04x mhi=%04x ctrl=(sess=%llu,disp=%llu,last=%u/%u) arena=%u/%u\n",
-                       mode >= 3u ? 3u : 2u,
-                       (unsigned long long)(now - tStart),
-                       nw_wifi_stats.stage, st.state, nw_wifi_bss_count(),
-                       nw_wifi_stats.scans, nw_wifi_stats.frames, nw_wifi_stats.last_err,
-                       p->pcieMsi.irq_count, lnk >> 16, mhistat & 0xffffu,
-                       (unsigned long long)cs.active_session, (unsigned long long)cs.dispatched,
-                       cs.last_operation, cs.last_status,
-                       p->dmaArena.used, p->dmaArena.peak);
-                if (!firstTickDiag) {
-                    firstTickDiag = true;
-                    logWifiDiag(p, "tick1", false);
+            {
+                struct nw_wifi_status stNow = {};
+                nw_wifi_status_get(&stNow);
+                static uint32_t lastTickStage = 0xffffffffu, lastTickState = 0xffffffffu;
+                static int lastTickErr = 0;
+                const bool changed = (nw_wifi_stats.stage != lastTickStage ||
+                                      stNow.state != lastTickState ||
+                                      nw_wifi_stats.last_err != lastTickErr);
+                if (now >= nextStatus || (firstTickDiag && changed)) {
+                    const bool steadyHealthy = (mode >= 3u && !p->logVerbose &&
+                                                nw_wifi_stats.stage >= 4u &&
+                                                stNow.state == 6u &&
+                                                nw_wifi_stats.last_err == 0);
+                    nextStatus = now + (steadyHealthy ? 60000ull : (mode >= 3u ? 10000ull : 5000ull));
+                    lastTickStage = nw_wifi_stats.stage;
+                    lastTickState = stNow.state;
+                    lastTickErr = nw_wifi_stats.last_err;
+                    struct nw_control_stats cs = {};
+                    nw_wifi_control_stats_get(&cs);
+                    uint32_t lnk = 0, mhistat = 0;
+                    (void)p->pcieWin[EldenPcieConfig].rd32Checked(0x80u, &lnk);
+                    if (p->bar0Win.va) (void)p->bar0Win.rd32Checked(0x48u, &mhistat);
+                    printf("ELDEN-WIFI-P%u: tick t=%llums stage=%u st=%u bss=%d scans=%u frames=%u err=%d msi=%u lnk=%04x mhi=%04x ctrl=(sess=%llu,disp=%llu,last=%u/%u) arena=%u/%u\n",
+                           mode >= 3u ? 3u : 2u,
+                           (unsigned long long)(now - tStart),
+                           nw_wifi_stats.stage, stNow.state, nw_wifi_bss_count(),
+                           nw_wifi_stats.scans, nw_wifi_stats.frames, nw_wifi_stats.last_err,
+                           p->pcieMsi.irq_count, lnk >> 16, mhistat & 0xffffu,
+                           (unsigned long long)cs.active_session, (unsigned long long)cs.dispatched,
+                           cs.last_operation, cs.last_status,
+                           p->dmaArena.used, p->dmaArena.peak);
+                    if (!firstTickDiag) {
+                        firstTickDiag = true;
+                        logWifiDiag(p, "tick1", false);
+                    }
                 }
             }
 

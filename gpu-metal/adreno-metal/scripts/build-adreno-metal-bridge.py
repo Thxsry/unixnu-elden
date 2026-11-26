@@ -156,6 +156,8 @@ identity = dict(target=args.target, translator=PIN, source_tree=states[-1], comp
                 manifest=hashlib.sha256(manifest.read_text().replace(str(SOURCE), '<translator>').replace(str(ROOT), '<tree>').encode()).hexdigest(),
                 inputs={name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in {
                     'bridge': ROOT / 'drivers/AdrenoMetal/bridge/NativeMetalBridge.rs',
+                    'objects': ROOT / 'drivers/AdrenoMetal/bridge/NativeMetalObjects.rs',
+                    'purge': ROOT / 'drivers/AdrenoMetal/bridge/NativeMetalPurge.rs',
                     'runtime_examples': SOURCE / 'crates/metal2vulkan-validation/fixtures/public/examples/runtime_examples.ll',
                     'function_constant': SOURCE / 'crates/metal2vulkan-validation/fixtures/public/kernel_function_constant_gate_fold.ll',
                     'scanout': ROOT / 'drivers/AdrenoMetal/shaders/scanout_convert.ll'}.items()})

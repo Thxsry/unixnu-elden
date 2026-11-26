@@ -25,6 +25,8 @@ bool gThermalLoop=false;
 uint8_t gMinBus=1;
 #if defined(KERNEL)
 uint64_t gNextPwrLogNs=0;
+uint32_t gLastPwrEntries=0,gLastPwrWakes=0;
+bool gLastPwrScreenOff=false,gPwrLoggedOnce=false;
 #endif
 
 constexpr uint32_t gmuReg(uint32_t dword) {return A830_GMU_REG_BYTE(dword);}
@@ -746,11 +748,19 @@ void A830Dcvs::periodic(uint64_t now)
     /* The ring's queue over this period (4.13.5): stored only, the DCVS row below (asleep: the next publish) shows it. */
     if(ops_.queueRow)ops_.queueRow(ops_.context);
 #if defined(KERNEL)
-    /* Periodic ELDEN-A830-PWR telemetry (every 10 s while any power feature is enabled, including during screen-off slumber). */
+    /* Periodic ELDEN-A830-PWR telemetry: log immediately on any screen-off/slumber state change,
+     * and every 60 s while unchanged (present-stats always prints on demand). */
     if(power_->config().ifpc || power_->config().slumber!=A830SlumberOff || power_->config().screenSlumber!=A830SlumberOff) {
+        const A830PowerStats &pst=power_->stats();
+        const bool off=power_->screenOff();
+        const bool changed=!gPwrLoggedOnce || off!=gLastPwrScreenOff || pst.entries!=gLastPwrEntries || pst.wakes!=gLastPwrWakes;
         if(!gNextPwrLogNs)gNextPwrLogNs=now+ms(10000);
-        else if(now>=gNextPwrLogNs) {
-            gNextPwrLogNs=now+ms(10000);
+        else if(changed || now>=gNextPwrLogNs) {
+            gNextPwrLogNs=now+ms(60000);
+            gLastPwrScreenOff=off;
+            gLastPwrEntries=pst.entries;
+            gLastPwrWakes=pst.wakes;
+            gPwrLoggedOnce=true;
             elden_a830_pwr_report();
         }
     }
