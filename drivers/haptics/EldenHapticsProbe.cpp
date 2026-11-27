@@ -284,6 +284,7 @@ static void runSelfTest(HapticsState *st)
 static void hapticsThread(void *arg, wait_result_t)
 {
     auto *st = static_cast<HapticsState *>(arg);
+    thread_set_thread_name(current_thread(), "elden-haptics");
     elden_bind_ncc0(2);
 
     /* Wait briefly for Touch SPI4 (Wrap1 SE4) and early boot to settle before touching GCC+0x52008. */

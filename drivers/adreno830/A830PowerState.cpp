@@ -231,7 +231,7 @@ uint64_t A830PowerState::tick(uint64_t now)
             return now+idleNs;
         }
         touchPending_=false;
-        if(now>=nextSlumberRow_) {publishSlumber(now);nextSlumberRow_=now+NsPerS;}
+        if(now>=nextSlumberRow_) {publishSlumber(now);nextSlumberRow_=now+(screenOff()?5ull*NsPerS:NsPerS);}
         return nextSlumberRow_;
     case A830PowerActive: break;
     default: touchPending_=false;return now+NsPerS;
@@ -457,7 +457,7 @@ IOReturn A830PowerState::enterLocked(uint8_t mode,uint64_t now)
     }
     if(lostCx) {cxLost_=true;cxRestored_=false;}
     slumberMode_=mode;
-    sleptAt_=now;nextSlumberRow_=0;
+    sleptAt_=now;nextSlumberRow_=now+(screenOff()?5ull*NsPerS:NsPerS);
     ++stats_.entries;
     /* Asleep with the display off (screen rule on): the display coming back wakes the GPU (tick). */
     __atomic_store_n(&screenSlept_,config_.screenSlumber!=A830SlumberOff && screenOff(),__ATOMIC_RELEASE);
@@ -597,6 +597,8 @@ void A830PowerState::markLost() {__atomic_store_n(&phase_,uint8_t(A830PowerLost)
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 
+extern "C" __attribute__((weak, noinline)) void elden_bind_ncc0(unsigned) {}
+
 namespace {
 struct KernelPowerEnv {
     IOLock *lock;
@@ -646,6 +648,8 @@ void kernelWake(void *context)
 void kernelThreadMain(void *parameter,wait_result_t)
 {
     auto *env=static_cast<KernelPowerEnv *>(parameter);
+    thread_set_thread_name(current_thread(),"a830-dcvs");
+    elden_bind_ncc0(5);
     env->body(env->argument);
 }
 IOReturn kernelStartThread(void *context,void (*body)(void *),void *argument)

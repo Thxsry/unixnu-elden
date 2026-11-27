@@ -50,7 +50,9 @@ extern void flush_dcache64(addr64_t addr, unsigned length, boolean_t phys);
 extern IOReturn native_legacy_surface_lock(OSObject *surf, uint32_t options);
 extern IOReturn native_legacy_surface_unlock(OSObject *surf, uint32_t options);
 void elden_iris_probe(void);
+void elden_bind_ncc0(unsigned core) __attribute__((weak, noinline));
 }
+extern "C" __attribute__((weak, noinline)) void elden_bind_ncc0(unsigned) {}
 
 namespace {
 
@@ -2094,6 +2096,8 @@ static void irisSessionWorker(void *param, wait_result_t)
 /* ---------- Main Bring-Up & Persistent MSGQ Dispatcher Thread ---------- */
 static void irisThreadEntry(void *param, wait_result_t)
 {
+    thread_set_thread_name(current_thread(), "elden-iris");
+    elden_bind_ncc0(4);
     const uint32_t mode = (uint32_t)(uintptr_t)param;
     for (unsigned w = 0; w < 600u && native_owner_data_status != 0; ++w)
         IOSleep(50);
@@ -2295,8 +2299,12 @@ static void irisThreadEntry(void *param, wait_result_t)
                 if (c->sessions[i]) { anySess = true; break; }
             }
             IOLockUnlock(c->sessTblLock);
-            assert_wait_timeout((event_t)&c->wakeToken, THREAD_UNINT, anySess ? 50u : 1000u, 1000u * NSEC_PER_USEC);
-            thread_block(THREAD_CONTINUE_NULL);
+            assert_wait_timeout((event_t)&c->wakeToken, THREAD_UNINT, anySess ? 50u : 10000u, 1000u * NSEC_PER_USEC);
+            if (__atomic_load_n(&c->intrStatus, __ATOMIC_ACQUIRE) != 0u) {
+                clear_wait(current_thread(), THREAD_AWAKENED);
+            } else {
+                thread_block(THREAD_CONTINUE_NULL);
+            }
         }
     }
 }

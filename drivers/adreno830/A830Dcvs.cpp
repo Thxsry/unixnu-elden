@@ -370,8 +370,11 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         if(now>=nextWatchdog_) {recovery_->watchdogTick(now);nextWatchdog_=now+period;}
         if(power_->inFlight() && nextWatchdog_<next)next=nextWatchdog_;
     }
-    /* 6. Once a second: status rows, memory row, unwired fault lines, underruns. */
-    if(now>=nextStatus_) {periodic(now);nextStatus_=now+ms(config_.statusMs);}
+    /* 6. Once a second while active (or every 5 s while sleeping with display off): status rows, memory row, unwired fault lines, underruns. */
+    const bool darkSlumber=!active && power_->phase()==A830PowerSlumber && power_->screenOff();
+    const uint32_t statusStep=(darkSlumber && config_.statusMs<5000u)?5000u:config_.statusMs;
+    if(!darkSlumber && nextStatus_>now+ms(config_.statusMs))nextStatus_=now+ms(config_.statusMs);
+    if(now>=nextStatus_) {periodic(now);nextStatus_=now+ms(statusStep);}
     if(nextStatus_<next)next=nextStatus_;
     return next>now?next:now+ms(1);
 }

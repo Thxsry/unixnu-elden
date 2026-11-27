@@ -289,7 +289,16 @@
  		}
  		if (want0 > cap0) { want0 = cap0; }
  		if (want1 > cap1) { want1 = cap1; }
-@@ -1223,7 +1228,17 @@
+@@ -1219,11 +1224,25 @@
+ 		if (now >= next_log) {
+ 			elden_cpugov_log("tick");
+-			next_log = now + 15000ull;
++			const bool cool_dark = (turbo_mode && adreno830_screen_off() != 0u &&
++			    elden_cpugov.cur[0] == idle0 && elden_cpugov.cur[1] == idle1 &&
++			    elden_cpugov.tier == 0u && elden_cpugov.cpu0_deci < 550 &&
++			    elden_cpugov.cpu1_deci < 550 && elden_cpugov.gpu_deci < 550);
++			next_log = now + (cool_dark ? 60000ull : 15000ull);
+ 		}
  		if (elden_cpugov.errs >= 16) {
  			printf("ELDEN-CPUGOV: too many SCMI errors, stopping\n");
  			break;
@@ -308,7 +317,27 @@
 +		assert_wait_timeout((event_t)(uintptr_t)&elden_cpugov, THREAD_UNINT, gov_sleep, NSEC_PER_MSEC);
  		thread_block(THREAD_CONTINUE_NULL);
  	}
-@@ -1788,7 +1803,10 @@
+@@ -1317,6 +1336,10 @@
+ 		struct recount_times_mach rt = recount_thread_times(th);
+ 		rows[n].tid = thread_tid(th);
+ 		rows[n].sys_mach = rt.rtm_user + rt.rtm_system;
+-		strlcpy(rows[n].name, tname[0] ? tname : "kthread", sizeof(rows[n].name));
++		if (tname[0]) {
++			strlcpy(rows[n].name, tname, sizeof(rows[n].name));
++		} else {
++			snprintf(rows[n].name, sizeof(rows[n].name), "kth:%llx", (unsigned long long)VM_KERNEL_UNSLIDE_OR_PERM(th->wait_event));
++		}
+ 		n++;
+ 	}
+@@ -1535,6 +1558,7 @@
+ static void
+ elden_display_report_worker(void *arg, wait_result_t result __unused)
+ {
++	thread_set_thread_name(current_thread(), "elden-report");
+ 	if ((uintptr_t)arg == 1) {
+ 		elden_native_present_report();
+ 	} else if ((uintptr_t)arg == 2) {
+@@ -1788,7 +1812,10 @@
  		tick();
  		const uint64_t usb_now = elden_cpugov_now_ms();
  		if (usb_busy) { usb_active_until = usb_now + 100ull; }
