@@ -188,3 +188,5 @@ elden-24b156-v32-fast-boot-and-cool.patch
 elden-24b156-v32-union-root-fsid.patch
 # DEV v32: remove 48x boot-time "union readdir:" printf measurement lines (keep native-union-readdir-eof.patch).
 elden-24b156-vfs-union-readdir-report.patch
+# Darwin 27 (24B156) NECP signing-identifier-only policy matching + DROP flag 0x08 session retry + dedup fix (fixes Local Network Privacy).
+elden-24b156-necp-signing-id-retry.patch
