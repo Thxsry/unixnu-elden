@@ -533,6 +533,7 @@ IOLock *gPmicLock = nullptr;
 PmicMsg gPmicInbox[8];
 unsigned gPmicHead = 0, gPmicUsed = 0;
 volatile uint32_t gPmicUp = 0, gPmicEpoch = 0, gPmicOverflow = 0;
+volatile uint32_t gPmicForceSample = 0, gPmicForcePrint = 0;
 ShengAdspChannel *gPmicCh = nullptr;
 
 uint64_t absMs(uint64_t t)
@@ -684,7 +685,8 @@ void runPmicBatteryWorker(unsigned mode)
                     elden_battery_stats[7] = grc;
                 }
 
-                if (poll.cycles <= 3u || (poll.cycles % 6u) == 0u || grc != 0) {
+                const bool forcedPrint = (__atomic_exchange_n(&gPmicForcePrint, 0u, __ATOMIC_ACQ_REL) != 0u);
+                if (forcedPrint || poll.cycles <= 3u || (poll.cycles % 6u) == 0u || grc != 0) {
                     const EldenChargeRawSnapshot &r = poll.committed;
                     printf("ELDEN-BATT-FG: cyc=%u gate=%d age=%llums soc=%d%% mv=%d ma=%d temp=%d ext=%u chg=%u cycCnt=%d rem=%d/%d/%d "
                            "fg1=(%u%%,%umV,%dmA,%d) fg2=(%u%%,%umV,%dmA,%d) usb=(on=%u,%umV,%dmA,susp=%u,en=%u)\n",
@@ -726,6 +728,10 @@ void runPmicBatteryWorker(unsigned mode)
 
         const uint64_t now = mach_absolute_time();
         const bool scrOff = (adreno830_screen_off() != 0u);
+        if (__atomic_exchange_n(&gPmicForceSample, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            __atomic_store_n(&gPmicForcePrint, 1u, __ATOMIC_RELEASE);
+            nextRefresh = now;
+        }
         if (!scrOff && lastScrOff && nextRefresh) {
             /* Screen just woke: refresh promptly instead of waiting out the 30s screen-off interval. */
             nextRefresh = now;
@@ -785,7 +791,8 @@ void runPmicBatteryWorker(unsigned mode)
             }
         }
         IOLockLock(gPmicLock);
-        const bool wakeupNow = (gPmicUsed != 0) || (__atomic_load_n(&gPmicEpoch, __ATOMIC_ACQUIRE) != seenEpoch);
+        const bool wakeupNow = (gPmicUsed != 0) || (__atomic_load_n(&gPmicEpoch, __ATOMIC_ACQUIRE) != seenEpoch) ||
+                               (__atomic_load_n(&gPmicForceSample, __ATOMIC_ACQUIRE) != 0u);
         if (!wakeupNow) assert_wait_timeout((event_t)&gPmicEpoch, THREAD_UNINT, waitMs, kMillisecondScale);
         IOLockUnlock(gPmicLock);
         if (!wakeupNow) thread_block(THREAD_CONTINUE_NULL);
@@ -803,6 +810,16 @@ void workerEntry(void *arg, wait_result_t)
 }
 
 } // namespace
+
+extern "C" void elden_battery_command(const char *)
+{
+    if (!gPmicLock || !__atomic_load_n(&gPmicUp, __ATOMIC_ACQUIRE)) {
+        printf("ELDEN-BATT-FG: not ready (up=%u)\n", __atomic_load_n(&gPmicUp, __ATOMIC_ACQUIRE));
+        return;
+    }
+    __atomic_store_n(&gPmicForceSample, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gPmicEpoch);
+}
 
 extern "C" void elden_battery_probe(void)
 {

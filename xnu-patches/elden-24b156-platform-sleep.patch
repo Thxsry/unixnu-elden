@@ -1,0 +1,506 @@
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -10,6 +10,7 @@
+ 
+ #define BCM2837
+ #define ARM_ARCH_TIMER
++#define HAS_CONTINUOUS_HWCLOCK    1 /* CNTVCT_EL0 ticks continuously across S2Idle */
+ 
+ #define __ARM_ARCH__              8
+ #define __ARM_VMSA__              8
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -1223,6 +1223,14 @@
+ {
+ 	return getCpuDatap()->cpu_cluster_id;
+ }
++
++/*
++ * Board-installed platform sleep (S2Idle) hook from ArmCpu.cpp:
++ * called with boot_cpu=FALSE on secondaries (PSCI CPU_OFF) and boot_cpu=TRUE
++ * on the boot core (waits in WFI/PSCI SS3 until wake IRQ/timer, then returns
++ * so ml_arm_sleep resumes through arm_init_cpu(cpu_data_ptr, 0)).
++ */
++void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
+ 
+ __attribute__((noreturn))
+ void
+@@ -1326,6 +1334,10 @@
+ 		}
+ 		arm64_prepare_for_sleep(true, cpu_data_ptr->cpu_number, ml_vtophys(reset_vector_vaddr));
+ #else /* APPLEVIRTUALPLATFORM */
++		if (arm64_platform_sleep_hook != NULL) {
++			arm64_platform_sleep_hook(TRUE);
++			arm_init_cpu(cpu_data_ptr, 0);
++		}
+ 		arm64_prepare_for_sleep(true);
+ #endif /* APPLEVIRTUALPLATFORM */
+ 	} else {
+@@ -1360,6 +1372,9 @@
+ #if APPLEVIRTUALPLATFORM
+ 		arm64_prepare_for_sleep(true, cpu_data_ptr->cpu_number, ml_vtophys(reset_vector_vaddr));
+ #else /* APPLEVIRTUALPLATFORM */
++		if (arm64_platform_sleep_hook != NULL) {
++			arm64_platform_sleep_hook(FALSE);
++		}
+ 		arm64_prepare_for_sleep(true);
+ #endif /* APPLEVIRTUALPLATFORM */
+ 	}
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -565,6 +565,18 @@
+ 
+ static uint32_t         gNoIdleFlag = 0;
+ static uint32_t         gSleepDisabledFlag = 0;
++static volatile uint32_t gEldenForceDemandSleep = 0;
++static volatile uint32_t gEldenLastPreventErr = 0;
++static volatile uint32_t gEldenSleepKernelEnters = 0;
++static volatile uint32_t gEldenSleepKernelExits = 0;
++static volatile uint32_t gEldenPmSnapIdleEn = 0;
++static volatile uint32_t gEldenPmSnapIdleMs = 0;
++static volatile uint32_t gEldenPmSnapPrevIdle = 0;
++static volatile uint32_t gEldenPmSnapPrevSys = 0;
++static volatile uint32_t gEldenPmSnapUserDis = 0;
++static volatile uint32_t gEldenPmSnapBooting = 1;
++static volatile uint32_t gEldenPmSnapAc = 0;
++extern "C" int elden_wifi_system_sleep(uint32_t suspend) __attribute__((weak_import));
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+ static uint32_t         gSwdWakeTimeout = 0;
+@@ -3214,10 +3226,31 @@
+ 		}
+ #endif
+ 
++		__atomic_fetch_add(&gEldenSleepKernelEnters, 1u, __ATOMIC_RELAXED);
++		IOLog("ELDEN-S2IDLE-PM: entering sleepKernel() #%u\n",
++		    __atomic_load_n(&gEldenSleepKernelEnters, __ATOMIC_RELAXED));
++
++		if (elden_wifi_system_sleep != NULL) {
++			int wrc = elden_wifi_system_sleep(1u);
++			if (wrc != 0) {
++				IOLog("ELDEN-S2IDLE-PM: wifi suspend rc=%d\n", wrc);
++			}
++		}
++
+ 		getPlatform()->sleepKernel();
+ 
+ 		// The CPU(s) are off at this point,
+ 		// Code will resume execution here upon wake.
++		if (elden_wifi_system_sleep != NULL) {
++			int wrc = elden_wifi_system_sleep(0u);
++			if (wrc != 0) {
++				IOLog("ELDEN-S2IDLE-PM: wifi resume rc=%d\n", wrc);
++			}
++		}
++		__atomic_store_n(&gEldenForceDemandSleep, 0u, __ATOMIC_RELEASE);
++		__atomic_fetch_add(&gEldenSleepKernelExits, 1u, __ATOMIC_RELAXED);
++		IOLog("ELDEN-S2IDLE-PM: sleepKernel() returned #%u\n",
++		    __atomic_load_n(&gEldenSleepKernelExits, __ATOMIC_RELAXED));
+ 
+ 		clock_get_uptime(&gIOLastWakeAbsTime);
+ 		IOLog("gIOLastWakeAbsTime: %lld\n", gIOLastWakeAbsTime);
+@@ -7806,6 +7825,14 @@
+ {
+ 	uint32_t err = 0;
+ 
++	gEldenPmSnapIdleEn = idleSleepEnabled ? 1u : 0u;
++	gEldenPmSnapIdleMs = idleMilliSeconds;
++	gEldenPmSnapPrevIdle = preventIdleSleepList ? preventIdleSleepList->getCount() : 0u;
++	gEldenPmSnapPrevSys = preventSystemSleepList ? preventSystemSleepList->getCount() : 0u;
++	gEldenPmSnapUserDis = userDisabledAllSleep ? 1u : 0u;
++	gEldenPmSnapBooting = systemBooting ? 1u : 0u;
++	gEldenPmSnapAc = acAdaptorConnected ? 1u : 0u;
++
+ 	// Conditions that prevent idle and demand system sleep.
+ 
+ 	do {
+@@ -7864,8 +7891,9 @@
+ 			break; // always sleep on low battery or when in thermal warning/emergency state
+ 		}
+ 
+-		if (sleepReason == kIOPMSleepReasonDarkWakeThermalEmergency) {
+-			break; // always sleep on dark wake thermal emergencies
++		if (sleepReason == kIOPMSleepReasonDarkWakeThermalEmergency ||
++		    __atomic_load_n(&gEldenForceDemandSleep, __ATOMIC_ACQUIRE) != 0u) {
++			break; // always sleep on dark wake thermal emergencies or explicit s2idle force
+ 		}
+ 
+ 		if (preventSystemSleepList->getCount() != 0) {
+@@ -7903,7 +7931,12 @@
+ 		}
+ 	}while (false);
+ 
++	__atomic_store_n(&gEldenLastPreventErr, err, __ATOMIC_RELEASE);
+ 	if (err) {
++		if (!gSleepDisabledFlag) {
++			IOLog("ELDEN-S2IDLE-PM: sleep prevented err=%u (%s) reason=%u opts=0x%x\n",
++			    err, getSystemSleepPreventerString(err), sleepReason, (unsigned)options);
++		}
+ 		DLOG("System sleep prevented by %s\n", getSystemSleepPreventerString(err));
+ 		return false;
+ 	}
+@@ -13525,4 +13558,61 @@
+ }
+ 
+ #endif /* defined(__i386__) || defined(__x86_64__) */
++
++
++extern "C" {
++
++uint32_t
++elden_pm_sleep_get_disabled(void)
++{
++	return __atomic_load_n(&gSleepDisabledFlag, __ATOMIC_ACQUIRE);
++}
++
++void
++elden_pm_sleep_set_disabled(uint32_t disabled)
++{
++	__atomic_store_n(&gSleepDisabledFlag, disabled ? 1u : 0u, __ATOMIC_RELEASE);
++	if (disabled) {
++		__atomic_store_n(&gEldenForceDemandSleep, 0u, __ATOMIC_RELEASE);
++	}
++}
+ 
++int
++elden_pm_demand_sleep(uint32_t force)
++{
++	IOPMrootDomain *rd = IOService::getPMRootDomain();
++	if (!rd) {
++		return kIOReturnNotReady;
++	}
++	if (__atomic_load_n(&gSleepDisabledFlag, __ATOMIC_ACQUIRE) != 0u) {
++		__atomic_store_n(&gSleepDisabledFlag, 0u, __ATOMIC_RELEASE);
++	}
++	__atomic_store_n(&gEldenForceDemandSleep, force ? 1u : 0u, __ATOMIC_RELEASE);
++	IOReturn rc = rd->sleepSystem();
++	if (rc != kIOReturnSuccess) {
++		__atomic_store_n(&gEldenForceDemandSleep, 0u, __ATOMIC_RELEASE);
++	}
++	return (int)rc;
++}
++
++void
++elden_pm_dump_state(void)
++{
++	IOPMrootDomain *rd = IOService::getPMRootDomain();
++	unsigned long pstate = rd ? rd->getPowerState() : 0ul;
++	uint32_t cpuAssert = rd ? (uint32_t)rd->getPMAssertionLevel(kIOPMDriverAssertionCPUBit) : 0u;
++	bool enabled = (!__atomic_load_n(&gSleepDisabledFlag, __ATOMIC_ACQUIRE) && !gEldenPmSnapUserDis && !gEldenPmSnapBooting);
++	printf("ELDEN-S2IDLE-PM: disabled=%u enabled=%u force=%u pstate=%lu cpuAssert=%u "
++	    "lastErr=%u enters=%u exits=%u snap=(idleEn=%u idleMs=%u pIdle=%u pSys=%u userDis=%u boot=%u ac=%u)\n",
++	    __atomic_load_n(&gSleepDisabledFlag, __ATOMIC_ACQUIRE),
++	    enabled ? 1u : 0u,
++	    __atomic_load_n(&gEldenForceDemandSleep, __ATOMIC_ACQUIRE),
++	    pstate, cpuAssert,
++	    __atomic_load_n(&gEldenLastPreventErr, __ATOMIC_ACQUIRE),
++	    __atomic_load_n(&gEldenSleepKernelEnters, __ATOMIC_ACQUIRE),
++	    __atomic_load_n(&gEldenSleepKernelExits, __ATOMIC_ACQUIRE),
++	    gEldenPmSnapIdleEn, gEldenPmSnapIdleMs, gEldenPmSnapPrevIdle, gEldenPmSnapPrevSys,
++	    gEldenPmSnapUserDis, gEldenPmSnapBooting, gEldenPmSnapAc);
++}
++
++} /* extern "C" */
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -1567,9 +1567,123 @@
+ static char elden_pmstats_args[32];
+ static char elden_psciidle_args[32];
+ static char elden_sleeptcs_args[64];
++static char elden_s2idle_args[64];
++static char elden_batt_args[32];
+ extern void elden_sleeptcs_command(const char *args) __attribute__((weak_import));
++extern void elden_battery_command(const char *args) __attribute__((weak_import));
++extern uint32_t elden_pm_sleep_get_disabled(void) __attribute__((weak_import));
++extern void elden_pm_sleep_set_disabled(uint32_t disabled) __attribute__((weak_import));
++extern int elden_pm_demand_sleep(uint32_t force) __attribute__((weak_import));
++extern void elden_pm_dump_state(void) __attribute__((weak_import));
++extern uint64_t mach_continuous_time(void);
++
++struct elden_armcpu_sleep_board {
++	void (*prepare)(void);
++	int (*should_wake)(uint32_t intid);
++	void (*restore)(void);
++	const uint32_t *wake_spis;
++	uint32_t wake_spi_count;
++	void (*tick)(void);
++	uint32_t tick_s;
++};
++_Static_assert(sizeof(struct elden_armcpu_sleep_board) == 56u, "armcpu_sleep_board ABI");
++
++struct elden_armcpu_sleep_stats {
++	uint32_t phase, entries, spurious, last_intid, last_reason, cpu_off_failures;
++	uint64_t asleep_ticks;
++	uint32_t masked, ticks, unarmed;
++};
++_Static_assert(sizeof(struct elden_armcpu_sleep_stats) == 48u, "armcpu_sleep_stats ABI");
++
++extern int armcpu_sleep_register(const struct elden_armcpu_sleep_board *board) __attribute__((weak_import));
++extern volatile struct elden_armcpu_sleep_stats armcpu_sleep_stats __attribute__((weak_import));
++extern volatile int32_t armcpu_sleep_last_cpu_off_rc __attribute__((weak_import));
++extern volatile uint32_t armcpu_sleep_enabled __attribute__((weak_import));
++extern volatile uint32_t armcpu_sleep_wake_after_s __attribute__((weak_import));
++extern volatile uint32_t armcpu_sleep_psci_state __attribute__((weak_import));
++extern volatile uint32_t armcpu_sleep_psci_ok __attribute__((weak_import));
++extern volatile uint32_t armcpu_sleep_psci_den __attribute__((weak_import));
++extern volatile uint32_t armcpu_sleep_psci_err __attribute__((weak_import));
++extern volatile int32_t armcpu_sleep_psci_last_rc __attribute__((weak_import));
++extern volatile uint64_t armcpu_sleep_psci_ticks __attribute__((weak_import));
++
++static uint32_t elden_s2idle_wake_spis[4];
++static volatile uint32_t elden_s2idle_wakeflags = 0u;
++static volatile uint32_t elden_s2idle_board_reg = 0u;
++
++static void
++elden_s2idle_vdog_tick(void)
++{
++	uint64_t ctl = 0;
++	if (keepalive && smc4(ELDEN_VDOG_STATUS, 0, 0, &ctl) == 0 && (ctl & 1) && !((ctl >> 31) & 1)) {
++		(void)smc4(ELDEN_VDOG_PET, 0, 0, NULL);
++	}
++}
++
++static void
++elden_s2idle_prepare(void)
++{
++	elden_s2idle_vdog_tick();
++}
++
++static int
++elden_s2idle_should_wake(uint32_t intid)
++{
++	const uint32_t wf = __atomic_load_n(&elden_s2idle_wakeflags, __ATOMIC_RELAXED);
++	if ((wf & 1u) && intid == 778u) return 1; /* SPMI PMIC Arbiter EE0 (Power/Vol) */
++	if ((wf & 2u) && intid == 173u) return 1; /* PCIe0 WCN7861 Wi-Fi MSI0 */
++	if ((wf & 4u) && intid == 240u) return 1; /* TLMM summary (PCIE0_WAKE# GPIO 104 / Hall) */
++	if ((wf & 8u) && intid == 172u) return 1; /* PCIe0 Global / Root Port PME (SPI 140) */
++	return 0;
++}
+ 
+ static void
++elden_s2idle_restore(void)
++{
++	elden_s2idle_vdog_tick();
++	next_pet = ticks() + 5 * freq;
++}
++
++static struct elden_armcpu_sleep_board elden_s2idle_board = {
++	.prepare = elden_s2idle_prepare,
++	.should_wake = elden_s2idle_should_wake,
++	.restore = elden_s2idle_restore,
++	.wake_spis = elden_s2idle_wake_spis,
++	.wake_spi_count = 0u,
++	.tick = elden_s2idle_vdog_tick,
++	.tick_s = 15u,
++};
++
++static void
++elden_s2idle_apply_wakeflags(uint32_t wf)
++{
++	uint32_t n = 0;
++	if (wf & 1u) elden_s2idle_wake_spis[n++] = 778u;
++	if (wf & 2u) elden_s2idle_wake_spis[n++] = 173u;
++	if (wf & 4u) elden_s2idle_wake_spis[n++] = 240u;
++	if (wf & 8u) elden_s2idle_wake_spis[n++] = 172u;
++	elden_s2idle_board.wake_spi_count = n;
++	__atomic_store_n(&elden_s2idle_wakeflags, wf, __ATOMIC_RELEASE);
++}
++
++static void
++elden_s2idle_register_board(void)
++{
++	if (armcpu_sleep_register == NULL) {
++		return;
++	}
++	if (__atomic_load_n(&elden_s2idle_board_reg, __ATOMIC_ACQUIRE) != 0u) {
++		return;
++	}
++	int rc = armcpu_sleep_register(&elden_s2idle_board);
++	if (rc == 0) {
++		__atomic_store_n(&elden_s2idle_board_reg, 1u, __ATOMIC_RELEASE);
++		printf("ELDEN-S2IDLE: board registered tick_s=%u wakeflags=0x%x\n",
++		    elden_s2idle_board.tick_s, __atomic_load_n(&elden_s2idle_wakeflags, __ATOMIC_ACQUIRE));
++	}
++}
++
++static void
+ elden_pmstats_command(void)
+ {
+ 	if (!elden_pmstats_va) {
+@@ -1759,6 +1871,138 @@
+ 	printf("ELDEN-PSCI-IDLE: end\n");
+ }
+ 
++static uint32_t
++elden_parse_u32(const char *p)
++{
++	while (*p == ' ') p++;
++	uint32_t v = 0;
++	if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
++		p += 2;
++		while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F')) {
++			uint32_t d = (*p <= '9') ? (uint32_t)(*p - '0') :
++			    ((*p >= 'a') ? (uint32_t)(*p - 'a' + 10) : (uint32_t)(*p - 'A' + 10));
++			v = (v << 4) | d;
++			p++;
++		}
++	} else {
++		while (*p >= '0' && *p <= '9') {
++			v = v * 10u + (uint32_t)(*p - '0');
++			p++;
++		}
++	}
++	return v;
++}
++
++static void
++elden_s2idle_command(void)
++{
++	const uint64_t f = freq ? freq : 19200000ULL;
++	const char *a = elden_s2idle_args;
++	while (*a == ' ') a++;
++	elden_s2idle_register_board();
++
++	if (!strncmp(a, "enable ", 7)) {
++		uint32_t en = elden_parse_u32(a + 7) ? 1u : 0u;
++		if (elden_pm_sleep_set_disabled != NULL) {
++			elden_pm_sleep_set_disabled(en ? 0u : 1u);
++		}
++		printf("ELDEN-S2IDLE: enable=%u disabled=%u\n", en,
++		    elden_pm_sleep_get_disabled ? elden_pm_sleep_get_disabled() : 99u);
++		return;
++	}
++	if (!strncmp(a, "wake ", 5)) {
++		uint32_t sec = elden_parse_u32(a + 5);
++		if (&armcpu_sleep_wake_after_s != NULL) {
++			__atomic_store_n(&armcpu_sleep_wake_after_s, sec, __ATOMIC_RELEASE);
++		}
++		printf("ELDEN-S2IDLE: wake_after=%us\n", sec);
++		return;
++	}
++	if (!strncmp(a, "state ", 6)) {
++		uint32_t st = elden_parse_u32(a + 6);
++		if (&armcpu_sleep_psci_state != NULL) {
++			__atomic_store_n(&armcpu_sleep_psci_state, st, __ATOMIC_RELEASE);
++		}
++		printf("ELDEN-S2IDLE: psci_state=0x%x\n", st);
++		return;
++	}
++	if (!strncmp(a, "wakeflags ", 10)) {
++		uint32_t wf = elden_parse_u32(a + 10);
++		elden_s2idle_apply_wakeflags(wf);
++		printf("ELDEN-S2IDLE: wakeflags=0x%x spi_count=%u\n", wf, elden_s2idle_board.wake_spi_count);
++		return;
++	}
++	if (!strcmp(a, "reset")) {
++		if (&armcpu_sleep_psci_ok != NULL) {
++			__atomic_store_n(&armcpu_sleep_psci_ok, 0u, __ATOMIC_RELEASE);
++			__atomic_store_n(&armcpu_sleep_psci_den, 0u, __ATOMIC_RELEASE);
++			__atomic_store_n(&armcpu_sleep_psci_err, 0u, __ATOMIC_RELEASE);
++			__atomic_store_n(&armcpu_sleep_psci_ticks, 0ull, __ATOMIC_RELEASE);
++		}
++		printf("ELDEN-S2IDLE: psci counters reset OK\n");
++		return;
++	}
++	if (!strncmp(a, "sleep", 5) || !strncmp(a, "force", 5)) {
++		uint32_t force = (!strncmp(a, "force", 5)) ? 1u : 0u;
++		const char *p = a + 5;
++		while (*p == ' ') p++;
++		if (*p != 0 && &armcpu_sleep_wake_after_s != NULL) {
++			__atomic_store_n(&armcpu_sleep_wake_after_s, elden_parse_u32(p), __ATOMIC_RELEASE);
++		}
++		const uint32_t hook = (&armcpu_sleep_enabled != NULL) ? __atomic_load_n(&armcpu_sleep_enabled, __ATOMIC_ACQUIRE) : 0u;
++		const uint32_t wa = (&armcpu_sleep_wake_after_s != NULL) ? __atomic_load_n(&armcpu_sleep_wake_after_s, __ATOMIC_ACQUIRE) : 0u;
++		const uint32_t st = (&armcpu_sleep_psci_state != NULL) ? __atomic_load_n(&armcpu_sleep_psci_state, __ATOMIC_ACQUIRE) : 0u;
++		if (!hook) {
++			printf("ELDEN-S2IDLE: ABORT armcpu_sleep_enabled=0\n");
++			return;
++		}
++		if (wa == 0u && elden_s2idle_board.wake_spi_count == 0u) {
++			printf("ELDEN-S2IDLE: ABORT no wake timer and no wake SPIs armed\n");
++			return;
++		}
++		const uint64_t abs_ms = mach_absolute_time() * 1000ULL / f;
++		const uint64_t cont_ms = mach_continuous_time() * 1000ULL / f;
++		printf("ELDEN-S2IDLE: requesting %s wake_after=%us psci=0x%x wakeflags=0x%x abs=%llums cont=%llums diff=%llums\n",
++		    force ? "FORCE_SLEEP" : "SLEEP", wa, st,
++		    __atomic_load_n(&elden_s2idle_wakeflags, __ATOMIC_ACQUIRE),
++		    (unsigned long long)abs_ms, (unsigned long long)cont_ms,
++		    (unsigned long long)(cont_ms >= abs_ms ? cont_ms - abs_ms : 0ULL));
++		int rc = elden_pm_demand_sleep ? elden_pm_demand_sleep(force) : -1;
++		printf("ELDEN-S2IDLE: demand_sleep rc=0x%x\n", (unsigned)rc);
++		return;
++	}
++
++	const uint64_t abs_ms = mach_absolute_time() * 1000ULL / f;
++	const uint64_t cont_ms = mach_continuous_time() * 1000ULL / f;
++	printf("ELDEN-S2IDLE: hook=%u board=%u wake_after=%us psci=0x%x wakeflags=0x%x(n=%u) abs=%llums cont=%llums diff=%llums\n",
++	    (&armcpu_sleep_enabled != NULL) ? __atomic_load_n(&armcpu_sleep_enabled, __ATOMIC_ACQUIRE) : 0u,
++	    __atomic_load_n(&elden_s2idle_board_reg, __ATOMIC_ACQUIRE),
++	    (&armcpu_sleep_wake_after_s != NULL) ? __atomic_load_n(&armcpu_sleep_wake_after_s, __ATOMIC_ACQUIRE) : 0u,
++	    (&armcpu_sleep_psci_state != NULL) ? __atomic_load_n(&armcpu_sleep_psci_state, __ATOMIC_ACQUIRE) : 0u,
++	    __atomic_load_n(&elden_s2idle_wakeflags, __ATOMIC_ACQUIRE),
++	    elden_s2idle_board.wake_spi_count,
++	    (unsigned long long)abs_ms, (unsigned long long)cont_ms,
++	    (unsigned long long)(cont_ms >= abs_ms ? cont_ms - abs_ms : 0ULL));
++	if (&armcpu_sleep_stats != NULL) {
++		printf("ELDEN-S2IDLE: stats phase=%u entries=%u asleep=%llums last_id=%u reason=%u cpu_off_fail=%u(rc=%d) ticks=%u spur=%u mask=%u unarm=%u\n",
++		    armcpu_sleep_stats.phase, armcpu_sleep_stats.entries,
++		    (unsigned long long)(armcpu_sleep_stats.asleep_ticks * 1000ULL / f),
++		    armcpu_sleep_stats.last_intid, armcpu_sleep_stats.last_reason,
++		    armcpu_sleep_stats.cpu_off_failures,
++		    (&armcpu_sleep_last_cpu_off_rc != NULL) ? armcpu_sleep_last_cpu_off_rc : 0,
++		    armcpu_sleep_stats.ticks, armcpu_sleep_stats.spurious,
++		    armcpu_sleep_stats.masked, armcpu_sleep_stats.unarmed);
++	}
++	if (&armcpu_sleep_psci_ok != NULL) {
++		printf("ELDEN-S2IDLE: psci ok=%u(%llums) den=%u err=%u last_rc=%d\n",
++		    armcpu_sleep_psci_ok, (unsigned long long)(armcpu_sleep_psci_ticks * 1000ULL / f),
++		    armcpu_sleep_psci_den, armcpu_sleep_psci_err, armcpu_sleep_psci_last_rc);
++	}
++	if (elden_pm_dump_state != NULL) {
++		elden_pm_dump_state();
++	}
++}
++
+ static void
+ elden_irqstat_command(void)
+ {
+@@ -1869,6 +2115,14 @@
+ 		} else {
+ 			printf("ELDEN-SLEEPTCS: unavailable\n");
+ 		}
++	} else if ((uintptr_t)arg == 20) {
++		elden_s2idle_command();
++	} else if ((uintptr_t)arg == 21) {
++		if (elden_battery_command != NULL) {
++			elden_battery_command(elden_batt_args);
++		} else {
++			printf("ELDEN-BATT-FG: unavailable\n");
++		}
+ 	} else if ((uintptr_t)arg == 8) {
+ 		char out[320];
+ 		if (elden_display_color_command) {
+@@ -1998,6 +2252,14 @@
+ 		strlcpy(elden_sleeptcs_args, cmd[8] ? cmd + 9 : "", sizeof(elden_sleeptcs_args));
+ 		elden_display_report_request = 19;
+ 		(void)dwc3_queue(dev(), "\r\nELDEN SLEEPTCS queued\r\n", 25);
++	} else if (!cmd_overflow && !strncmp(cmd, "s2idle", 6) && (cmd[6] == 0 || cmd[6] == ' ')) {
++		strlcpy(elden_s2idle_args, cmd[6] ? cmd + 7 : "", sizeof(elden_s2idle_args));
++		elden_display_report_request = 20;
++		(void)dwc3_queue(dev(), "\r\nELDEN S2IDLE queued\r\n", 23);
++	} else if (!cmd_overflow && !strncmp(cmd, "batt", 4) && (cmd[4] == 0 || cmd[4] == ' ')) {
++		strlcpy(elden_batt_args, cmd[4] ? cmd + 5 : "", sizeof(elden_batt_args));
++		elden_display_report_request = 21;
++		(void)dwc3_queue(dev(), "\r\nELDEN BATT queued\r\n", 21);
+ 	} else if (!cmd_overflow && !strncmp(cmd, "exittrace ", 10)) {
+ 		int on = (cmd[10] == '1') ? 1 : 0;
+ 		__atomic_store_n(&elden_exit_trace_live, on, __ATOMIC_RELEASE);
+@@ -2194,6 +2444,7 @@
+ 		    m, (&elden_psci_osi_ok != NULL) ? __atomic_load_n(&elden_psci_osi_ok, __ATOMIC_ACQUIRE) : 0,
+ 		    (&elden_psci_osi_rc != NULL) ? __atomic_load_n(&elden_psci_osi_rc, __ATOMIC_ACQUIRE) : -1);
+ 	}
++	elden_s2idle_register_board();
+ 	if (!capture) {
+ 		return;
+ 	}

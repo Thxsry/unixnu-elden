@@ -723,6 +723,398 @@ def stage_component(out: Path) -> Path:
     )
     mac_c.write_text(mac_txt)
 
+    # 11) Round 24C3: Mainline ath12k WoWLAN + MHI M3 suspend/resume (WMI_WOW_ENABLE + ARP offload + HW BC/MC filter + keepalive)
+    sources_txt = module / 'tools/sources.txt'
+    src_txt = sources_txt.read_text()
+    if 'mac80211:pm.c' not in src_txt:
+        m_target = 'mac80211:main.c\n'
+        assert src_txt.count(m_target) == 1, 'sources.txt mac80211:main.c target mismatch'
+        src_txt = src_txt.replace(m_target, m_target + 'mac80211:pm.c\n', 1)
+    if 'ath12k:wow.c' not in src_txt:
+        src_target = 'ath12k:wmi.c\n'
+        assert src_txt.count(src_target) == 1, 'sources.txt wmi.c target mismatch'
+        src_txt = src_txt.replace(src_target, src_target + 'ath12k:wow.c\n', 1)
+    sources_txt.write_text(src_txt)
+
+    lxos_txt = lxos_h.read_text()
+    wake_target = 'static inline void device_init_wakeup(struct device *d, int e) { (void)d; (void)e; }'
+    assert lxos_txt.count(wake_target) == 1, 'lx_os device_init_wakeup target mismatch'
+    lxos_txt = lxos_txt.replace(
+        wake_target,
+        wake_target + '\n'
+        'static inline void device_set_wakeup_capable(struct device *d, bool c) { (void)d; (void)c; }\n'
+        'static inline int device_set_wakeup_enable(struct device *d, bool e) { (void)d; (void)e; return 0; }',
+        1,
+    )
+    lxos_h.write_text(lxos_txt)
+
+    wow_c = module / 'out/ath12k-src/wow.c'
+    wow_txt = wow_c.read_text()
+    ns_start = 'static void ath12k_wow_prepare_ns_offload(struct ath12k_link_vif *arvif,'
+    ns_end = 'static void ath12k_wow_prepare_arp_offload(struct ath12k_link_vif *arvif,'
+    i0 = wow_txt.index(ns_start)
+    i1 = wow_txt.index(ns_end)
+    wow_txt = (
+        wow_txt[:i0]
+        + 'static void ath12k_wow_prepare_ns_offload(struct ath12k_link_vif *arvif,\n'
+        + '\t\t\t\t\t  struct wmi_arp_ns_offload_arg *offload)\n'
+        + '{\n'
+        + '\t(void)arvif;\n'
+        + '\toffload->ipv6_count = 0;\n'
+        + '}\n\n'
+        + wow_txt[i1:]
+    )
+    # Round 24C4: Fix upstream ath12k off-by-one (< ETH_ALEN -> <= ETH_ALEN) so a 6-byte dst_mac
+    # pattern at eth_pkt_ofs=0 stays a clean 6-byte addr1 pattern at 802.11 pkt_ofs=4 (not 12B!).
+    eth_len_target = '\t\tif (size_add(eth_pkt_ofs, eth_pat_len) < ETH_ALEN) {'
+    assert wow_txt.count(eth_len_target) == 1, 'wow eth_pat_len target mismatch'
+    wow_txt = wow_txt.replace(eth_len_target, '\t\tif (size_add(eth_pkt_ofs, eth_pat_len) <= ETH_ALEN) {', 1)
+    # Allow runtime extra WoW wakeup events (e.g. WOW_HTT_EVENT) on STA vdev via elden_wow_extra_events.
+    sta_wk_target = '\tcase WMI_VDEV_TYPE_STA:\n\t\tif (wowlan->disconnect) {\n'
+    assert wow_txt.count(sta_wk_target) == 1, 'wow sta_wk target mismatch'
+    wow_txt = wow_txt.replace(
+        sta_wk_target,
+        '\tcase WMI_VDEV_TYPE_STA:\n'
+        '\t{\n'
+        '\t\textern volatile uint32_t elden_wow_extra_events;\n'
+        '\t\twow_mask |= (unsigned long)__atomic_load_n(&elden_wow_extra_events, __ATOMIC_ACQUIRE);\n'
+        '\t}\n'
+        '\t\tif (wowlan->disconnect) {\n',
+        1,
+    )
+    flt_target = '\t\targ.hw_filter_bitmap = WMI_HW_DATA_FILTER_DROP_NON_ICMPV6_MC;'
+    assert wow_txt.count(flt_target) == 1, 'wow hw_filter target mismatch'
+    wow_txt = wow_txt.replace(
+        flt_target,
+        '\t\targ.hw_filter_bitmap = WMI_HW_DATA_FILTER_DROP_NON_ARP_BC |\n'
+        '\t\t\t\t       WMI_HW_DATA_FILTER_DROP_NON_ICMPV6_MC;',
+        1,
+    )
+    wow_init_target = '\tif (!test_bit(WMI_TLV_SERVICE_WOW, ar->wmi->wmi_ab->svc_map))\n\t\treturn 0;'
+    assert wow_txt.count(wow_init_target) == 1, 'wow_init target mismatch'
+    wow_txt = wow_txt.replace(
+        wow_init_target,
+        '\tath12k_info(ar->ab, "wow init: svc_wow=%d svc_ka=%d svc_nlo=%d decap=%d\\n",\n'
+        '\t\t    !!test_bit(WMI_TLV_SERVICE_WOW, ar->wmi->wmi_ab->svc_map),\n'
+        '\t\t    !!test_bit(WMI_TLV_SERVICE_STA_KEEP_ALIVE, ar->wmi->wmi_ab->svc_map),\n'
+        '\t\t    !!test_bit(WMI_TLV_SERVICE_NLO, ar->wmi->wmi_ab->svc_map),\n'
+        '\t\t    ar->ab->wow.wmi_conf_rx_decap_mode);\n'
+        + wow_init_target,
+        1,
+    )
+    wow_c.write_text(wow_txt)
+
+    wmi_txt = wmi_c.read_text()
+    wmi_wake_target = (
+        '\t\tath12k_dbg(ab, ATH12K_DBG_WMI, "wow wakeup host reason %d %s\\n",\n'
+        '\t\t\t   arg->wake_reason, wow_reason(arg->wake_reason));'
+    )
+    assert wmi_txt.count(wmi_wake_target) == 1, 'wmi wow wakeup log target mismatch'
+    wmi_txt = wmi_txt.replace(
+        wmi_wake_target,
+        '\t\tath12k_info(ab, "wow wakeup host reason %d %s\\n",\n'
+        '\t\t\t    arg->wake_reason, wow_reason(arg->wake_reason));',
+        1,
+    )
+    # Round 24C4: Pass WMI_WOW_FLAG_SEND_PM_PME (0x2 by default, tunable via elden_wow_enable_flags)
+    # so Peach WCN7861 asserts PCIe PM_PME / WAKE# when a WoW match fires during MHI M3.
+    wmi_wow_en_target = (
+        '\tcmd->enable = cpu_to_le32(1);\n'
+        '\tcmd->pause_iface_config = cpu_to_le32(WOW_IFACE_PAUSE_ENABLED);\n'
+        '\tath12k_dbg(ar->ab, ATH12K_DBG_WMI, "wmi tlv wow enable\\n");'
+    )
+    assert wmi_txt.count(wmi_wow_en_target) == 1, 'wmi wow_enable target mismatch'
+    wmi_txt = wmi_txt.replace(
+        wmi_wow_en_target,
+        '\textern volatile uint32_t elden_wow_enable_flags;\n'
+        '\tu32 wow_flags = __atomic_load_n(&elden_wow_enable_flags, __ATOMIC_ACQUIRE);\n'
+        '\tcmd->enable = cpu_to_le32(1);\n'
+        '\tcmd->pause_iface_config = cpu_to_le32(WOW_IFACE_PAUSE_ENABLED);\n'
+        '\tcmd->flags = cpu_to_le32(wow_flags);\n'
+        '\tath12k_info(ar->ab, "wow enable: pause=%u flags=0x%x\\n",\n'
+        '\t\t    WOW_IFACE_PAUSE_ENABLED, wow_flags);',
+        1,
+    )
+    wmi_pat_log_target = (
+        '\tath12k_dbg(ar->ab, ATH12K_DBG_WMI, "wmi tlv wow add pattern vdev_id %d pattern_id %d pattern_offset %d pattern_len %d\\n",\n'
+        '\t\t   vdev_id, pattern_id, pattern_offset, pattern_len);'
+    )
+    assert wmi_txt.count(wmi_pat_log_target) == 1, 'wmi wow_add_pattern log target mismatch'
+    wmi_txt = wmi_txt.replace(
+        wmi_pat_log_target,
+        '\tath12k_info(ar->ab, "wow pat[%u]: ofs=%d len=%d p=%02x%02x%02x%02x%02x%02x m=%02x%02x%02x%02x%02x%02x\\n",\n'
+        '\t\t    pattern_id, pattern_offset, pattern_len,\n'
+        '\t\t    bitmap->patternbuf[0], bitmap->patternbuf[1], bitmap->patternbuf[2],\n'
+        '\t\t    bitmap->patternbuf[3], bitmap->patternbuf[4], bitmap->patternbuf[5],\n'
+        '\t\t    bitmap->bitmaskbuf[0], bitmap->bitmaskbuf[1], bitmap->bitmaskbuf[2],\n'
+        '\t\t    bitmap->bitmaskbuf[3], bitmap->bitmaskbuf[4], bitmap->bitmaskbuf[5]);',
+        1,
+    )
+    wmi_c.write_text(wmi_txt)
+
+    mhi_h = module / 'out/ath12k-src/mhi.h'
+    mhih_txt = mhi_h.read_text()
+    mhih_target = 'void ath12k_mhi_suspend(struct ath12k_pci *ar_pci);\nvoid ath12k_mhi_resume(struct ath12k_pci *ar_pci);'
+    assert mhih_txt.count(mhih_target) == 1, 'mhi.h suspend/resume target mismatch'
+    mhih_txt = mhih_txt.replace(
+        mhih_target,
+        'int ath12k_mhi_suspend(struct ath12k_pci *ar_pci);\nint ath12k_mhi_resume(struct ath12k_pci *ar_pci);',
+        1,
+    )
+    mhi_h.write_text(mhih_txt)
+
+    mhi_c = module / 'out/ath12k-src/mhi.c'
+    mhic_txt = mhi_c.read_text()
+    mhic_res_target = '\tcase ATH12K_MHI_RESUME:\n\t\tret = mhi_pm_resume(ab_pci->mhi_ctrl);\n\t\tbreak;'
+    assert mhic_txt.count(mhic_res_target) == 1, 'mhi.c resume case mismatch'
+    mhic_txt = mhic_txt.replace(
+        mhic_res_target,
+        '\tcase ATH12K_MHI_RESUME:\n'
+        '\t\tret = mhi_pm_resume(ab_pci->mhi_ctrl);\n'
+        '\t\tif (ret == -EINVAL) {\n'
+        '\t\t\tath12k_warn(ab, "mhi_pm_resume returned -EINVAL (st=%d), trying force\\n",\n'
+        '\t\t\t\t    (int)ab_pci->mhi_ctrl->dev_state);\n'
+        '\t\t\tret = mhi_pm_resume_force(ab_pci->mhi_ctrl);\n'
+        '\t\t}\n'
+        '\t\tbreak;',
+        1,
+    )
+    mhic_fn_target = (
+        'void ath12k_mhi_suspend(struct ath12k_pci *ab_pci)\n'
+        '{\n'
+        '\tath12k_mhi_set_state(ab_pci, ATH12K_MHI_SUSPEND);\n'
+        '}\n'
+        '\n'
+        'void ath12k_mhi_resume(struct ath12k_pci *ab_pci)\n'
+        '{\n'
+        '\tath12k_mhi_set_state(ab_pci, ATH12K_MHI_RESUME);\n'
+        '}'
+    )
+    assert mhic_txt.count(mhic_fn_target) == 1, 'mhi.c suspend/resume fn mismatch'
+    mhic_txt = mhic_txt.replace(
+        mhic_fn_target,
+        'int ath12k_mhi_suspend(struct ath12k_pci *ab_pci)\n'
+        '{\n'
+        '\treturn ath12k_mhi_set_state(ab_pci, ATH12K_MHI_SUSPEND);\n'
+        '}\n'
+        '\n'
+        'int ath12k_mhi_resume(struct ath12k_pci *ab_pci)\n'
+        '{\n'
+        '\treturn ath12k_mhi_set_state(ab_pci, ATH12K_MHI_RESUME);\n'
+        '}',
+        1,
+    )
+    mhi_c.write_text(mhic_txt)
+
+    pcic_txt = pcic.read_text()
+    hif_sr_target = (
+        'int ath12k_pci_hif_suspend(struct ath12k_base *ab)\n'
+        '{\n'
+        '\tstruct ath12k_pci *ar_pci = ath12k_pci_priv(ab);\n'
+        '\n'
+        '\tath12k_mhi_suspend(ar_pci);\n'
+        '\n'
+        '\treturn 0;\n'
+        '}\n'
+        '\n'
+        'int ath12k_pci_hif_resume(struct ath12k_base *ab)\n'
+        '{\n'
+        '\tstruct ath12k_pci *ar_pci = ath12k_pci_priv(ab);\n'
+        '\n'
+        '\tath12k_mhi_resume(ar_pci);\n'
+        '\n'
+        '\treturn 0;\n'
+        '}'
+    )
+    assert pcic_txt.count(hif_sr_target) == 1, 'pci.c hif_suspend/resume target mismatch'
+    pcic_txt = pcic_txt.replace(
+        hif_sr_target,
+        'int ath12k_pci_hif_suspend(struct ath12k_base *ab)\n'
+        '{\n'
+        '\tstruct ath12k_pci *ar_pci = ath12k_pci_priv(ab);\n'
+        '\tstruct mhi_controller *mc = ar_pci->mhi_ctrl;\n'
+        '\tu32 saved_tmo = mc ? mc->timeout_ms : 0;\n'
+        '\tif (mc) {\n'
+        '\t\tu64 deadline = lx_now_ms() + 150;\n'
+        '\t\twhile ((atomic_read(&mc->dev_wake) || atomic_read(&mc->pending_pkts)) && lx_now_ms() < deadline) {\n'
+        '\t\t\tif (!lx_pump()) lx_idle(1);\n'
+        '\t\t}\n'
+        '\t\tmc->timeout_ms = 3000;\n'
+        '\t}\n'
+        '\tint ret = ath12k_mhi_suspend(ar_pci);\n'
+        '\tif (mc && saved_tmo) mc->timeout_ms = saved_tmo;\n'
+        '\treturn ret;\n'
+        '}\n'
+        '\n'
+        'int ath12k_pci_hif_resume(struct ath12k_base *ab)\n'
+        '{\n'
+        '\tstruct ath12k_pci *ar_pci = ath12k_pci_priv(ab);\n'
+        '\tstruct mhi_controller *mc = ar_pci->mhi_ctrl;\n'
+        '\tu32 saved_tmo = mc ? mc->timeout_ms : 0;\n'
+        '\tif (mc) mc->timeout_ms = 3000;\n'
+        '\tint ret = ath12k_mhi_resume(ar_pci);\n'
+        '\tif (mc && saved_tmo) mc->timeout_ms = saved_tmo;\n'
+        '\treturn ret;\n'
+        '}',
+        1,
+    )
+    pcic.write_text(pcic_txt)
+
+    abi_txt = abi_h.read_text()
+    abi_pm_target = 'void nw_wifi_pm_stats(char *text, int size);              /* MHI M0/M2/M3 and STA PS snapshot */'
+    assert abi_txt.count(abi_pm_target) == 1, 'nw_abi pm_stats target mismatch'
+    abi_txt = abi_txt.replace(
+        abi_pm_target,
+        abi_pm_target + '\n'
+        'void nw_wifi_set_ipv4(uint32_t ipv4_be);                  /* supply en0 IPv4 addr (network order) for WoW ARP offload */\n'
+        'void nw_wifi_pm_config(uint32_t wow_flags, uint32_t extra_events, uint32_t pat_mask);\n'
+        'int nw_wifi_pm_suspend(int enable_wow_wake);              /* worker-only: enter WoWLAN + MHI M3 (0 on success) */\n'
+        'int nw_wifi_pm_resume(void);                              /* worker-only: exit MHI M3 + WoWLAN (0 on success) */',
+        1,
+    )
+    abi_h.write_text(abi_txt)
+
+    nww_txt = nwwifi_c.read_text()
+    nww_inc_target = '#include "pci.h"\n'
+    assert nww_txt.count(nww_inc_target) == 1, 'nw_wifi pci.h include mismatch'
+    nww_txt = nww_txt.replace(nww_inc_target, nww_inc_target + '#include "wow.h"\n', 1)
+    nww_pm_end = (
+        '  } else {\n'
+        '    snprintf(text, size, "mhi=none ps=%d/%dms", ps_on, dyn_to);\n'
+        '  }\n'
+        '}'
+    )
+    assert nww_txt.count(nww_pm_end) == 1, 'nw_wifi pm_stats end mismatch'
+    nww_txt = nww_txt.replace(
+        nww_pm_end,
+        nww_pm_end + '\n'
+        'static volatile uint32_t g_wifi_ipv4_be;\n'
+        'static volatile int g_wifi_pm_suspended;\n'
+        'volatile uint32_t elden_wow_enable_flags = 0x2u; /* WMI_WOW_FLAG_SEND_PM_PME */\n'
+        'volatile uint32_t elden_wow_extra_events = 0u;\n'
+        'static volatile uint32_t g_wifi_wow_pat_mask = 0x3u; /* bit0=dst_mac(6B), bit1=ipv4_dst(nonQoS+QoS) */\n'
+        'void cfg80211_report_wowlan_wakeup(struct wireless_dev *wdev, struct cfg80211_wowlan_wakeup *wakeup, gfp_t gfp) {\n'
+        '  (void)wdev; (void)wakeup; (void)gfp;\n'
+        '}\n'
+        'void nw_wifi_set_ipv4(uint32_t ipv4_be) { __atomic_store_n(&g_wifi_ipv4_be, ipv4_be, __ATOMIC_RELEASE); }\n'
+        'void nw_wifi_pm_config(uint32_t wow_flags, uint32_t extra_events, uint32_t pat_mask) {\n'
+        '  __atomic_store_n(&elden_wow_enable_flags, wow_flags, __ATOMIC_RELEASE);\n'
+        '  __atomic_store_n(&elden_wow_extra_events, extra_events, __ATOMIC_RELEASE);\n'
+        '  __atomic_store_n(&g_wifi_wow_pat_mask, pat_mask, __ATOMIC_RELEASE);\n'
+        '  lx_log(6, "wifi: pm config flags=0x%x ev=0x%x pat=0x%x", wow_flags, extra_events, pat_mask);\n'
+        '}\n'
+        'int nw_wifi_pm_suspend(int enable_wow_wake) {\n'
+        '  if (__atomic_load_n(&g_wifi_pm_suspended, __ATOMIC_ACQUIRE)) return 0;\n'
+        '  if (!g_hw || nw_wifi_stats.stage < 4) return -ENODEV;\n'
+        '  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0);\n'
+        '  if (!ar || !ar->ab || !ar->wmi || !ar->wmi->wmi_ab) return -ENODEV;\n'
+        '  if (!test_bit(WMI_TLV_SERVICE_WOW, ar->wmi->wmi_ab->svc_map)) {\n'
+        '    lx_log(4, "wifi: pm suspend skipped (WMI_TLV_SERVICE_WOW not set)");\n'
+        '    return -EOPNOTSUPP;\n'
+        '  }\n'
+        '  struct cfg80211_wowlan wowlan;\n'
+        '  memset(&wowlan, 0, sizeof(wowlan));\n'
+        '  wowlan.disconnect = true;\n'
+        '  uint8_t pat_mac[6] = {};\n'
+        '  uint8_t pat_mac_mask[1] = { 0x3fu };\n'
+        '  uint8_t pat_ip4[4] = {};\n'
+        '  uint8_t pat_ip4_mask[1] = { 0x0fu };\n'
+        '  struct cfg80211_pkt_pattern pats[3];\n'
+        '  memset(pats, 0, sizeof(pats));\n'
+        '  uint32_t ip4 = __atomic_load_n(&g_wifi_ipv4_be, __ATOMIC_ACQUIRE);\n'
+        '  uint32_t pmask = __atomic_load_n(&g_wifi_wow_pat_mask, __ATOMIC_ACQUIRE);\n'
+        '  bool have_sta = false;\n'
+        '  wiphy_lock(g_hw->wiphy);\n'
+        '  struct ath12k_link_vif *arvif;\n'
+        '  list_for_each_entry(arvif, &ar->arvifs, list) {\n'
+        '    if (arvif != &arvif->ahvif->deflink) continue;\n'
+        '    if (arvif->ahvif->vdev_type != WMI_VDEV_TYPE_STA || !arvif->is_up) continue;\n'
+        '    struct ieee80211_vif *vif = arvif->ahvif->vif;\n'
+        '    if (vif) {\n'
+        '      if (ip4) {\n'
+        '        vif->cfg.arp_addr_list[0] = ip4;\n'
+        '        vif->cfg.arp_addr_cnt = 1;\n'
+        '      } else {\n'
+        '        vif->cfg.arp_addr_cnt = 0;\n'
+        '      }\n'
+        '      memcpy(pat_mac, vif->addr, 6);\n'
+        '      have_sta = true;\n'
+        '    }\n'
+        '  }\n'
+        '  int npat = 0;\n'
+        '  if (enable_wow_wake && have_sta) {\n'
+        '    if (pmask & 1u) {\n'
+        '      pats[npat].pattern = pat_mac;\n'
+        '      pats[npat].mask = pat_mac_mask;\n'
+        '      pats[npat].pattern_len = 6;\n'
+        '      pats[npat].pkt_offset = 0;\n'
+        '      npat++;\n'
+        '    }\n'
+        '    if ((pmask & 2u) && ip4) {\n'
+        '      memcpy(pat_ip4, &ip4, 4);\n'
+        '      /* IPv4 dst IP in 802.3 = offset 30 -> non-QoS 802.11 offset 48, QoS 802.11 offset 50 */\n'
+        '      pats[npat].pattern = pat_ip4;\n'
+        '      pats[npat].mask = pat_ip4_mask;\n'
+        '      pats[npat].pattern_len = 4;\n'
+        '      pats[npat].pkt_offset = 30;\n'
+        '      npat++;\n'
+        '      pats[npat].pattern = pat_ip4;\n'
+        '      pats[npat].mask = pat_ip4_mask;\n'
+        '      pats[npat].pattern_len = 4;\n'
+        '      pats[npat].pkt_offset = 32;\n'
+        '      npat++;\n'
+        '    }\n'
+        '    if (npat > 0) {\n'
+        '      wowlan.patterns = pats;\n'
+        '      wowlan.n_patterns = npat;\n'
+        '    }\n'
+        '  }\n'
+        '  int rc = ath12k_wow_op_suspend(g_hw, &wowlan);\n'
+        '  wiphy_unlock(g_hw->wiphy);\n'
+        '  if (rc == 0) __atomic_store_n(&g_wifi_pm_suspended, 1, __ATOMIC_RELEASE);\n'
+        '  struct mhi_controller *mc = ath12k_pci_priv(ar->ab)->mhi_ctrl;\n'
+        '  lx_log(6, "wifi: pm suspend rc=%d sta=%d wow_pat=%d ip4=%08x flg=0x%x ev=0x%x mhi_st=%d M0=%u M2=%u M3=%u wake=%d",\n'
+        '         rc, have_sta ? 1 : 0, wowlan.n_patterns, ip4,\n'
+        '         __atomic_load_n(&elden_wow_enable_flags, __ATOMIC_ACQUIRE),\n'
+        '         __atomic_load_n(&elden_wow_extra_events, __ATOMIC_ACQUIRE),\n'
+        '         mc ? (int)mc->dev_state : -1, mc ? mc->M0 : 0u, mc ? mc->M2 : 0u, mc ? mc->M3 : 0u,\n'
+        '         mc ? atomic_read(&mc->dev_wake) : -1);\n'
+        '  return rc;\n'
+        '}\n'
+        'int nw_wifi_pm_resume(void) {\n'
+        '  if (!__atomic_load_n(&g_wifi_pm_suspended, __ATOMIC_ACQUIRE)) return 0;\n'
+        '  if (!g_hw || nw_wifi_stats.stage < 4) return -ENODEV;\n'
+        '  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0);\n'
+        '  int ps_resync = 0;\n'
+        '  wiphy_lock(g_hw->wiphy);\n'
+        '  int rc = ath12k_wow_op_resume(g_hw);\n'
+        '  if (rc == 0 && ar && __atomic_load_n(&elden_ath12k_ps_active, __ATOMIC_ACQUIRE)) {\n'
+        '    /* Round 24C4: Bounce STA PS (DISABLED -> ENABLED) right after WoW resume so Peach sends\n'
+        '     * a fresh PM=0/PM=1 NULL sync to the AP and never stalls broadcast ARP after long sleep. */\n'
+        '    struct ath12k_link_vif *arvif;\n'
+        '    list_for_each_entry(arvif, &ar->arvifs, list) {\n'
+        '      if (arvif != &arvif->ahvif->deflink) continue;\n'
+        '      if (arvif->ahvif->vdev_type != WMI_VDEV_TYPE_STA || !arvif->is_up) continue;\n'
+        '      if (ath12k_wmi_pdev_set_ps_mode(ar, arvif->vdev_id, WMI_STA_PS_MODE_DISABLED) == 0) {\n'
+        '        lx_pump();\n'
+        '        (void)ath12k_wmi_pdev_set_ps_mode(ar, arvif->vdev_id, WMI_STA_PS_MODE_ENABLED);\n'
+        '        ps_resync++;\n'
+        '      }\n'
+        '    }\n'
+        '  }\n'
+        '  wiphy_unlock(g_hw->wiphy);\n'
+        '  __atomic_store_n(&g_wifi_pm_suspended, 0, __ATOMIC_RELEASE);\n'
+        '  struct mhi_controller *mc = (ar && ar->ab) ? ath12k_pci_priv(ar->ab)->mhi_ctrl : NULL;\n'
+        '  lx_log(6, "wifi: pm resume rc=%d ps_sync=%d mhi_st=%d M0=%u M2=%u M3=%u wake=%d",\n'
+        '         rc, ps_resync, mc ? (int)mc->dev_state : -1, mc ? mc->M0 : 0u, mc ? mc->M2 : 0u, mc ? mc->M3 : 0u,\n'
+        '         mc ? atomic_read(&mc->dev_wake) : -1);\n'
+        '  lx_pump();\n'
+        '  return rc;\n'
+        '}',
+        1,
+    )
+    nwwifi_c.write_text(nww_txt)
+
     (module / 'out/elden-24b156-prepared.json').write_text(json.dumps(identity, indent=2) + '\n')
     print('[stage] prepared Peach HW2.0 component tree cleanly')
     return module
@@ -741,6 +1133,7 @@ def build_kernel_runtime(module: Path, out: Path) -> Path:
         '-fno-common', '-fno-strict-aliasing', '-fwrapv', '-fno-stack-protector',
         '-fno-delete-null-pointer-checks', '-mgeneral-regs-only', '-momit-leaf-frame-pointer',
         '-std=gnu11', '-w', '-Werror=implicit-function-declaration',
+        '-DCONFIG_PM=1', '-DCONFIG_PM_SLEEP=1',
         '-DCONFIG_POWER_SEQUENCING_QCOM_WCN=1',
         '-DCONFIG_CFG80211=1', '-DCONFIG_MAC80211=1',
         '-DCONFIG_MAC80211_STA_HASH_MAX_SIZE=0', '-DCONFIG_MAC80211_RC_DEFAULT=""',
@@ -811,6 +1204,7 @@ def build_kernel_runtime(module: Path, out: Path) -> Path:
         '_nw_wifi_scan', '_nw_wifi_scan_frequencies', '_nw_wifi_abort_scan', '_nw_wifi_bss_count', '_nw_wifi_bss_get',
         '_nw_wifi_connect', '_nw_wifi_disconnect', '_nw_wifi_tx', '_nw_wifi_status_get', '_nw_wifi_where',
         '_nw_wifi_power', '_nw_wifi_set_power_save', '_nw_wifi_set_screen_off', '_nw_wifi_pm_stats',
+        '_nw_wifi_set_ipv4', '_nw_wifi_pm_config', '_nw_wifi_pm_suspend', '_nw_wifi_pm_resume',
         '_nw_wifi_tx_packet', '_nw_wifi_link_state', '_nw_wifi_tx_reasons',
         '_nw_wifi_buffer_stats_get', '_nw_wifi_buffer_pool_configure', '_nw_wifi_buffer_pool_trim',
         '_nw_wifi_irq_mode', '_nw_wifi_irq_pending', '_nw_wifi_wait_ms', '_nw_wifi_poll',

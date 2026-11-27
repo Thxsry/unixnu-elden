@@ -146,7 +146,7 @@ MEMBERS = [
     'Wcn7861Peripheral.o', 'Wcn7861Startup.o', 'Wcn7861Hci.o',
     'UartPlatform.o', 'UartBackend.o', 'EldenBtPhase1Probe.o',
     'BtIbs.o', 'BtBridge.o', 'EldenBtHost24B156.o',
-    'EldenUsbHostHw.o', 'EldenUsbTypecRole.o', 'EldenUsbXhciSmmu.o',
+    'EldenUsbHostHw.o', 'EldenI2c5Dma.o', 'EldenUsbTypecRole.o', 'EldenUsbXhciSmmu.o',
     'EldenUsbXhciDevice.late.o', 'elden-xhci-bindings.o', 'elden-xhci-addresses.o',
     'EldenUsbXhciProbe.o',
     'EldenWl2868c.o', 'EldenCamCci.o', 'EldenCamSensor.o', 'EldenCamProbe.o',
@@ -225,7 +225,7 @@ run(recipe_cmd(rec_cpp, BT_P2_DIR / 'EldenBtHost24B156.cpp', WORK / 'EldenBtHost
 
 # USB-C Host OTG Phase 2 (EldenUsbHostHw + Type-C role + SMMU + AppleUSBXHCI subclass + zero-ctor probe)
 run(recipe_cmd(rec_c, USBH_P1_DIR / 'EldenUsbHostHw.c', WORK / 'EldenUsbHostHw.o') + c_common + usbh_inc, cwd=rec_c['directory'])
-for src in ('EldenUsbTypecRole.c', 'EldenUsbXhciSmmu.c'):
+for src in ('EldenI2c5Dma.c', 'EldenUsbTypecRole.c', 'EldenUsbXhciSmmu.c'):
     run(recipe_cmd(rec_c, USBH_P2_DIR / src, WORK / (Path(src).stem + '.o')) + c_common + usbh_inc, cwd=rec_c['directory'])
 for src in ('EldenUsbXhciDevice.cpp', 'EldenUsbXhciProbe.cpp'):
     run(recipe_cmd(rec_cpp, USBH_P2_DIR / src, WORK / (Path(src).stem + '.o')) + cpp_common + ['-mgeneral-regs-only'] + usbh_inc, cwd=rec_cpp['directory'])

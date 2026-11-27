@@ -33,7 +33,7 @@
 extern "C" {
 __attribute__((weak)) volatile uint32_t sm8750_gcc_vote_owner;
 void flush_dcache64(addr64_t addr, unsigned count, int phys);
-void invalidate_dcache64(addr64_t addr, unsigned count, int phys);
+void flush_dcache64(addr64_t addr, unsigned count, int phys);
 }
 
 namespace {
@@ -255,7 +255,7 @@ static void i2c5CacheClean(void *, uint64_t phys, uint32_t len)
 
 static void i2c5CacheInvalidate(void *, uint64_t phys, uint32_t len)
 {
-    invalidate_dcache64((addr64_t)phys, len < 64u ? 64u : len, 1);
+    flush_dcache64((addr64_t)phys, len < 64u ? 64u : len, 1);
 }
 
 static int surveyPtn3222ViaSeDma(UsbXhciProbeState *st)

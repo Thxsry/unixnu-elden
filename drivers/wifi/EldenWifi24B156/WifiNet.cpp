@@ -1127,6 +1127,23 @@ void autoJoin(void *, wait_result_t) {
 
 }  // namespace
 
+// Return en0's primary IPv4 address in network byte order (0 if none), for WoWLAN ARP offload.
+extern "C" uint32_t sheng_wifi_net_get_ipv4(void) {
+  if (!gIf) return 0u;
+  uint32_t addr = 0u;
+  ifaddr_t *list = nullptr;
+  if (!ifnet_get_address_list_family(gIf, &list, AF_INET) && list) {
+    if (list[0]) {
+      struct sockaddr_in a;
+      memset(&a, 0, sizeof a);
+      if (!ifaddr_address(list[0], reinterpret_cast<struct sockaddr *>(&a), sizeof a))
+        addr = a.sin_addr.s_addr;
+    }
+    ifnet_free_address_list(list);
+  }
+  return addr;
+}
+
 // Pull a bounded batch of TX packets from XNU's classq/FQ-CoDel send queue on the Wi-Fi worker thread.
 extern "C" bool sheng_wifi_net_pull_tx(void) {
 #if SHENG_WIFI_ETHERNET

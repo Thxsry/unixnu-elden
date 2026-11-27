@@ -30,7 +30,7 @@ Target OS: **iPadOS 27.2.1 (`24B156`, `arm64e`, 4 KiB native XNU + prelinked `MH
 ### 4. WCN7861 Wi-Fi 7
 - **Transport:** SM8750P PCIe RC + MHI + QRTR + 4K SMMU + `ath12k` Peach runtime (`wifi=3`).
 - **Firmware:** Loaded strictly read-only at boot from UFS LUN 4 `modem_a` (`image/peach/*`).
-- **Userspace & Power Management:** `wpa_supplicant 2.12` LaunchDaemon bridged into iPadOS CoreWiFi + Round 21–23 WMI STA PS (`vif_cfg_changed` fix), PCIe0 ASPM L1/L1SS + MHI M2 (`mhi_st=4, M2=1`, deferred L1SS).
+- **Userspace & Power Management:** `wpa_supplicant 2.12` LaunchDaemon bridged into iPadOS CoreWiFi + Rounds 21–24C4b WMI STA PS (`vif_cfg_changed` fix), PCIe0 ASPM L1/L1SS + MHI M2 (`mhi_st=4, M2=1`, deferred L1SS), plus mainline `ath12k` WoWLAN (`wow.c`) / `mac80211:pm.c` / MHI `M3` suspend-resume (`ps_sync=1`, ARP offload, HW BC/MC filter, 30 s NULL keepalive, `INTID 172/240` PME/WAKE# storm-guarded ISRs, 5/5 M3 + 30/30 pings + 11/11 HTTP `/health` PASS).
 
 ### 5. Dual AW88461 Stereo Speakers + WCD9395 Dual Analog Mics (CoreAudio)
 - **Output:** Dual Awinic AW88461 Smart PAs (Left I2C `0x34`, Right I2C `0x37`, Music ACF profile PID `0x2308`) driven via AudioReach + `EldenAudioDevice` (`IOAudio2Device`, 197/197 PAC vtable slots audited). Calibrated daytime curve: -36..0 dB (`elden-audio=3`, `elden-audio-vol-max=960`, `elden-audio-ceil=6`).
@@ -62,9 +62,9 @@ Target OS: **iPadOS 27.2.1 (`24B156`, `arm64e`, 4 KiB native XNU + prelinked `MH
 
 ### 12. Physical Buttons, PMIC Battery/RTC, Thermal Governor & Standby Power Progression
 - **Buttons & RTC (`drivers/buttons/`, `drivers/battery/`):** Power/Vol± (`elden-btns=2`, 5 s 3-key fastboot combo), PMIC GLINK dual-cell battery telemetry (`batt=3`), permanent RTC auto-reanchor (`_PESetUTCTimeOfDay` weak hook verified across `Root-514 → Root-515` cold reboot).
-- **Boot Thermals & Standby Power (`cpugov=3` + Rounds 20–24A):**
+- **Boot Thermals & Standby Power (`cpugov=3` + Rounds 20–24C4b):**
   - Cold-boot peak temperature: **`70.4–73.7 °C`** (`-14 °C`, `0 tier=2`, `0` SCMI errors).
-  - Settled dark-screen standby power: Round 19 `2.497 W` → Round 20 `2.365 W` (A830 `GPU_CX` collapse) → Round 21 `1.915 W` (Wi-Fi WMI STA PS + PCIe0 ASPM L1) → Round 22 `1.077 W` (UFS Auto-Hibern8 + PCIe0 L1SS/MHI M2 + Mic/BT IBS) → Round 23 **`0.525 W`** (Display Level A collapse + shared `mmcx.lvl` arbiter + deferred Wi-Fi L1SS) → Round 24A SM8750 Oryon PSCI 1.1 hierarchical idle (`C4/CL5/SS3`, UFS-safe SN4 floor, dark poller backoff).
+  - Settled dark-screen standby power (USB-C VBUS, Wi-Fi associated): Round 19 `2.497 W` → Round 20 `2.365 W` (A830 `GPU_CX` collapse) → Round 21 `1.915 W` (Wi-Fi WMI STA PS + PCIe0 ASPM L1) → Round 22 `1.077 W` (UFS Auto-Hibern8 + PCIe0 L1SS/MHI M2 + Mic/BT IBS) → Round 23 `0.525 W` (Display Level A collapse + shared `mmcx.lvl` arbiter + deferred Wi-Fi L1SS) → Round 24B3 `0.326–0.349 W` (`62–66 mA`, Oryon PSCI 1.1 `C4/CL5/SS3` + APSS RSC DRV-2 `SLEEP_TCS`/`WAKE_TCS` + UFS H8 `SS3` gate) → Round 24C4b **`0.248 W` (`47 mA @ 5.271 V`, -90.1%)** (stock iPadOS 27 `IOPMrootDomain` S2Idle + mainline `ath12k` WoWLAN / MHI `M3` + `ps_sync=1`, `spikes_total=0 @ 625 µs`).
 
 ### 13. AppSync Security, `EldenBootV2`, UEFI v2 & Stripped `RELEASE` Parity
 - **AppSync (`apps/AppSync/`):** Dynamic per-CDHash user-app trust + `unixnu-appinst` / `unixnu-appinstd` + `build-appsync-v32-prep.py` security hardening (never logs plaintext LAN token on serial console, loopback-only `GET /local/token`, RELEASE loopback-only default unless opt-in file/flag exists, 4K SHA-256 ad-hoc signed).
