@@ -114,6 +114,9 @@ uint32_t elden_iris_hfi_build_image_version(EldenIrisHfi *hfi, void *buf, uint32
 /* Build HFI_PROP_INTRA_FRAME_POWER_COLLAPSE message into buf (capacity >= 68 B). Returns bytes. */
 uint32_t elden_iris_hfi_build_intra_pc(EldenIrisHfi *hfi, uint32_t enable, void *buf, uint32_t cap);
 
+/* Build HFI_CMD_POWER_COLLAPSE message into buf (capacity >= 64 B). Returns bytes. */
+uint32_t elden_iris_hfi_build_sys_pc_prep(EldenIrisHfi *hfi, void *buf, uint32_t cap);
+
 /* Phase 2 session command / property builders (return total packet bytes or 0 on error). */
 uint32_t elden_iris_hfi_build_sess_open(EldenIrisHfi *hfi, uint32_t session_id, void *buf, uint32_t cap);
 uint32_t elden_iris_hfi_build_sess_cmd(EldenIrisHfi *hfi, uint32_t session_id,

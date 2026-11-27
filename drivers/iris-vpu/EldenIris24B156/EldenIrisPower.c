@@ -28,9 +28,11 @@ enum {
 
     ClkEnable     = 1u << 0,
     ClkHwcg       = 1u << 1,
+    ClkAres       = 1u << 2,     /* ARES reset bit in GCC/VIDEOCC CBCRs */
     ClkOff        = 1u << 31,
     ClkFsmMask    = 0x70000000u,
     ClkFsmOn      = 0x20000000u,
+    PllOutMask    = 0x7u,        /* VIDEO_CC_PLL0_USER_CTL outputs [2:0] */
 
     MemInvBit     = 1u << 3,     /* VIDEO_CC_MVS0_FREERUN_CLK mem_enable_invert */
     MemAckMask    = 0x00000c00u, /* GENMASK(11, 10) */
@@ -158,18 +160,24 @@ EldenIrisPwrStatus elden_iris_videocc_init(const EldenIrisPwrIo *io, EldenIrisPw
         return s;
     if (!((opmode & PllOpmodeRun) && (mode & PllOutCtrl) && (mode & PllLockDet))) {
         if ((s = wr32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_OPMODE, 0u)) ||
-            (s = rmw32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_MODE, PllOutCtrl, 0u)) ||
-            (s = wr32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_L_VAL, 0x00440025u)) ||
-            (s = wr32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_ALPHA_VAL, 0x00008000u)) ||
-            (s = wr32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_CONFIG_CTL, 0x19660387u)) ||
-            (s = wr32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_CONFIG_CTL_U, 0x098060a0u)) ||
-            (s = wr32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_CONFIG_CTL_U1, 0xb416cb20u)) ||
-            (s = wr32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_USER_CTL, 0x00000000u)) ||
-            (s = wr32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_USER_CTL_U, 0x00000002u)) ||
-            (s = rmw32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_MODE, PllResetN, PllResetN)) ||
+            (s = rmw32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_MODE, PllOutCtrl, 0u)))
+            return s;
+        /* Only reprogram L/ALPHA/CONFIG_CTL on cold boot (ResetN==0); warm resume from STANDBY
+         * keeps calibration intact and matches Linux alpha_pll_lucid_evo_enable(). */
+        if (!(mode & PllResetN)) {
+            if ((s = wr32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_L_VAL, 0x00440025u)) ||
+                (s = wr32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_ALPHA_VAL, 0x00008000u)) ||
+                (s = wr32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_CONFIG_CTL, 0x19660387u)) ||
+                (s = wr32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_CONFIG_CTL_U, 0x098060a0u)) ||
+                (s = wr32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_CONFIG_CTL_U1, 0xb416cb20u)) ||
+                (s = wr32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_USER_CTL, 0x00000000u)) ||
+                (s = wr32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_USER_CTL_U, 0x00000002u)))
+                return s;
+        }
+        if ((s = rmw32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_MODE, PllResetN, PllResetN)) ||
             (s = wr32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_OPMODE, PllOpmodeRun)) ||
             (s = poll_eq(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_MODE, PllLockDet, PllLockDet, 1500u)) ||
-            (s = rmw32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_USER_CTL, 0x7u, 0x7u)) ||
+            (s = rmw32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_USER_CTL, PllOutMask, PllOutMask)) ||
             (s = rmw32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_MODE, PllOutCtrl, PllOutCtrl)))
             return s;
     }
@@ -317,11 +325,271 @@ EldenIrisPwrStatus elden_iris_vpu_boot_regs(const EldenIrisPwrIo *io,
         (s = wr32(io, diag, EldenIrisBlkIris, IRIS_CPU_CS_X2RPMH, 0u)))
         return s;
 
-    /* Switch MVS0_GDSC to HW_CONTROL after firmware boot. */
+    /* Switch MVS0_GDSC to HW_CONTROL after firmware boot (matches Linux iris_vpu_set_hwmode). */
     diag->step = 23u;
-    if ((s = rmw32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_MVS0_GDSCR, GdscHwCtrl, GdscHwCtrl)))
+    if ((s = wr32(io, diag, EldenIrisBlkIris, IRIS_CPU_CS_AHB_SYNC_RESET,
+                  IRIS_BRIDGE_SW_RESET | IRIS_BRIDGE_HW_RESET_DIS)) ||
+        (s = wr32(io, diag, EldenIrisBlkIris, IRIS_CPU_CS_AHB_SYNC_RESET,
+                  IRIS_BRIDGE_HW_RESET_DIS)) ||
+        (s = wr32(io, diag, EldenIrisBlkIris, IRIS_CPU_CS_AHB_SYNC_RESET, 0u)) ||
+        (s = rmw32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_MVS0_GDSCR, GdscHwCtrl, GdscHwCtrl)))
         return s;
     io->delay_us(io->ctx, 1u);
 
     return EldenIrisPwrOk;
+}
+
+static EldenIrisPwrStatus disable_branch_poll(const EldenIrisPwrIo *io, EldenIrisPwrDiag *d,
+                                              EldenIrisBlock blk, uint32_t off, int allow_hwcg_skip)
+{
+    uint32_t v = 0;
+    EldenIrisPwrStatus s = rd32(io, d, blk, off, &v);
+    if (s) return s;
+    if (v & ClkEnable) {
+        v &= ~ClkEnable;
+        s = wr32(io, d, blk, off, v);
+        if (s) return s;
+    }
+    if (allow_hwcg_skip && (v & ClkHwcg)) return EldenIrisPwrOk;
+    for (uint32_t us = 0; ; ++us) {
+        s = rd32(io, d, blk, off, &v);
+        if (s) return s;
+        if ((v & ClkOff) != 0u) return EldenIrisPwrOk;
+        if (us >= 200u) {
+            d->status = EldenIrisPwrTimeout;
+            return EldenIrisPwrTimeout;
+        }
+        io->delay_us(io->ctx, 1u);
+    }
+}
+
+static EldenIrisPwrStatus disable_gdsc(const EldenIrisPwrIo *io, EldenIrisPwrDiag *d,
+                                       uint32_t gdscr, uint32_t cfg_gdscr, int clear_hw_ctrl)
+{
+    EldenIrisPwrStatus s;
+    if (clear_hw_ctrl) {
+        uint32_t v = 0;
+        if ((s = rd32(io, d, EldenIrisBlkVideocc, gdscr, &v)))
+            return s;
+        if (v & GdscHwCtrl) {
+            if ((s = wr32(io, d, EldenIrisBlkVideocc, gdscr, v & ~GdscHwCtrl)))
+                return s;
+            io->delay_us(io->ctx, 1u);
+            if ((s = poll_eq(io, d, EldenIrisBlkVideocc, cfg_gdscr, CfgGdscPwrUp, CfgGdscPwrUp, 2000u)))
+                return s;
+        }
+    }
+    if ((s = rmw32(io, d, EldenIrisBlkVideocc, gdscr, GdscSwColl, GdscSwColl)))
+        return s;
+    return poll_eq(io, d, EldenIrisBlkVideocc, cfg_gdscr, CfgGdscPwrUp, 0u, 2000u);
+}
+
+static EldenIrisPwrStatus noc_lpi_power_down(const EldenIrisPwrIo *io, EldenIrisPwrDiag *d,
+                                             uint32_t ctrl_reg, uint32_t stat_reg)
+{
+    EldenIrisPwrStatus s;
+    uint32_t v = 0;
+    for (uint32_t count = 0; count < 1000u; ++count) {
+        if ((s = wr32(io, d, EldenIrisBlkIris, ctrl_reg, IRIS_NOC_LPI_REQ_DOWN)))
+            return s;
+        io->delay_us(io->ctx, 15u);
+        if ((s = rd32(io, d, EldenIrisBlkIris, stat_reg, &v)))
+            return s;
+        if ((v & IRIS_NOC_LPI_DONE) || !(v & (IRIS_NOC_LPI_DENY | IRIS_NOC_LPI_ACTIVE)))
+            break;
+        if ((s = wr32(io, d, EldenIrisBlkIris, ctrl_reg, 0u)))
+            return s;
+        io->delay_us(io->ctx, 15u);
+    }
+    s = poll_eq(io, d, EldenIrisBlkIris, stat_reg, IRIS_NOC_LPI_DONE, IRIS_NOC_LPI_DONE, 2000u);
+    (void)wr32(io, d, EldenIrisBlkIris, ctrl_reg, 0u);
+    return s;
+}
+
+EldenIrisPwrStatus elden_iris_vpu_check_pc_ready(const EldenIrisPwrIo *io,
+                                                 int *need_cmd,
+                                                 uint32_t *out_ctrl,
+                                                 uint32_t *out_tz_cpu,
+                                                 EldenIrisPwrDiag *diag)
+{
+    if (!io || !io->read32 || !need_cmd || !diag)
+        return EldenIrisPwrArg;
+    *diag = (EldenIrisPwrDiag){0};
+    *need_cmd = 0;
+    uint32_t ctrl = 0, tz = 0;
+    EldenIrisPwrStatus s;
+    diag->step = 30u;
+    if ((s = rd32(io, diag, EldenIrisBlkIris, IRIS_CTRL_STATUS, &ctrl)))
+        return s;
+    diag->ctrl_status = ctrl;
+    if (out_ctrl) *out_ctrl = ctrl;
+    if (ctrl & IRIS_CTRL_STATUS_PC_READY) {
+        if (out_tz_cpu) (void)rd32(io, diag, EldenIrisBlkIris, IRIS_WRAPPER_TZ_CPU_STATUS, out_tz_cpu);
+        return EldenIrisPwrOk;
+    }
+    if ((s = rd32(io, diag, EldenIrisBlkIris, IRIS_WRAPPER_TZ_CPU_STATUS, &tz)))
+        return s;
+    if (out_tz_cpu) *out_tz_cpu = tz;
+    if (!(tz & 1u) || !(ctrl & IRIS_CTRL_STATUS_IDLE_BIT)) {
+        diag->status = EldenIrisPwrBusy;
+        return EldenIrisPwrBusy;
+    }
+    *need_cmd = 1;
+    return EldenIrisPwrOk;
+}
+
+EldenIrisPwrStatus elden_iris_vpu_wait_pc_ready(const EldenIrisPwrIo *io, EldenIrisPwrDiag *diag)
+{
+    if (!io || !io->read32 || !io->delay_us || !diag)
+        return EldenIrisPwrArg;
+    *diag = (EldenIrisPwrDiag){0};
+    EldenIrisPwrStatus s;
+    uint32_t v = 0;
+
+    diag->step = 31u;
+    for (uint32_t i = 0; i < 20u; ++i) {
+        if ((s = rd32(io, diag, EldenIrisBlkIris, IRIS_CTRL_STATUS, &v)))
+            return s;
+        diag->ctrl_status = v;
+        if (v & IRIS_CTRL_STATUS_PC_READY) break;
+        io->delay_us(io->ctx, 250u);
+    }
+    if (!(v & IRIS_CTRL_STATUS_PC_READY)) {
+        diag->status = EldenIrisPwrTimeout;
+        return EldenIrisPwrTimeout;
+    }
+
+    diag->step = 32u;
+    for (uint32_t i = 0; i < 20u; ++i) {
+        if ((s = rd32(io, diag, EldenIrisBlkIris, IRIS_WRAPPER_TZ_CPU_STATUS, &v)))
+            return s;
+        if (v & 1u) return EldenIrisPwrOk;
+        io->delay_us(io->ctx, 250u);
+    }
+    diag->status = EldenIrisPwrTimeout;
+    return EldenIrisPwrTimeout;
+}
+
+EldenIrisPwrStatus elden_iris_vpu_mask_irqs(const EldenIrisPwrIo *io, EldenIrisPwrDiag *diag)
+{
+    if (!io || !io->read32 || !io->write32 || !diag)
+        return EldenIrisPwrArg;
+    *diag = (EldenIrisPwrDiag){0};
+    diag->step = 33u;
+    return rmw32(io, diag, EldenIrisBlkIris, IRIS_WRAPPER_INTR_MASK,
+                 IRIS_INTR_A2H | IRIS_INTR_A2HWD, IRIS_INTR_A2H | IRIS_INTR_A2HWD);
+}
+
+EldenIrisPwrStatus elden_iris_vpu_power_off(const EldenIrisPwrIo *io, EldenIrisPwrDiag *diag)
+{
+    if (!io || !io->read32 || !io->write32 || !io->delay_us || !diag)
+        return EldenIrisPwrArg;
+    *diag = (EldenIrisPwrDiag){0};
+    EldenIrisPwrStatus s = EldenIrisPwrOk;
+    EldenIrisPwrStatus first_err = EldenIrisPwrOk;
+
+    /* 1. iris_vpu35_power_off_hw -> iris_vpu33_power_off_hardware */
+    diag->step = 40u;
+    uint32_t pwr_st = 0;
+    if ((s = rd32(io, diag, EldenIrisBlkIris, IRIS_WRAPPER_CORE_PWR_STAT, &pwr_st)) == EldenIrisPwrOk &&
+        (pwr_st & (1u << 1)) != 0u) {
+        uint32_t clk_cfg = 0;
+        if (rd32(io, diag, EldenIrisBlkIris, IRIS_WRAPPER_CORE_CLK_CFG, &clk_cfg) == EldenIrisPwrOk && clk_cfg)
+            (void)wr32(io, diag, EldenIrisBlkIris, IRIS_WRAPPER_CORE_CLK_CFG, 0u);
+        int pipes_idle = 1;
+        for (uint32_t i = 0; i < IRIS_NUM_VPP_PIPES; ++i) {
+            if (poll_eq(io, diag, EldenIrisBlkIris, IRIS_VCODEC_SS_IDLE_0 + 4u * i,
+                        IRIS_VCODEC_SS_IDLE_BIT, IRIS_VCODEC_SS_IDLE_BIT, 20000u) != EldenIrisPwrOk) {
+                pipes_idle = 0;
+                break;
+            }
+        }
+        if (pipes_idle &&
+            noc_lpi_power_down(io, diag, IRIS_AON_MVP_LPI_CTRL, IRIS_AON_MVP_LPI_STAT) == EldenIrisPwrOk) {
+            (void)wr32(io, diag, EldenIrisBlkIris, IRIS_CPU_CS_AHB_SYNC_RESET,
+                       IRIS_BRIDGE_SW_RESET | IRIS_BRIDGE_HW_RESET_DIS);
+            (void)wr32(io, diag, EldenIrisBlkIris, IRIS_CPU_CS_AHB_SYNC_RESET,
+                       IRIS_BRIDGE_HW_RESET_DIS);
+            (void)wr32(io, diag, EldenIrisBlkIris, IRIS_CPU_CS_AHB_SYNC_RESET, 0u);
+        }
+    }
+
+    /* Disable MVS0 HW_CONTROL, gate MVS0_CLK, collapse MVS0_GDSC, gate MVS0_FREERUN(mem) & AXI0. */
+    diag->step = 41u;
+    {
+        uint32_t v = 0;
+        if ((s = rd32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_MVS0_GDSCR, &v)) == EldenIrisPwrOk &&
+            (v & GdscHwCtrl)) {
+            (void)wr32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_MVS0_GDSCR, v & ~GdscHwCtrl);
+            io->delay_us(io->ctx, 1u);
+            (void)poll_eq(io, diag, EldenIrisBlkVideocc, IRIS_VCC_MVS0_CFG_GDSCR,
+                          CfgGdscPwrUp, CfgGdscPwrUp, 2000u);
+        }
+    }
+    diag->step = 42u;
+    (void)disable_branch_poll(io, diag, EldenIrisBlkVideocc, IRIS_VCC_MVS0_CLK, 1);
+    diag->step = 43u;
+    if ((s = disable_gdsc(io, diag, IRIS_VCC_MVS0_GDSCR, IRIS_VCC_MVS0_CFG_GDSCR, 0)) && !first_err)
+        first_err = s;
+    diag->step = 44u;
+    /* clk_branch2_mem_disable(mem_enable_invert=true): SET BIT(3) of +0x8090 before branch disable. */
+    (void)rmw32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_MVS0_FREERUN_MEM, MemInvBit, MemInvBit);
+    (void)disable_branch_poll(io, diag, EldenIrisBlkVideocc, IRIS_VCC_MVS0_FREERUN_CLK, 0);
+    diag->step = 45u;
+    (void)disable_branch_poll(io, diag, EldenIrisBlkGcc, IRIS_GCC_VIDEO_AXI0_CLK, 0);
+
+    /* 2. iris_vpu35_vpu4x_power_off_controller */
+    diag->step = 46u;
+    (void)wr32(io, diag, EldenIrisBlkIris, IRIS_CPU_CS_X2RPMH,
+               IRIS_X2RPMH_MSK_TENSILICA | IRIS_X2RPMH_MSK_CORE_PWR_ON);
+    (void)wr32(io, diag, EldenIrisBlkIris, IRIS_WRAPPER_CPU_LPI_CTRL, IRIS_NOC_LPI_REQ_DOWN);
+    if (poll_eq(io, diag, EldenIrisBlkIris, IRIS_WRAPPER_CPU_LPI_STAT,
+                IRIS_NOC_LPI_DONE, IRIS_NOC_LPI_DONE, 2000u) == EldenIrisPwrOk) {
+        (void)wr32(io, diag, EldenIrisBlkIris, IRIS_WRAPPER_CPU_LPI_CTRL, 0u);
+        diag->step = 47u;
+        if (noc_lpi_power_down(io, diag, IRIS_AON_CTL_LPI_CTRL, IRIS_AON_CTL_LPI_STAT) == EldenIrisPwrOk) {
+            diag->step = 48u;
+            (void)wr32(io, diag, EldenIrisBlkIris, IRIS_WRAPPER_DBG_LPI_CTRL, 0u);
+            (void)poll_eq(io, diag, EldenIrisBlkIris, IRIS_WRAPPER_DBG_LPI_STAT, 0xffffffffu, 0u, 2000u);
+        }
+    }
+
+    diag->step = 49u;
+    (void)disable_branch_poll(io, diag, EldenIrisBlkVideocc, IRIS_VCC_MVS0C_CLK, 0);
+    (void)disable_branch_poll(io, diag, EldenIrisBlkVideocc, IRIS_VCC_MVS0C_FREERUN_CLK, 0);
+    (void)disable_branch_poll(io, diag, EldenIrisBlkGcc, IRIS_GCC_VIDEO_AXI1_CLK, 0);
+
+    diag->step = 50u;
+    if ((s = disable_gdsc(io, diag, IRIS_VCC_MVS0C_GDSCR, IRIS_VCC_MVS0C_CFG_GDSCR, 0)) && !first_err)
+        first_err = s;
+
+    /* Pulse SM8750 sm8750_clk_reset_table (bus0/AXI0, bus1/AXI1, MVS0C_FREERUN, MVS0_FREERUN ARES). */
+    diag->step = 51u;
+    (void)rmw32(io, diag, EldenIrisBlkGcc, IRIS_GCC_VIDEO_AXI0_CLK, ClkAres, ClkAres);
+    (void)rmw32(io, diag, EldenIrisBlkGcc, IRIS_GCC_VIDEO_AXI1_CLK, ClkAres, ClkAres);
+    (void)rmw32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_MVS0C_FREERUN_CLK, ClkAres, ClkAres);
+    (void)rmw32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_MVS0_FREERUN_CLK, ClkAres, ClkAres);
+    io->delay_us(io->ctx, 2u);
+    (void)rmw32(io, diag, EldenIrisBlkGcc, IRIS_GCC_VIDEO_AXI0_CLK, ClkAres, 0u);
+    (void)rmw32(io, diag, EldenIrisBlkGcc, IRIS_GCC_VIDEO_AXI1_CLK, ClkAres, 0u);
+    (void)rmw32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_MVS0C_FREERUN_CLK, ClkAres, 0u);
+    (void)rmw32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_MVS0_FREERUN_CLK, ClkAres, 0u);
+
+    /* 3. Park MVS0_CLK_SRC on safe XO source (clk_rcg2_shared_disable) and put PLL0 in STANDBY. */
+    diag->step = 52u;
+    if (rmw32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_MVS0_CMD_RCGR, RcgForceEn, RcgForceEn) == EldenIrisPwrOk &&
+        poll_eq(io, diag, EldenIrisBlkVideocc, IRIS_VCC_MVS0_CMD_RCGR, RcgRootOff | RcgForceEn, RcgForceEn, 500u) == EldenIrisPwrOk) {
+        (void)rmw32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_MVS0_CFG_RCGR, RcgCfgMask, 0u);
+        (void)rmw32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_MVS0_CMD_RCGR, RcgUpdate, RcgUpdate);
+        (void)poll_eq(io, diag, EldenIrisBlkVideocc, IRIS_VCC_MVS0_CMD_RCGR, RcgUpdate, 0u, 500u);
+    }
+    (void)rmw32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_MVS0_CMD_RCGR, RcgForceEn, 0u);
+    (void)poll_eq(io, diag, EldenIrisBlkVideocc, IRIS_VCC_MVS0_CMD_RCGR, RcgForceEn, 0u, 500u);
+
+    diag->step = 53u;
+    (void)rmw32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_MODE, PllOutCtrl, 0u);
+    (void)rmw32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_USER_CTL, PllOutMask, 0u);
+    (void)wr32(io, diag, EldenIrisBlkVideocc, IRIS_VCC_PLL0_OPMODE, 0u);
+
+    return first_err;
 }

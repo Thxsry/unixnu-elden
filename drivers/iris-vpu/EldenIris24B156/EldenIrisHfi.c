@@ -165,6 +165,18 @@ uint32_t elden_iris_hfi_build_intra_pc(EldenIrisHfi *hfi, uint32_t enable, void 
     return hdr->size;
 }
 
+uint32_t elden_iris_hfi_build_sys_pc_prep(EldenIrisHfi *hfi, void *buf, uint32_t cap)
+{
+    if (!hfi || !buf || cap < 64u) return 0u;
+    IrisHfiHeader *hdr = (IrisHfiHeader *)buf;
+    hfi_hdr_begin(hdr, 0u, hfi->header_id++);
+    if (hfi_pkt_append(hdr, cap, IRIS_HFI_CMD_POWER_COLLAPSE, 0u,
+                       IRIS_HFI_PAYLOAD_NONE, IRIS_HFI_PORT_NONE,
+                       hfi->packet_id++, NULL, 0u) != 0)
+        return 0u;
+    return hdr->size;
+}
+
 uint32_t elden_iris_hfi_build_sess_open(EldenIrisHfi *hfi, uint32_t session_id, void *buf, uint32_t cap)
 {
     if (!hfi || !buf || !session_id || cap < 68u) return 0u;

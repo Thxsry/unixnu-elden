@@ -28,6 +28,7 @@ void elden_display_set_sleep(int sleeping);
 void elden_touch_suspend(unsigned dsiMode);
 void elden_touch_resume(unsigned dsiMode);
 __attribute__((weak)) void elden_sensors_set_screen_off(int off) { (void)off; }
+__attribute__((weak)) void elden_iris_set_screen_off(int off) { (void)off; }
 }
 
 namespace {
@@ -529,6 +530,7 @@ static void handlePmRequest(unsigned lcdMode, unsigned dsiMode, EldenLcdPm::Requ
         const uint32_t next = EldenLcdPm::nextScreenState(prev, true);
         __atomic_store_n(&pagani_screen_state, next, __ATOMIC_RELEASE);
         elden_sensors_set_screen_off(1);
+        elden_iris_set_screen_off(1);
         IOLog("ELDEN_LCD sleep=1 dsi=%u saved=%u screen_state=%u\n", dsiMode, unsigned(savedLevel), next);
         return;
     }
@@ -550,6 +552,7 @@ static void handlePmRequest(unsigned lcdMode, unsigned dsiMode, EldenLcdPm::Requ
     const uint32_t next = EldenLcdPm::nextScreenState(prev, false);
     __atomic_store_n(&pagani_screen_state, next, __ATOMIC_RELEASE);
     elden_sensors_set_screen_off(0);
+    elden_iris_set_screen_off(0);
 
     // 2. Step 1C/1B: DPU MDP_INTR_EN resume + Dual-DSI wake.
     if (dsiMode >= 1 && !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) {

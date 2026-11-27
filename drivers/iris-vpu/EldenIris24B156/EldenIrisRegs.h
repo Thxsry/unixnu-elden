@@ -105,9 +105,13 @@ extern "C" {
 
 /* Iris VPU35 MMIO offsets (relative to 0x0aa00000) */
 #define IRIS_VCODEC_SS_IDLE_0       0x00070u
+#define IRIS_VCODEC_SS_IDLE_BIT     0x00400000u
+#define IRIS_NUM_VPP_PIPES          4u
 #define IRIS_CPU_CS_A2HSOFTINTCLR   0xa001cu
 #define IRIS_CTRL_INIT              0xa0048u
 #define IRIS_CTRL_STATUS            0xa004cu
+#define IRIS_CTRL_STATUS_PC_READY   0x00000100u
+#define IRIS_CTRL_STATUS_IDLE_BIT   (1u << 30)
 #define IRIS_QTBL_INFO              0xa0050u
 #define IRIS_QTBL_ADDR              0xa0054u
 #define IRIS_CPU_CS_SCIACMDARG3     0xa0058u
@@ -117,14 +121,31 @@ extern "C" {
 #define IRIS_CPU_CS_H2XSOFTINTEN    0xa0148u
 #define IRIS_CPU_IC_SOFTINT         0xa0150u
 #define IRIS_CPU_CS_AHB_SYNC_RESET  0xa0160u
+#define IRIS_BRIDGE_SW_RESET        (1u << 0)
+#define IRIS_BRIDGE_HW_RESET_DIS    (1u << 1)
 #define IRIS_CPU_CS_X2RPMH          0xa0168u
+#define IRIS_X2RPMH_MSK_TENSILICA   (1u << 0)
+#define IRIS_X2RPMH_MSK_CORE_PWR_ON (1u << 1)
 
 #define IRIS_WRAPPER_INTR_STATUS    0xb000cu
 #define IRIS_WRAPPER_INTR_MASK      0xb0010u
+#define IRIS_WRAPPER_DBG_LPI_CTRL   0xb0054u
+#define IRIS_WRAPPER_DBG_LPI_STAT   0xb0058u
+#define IRIS_WRAPPER_CPU_LPI_CTRL   0xb005cu
+#define IRIS_WRAPPER_CPU_LPI_STAT   0xb0060u
 #define IRIS_WRAPPER_SPARE_0        0xb0078u
 #define IRIS_WRAPPER_CORE_PWR_STAT  0xb0080u
 #define IRIS_WRAPPER_CORE_CLK_CFG   0xb0088u
 #define IRIS_WRAPPER_TZ_CPU_STATUS  0xc0010u
+
+#define IRIS_AON_MVP_LPI_CTRL       0xe0000u
+#define IRIS_AON_MVP_LPI_STAT       0xe0004u
+#define IRIS_AON_CTL_LPI_CTRL       0xe002cu
+#define IRIS_AON_CTL_LPI_STAT       0xe0030u
+#define IRIS_NOC_LPI_REQ_DOWN       (1u << 0)
+#define IRIS_NOC_LPI_DONE           (1u << 0)
+#define IRIS_NOC_LPI_DENY           (1u << 1)
+#define IRIS_NOC_LPI_ACTIVE         (1u << 2)
 
 #define IRIS_INTR_A2H               (1u << 2)
 #define IRIS_INTR_A2HWD             (1u << 3)

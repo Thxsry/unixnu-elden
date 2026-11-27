@@ -190,3 +190,5 @@ elden-24b156-v32-union-root-fsid.patch
 elden-24b156-vfs-union-readdir-report.patch
 # Darwin 27 (24B156) NECP signing-identifier-only policy matching + DROP flag 0x08 session retry + dedup fix (fixes Local Network Privacy).
 elden-24b156-necp-signing-id-retry.patch
+# Core-timeout root-cause telemetry (irqstat + panic dump + irispm USB cmd) and elden_usb_putc IRQ-off SMC/DWC3 guard.
+elden-24b156-irq-hygiene-diag.patch

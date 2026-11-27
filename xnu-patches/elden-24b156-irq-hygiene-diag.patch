@@ -1,0 +1,292 @@
+--- a/osfmk/arm/machine_routines_common.c	2026-11-27 13:05:10
++++ b/osfmk/arm/machine_routines_common.c	2026-11-27 13:05:10
+@@ -980,7 +980,93 @@
+ }
+ #endif // !defined(KASAN)
+ 
++struct elden_irq_cpu_stat {
++	uint64_t  max_ticks[2];   /* [0]=irq-masked critical section, [1]=irq handler */
++	uintptr_t max_pc[2];      /* immediate caller / handler addr */
++	uintptr_t max_lr2[2];     /* parent caller / vector */
++	uintptr_t max_lr3[2];     /* grandparent caller / 0 */
++	uint32_t  hist[2][6];     /* <50, <200, <400, <800, <1500, >=1500 us */
++};
++struct elden_irq_spike {
++	uint64_t  ticks;
++	uint64_t  when_ticks;
++	uintptr_t pc1;
++	uintptr_t pc2;
++	uintptr_t pc3;
++	uint32_t  cpu;
++	uint32_t  flags;          /* bit0=handler, bit1=stackshot, [31:8]=tid&0xffffff */
++};
++extern struct elden_irq_cpu_stat elden_irq_stats[8];
++extern struct elden_irq_spike elden_irq_spikes[16];
++extern volatile uint32_t elden_irq_spike_total;
++struct elden_irq_cpu_stat elden_irq_stats[8];
++struct elden_irq_spike elden_irq_spikes[16];
++volatile uint32_t elden_irq_spike_total;
++
+ static inline void
++elden_irq_capture_callers(uintptr_t *o1, uintptr_t *o2, uintptr_t *o3)
++{
++	uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
++	uintptr_t r[3] = {0, 0, 0};
++	for (int d = 0; d < 4 && fp >= 0xfffffff000000000ULL && (fp & 7u) == 0; d++) {
++		uintptr_t next = *(const uintptr_t *)fp;
++		uintptr_t lr = (uintptr_t)VM_KERNEL_STRIP_UPTR(*(const uintptr_t *)(fp + sizeof(uintptr_t)));
++		if (d >= 1 && d <= 3) {
++			r[d - 1] = lr;
++		}
++		if (next <= fp || next - fp > 0x4000u || (next & 7u) != 0) {
++			break;
++		}
++		fp = next;
++	}
++	*o1 = r[0];
++	*o2 = r[1];
++	*o3 = r[2];
++}
++
++static inline void
++elden_irq_record_duration(thread_t thread, uint64_t dur, int_mask_hygiene_flags_t int_flags)
++{
++	const uint32_t cpu = (uint32_t)getCpuDatap()->cpu_number;
++	if (cpu >= 8u || dur == 0) {
++		return;
++	}
++	const unsigned kind = (int_flags & INT_MASK_FROM_HANDLER) ? 1u : 0u;
++	struct elden_irq_cpu_stat *st = &elden_irq_stats[cpu];
++	/* 19.2 MHz bins: 50us=960, 200us=3840, 400us=7680, 800us=15360, 1500us=28800 */
++	unsigned bin = dur < 960u ? 0u : dur < 3840u ? 1u : dur < 7680u ? 2u :
++	    dur < 15360u ? 3u : dur < 28800u ? 4u : 5u;
++	st->hist[kind][bin]++;
++	if (__improbable(dur > st->max_ticks[kind] || dur >= 5760u)) {
++		uintptr_t p1 = 0, p2 = 0, p3 = 0;
++		if (kind) {
++			p1 = thread->machine.int_handler_addr;
++			p2 = thread->machine.int_vector;
++			p3 = (uintptr_t)thread->machine.int_type;
++		} else {
++			elden_irq_capture_callers(&p1, &p2, &p3);
++		}
++		if (dur > st->max_ticks[kind]) {
++			st->max_ticks[kind] = dur;
++			st->max_pc[kind] = p1;
++			st->max_lr2[kind] = p2;
++			st->max_lr3[kind] = p3;
++		}
++		if (dur >= 5760u) { /* >= 300 us @ 19.2 MHz */
++			uint32_t idx = __atomic_fetch_add(&elden_irq_spike_total, 1u, __ATOMIC_RELAXED) & 15u;
++			struct elden_irq_spike *sp = &elden_irq_spikes[idx];
++			sp->ticks = dur;
++			sp->when_ticks = thread->machine.int_timeout.end_mt;
++			sp->pc1 = p1;
++			sp->pc2 = p2;
++			sp->pc3 = p3;
++			sp->cpu = cpu;
++			sp->flags = (uint32_t)int_flags | (((uint32_t)(thread->thread_id & 0xffffffu)) << 8);
++		}
++	}
++}
++
++static inline void
+ __ml_handle_interrupts_disabled_duration(thread_t thread, uint64_t timeout, int_mask_hygiene_flags_t int_flags)
+ {
+ 	const timeout_flags_t flags = ML_TIMEOUT_TIMEBASE_FLAGS;
+@@ -990,6 +1076,7 @@
+ 	}
+ 
+ 	kern_timeout_end(&thread->machine.int_timeout, flags);
++	elden_irq_record_duration(thread, kern_timeout_gross_duration(&thread->machine.int_timeout), int_flags);
+ 
+ 	if (__improbable(interrupt_masked_debug_mode &&
+ 	    kern_timeout_gross_duration(&thread->machine.int_timeout)
+--- a/osfmk/arm64/elden/elden_usb_console.c	2026-11-27 13:05:10
++++ b/osfmk/arm64/elden/elden_usb_console.c	2026-11-27 13:05:10
+@@ -397,6 +397,9 @@
+ 	}
+ 	pet_due();
+ }
++
++extern boolean_t ml_get_interrupts_enabled(void);
++static volatile uint32_t elden_putc_irqoff_skipped;
+ 
+ void
+ elden_usb_putc(char c)
+@@ -406,6 +409,10 @@
+ 	}
+ 	ring_put((uint8_t)c);
+ 	if (c != '\n' || panic_once || pmap_in_ppl()) {
++		return;
++	}
++	if (thread_running && !ml_get_interrupts_enabled()) {
++		__atomic_fetch_add(&elden_putc_irqoff_skipped, 1u, __ATOMIC_RELAXED);
+ 		return;
+ 	}
+ 	if (cpu_number() == ml_get_boot_cpu_number() && trylock(&dev_lock)) {
+@@ -1592,8 +1599,90 @@
+ 	}
+ 	printf("ELDEN-PMSTATS: end\n");
+ }
++
++struct elden_irq_cpu_stat {
++	uint64_t  max_ticks[2];
++	uintptr_t max_pc[2];
++	uintptr_t max_lr2[2];
++	uintptr_t max_lr3[2];
++	uint32_t  hist[2][6];
++};
++struct elden_irq_spike {
++	uint64_t  ticks;
++	uint64_t  when_ticks;
++	uintptr_t pc1;
++	uintptr_t pc2;
++	uintptr_t pc3;
++	uint32_t  cpu;
++	uint32_t  flags;
++};
++extern struct elden_irq_cpu_stat elden_irq_stats[8] __attribute__((weak_import));
++extern struct elden_irq_spike elden_irq_spikes[16] __attribute__((weak_import));
++extern volatile uint32_t elden_irq_spike_total __attribute__((weak_import));
++extern unsigned armcpu_stats_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
++extern void elden_iris_pm_command(const char *args) __attribute__((weak_import));
++static char elden_irqstat_args[32];
++static char elden_irispm_args[64];
+ 
+ static void
++elden_irqstat_command(void)
++{
++	const uint64_t f = freq ? freq : 19200000ull;
++	if (!strcmp(elden_irqstat_args, "reset")) {
++		if (&elden_irq_stats[0] != NULL) {
++			memset(elden_irq_stats, 0, sizeof(struct elden_irq_cpu_stat) * 8u);
++		}
++		if (&elden_irq_spikes[0] != NULL) {
++			memset(elden_irq_spikes, 0, sizeof(struct elden_irq_spike) * 16u);
++		}
++		if (&elden_irq_spike_total != NULL) {
++			__atomic_store_n(&elden_irq_spike_total, 0u, __ATOMIC_RELEASE);
++		}
++		printf("ELDEN-IRQSTAT: reset OK\n");
++		return;
++	}
++	const uint64_t lim = os_atomic_load(&interrupt_masked_timeout, relaxed);
++	printf("ELDEN-IRQSTAT: timeout=%llu ticks (%llu us) putc_irqoff_skip=%u spikes_total=%u\n",
++	    (unsigned long long)lim, (unsigned long long)(lim * 1000000ull / f),
++	    __atomic_load_n(&elden_putc_irqoff_skipped, __ATOMIC_RELAXED),
++	    (&elden_irq_spike_total != NULL) ? __atomic_load_n(&elden_irq_spike_total, __ATOMIC_RELAXED) : 0u);
++	if (armcpu_stats_row) {
++		char row[256];
++		for (unsigned idx = 0; idx < 20u; idx++) {
++			if (!armcpu_stats_row(idx, row, sizeof(row))) {
++				break;
++			}
++			printf("ELDEN-IRQSTAT: %s\n", row);
++		}
++	}
++	if (&elden_irq_stats[0] != NULL) {
++		for (unsigned c = 0; c < 8u; c++) {
++			const struct elden_irq_cpu_stat s = elden_irq_stats[c];
++			printf("ELDEN-IRQSTAT: cpu=%u off_max=%llu us (0x%llx/0x%llx/0x%llx) h=%u/%u/%u/%u/%u/%u | irq_max=%llu us (0x%llx/0x%llx) h=%u/%u/%u/%u/%u/%u\n",
++			    c, (unsigned long long)(s.max_ticks[0] * 1000000ull / f),
++			    (unsigned long long)s.max_pc[0], (unsigned long long)s.max_lr2[0], (unsigned long long)s.max_lr3[0],
++			    s.hist[0][0], s.hist[0][1], s.hist[0][2], s.hist[0][3], s.hist[0][4], s.hist[0][5],
++			    (unsigned long long)(s.max_ticks[1] * 1000000ull / f),
++			    (unsigned long long)s.max_pc[1], (unsigned long long)s.max_lr2[1],
++			    s.hist[1][0], s.hist[1][1], s.hist[1][2], s.hist[1][3], s.hist[1][4], s.hist[1][5]);
++		}
++	}
++	if (&elden_irq_spikes[0] != NULL && &elden_irq_spike_total != NULL) {
++		const uint32_t tot = __atomic_load_n(&elden_irq_spike_total, __ATOMIC_RELAXED);
++		const uint32_t show = tot < 16u ? tot : 16u;
++		for (uint32_t k = 0; k < show; k++) {
++			const uint32_t idx = (tot - show + k) & 15u;
++			const struct elden_irq_spike sp = elden_irq_spikes[idx];
++			printf("ELDEN-IRQSTAT: spike[%u] cpu=%u dur=%llu us flg=0x%x tid=%u t=%llu ms pc=0x%llx/0x%llx/0x%llx\n",
++			    tot - show + k, sp.cpu, (unsigned long long)(sp.ticks * 1000000ull / f),
++			    sp.flags & 0xffu, sp.flags >> 8, (unsigned long long)(sp.when_ticks * 1000ull / f),
++			    (unsigned long long)sp.pc1, (unsigned long long)sp.pc2, (unsigned long long)sp.pc3);
++		}
++	}
++	printf("ELDEN-IRQSTAT: end\n");
++}
++
++static void
+ elden_display_report_worker(void *arg, wait_result_t result __unused)
+ {
+ 	thread_set_thread_name(current_thread(), "elden-report");
+@@ -1623,6 +1712,14 @@
+ 		elden_shot_command();
+ 	} else if ((uintptr_t)arg == 14) {
+ 		elden_pmstats_command();
++	} else if ((uintptr_t)arg == 15) {
++		elden_irqstat_command();
++	} else if ((uintptr_t)arg == 16) {
++		if (elden_iris_pm_command) {
++			elden_iris_pm_command(elden_irispm_args);
++		} else {
++			printf("ELDEN-IRIS-PM: unavailable\n");
++		}
+ 	} else if ((uintptr_t)arg == 8) {
+ 		char out[320];
+ 		if (elden_display_color_command) {
+@@ -1731,6 +1828,14 @@
+ 	} else if (!cmd_overflow && !strcmp(cmd, "pmstats")) {
+ 		elden_display_report_request = 14;
+ 		(void)dwc3_queue(dev(), "\r\nELDEN PMSTATS queued\r\n", 24);
++	} else if (!cmd_overflow && !strncmp(cmd, "irqstat", 7) && (cmd[7] == 0 || cmd[7] == ' ')) {
++		strlcpy(elden_irqstat_args, cmd[7] ? cmd + 8 : "", sizeof(elden_irqstat_args));
++		elden_display_report_request = 15;
++		(void)dwc3_queue(dev(), "\r\nELDEN IRQSTAT queued\r\n", 24);
++	} else if (!cmd_overflow && !strncmp(cmd, "irispm", 6) && (cmd[6] == 0 || cmd[6] == ' ')) {
++		strlcpy(elden_irispm_args, cmd[6] ? cmd + 7 : "", sizeof(elden_irispm_args));
++		elden_display_report_request = 16;
++		(void)dwc3_queue(dev(), "\r\nELDEN IRISPM queued\r\n", 23);
+ 	} else if (!cmd_overflow && !strncmp(cmd, "exittrace ", 10)) {
+ 		int on = (cmd[10] == '1') ? 1 : 0;
+ 		__atomic_store_n(&elden_exit_trace_live, on, __ATOMIC_RELEASE);
+@@ -2080,6 +2185,27 @@
+ 			    (unsigned long long)n->mpidr, ml_get_cpu_number((uint32_t)n->mpidr), (unsigned long long)(n->when - notes[0].when),
+ 			    (unsigned long long)n->caller, (unsigned long long)n->opts, n->dbgcpu, n->text);
+ 		}
++		if (&elden_irq_stats[0] != NULL) {
++			const uint64_t f = freq ? freq : 19200000ull;
++			PLINE("ELDEN PANIC IRQSTAT putc_skip=%u spikes=%u\r\n",
++			    __atomic_load_n(&elden_putc_irqoff_skipped, __ATOMIC_RELAXED),
++			    (&elden_irq_spike_total != NULL) ? __atomic_load_n(&elden_irq_spike_total, __ATOMIC_RELAXED) : 0u);
++			for (unsigned c = 0; c < 8u; c++) {
++				const struct elden_irq_cpu_stat s = elden_irq_stats[c];
++				PLINE("  cpu=%u off_max=%llu us (0x%llx/0x%llx/0x%llx) irq_max=%llu us (0x%llx)\r\n",
++				    c, (unsigned long long)(s.max_ticks[0] * 1000000ull / f),
++				    (unsigned long long)s.max_pc[0], (unsigned long long)s.max_lr2[0], (unsigned long long)s.max_lr3[0],
++				    (unsigned long long)(s.max_ticks[1] * 1000000ull / f), (unsigned long long)s.max_pc[1]);
++			}
++			const uint32_t tot = (&elden_irq_spike_total != NULL) ? __atomic_load_n(&elden_irq_spike_total, __ATOMIC_RELAXED) : 0u;
++			const uint32_t show = tot < 8u ? tot : 8u;
++			for (uint32_t k = 0; k < show; k++) {
++				const struct elden_irq_spike sp = elden_irq_spikes[(tot - show + k) & 15u];
++				PLINE("  spike[%u] cpu=%u dur=%llu us flg=0x%x tid=%u pc=0x%llx/0x%llx/0x%llx\r\n",
++				    tot - show + k, sp.cpu, (unsigned long long)(sp.ticks * 1000000ull / f),
++				    sp.flags & 0xffu, sp.flags >> 8, (unsigned long long)sp.pc1, (unsigned long long)sp.pc2, (unsigned long long)sp.pc3);
++			}
++		}
+ 		if (debug_buf_base && e > p) {
+ 			if (e - p > 32768) {
+ 				p = e - 32768;
+--- a/osfmk/kern/sched_prim.c	2026-11-27 13:05:10
++++ b/osfmk/kern/sched_prim.c	2026-11-27 13:48:00
+@@ -6929,7 +6929,12 @@
+  *	disabling preemption for long periods.
+  */
+ 
+-#define THREAD_UPDATE_SIZE              128
++/*
++ * Cap each pset_lock IRQ-masked runqueue scan pass to 32 threads instead of 128:
++ * sched_clutch_thread_update_scan() already restarts cleanly when full, while
++ * keeping worst-case single-pset IRQ-off hold time 4x shorter under heavy SMP load.
++ */
++#define THREAD_UPDATE_SIZE              32
+ 
+ static thread_t thread_update_array[THREAD_UPDATE_SIZE];
+ static uint32_t thread_update_count = 0;
