@@ -244,12 +244,46 @@ static void test_timeout_poisons_gate(void)
     assert(valid == 0 && raw == 0);
 }
 
+static void test_adaptive_poll_interval(void)
+{
+    /* Screen ON: always 8 ms regardless of idle state. */
+    assert(elden_btn_poll_interval_ms(false, 0, 0, false) == ELDEN_BTN_POLL_MS);
+    assert(elden_btn_poll_interval_ms(false, EldenKeyPower, 0, true) == ELDEN_BTN_POLL_MS);
+
+    /* Screen OFF + fully idle: relax to 40 ms (5x fewer SPMI reads). */
+    assert(elden_btn_poll_interval_ms(true, 0, 0, false) == ELDEN_BTN_SCREEN_OFF_POLL_MS);
+
+    /* Screen OFF + any press, held key, or in-progress debounce: snap immediately back to 8 ms. */
+    assert(elden_btn_poll_interval_ms(true, EldenKeyPower, 0, false) == ELDEN_BTN_POLL_MS);
+    assert(elden_btn_poll_interval_ms(true, 0, EldenKeyPower, false) == ELDEN_BTN_POLL_MS);
+    assert(elden_btn_poll_interval_ms(true, 0, 0, true) == ELDEN_BTN_POLL_MS);
+
+    /* Verify filter_pending tracks debounce edges cleanly across press -> stable -> release -> idle. */
+    EldenBtnFilter f;
+    elden_btn_filter_init(&f);
+    assert(!elden_btn_filter_pending(&f));
+    assert(elden_btn_filter_step(&f, EldenKeysAll, 0, 100) == 0);
+    assert(!elden_btn_filter_pending(&f));
+    assert(elden_btn_filter_step(&f, EldenKeysAll, EldenKeyPower, 140) == 0);
+    assert(elden_btn_filter_pending(&f));
+    assert(elden_btn_poll_interval_ms(true, EldenKeyPower, 0, elden_btn_filter_pending(&f)) == ELDEN_BTN_POLL_MS);
+    assert(elden_btn_filter_step(&f, EldenKeysAll, EldenKeyPower, 156) == EldenKeyPower);
+    assert(!elden_btn_filter_pending(&f));
+    assert(elden_btn_poll_interval_ms(true, EldenKeyPower, EldenKeyPower, elden_btn_filter_pending(&f)) == ELDEN_BTN_POLL_MS);
+    assert(elden_btn_filter_step(&f, EldenKeysAll, 0, 200) == EldenKeyPower);
+    assert(elden_btn_filter_pending(&f));
+    assert(elden_btn_filter_step(&f, EldenKeysAll, 0, 216) == 0);
+    assert(!elden_btn_filter_pending(&f));
+    assert(elden_btn_poll_interval_ms(true, 0, 0, elden_btn_filter_pending(&f)) == ELDEN_BTN_SCREEN_OFF_POLL_MS);
+}
+
 int main(void)
 {
     test_discovery_and_polarity();
     test_validation_rejects_bad_gpio_mode();
     test_debounce_relock_and_fault_release();
     test_timeout_poisons_gate();
-    printf("PASS: test_buttons (all 4 suites OK)\n");
+    test_adaptive_poll_interval();
+    printf("PASS: test_buttons (all 5 suites OK)\n");
     return 0;
 }

@@ -981,29 +981,41 @@ static uint16_t mapStepToAwVol(uint32_t rawStep, bool muted, uint32_t volMax)
 static int devOnRxStartIO(void *ctx)
 {
     auto *st = static_cast<AudioState *>(ctx);
+    IOLockLock(st->lock);
     __atomic_add_fetch(&st->rxGen, 1u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&st->wantRx, 1u, __ATOMIC_RELEASE);
+    IOLockWakeup(st->lock, const_cast<uint32_t *>(&st->wantRx), false);
+    IOLockUnlock(st->lock);
     return 0;
 }
 
 static void devOnRxStopIO(void *ctx)
 {
     auto *st = static_cast<AudioState *>(ctx);
+    IOLockLock(st->lock);
     __atomic_store_n(&st->wantRx, 0u, __ATOMIC_RELEASE);
+    IOLockWakeup(st->lock, const_cast<uint32_t *>(&st->wantRx), false);
+    IOLockUnlock(st->lock);
 }
 
 static int devOnTxStartIO(void *ctx)
 {
     auto *st = static_cast<AudioState *>(ctx);
+    IOLockLock(st->lock);
     __atomic_add_fetch(&st->txGen, 1u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&st->wantTx, 1u, __ATOMIC_RELEASE);
+    IOLockWakeup(st->lock, const_cast<uint32_t *>(&st->wantRx), false);
+    IOLockUnlock(st->lock);
     return 0;
 }
 
 static void devOnTxStopIO(void *ctx)
 {
     auto *st = static_cast<AudioState *>(ctx);
+    IOLockLock(st->lock);
     __atomic_store_n(&st->wantTx, 0u, __ATOMIC_RELEASE);
+    IOLockWakeup(st->lock, const_cast<uint32_t *>(&st->wantRx), false);
+    IOLockUnlock(st->lock);
 }
 
 static void devOnVolume(void *ctx, uint32_t rawStep, uint32_t, bool muted)
@@ -1270,7 +1282,16 @@ static void runPhase1C(AudioState *st)
         }
 
         if (!rx.active && !tx.active) {
-            IOSleep(10);
+            IOLockLock(st->lock);
+            const bool anyWant =
+                (st->hasSpeakers && ringPcm && (__atomic_load_n(&st->wantRx, __ATOMIC_ACQUIRE) != 0u)) ||
+                (enableInput && inRingPcm && (__atomic_load_n(&st->wantTx, __ATOMIC_ACQUIRE) != 0u));
+            if (!anyWant) {
+                uint64_t dl = 0;
+                clock_interval_to_deadline(500u, kMillisecondScale, &dl);
+                IOLockSleepDeadline(st->lock, const_cast<uint32_t *>(&st->wantRx), dl, THREAD_UNINT);
+            }
+            IOLockUnlock(st->lock);
             continue;
         }
 
@@ -1443,6 +1464,7 @@ static void runPhase1C(AudioState *st)
 static void audioThread(void *arg, wait_result_t)
 {
     auto *st = static_cast<AudioState *>(arg);
+    thread_set_thread_name(current_thread(), "elden-audio");
     elden_bind_ncc0(2);
 
     /* Wait for display/backlight & early boot to settle (avoids contending with early I2C10/ADSP boot). */

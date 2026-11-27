@@ -250,6 +250,17 @@ int main(void)
         CHECK(pb_bridge_step(&h.b) >= 0 && h.b.frames_bad == 1 && h.b.pending == 0);
     }
 
+    /* 7. Screen-off idle poll relaxation (keeps busy=1ms, screen-on=16ms, no-client=100ms, stop=-1) */
+    {
+        CHECK(pb_bridge_effective_sleep_ms(PbBridgeBusyPollMs, 0) == PbBridgeBusyPollMs);
+        CHECK(pb_bridge_effective_sleep_ms(PbBridgeBusyPollMs, 1) == PbBridgeBusyPollMs);
+        CHECK(pb_bridge_effective_sleep_ms(PbBridgeIdlePollMs, 0) == PbBridgeIdlePollMs);
+        CHECK(pb_bridge_effective_sleep_ms(PbBridgeIdlePollMs, 1) == PbBridgeScreenOffPollMs);
+        CHECK(pb_bridge_effective_sleep_ms(PbBridgeNoClientPollMs, 1) == PbBridgeNoClientPollMs);
+        CHECK(pb_bridge_effective_sleep_ms(PbBridgeStop, 1) == PbBridgeStop);
+        CHECK(pb_bridge_effective_sleep_ms(0, 1) == 0);
+    }
+
     printf("PASS BtBridge 24B156 Phase 2 tests (%u assertions)\n", checks);
     return 0;
 }

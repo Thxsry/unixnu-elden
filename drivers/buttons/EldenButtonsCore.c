@@ -198,6 +198,19 @@ uint8_t elden_btn_filter_step(EldenBtnFilter *f, uint8_t valid_mask, uint8_t raw
     return f->stable;
 }
 
+bool elden_btn_filter_pending(const EldenBtnFilter *f)
+{
+    return f && ((f->seen & (uint8_t)(f->candidate ^ f->stable)) != 0u);
+}
+
+uint32_t elden_btn_poll_interval_ms(bool screen_off, uint8_t raw_mask, uint8_t stable_mask, bool filter_pending)
+{
+    if (!screen_off || raw_mask != 0u || stable_mask != 0u || filter_pending) {
+        return ELDEN_BTN_POLL_MS;
+    }
+    return ELDEN_BTN_SCREEN_OFF_POLL_MS;
+}
+
 unsigned elden_btn_diff_edges(uint8_t prev_stable, uint8_t next_stable, EldenBtnEdge out[3])
 {
     static const uint32_t usages[3] = {

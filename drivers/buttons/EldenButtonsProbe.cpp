@@ -21,10 +21,16 @@ int elden_spmi_transaction_release(unsigned owner, bool uncertain);
 uint32_t elden_spmi_transaction_state(void);
 void elden_bind_ncc0(unsigned core);
 void adreno830_dcvs_touch(void);
+uint32_t adreno830_screen_off(void) __attribute__((weak, noinline));
 void elden_request_fastboot_reboot(const char *reason) __attribute__((weak, noinline));
 
 volatile uint32_t pagani_input_key_events = 0;
 volatile uint32_t pagani_input_power_held = 0;
+}
+
+extern "C" __attribute__((weak, noinline)) uint32_t adreno830_screen_off(void)
+{
+    return 0u;
 }
 
 extern "C" __attribute__((weak, noinline)) void elden_request_fastboot_reboot(const char *reason)
@@ -151,6 +157,7 @@ static IOService *waitForHidResource(unsigned timeoutMs)
 
 static void buttonsThread(void *, wait_result_t)
 {
+    thread_set_thread_name(current_thread(), "elden-btns");
     elden_bind_ncc0(1);
 
     /* Wait briefly for SPMI arbiter consumers (battery/RTC) to settle before initial survey. */
@@ -258,7 +265,9 @@ static void buttonsThread(void *, wait_result_t)
             }
         }
 
-        IOSleep(ELDEN_BTN_POLL_MS);
+        const uint32_t pollMs = elden_btn_poll_interval_ms(
+            adreno830_screen_off() != 0u, raw, stable, elden_btn_filter_pending(&gFilter));
+        IOSleep(pollMs);
     }
 
     /* Safety: release any held keys if exiting or poisoned. */

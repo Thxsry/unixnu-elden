@@ -24,6 +24,12 @@
 #include <string.h>
 
 extern "C" void psignal(proc_t, int);
+extern "C" uint32_t adreno830_screen_off(void) __attribute__((weak, noinline));
+
+extern "C" __attribute__((weak, noinline)) uint32_t adreno830_screen_off(void)
+{
+    return 0u;
+}
 
 namespace {
 
@@ -449,8 +455,9 @@ extern "C" void elden_bt_p2_run(void)
             pb_bridge_down(&h->bridge);
             break;
         }
-        const int ms = pb_bridge_step(&h->bridge);
-        if (ms < 0) break;
+        const int rawMs = pb_bridge_step(&h->bridge);
+        if (rawMs < 0) break;
+        const int ms = pb_bridge_effective_sleep_ms(rawMs, adreno830_screen_off() != 0u);
         if (ms > 0) {
             IOLockLock(h->lock);
             if (!h->kick && !__atomic_load_n(&h->stopReq, __ATOMIC_ACQUIRE))

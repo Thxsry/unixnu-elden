@@ -68,10 +68,11 @@ enum {
 #define ELDEN_HID_USAGE_VOL_DOWN   0xeau
 
 /* Polling & debounce timing (ms). */
-#define ELDEN_BTN_POLL_MS          8u
-#define ELDEN_BTN_PON_STABLE_MS    16u
-#define ELDEN_BTN_PON_RELOCK_MS    32u
-#define ELDEN_BTN_GPIO_STABLE_MS   24u
+#define ELDEN_BTN_POLL_MS            8u
+#define ELDEN_BTN_SCREEN_OFF_POLL_MS 40u
+#define ELDEN_BTN_PON_STABLE_MS      16u
+#define ELDEN_BTN_PON_RELOCK_MS      32u
+#define ELDEN_BTN_GPIO_STABLE_MS     24u
 
 /* TransactionGate owner id (1=Adc, 2=Bt, 3=Rtc, 4=Buttons). */
 #define ELDEN_SPMI_BUTTONS_OWNER   4u
@@ -139,6 +140,10 @@ uint8_t elden_btn_decode_raw(uint8_t pon_rt, bool pon_ok, uint8_t gpio_rt, bool 
 /* Update per-key debounce + PON relock filter. Returns current stable pressed mask. */
 void elden_btn_filter_init(EldenBtnFilter *f);
 uint8_t elden_btn_filter_step(EldenBtnFilter *f, uint8_t valid_mask, uint8_t raw_mask, uint64_t now_ms);
+bool elden_btn_filter_pending(const EldenBtnFilter *f);
+
+/* Adaptive poll cadence: 8 ms when screen is on or any key is active/debouncing; 40 ms when screen-off & idle. */
+uint32_t elden_btn_poll_interval_ms(bool screen_off, uint8_t raw_mask, uint8_t stable_mask, bool filter_pending);
 
 /* Convert a stable-mask transition (prev -> next) into up to 3 HID Consumer edges. Returns edge count (0..3). */
 unsigned elden_btn_diff_edges(uint8_t prev_stable, uint8_t next_stable, EldenBtnEdge out[3]);

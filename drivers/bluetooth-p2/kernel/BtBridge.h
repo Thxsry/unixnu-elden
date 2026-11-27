@@ -60,6 +60,7 @@ enum {
     PbBridgeActiveMs       = 64,
     PbBridgeBusyPollMs     = 1,
     PbBridgeIdlePollMs     = 16,
+    PbBridgeScreenOffPollMs = 48,
     PbBridgeNoClientPollMs = 100,
     PbBridgeVscMax         = 64,
     PbBridgeRecent         = 16,
@@ -159,6 +160,14 @@ void pb_bridge_down(PbBridge *b);
 void pb_bridge_fail(PbBridge *b);
 void pb_bridge_mark_ready(PbBridge *b);
 int  pb_bridge_step(PbBridge *b);
+
+static inline int pb_bridge_effective_sleep_ms(int step_ms, int screen_off)
+{
+    if (step_ms == PbBridgeIdlePollMs && screen_off) {
+        return PbBridgeScreenOffPollMs;
+    }
+    return step_ms;
+}
 
 #ifdef __cplusplus
 }

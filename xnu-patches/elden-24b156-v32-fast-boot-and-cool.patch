@@ -289,6 +289,37 @@
  		}
  		if (want0 > cap0) { want0 = cap0; }
  		if (want1 > cap1) { want1 = cap1; }
+@@ -1223,7 +1228,17 @@
+ 		if (elden_cpugov.errs >= 16) {
+ 			printf("ELDEN-CPUGOV: too many SCMI errors, stopping\n");
+ 			break;
+ 		}
+-		assert_wait_timeout((event_t)(uintptr_t)&elden_cpugov, THREAD_UNINT, (turbo_mode && now < touch_until) ? 10u : tick_ms, NSEC_PER_MSEC);
++		uint32_t gov_sleep = (turbo_mode && now < touch_until) ? 10u : tick_ms;
++		if (turbo_mode && adreno830_screen_off() != 0u &&
++		    elden_cpugov.cur[0] == idle0 && elden_cpugov.cur[1] == idle1 &&
++		    want0 == idle0 && want1 == idle1 && elden_cpugov.tier == 0u &&
++		    elden_cpugov.cpu0_deci < 550 && elden_cpugov.cpu1_deci < 550 &&
++		    elden_cpugov.gpu_deci < 550 && now >= boot_until &&
++		    now >= touch_until && now >= flip_until &&
++		    now >= act0_until && now >= act1_until) {
++			gov_sleep = 100u;
++		}
++		assert_wait_timeout((event_t)(uintptr_t)&elden_cpugov, THREAD_UNINT, gov_sleep, NSEC_PER_MSEC);
+ 		thread_block(THREAD_CONTINUE_NULL);
+ 	}
+@@ -1788,7 +1803,10 @@
+ 		tick();
+ 		const uint64_t usb_now = elden_cpugov_now_ms();
+ 		if (usb_busy) { usb_active_until = usb_now + 100ull; }
+-		const uint32_t usb_sleep = (usb_now < usb_active_until) ? 1u : 6u;
++		uint32_t usb_sleep = (usb_now < usb_active_until) ? 1u : 6u;
++		if (usb_sleep > 1u && adreno830_screen_off() != 0u && usb_now >= usb_active_until + 1000ull) {
++			usb_sleep = 25u;
++		}
+ 		assert_wait_timeout((event_t)(uintptr_t)&thread_running, THREAD_UNINT, usb_sleep, NSEC_PER_MSEC);
+ 		thread_block(THREAD_CONTINUE_NULL);
+ 	}
 --- a/bsd/vm/vm_unix.c	2026-11-21 01:06:54
 +++ b/bsd/vm/vm_unix.c	2026-11-26 15:46:04
 @@ -748,7 +748,7 @@
