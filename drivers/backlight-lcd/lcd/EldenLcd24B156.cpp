@@ -27,6 +27,7 @@ void elden_backlight_service_sync_level(uint16_t level);
 void elden_display_set_sleep(int sleeping);
 void elden_touch_suspend(unsigned dsiMode);
 void elden_touch_resume(unsigned dsiMode);
+__attribute__((weak)) void elden_sensors_set_screen_off(int off) { (void)off; }
 }
 
 namespace {
@@ -523,10 +524,11 @@ static void handlePmRequest(unsigned lcdMode, unsigned dsiMode, EldenLcdPm::Requ
             if (!__atomic_load_n(&stopping, __ATOMIC_ACQUIRE))
                 elden_display_set_sleep(1);
         }
-        // 3. Publish pagani_screen_state odd for A830 ScreenSlumber.
+        // 3. Publish pagani_screen_state odd for A830 ScreenSlumber and gate periodic IMU/mag streams.
         const uint32_t prev = __atomic_load_n(&pagani_screen_state, __ATOMIC_RELAXED);
         const uint32_t next = EldenLcdPm::nextScreenState(prev, true);
         __atomic_store_n(&pagani_screen_state, next, __ATOMIC_RELEASE);
+        elden_sensors_set_screen_off(1);
         IOLog("ELDEN_LCD sleep=1 dsi=%u saved=%u screen_state=%u\n", dsiMode, unsigned(savedLevel), next);
         return;
     }
@@ -543,10 +545,11 @@ static void handlePmRequest(unsigned lcdMode, unsigned dsiMode, EldenLcdPm::Requ
         return;
     }
 
-    // 1. Bump pagani_screen_state to even first so A830 wakes in parallel with DSI wake.
+    // 1. Bump pagani_screen_state to even first so A830 and IMU/mag streams wake in parallel with DSI wake.
     const uint32_t prev = __atomic_load_n(&pagani_screen_state, __ATOMIC_RELAXED);
     const uint32_t next = EldenLcdPm::nextScreenState(prev, false);
     __atomic_store_n(&pagani_screen_state, next, __ATOMIC_RELEASE);
+    elden_sensors_set_screen_off(0);
 
     // 2. Step 1C/1B: DPU MDP_INTR_EN resume + Dual-DSI wake.
     if (dsiMode >= 1 && !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) {

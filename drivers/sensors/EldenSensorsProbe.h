@@ -9,6 +9,7 @@ extern "C" {
 #endif
 
 void elden_sensors_probe(void);
+void elden_sensors_set_screen_off(int off);
 
 #ifdef __cplusplus
 }

@@ -295,4 +295,7 @@ public:
     /* The device's interrupt object (set by start(); null before): for the GMU, ring and recovery reporters. */
     static A830Irq *instance();
 };
+
+/* Optional ISR-safe display fence-completion hook (single atomic pointer, zero locks). */
+extern "C" void adreno830_register_display_fence_hook(void (*fn)(uint32_t retired));
 #endif

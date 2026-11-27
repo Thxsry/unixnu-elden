@@ -138,6 +138,9 @@ void attachFailures()
 
 void fenceTopHalf()
 {
+    static uint32_t gHookCalls=0,gHookLast=0;
+    gHookCalls=0;gHookLast=0;
+    adreno830_register_display_fence_hook([](uint32_t r) {++gHookCalls;gHookLast=r;});
     Rig *rig=fresh();
     EXPECT(rig->irq.attach(kGpuIntid)==kIOReturnSuccess);
     rig->fence.submitted(1);
@@ -153,6 +156,8 @@ void fenceTopHalf()
            log[1].value==(A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS|A8XX_RBBM_INT_0_CP_RB_DONE_TS));
     EXPECT(!touched(log,A8XX_CP_APERTURE_CNTL_HOST,true) && !touched(log,A8XX_CP_APERTURE_CNTL_HOST,false));
     EXPECT(rig->fence.irqSeq()==1 && rig->irq.fenceIrqs()==1 && rig->irq.lastFenceIrq()!=0);
+    EXPECT(gHookCalls==1 && gHookLast==1);
+    adreno830_register_display_fence_hook(nullptr);
     EXPECT(adreno830_status.irqs==irqs+1 && adreno830_status.fence_irqs==fence_irqs+1);
     EXPECT(rig->irq.stats().rb_done==1 && sink.locks==0);
     /* retire_call was entered (a completion waits for retirement) and hands the completed fence over */

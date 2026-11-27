@@ -74,6 +74,14 @@ constexpr uint32_t kNormal=A8XX_RBBM_INT_0_PM4CPINTERRUPT|A8XX_RBBM_INT_0_CP_RB_
 static_assert((A8XX_INT_ERRORS&kNormal)==0 && (A8XX_INT_ERRORS|kNormal)==A8XX_INT_MASK,"error bits are the mask minus the events");
 }
 
+using A830DisplayFenceHook=void (*)(uint32_t retired);
+static A830DisplayFenceHook gDisplayFenceHook=nullptr;
+
+extern "C" void adreno830_register_display_fence_hook(void (*fn)(uint32_t retired))
+{
+    __atomic_store_n(&gDisplayFenceHook,fn,__ATOMIC_RELEASE);
+}
+
 const A830IrqPlatform *a830IrqArmCpu(void) {return &kArmCpu;}
 A830Mmio a830MmioDirect(volatile void *base) {return {const_cast<void *>(base),directRead,directWrite};}
 
@@ -369,6 +377,9 @@ void A830Irq::primary()
         adreno830_status_add64(&adreno830_status.fence_irqs,1);
         if(A830Fence *fence=config_.fence) {
             fence->signal();
+            if(A830DisplayFenceHook hook=__atomic_load_n(&gDisplayFenceHook,__ATOMIC_ACQUIRE)) {
+                hook(fence->completed());
+            }
             if(fence->retirePending()) {bump(stats_.retire_calls);a830CallEnter(retire_call_);}
         }
     }

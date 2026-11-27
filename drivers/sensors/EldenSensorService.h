@@ -251,6 +251,20 @@ static inline uint32_t elden_mag_interval_to_hz(uint32_t us)
     return hz;
 }
 
+/* Screen-off power gating policy for continuous streaming sensors (accel/gyro/mag).
+ * Hall (Smart Cover), ALS, and Proximity remain on-change so cover wake is never impacted. */
+enum EldenSnsGateAction {
+    ELDEN_SNS_GATE_NOOP   = 0,
+    ELDEN_SNS_GATE_PAUSE  = 1,
+    ELDEN_SNS_GATE_RESUME = 2,
+};
+
+static inline enum EldenSnsGateAction elden_sns_screen_gate_action(bool prev_off, bool now_off, bool hid_paused)
+{
+    if (prev_off == now_off || hid_paused) return ELDEN_SNS_GATE_NOOP;
+    return now_off ? ELDEN_SNS_GATE_PAUSE : ELDEN_SNS_GATE_RESUME;
+}
+
 /* Clamp 64-bit SSC proximity raw_adc to 32-bit IOHIDEvent proximity level. */
 static inline uint32_t elden_sns_clamp_prox_level(uint64_t raw_adc)
 {

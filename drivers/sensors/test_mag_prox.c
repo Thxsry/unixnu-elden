@@ -210,10 +210,26 @@ static void test_proximity_parse_and_clamp(void)
     assert(ssc_parse_proximity_event(bad_trunc, sizeof(bad_trunc), &pev) == -1);
 }
 
+static void test_screen_off_gating(void)
+{
+    /* Screen ON -> OFF: pause active streams, no-op already HID-paused streams */
+    assert(elden_sns_screen_gate_action(false, true, false) == ELDEN_SNS_GATE_PAUSE);
+    assert(elden_sns_screen_gate_action(false, true, true) == ELDEN_SNS_GATE_NOOP);
+    /* Screen OFF -> ON: resume non-HID-paused streams, keep HID-paused streams off */
+    assert(elden_sns_screen_gate_action(true, false, false) == ELDEN_SNS_GATE_RESUME);
+    assert(elden_sns_screen_gate_action(true, false, true) == ELDEN_SNS_GATE_NOOP);
+    /* No state change -> always no-op */
+    assert(elden_sns_screen_gate_action(false, false, false) == ELDEN_SNS_GATE_NOOP);
+    assert(elden_sns_screen_gate_action(false, false, true) == ELDEN_SNS_GATE_NOOP);
+    assert(elden_sns_screen_gate_action(true, true, false) == ELDEN_SNS_GATE_NOOP);
+    assert(elden_sns_screen_gate_action(true, true, true) == ELDEN_SNS_GATE_NOOP);
+}
+
 int main(void)
 {
     test_mag_convert();
     test_proximity_parse_and_clamp();
-    printf("PASS: test_mag_prox (elden_sns_convert_mag [-x,-y,+z/axis-mask/NaN/Inf/sat], mag interval/Hz, SSC 769/1031 prox parse & clamp)\n");
+    test_screen_off_gating();
+    printf("PASS: test_mag_prox (elden_sns_convert_mag [-x,-y,+z/axis-mask/NaN/Inf/sat], mag interval/Hz, SSC 769/1031 prox parse & clamp, screen-off gate)\n");
     return 0;
 }

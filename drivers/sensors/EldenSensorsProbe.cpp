@@ -199,6 +199,7 @@ struct SensorsState {
     bool         alsFallbackTried;
     bool         alsPaused;
     bool         magPaused;
+    bool         screenOffPaused;
     bool         hallLastDispatched;
     bool         proxDispatchedOnce;
     bool         proxLastNear;
@@ -245,6 +246,8 @@ struct SensorsState {
 };
 
 static volatile uint32_t gStarted;
+static volatile uint32_t gScreenOff;
+static SensorsState *volatile gSensorsState;
 
 /* ---------------- config & cache helpers ---------------- */
 
@@ -1462,13 +1465,18 @@ static void sensorsMainThread(void *arg, wait_result_t)
     st->gyroIntervalUs  = ELDEN_SNS_DEFAULT_INTERVAL_US;
     st->alsIntervalUs   = ELDEN_ALS_DEFAULT_INTERVAL_US;
     st->magIntervalUs   = ELDEN_MAG_DEFAULT_INTERVAL_US;
-    if (st->hasAccelSuid) {
-        int arc = sendSscRateConfig(st, sscNode, sscPort, &st->accelSuid, st->accelIntervalUs);
-        printf("ELDEN-SNS-P2: start accel 100Hz rc=%d\n", arc);
-    }
-    if (st->hasGyroSuid) {
-        int grc = sendSscRateConfig(st, sscNode, sscPort, &st->gyroSuid, st->gyroIntervalUs);
-        printf("ELDEN-SNS-P2: start gyro 100Hz rc=%d\n", grc);
+    __atomic_store_n(&gSensorsState, st, __ATOMIC_RELEASE);
+    const bool startOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
+    st->screenOffPaused = startOff;
+    if (!startOff) {
+        if (st->hasAccelSuid) {
+            int arc = sendSscRateConfig(st, sscNode, sscPort, &st->accelSuid, st->accelIntervalUs);
+            printf("ELDEN-SNS-P2: start accel 100Hz rc=%d\n", arc);
+        }
+        if (st->hasGyroSuid) {
+            int grc = sendSscRateConfig(st, sscNode, sscPort, &st->gyroSuid, st->gyroIntervalUs);
+            printf("ELDEN-SNS-P2: start gyro 100Hz rc=%d\n", grc);
+        }
     }
     if (st->hasAlsSuid) {
         int alsType = __atomic_load_n(&st->alsStreamType, __ATOMIC_ACQUIRE);
@@ -1487,7 +1495,7 @@ static void sensorsMainThread(void *arg, wait_result_t)
         int hrc = sendSscEmptyReq(st, sscNode, sscPort, &st->hallSuid, SSC_MSG_ON_CHANGE_CONFIG, SSC_DELIVERY_WAKEUP);
         printf("ELDEN-SNS-P2: start hall on-change(514) rc=%d\n", hrc);
     }
-    if (st->hasMagSuid && st->magEnabled) {
+    if (!startOff && st->hasMagSuid && st->magEnabled) {
         int mrc = sendSscMagRateConfig(st, sscNode, sscPort, &st->magSuid, st->magIntervalUs);
         printf("ELDEN-SNS-P2: start mag 50Hz(513) rc=%d\n", mrc);
     }
@@ -1495,21 +1503,60 @@ static void sensorsMainThread(void *arg, wait_result_t)
         int prc = sendSscEmptyReq(st, sscNode, sscPort, &st->proxSuid, SSC_MSG_ON_CHANGE_CONFIG, SSC_DELIVERY_NO_WAKEUP);
         printf("ELDEN-SNS-P2: start prox on-change(514) rc=%d mode=%u\n", prc, st->proxMode);
     }
+    if (startOff) {
+        printf("ELDEN-SNS-P2: screen_off=1 deferred periodic streams (accel/gyro/mag)\n");
+    }
 
     /* 7. Steady-state sample dispatch + dynamic setProperties("ReportInterval") re-rate loop. */
     uint32_t loggedAccel = 0u, loggedGyro = 0u, loggedAls = 0u, loggedHall = 0u, loggedMag = 0u, loggedProx = 0u;
     uint32_t loggedAccelRate = 0u, loggedGyroRate = 0u;
     for (;;) {
         uint32_t wakeBefore = __atomic_load_n(&st->sampleWake, __ATOMIC_ACQUIRE);
+
+        /* Screen-off power gating for continuous streaming sensors (accel/gyro/mag).
+         * Hall (Smart Cover wakeup), ALS (on-change), and Proximity (on-change) stay untouched. */
+        const bool wantOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
+        if (wantOff != st->screenOffPaused) {
+            const bool prevOff = st->screenOffPaused;
+            st->screenOffPaused = wantOff;
+            int arc = 0, grc = 0, mrc = 0;
+            if (st->hasAccelSuid) {
+                enum EldenSnsGateAction act = elden_sns_screen_gate_action(prevOff, wantOff, false);
+                if (act == ELDEN_SNS_GATE_PAUSE) {
+                    arc = sendSscEmptyReq(st, sscNode, sscPort, &st->accelSuid, SSC_MSG_DISABLE_REQ, SSC_DELIVERY_NO_WAKEUP);
+                } else if (act == ELDEN_SNS_GATE_RESUME) {
+                    arc = sendSscRateConfig(st, sscNode, sscPort, &st->accelSuid, __atomic_load_n(&st->accelIntervalUs, __ATOMIC_ACQUIRE));
+                }
+            }
+            if (st->hasGyroSuid) {
+                enum EldenSnsGateAction act = elden_sns_screen_gate_action(prevOff, wantOff, false);
+                if (act == ELDEN_SNS_GATE_PAUSE) {
+                    grc = sendSscEmptyReq(st, sscNode, sscPort, &st->gyroSuid, SSC_MSG_DISABLE_REQ, SSC_DELIVERY_NO_WAKEUP);
+                } else if (act == ELDEN_SNS_GATE_RESUME) {
+                    grc = sendSscRateConfig(st, sscNode, sscPort, &st->gyroSuid, __atomic_load_n(&st->gyroIntervalUs, __ATOMIC_ACQUIRE));
+                }
+            }
+            if (st->hasMagSuid && st->magEnabled) {
+                enum EldenSnsGateAction act = elden_sns_screen_gate_action(prevOff, wantOff, st->magPaused);
+                if (act == ELDEN_SNS_GATE_PAUSE) {
+                    mrc = sendSscEmptyReq(st, sscNode, sscPort, &st->magSuid, SSC_MSG_DISABLE_REQ, SSC_DELIVERY_NO_WAKEUP);
+                } else if (act == ELDEN_SNS_GATE_RESUME) {
+                    mrc = sendSscMagRateConfig(st, sscNode, sscPort, &st->magSuid, __atomic_load_n(&st->magIntervalUs, __ATOMIC_ACQUIRE));
+                }
+            }
+            printf("ELDEN-SNS-P2: screen_off=%u %s streams accel=%d gyro=%d mag=%d\n",
+                   (unsigned)wantOff, wantOff ? "paused" : "resumed", arc, grc, mrc);
+        }
+
         uint32_t dirty = __atomic_exchange_n(&st->rateDirtyMask, 0u, __ATOMIC_ACQ_REL);
-        if ((dirty & kRateDirtyAccel) && st->hasAccelSuid) {
+        if ((dirty & kRateDirtyAccel) && st->hasAccelSuid && !st->screenOffPaused) {
             uint32_t us = __atomic_load_n(&st->accelIntervalUs, __ATOMIC_ACQUIRE);
             int rc = sendSscRateConfig(st, sscNode, sscPort, &st->accelSuid, us);
             if (++loggedAccelRate <= 12u) {
                 printf("ELDEN-SNS-P2: accel rate #%u us=%u rc=%d\n", loggedAccelRate, us, rc);
             }
         }
-        if ((dirty & kRateDirtyGyro) && st->hasGyroSuid) {
+        if ((dirty & kRateDirtyGyro) && st->hasGyroSuid && !st->screenOffPaused) {
             uint32_t us = __atomic_load_n(&st->gyroIntervalUs, __ATOMIC_ACQUIRE);
             int rc = sendSscRateConfig(st, sscNode, sscPort, &st->gyroSuid, us);
             if (++loggedGyroRate <= 12u) {
@@ -1553,15 +1600,19 @@ static void sensorsMainThread(void *arg, wait_result_t)
         }
         if ((dirty & kRateDirtyMag) && st->hasMagSuid && st->magEnabled) {
             uint32_t us = __atomic_load_n(&st->magIntervalUs, __ATOMIC_ACQUIRE);
-            int mrc = sendSscMagRateConfig(st, sscNode, sscPort, &st->magSuid, us);
-            if (us == 0u) {
-                st->magPaused = true;
-                printf("ELDEN-SNS-P2: mag pause(10) rc=%d\n", mrc);
+            if (st->screenOffPaused) {
+                st->magPaused = (us == 0u);
             } else {
-                st->magPaused = false;
-                if (st->verboseLog) {
-                    printf("ELDEN-SNS-P2: mag rate=%uus (%uHz) rc=%d\n",
-                           us, elden_mag_interval_to_hz(us), mrc);
+                int mrc = sendSscMagRateConfig(st, sscNode, sscPort, &st->magSuid, us);
+                if (us == 0u) {
+                    st->magPaused = true;
+                    printf("ELDEN-SNS-P2: mag pause(10) rc=%d\n", mrc);
+                } else {
+                    st->magPaused = false;
+                    if (st->verboseLog) {
+                        printf("ELDEN-SNS-P2: mag rate=%uus (%uHz) rc=%d\n",
+                               us, elden_mag_interval_to_hz(us), mrc);
+                    }
                 }
             }
         }
@@ -1755,8 +1806,12 @@ static void sensorsMainThread(void *arg, wait_result_t)
         }
 
         if (!drained) {
-            assert_wait_timeout((event_t)&st->sampleWake, THREAD_UNINT, 250u, kMillisecondScale);
-            if (__atomic_load_n(&st->sampleWake, __ATOMIC_ACQUIRE) == wakeBefore) {
+            const uint32_t waitMs = (st->screenOffPaused &&
+                                     __atomic_load_n(&gAlsOverrideLux, __ATOMIC_ACQUIRE) < 0)
+                                        ? 2000u : 250u;
+            assert_wait_timeout((event_t)&st->sampleWake, THREAD_UNINT, waitMs, kMillisecondScale);
+            if (__atomic_load_n(&st->sampleWake, __ATOMIC_ACQUIRE) == wakeBefore &&
+                (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u) == st->screenOffPaused) {
                 thread_block(THREAD_CONTINUE_NULL);
             } else {
                 clear_wait(current_thread(), THREAD_AWAKENED);
@@ -1770,6 +1825,15 @@ static void sensorsMainThread(void *arg, wait_result_t)
 extern "C" void elden_als_set_override(int32_t lux)
 {
     __atomic_store_n(&gAlsOverrideLux, lux, __ATOMIC_RELEASE);
+}
+
+extern "C" void elden_sensors_set_screen_off(int off)
+{
+    __atomic_store_n(&gScreenOff, off ? 1u : 0u, __ATOMIC_RELEASE);
+    if (SensorsState *st = __atomic_load_n(&gSensorsState, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_add(&st->sampleWake, 1u, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&st->sampleWake);
+    }
 }
 
 extern "C" void elden_sensors_probe(void)
