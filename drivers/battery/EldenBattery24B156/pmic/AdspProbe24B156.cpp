@@ -38,7 +38,10 @@ char native_adsp_text[96];
 __attribute__((weak)) volatile uint32_t sm8750_rpmh_drv2_owner;
 __attribute__((weak)) volatile uint32_t sm8750_aoss_qmp_owner;
 extern volatile int native_owner_data_status;
+void elden_bind_ncc0(unsigned core) __attribute__((weak, noinline));
 }
+
+extern "C" __attribute__((weak, noinline)) void elden_bind_ncc0(unsigned) {}
 
 struct ShengAdspChannel {
     char name[QCOM_GLINK_NAME];
@@ -736,6 +739,7 @@ bool startGlink()
 void adspThread(void *arg, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "elden-adsp");
+    elden_bind_ncc0(4);
     const unsigned mode = (unsigned)(uintptr_t)arg;
 
     /* Wait until 24B156 Data mount completes (UFS LUN 4 + GPU init settled). */

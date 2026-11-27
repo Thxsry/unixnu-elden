@@ -19,6 +19,10 @@ static uint32_t le32(const uint8_t *p) {return p[0]|(uint32_t)p[1]<<8|(uint32_t)
 EldenChargeQuery elden_charge_poll_query(unsigned field) {
     return field < EldenChargeFieldCount ? fields[field] : (EldenChargeQuery){0,0};
 }
+uint32_t elden_charge_refresh_interval_ms(bool settling, bool screen_off) {
+    if (settling) return ELDEN_CHARGE_REFRESH_SETTLING_MS;
+    return screen_off ? ELDEN_CHARGE_REFRESH_SCREEN_OFF_MS : ELDEN_CHARGE_REFRESH_ACTIVE_MS;
+}
 void elden_charge_poll_init(EldenChargePoll *p, bool extended) {
     memset(p,0,sizeof(*p));p->fields=extended?EldenChargeFieldCount:EldenChargeUsbAdapter+1;
     p->failed_field=-1;

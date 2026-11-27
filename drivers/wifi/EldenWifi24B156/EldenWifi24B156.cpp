@@ -1045,6 +1045,15 @@ void rtLog(int level, const char *line)
         logWifiDiag(gPlat, "stuck", true);
     }
     if (level >= 7 && !gPlat->logVerbose) return;
+    if (level >= 6 && !gPlat->logVerbose) {
+        static uint32_t healthyRxStats = 0;
+        const bool healthyReo = containsSubstr(line, "wifi: rx reo ") && containsSubstr(line, "err 0 push 0 0 0 0");
+        const bool healthyRefill = containsSubstr(line, "wifi: rx rings refill ") &&
+                                   containsSubstr(line, "waiting 0 0 0 0; queued 0, dropped 0");
+        if ((healthyReo || healthyRefill) && __atomic_fetch_add(&healthyRxStats, 1u, __ATOMIC_RELAXED) >= 4u) {
+            return;
+        }
+    }
     const uint32_t n = __atomic_fetch_add(&gPlat->rtLogCount, 1u, __ATOMIC_RELAXED);
     if (level <= 4) {
         if (n < 400u) printf("ELDEN-WIFI-RT[%d]: %s\n", level, line);

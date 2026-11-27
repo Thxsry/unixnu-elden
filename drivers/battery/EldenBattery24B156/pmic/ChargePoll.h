@@ -35,6 +35,13 @@ typedef struct {
 enum {EldenChargePollIgnored=0, EldenChargePollAnswer=1, EldenChargePollCycle=2,
       EldenChargePollNotified=3, EldenChargePollStopped=-1};
 
+#define ELDEN_CHARGE_REFRESH_SETTLING_MS   500u
+#define ELDEN_CHARGE_REFRESH_ACTIVE_MS     5000u
+#define ELDEN_CHARGE_REFRESH_SCREEN_OFF_MS 30000u
+
+/* Refresh cadence: 500 ms settling, 5000 ms screen-on, 30000 ms screen-off (async notify still fires immediately). */
+uint32_t elden_charge_refresh_interval_ms(bool settling, bool screen_off);
+
 /* Single executor. A timeout poisons the channel until a real fresh link;
  * there is no protocol nonce with which to distinguish a delayed same-query reply.
  * Only allowlisted GET requests are emitted, never charge/PD control commands.

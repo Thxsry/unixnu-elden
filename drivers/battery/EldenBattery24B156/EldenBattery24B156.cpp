@@ -46,7 +46,12 @@ extern "C" {
 extern volatile int native_owner_data_status;
 __attribute__((weak)) volatile uint32_t sm8750_adc_owner;
 volatile int32_t elden_battery_stats[10];
+uint32_t adreno830_screen_off(void) __attribute__((weak, noinline));
+void elden_bind_ncc0(unsigned core) __attribute__((weak, noinline));
 }
+
+extern "C" __attribute__((weak, noinline)) uint32_t adreno830_screen_off(void) { return 0u; }
+extern "C" __attribute__((weak, noinline)) void elden_bind_ncc0(unsigned) {}
 
 class EldenBattery : public IOPMPowerSource {
     OSDeclareDefaultStructors(EldenBattery)
@@ -602,6 +607,7 @@ void runPmicBatteryWorker(unsigned mode)
     uint32_t seenEpoch = 0;
     uint64_t queryDeadline = 0, notifyDeadline = 0, nextRefresh = 0, cycleStart = 0;
     bool notifyReported = false;
+    bool lastScrOff = false;
 
     for (;;) {
         IOLockLock(gPmicLock);
@@ -707,8 +713,10 @@ void runPmicBatteryWorker(unsigned mode)
                            r.value[EldenChargeInputSuspended].raw,
                            r.value[EldenChargeEnabled].raw);
                 }
-                /* Fast 500ms second cycle while settling; normal 5000ms thereafter. */
-                clock_interval_to_deadline(grc == EldenBatterySettling ? 500u : 5000u, kMillisecondScale, &nextRefresh);
+                /* Fast 500ms while settling; 5s screen-on; 30s screen-off (async PMIC notify still wakes immediately). */
+                const uint32_t refreshMs = elden_charge_refresh_interval_ms(
+                    grc == EldenBatterySettling, adreno830_screen_off() != 0u);
+                clock_interval_to_deadline(refreshMs, kMillisecondScale, &nextRefresh);
             } else if (prc == EldenChargePollStopped) {
                 queryDeadline = 0;
                 printf("ELDEN-BATT-FG: poll stopped/quarantined field=%d errs=%u to=%u\n",
@@ -717,6 +725,12 @@ void runPmicBatteryWorker(unsigned mode)
         }
 
         const uint64_t now = mach_absolute_time();
+        const bool scrOff = (adreno830_screen_off() != 0u);
+        if (!scrOff && lastScrOff && nextRefresh) {
+            /* Screen just woke: refresh promptly instead of waiting out the 30s screen-off interval. */
+            nextRefresh = now;
+        }
+        lastScrOff = scrOff;
         if (notify.pending && notifyDeadline && now >= notifyDeadline) {
             elden_charge_notify_timeout(&notify);
             notifyDeadline = 0;
@@ -780,6 +794,7 @@ void runPmicBatteryWorker(unsigned mode)
 void workerEntry(void *arg, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "elden-battery");
+    elden_bind_ncc0(3);
     const unsigned mode = (unsigned)(uintptr_t)arg;
     if (mode >= 3u) runPmicBatteryWorker(mode);
     else runBatteryWorker(mode);

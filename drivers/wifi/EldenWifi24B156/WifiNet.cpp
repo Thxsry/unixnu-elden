@@ -66,6 +66,7 @@ extern "C" void sheng_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends
 extern "C" int sheng_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
 extern "C" int boot_kthread_report(const char *name, char *out, unsigned size);   // BootUiTraceProbe.c
 extern "C" unsigned boot_cpu_kick(char *out, unsigned size);                      // BootUiTraceProbe.c
+extern "C" __attribute__((weak, noinline)) void elden_bind_ncc0(unsigned) {}
 
 namespace {
 
@@ -1028,6 +1029,8 @@ void log_traffic_brief(const nw_buffer_stats &buffers) {
 
 // While joined, log full stats on initial join or any anomaly, and a compact 1-line heartbeat every 60 s (log-wifi=1 keeps full 10 s output).
 void trafficLog(void *, wait_result_t) {
+  thread_set_thread_name(current_thread(), "elden-wifi-log");
+  elden_bind_ncc0(5);
   uint32_t diagnostics = 0; PE_parse_boot_argn("log-wifi", &diagnostics, sizeof diagnostics);
   bool firstUpLogged = false;
   uint32_t lastErr = 0, lastNoBuf = 0, lastTxRef = 0, lastStalls = 0;
