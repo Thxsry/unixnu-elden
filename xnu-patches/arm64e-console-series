@@ -192,3 +192,5 @@ elden-24b156-vfs-union-readdir-report.patch
 elden-24b156-necp-signing-id-retry.patch
 # Core-timeout root-cause telemetry (irqstat + panic dump + irispm USB cmd) and elden_usb_putc IRQ-off SMC/DWC3 guard.
 elden-24b156-irq-hygiene-diag.patch
+# Round 24A: SM8750 Oryon PSCI 1.1 hierarchical idle (C4/CL5/SS3), psciidle + pmstats rsc CLI, dark-screen usb/cpugov backoff.
+elden-24b156-psci-idle.patch

@@ -780,7 +780,8 @@ void runPmicBatteryWorker(unsigned mode)
             if (cur >= target) waitMs = 1u;
             else {
                 uint64_t diffMs = absMs(target - cur) + 1ull;
-                waitMs = diffMs > 5000ull ? 5000u : (uint32_t)diffMs;
+                const uint64_t capMs = scrOff ? 15000ull : 5000ull;
+                waitMs = diffMs > capMs ? (uint32_t)capMs : (uint32_t)diffMs;
             }
         }
         IOLockLock(gPmicLock);

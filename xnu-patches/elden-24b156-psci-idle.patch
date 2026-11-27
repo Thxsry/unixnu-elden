@@ -1,0 +1,377 @@
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -124,6 +124,149 @@
+  * retention states, so default to 0 (override with elden-idle-flush=1 for A/B).
+  */
+ static TUNABLE(unsigned int, elden_idle_cache_flush, "elden-idle-flush", 0);
++/*
++ * SM8750 Oryon PSCI 1.1 hierarchical retention idle (sm8750.dtsi):
++ *   C4  = 0x00000004 (bit 30 = 0 retention; Silver >=560us, Prime >=686us)
++ *   CL5 = 0x01000054 (bit 30 = 0 cluster L2/PLL retention; >=9144us, requires OSI)
++ *   SS3 = 0x0200c354 (bit 30 = 0 APSS subsystem sleep; >=10150us, requires OSI + dark)
++ * Mode bitmask (boot-arg elden-psci-idle=<mask>, runtime USB cmd `psciidle mode <hex>`):
++ *   bit 0 (0x1): C4 per-core retention (safe default = 1)
++ *   bit 1 (0x2): CL5 cluster retention (enables PSCI OSI mode)
++ *   bit 2 (0x4): SS3 APSS subsystem sleep when screen dark & all 8 CPUs idle
++ *   bit 3 (0x8): restrict C4/CL5 to screen-off only (A/B helper)
++ */
++struct elden_psci_cpu_stat {
++	uint64_t wfi_cnt;
++	uint64_t c4_cnt;
++	uint64_t c4_ticks;
++	uint64_t cl5_cnt;
++	uint64_t cl5_ticks;
++	uint64_t ss3_cnt;
++	uint64_t ss3_ticks;
++	uint32_t denied_cnt;
++	uint32_t err_cnt;
++	uint32_t last_err_state;
++	int32_t  last_err_rc;
++};
++extern uint32_t elden_psci_idle_boot_mode;
++extern uint32_t elden_psci_idle_mode;
++extern uint32_t elden_psci_idle_ready;
++extern uint32_t elden_psci_idle_mask;
++extern uint32_t elden_psci_in_smc;
++extern int32_t  elden_psci_osi_ok;
++extern int32_t  elden_psci_osi_rc;
++extern struct elden_psci_cpu_stat elden_psci_stats[8];
++extern int64_t  elden_psci_enable_osi(void);
++extern uint32_t adreno830_screen_off(void) __attribute__((weak_import));
++
++TUNABLE(uint32_t, elden_psci_idle_boot_mode, "elden-psci-idle", 1u);
++uint32_t elden_psci_idle_mode = 1u;
++uint32_t elden_psci_idle_ready = 0u;
++uint32_t elden_psci_idle_mask = 0u;
++uint32_t elden_psci_in_smc = 0u;
++int32_t  elden_psci_osi_ok = 0;
++int32_t  elden_psci_osi_rc = -1;
++struct elden_psci_cpu_stat elden_psci_stats[8];
++
++static inline int64_t
++elden_psci_smc(uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2)
++{
++	register uint64_t x0 __asm__("x0") = fn;
++	register uint64_t x1 __asm__("x1") = a0;
++	register uint64_t x2 __asm__("x2") = a1;
++	register uint64_t x3 __asm__("x3") = a2;
++	__asm__ volatile ("smc #0"
++	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
++	    :
++	    : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++	      "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	return (int64_t)x0;
++}
++
++int64_t
++elden_psci_enable_osi(void)
++{
++	if (__atomic_load_n(&elden_psci_osi_ok, __ATOMIC_ACQUIRE)) {
++		return 0;
++	}
++	const int64_t rc = elden_psci_smc(0x8400000FULL, 1ULL, 0ULL, 0ULL);
++	__atomic_store_n(&elden_psci_osi_rc, (int32_t)rc, __ATOMIC_RELEASE);
++	if (rc == 0) {
++		__atomic_store_n(&elden_psci_osi_ok, 1, __ATOMIC_RELEASE);
++	}
++	return rc;
++}
++
++static inline void
++elden_psci_idle_enter(cpu_data_t *cdp)
++{
++	const uint32_t cpu = (uint32_t)cdp->cpu_number;
++	const uint32_t mode = __atomic_load_n(&elden_psci_idle_mode, __ATOMIC_ACQUIRE);
++	if (cpu >= 8u || mode == 0u || !__atomic_load_n(&elden_psci_idle_ready, __ATOMIC_ACQUIRE)) {
++		__builtin_arm_wfi();
++		return;
++	}
++	struct elden_psci_cpu_stat *st = &elden_psci_stats[cpu];
++	const uint64_t pop = cdp->rtcPop;
++	uint64_t rem_ticks = ~0ULL;
++	if (pop != 0ULL && pop != EndOfAllTime) {
++		const uint64_t now = mach_absolute_time();
++		rem_ticks = (pop > now) ? (pop - now) : 0ULL;
++	}
++	const bool scr_off = (&adreno830_screen_off != NULL && adreno830_screen_off() != 0u);
++	const uint32_t bit = 1u << cpu;
++	const uint32_t cl_mask = (cpu < 6u) ? 0x3fu : 0xc0u;
++	const uint64_t min_c4 = (cpu < 6u) ? 10752ULL : 13171ULL; /* 560us / 686us @ 19.2MHz */
++	const uint32_t mask = __atomic_or_fetch(&elden_psci_idle_mask, bit, __ATOMIC_ACQ_REL);
++	uint32_t state = 0u;
++	if (!(mode & 8u) || scr_off) {
++		if ((mode & 1u) && rem_ticks >= min_c4) {
++			state = 0x00000004u;
++		}
++		if ((mode & 2u) && __atomic_load_n(&elden_psci_osi_ok, __ATOMIC_ACQUIRE) &&
++		    (mask & cl_mask) == cl_mask && rem_ticks >= 175565ULL) { /* 9144us */
++			state = 0x01000054u;
++		}
++		if ((mode & 4u) && __atomic_load_n(&elden_psci_osi_ok, __ATOMIC_ACQUIRE) &&
++		    mask == 0xffu && scr_off && rem_ticks >= 194880ULL) { /* 10150us */
++			state = 0x0200c354u;
++		}
++	}
++	if (state != 0u) {
++		__atomic_fetch_add(&elden_psci_in_smc, 1u, __ATOMIC_ACQ_REL);
++		if (__atomic_load_n(&elden_psci_idle_mode, __ATOMIC_ACQUIRE) != 0u) {
++			const uint64_t t0 = ml_get_timebase();
++			int64_t rc = elden_psci_smc(0xC4000001ULL, (uint64_t)state, 0ULL, 0ULL);
++			const uint64_t dt = ml_get_timebase() - t0;
++			if (rc == 0) {
++				if (state == 0x0200c354u) { st->ss3_cnt++; st->ss3_ticks += dt; }
++				else if (state == 0x01000054u) { st->cl5_cnt++; st->cl5_ticks += dt; }
++				else { st->c4_cnt++; st->c4_ticks += dt; }
++			} else if (rc == -3) { /* PSCI_DENIED: concurrent sibling wake in OSI */
++				st->denied_cnt++;
++				__builtin_arm_wfi();
++			} else {
++				st->err_cnt++;
++				st->last_err_rc = (int32_t)rc;
++				st->last_err_state = state;
++				if (st->err_cnt >= 16u) {
++					const uint32_t clr = (state == 0x0200c354u) ? 4u :
++					    (state == 0x01000054u) ? 2u : 1u;
++					__atomic_fetch_and(&elden_psci_idle_mode, ~clr, __ATOMIC_RELEASE);
++				}
++				__builtin_arm_wfi();
++			}
++		} else {
++			st->wfi_cnt++;
++			__builtin_arm_wfi();
++		}
++		__atomic_fetch_sub(&elden_psci_in_smc, 1u, __ATOMIC_RELEASE);
++	} else {
++		st->wfi_cnt++;
++		__builtin_arm_wfi();
++	}
++	__atomic_fetch_and(&elden_psci_idle_mask, ~bit, __ATOMIC_RELEASE);
++}
+ #endif /* !defined(APPLE_ARM64_ARCH_FAMILY) */
+ #if DEVELOPMENT || DEBUG
+ 
+@@ -623,7 +766,11 @@
+ #if HAS_RETENTION_STATE
+ 		arm64_retention_wfi();
+ #else
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++		elden_psci_idle_enter(cpu_data_ptr);
++#else
+ 		__builtin_arm_wfi();
++#endif
+ #endif
+ 
+ #if defined(APPLETYPHOON)
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -1248,7 +1248,7 @@
+ 		    elden_cpugov.gpu_deci < 550 && now >= boot_until &&
+ 		    now >= touch_until && now >= flip_until &&
+ 		    now >= act0_until && now >= act1_until) {
+-			gov_sleep = 100u;
++			gov_sleep = 500u;
+ 		}
+ 		assert_wait_timeout((event_t)(uintptr_t)&elden_cpugov, THREAD_UNINT, gov_sleep, NSEC_PER_MSEC);
+ 		thread_block(THREAD_CONTINUE_NULL);
+@@ -1563,6 +1563,9 @@
+ }
+ 
+ static volatile uint32_t *elden_pmstats_va;
++static volatile uint32_t *elden_rsc_va;
++static char elden_pmstats_args[32];
++static char elden_psciidle_args[32];
+ 
+ static void
+ elden_pmstats_command(void)
+@@ -1595,6 +1598,38 @@
+ 			    off, nm, cnt, (unsigned long long)(acc / 19200ULL),
+ 			    (unsigned long long)t_in, (unsigned long long)t_out);
+ 			off += 28u;
++		}
++	}
++	if (!strcmp(elden_pmstats_args, "rsc")) {
++		if (!elden_rsc_va) elden_rsc_va = (volatile uint32_t *)ml_io_map(0x16520000ULL, 0x10000);
++		if (elden_rsc_va) {
++			const uint32_t hw = elden_rsc_va[0];
++			const uint32_t cfg = elden_rsc_va[0x0c / 4u];
++			printf("ELDEN-PMSTATS: rsc hw=0x%08x cfg=0x%08x irq_en=0x%08x irq_st=0x%08x\n",
++			    hw, cfg, elden_rsc_va[0xd00 / 4u], elden_rsc_va[0xd04 / 4u]);
++			const uint32_t major = (hw >> 16) & 0xffu;
++			const uint32_t ow = (major == 2u) ? 0x10u : 0x20u;
++			const uint32_t oc = (major == 2u) ? 0x14u : 0x24u;
++			const uint32_t os = (major == 2u) ? 0x18u : 0x28u;
++			const uint32_t oe = (major == 2u) ? 0x1cu : 0x2cu;
++			const uint32_t om = (major == 2u) ? 0x30u : 0x34u;
++			const uint32_t st = (major == 2u) ? 20u : 24u;
++			for (unsigned t = 0; t < 7u; t++) {
++				const uint32_t b = 0xd00u + t * 0x2a0u;
++				const uint32_t en = elden_rsc_va[(b + oe) / 4u];
++				printf("ELDEN-PMSTATS: tcs%u wait=0x%x ctrl=0x%x st=0x%x en=0x%x\n",
++				    t, elden_rsc_va[(b + ow) / 4u], elden_rsc_va[(b + oc) / 4u],
++				    elden_rsc_va[(b + os) / 4u], en);
++				if (t >= 3u && en != 0u) {
++					for (unsigned i = 0; i < 16u; i++) {
++						if (!(en & (1u << i))) continue;
++						const uint32_t a = b + om + i * st;
++						printf("ELDEN-PMSTATS:   tcs%u[%u] id=0x%x addr=0x%x data=0x%x\n",
++						    t, i, elden_rsc_va[a / 4u], elden_rsc_va[(a + 4u) / 4u],
++						    elden_rsc_va[(a + 8u) / 4u]);
++					}
++				}
++			}
+ 		}
+ 	}
+ 	printf("ELDEN-PMSTATS: end\n");
+@@ -1625,6 +1660,95 @@
+ static char elden_irqstat_args[32];
+ static char elden_irispm_args[64];
+ static char elden_wifipm_args[64];
++
++struct elden_psci_cpu_stat {
++	uint64_t wfi_cnt;
++	uint64_t c4_cnt;
++	uint64_t c4_ticks;
++	uint64_t cl5_cnt;
++	uint64_t cl5_ticks;
++	uint64_t ss3_cnt;
++	uint64_t ss3_ticks;
++	uint32_t denied_cnt;
++	uint32_t err_cnt;
++	uint32_t last_err_state;
++	int32_t  last_err_rc;
++};
++extern uint32_t elden_psci_idle_boot_mode __attribute__((weak_import));
++extern uint32_t elden_psci_idle_mode __attribute__((weak_import));
++extern uint32_t elden_psci_idle_ready __attribute__((weak_import));
++extern uint32_t elden_psci_idle_mask __attribute__((weak_import));
++extern uint32_t elden_psci_in_smc __attribute__((weak_import));
++extern int32_t  elden_psci_osi_ok __attribute__((weak_import));
++extern int32_t  elden_psci_osi_rc __attribute__((weak_import));
++extern struct elden_psci_cpu_stat elden_psci_stats[8] __attribute__((weak_import));
++extern int64_t  elden_psci_enable_osi(void) __attribute__((weak_import));
++
++static void
++elden_psciidle_command(void)
++{
++	if (&elden_psci_idle_mode == NULL || &elden_psci_stats[0] == NULL) {
++		printf("ELDEN-PSCI-IDLE: unavailable\n");
++		return;
++	}
++	if (!strcmp(elden_psciidle_args, "reset")) {
++		memset(elden_psci_stats, 0, sizeof(struct elden_psci_cpu_stat) * 8u);
++		printf("ELDEN-PSCI-IDLE: reset OK\n");
++		return;
++	}
++	if (!strncmp(elden_psciidle_args, "mode ", 5)) {
++		const char *p = elden_psciidle_args + 5;
++		uint32_t m = 0u;
++		if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
++			p += 2;
++			while (*p) {
++				unsigned d = (*p >= '0' && *p <= '9') ? (unsigned)(*p - '0') :
++				    (*p >= 'a' && *p <= 'f') ? (unsigned)(*p - 'a' + 10) :
++				    (*p >= 'A' && *p <= 'F') ? (unsigned)(*p - 'A' + 10) : 16u;
++				if (d >= 16u) break;
++				m = (m << 4) | d;
++				p++;
++			}
++		} else {
++			while (*p >= '0' && *p <= '9') { m = m * 10u + (unsigned)(*p - '0'); p++; }
++		}
++		if ((m & 6u) != 0u && !__atomic_load_n(&elden_psci_osi_ok, __ATOMIC_ACQUIRE) &&
++		    elden_psci_enable_osi != NULL) {
++			__atomic_store_n(&elden_psci_idle_mode, 0u, __ATOMIC_RELEASE);
++			for (unsigned w = 0; w < 100u && __atomic_load_n(&elden_psci_in_smc, __ATOMIC_ACQUIRE) != 0u; w++) {
++				assert_wait_timeout((event_t)(uintptr_t)&elden_psci_in_smc, THREAD_UNINT, 2u, NSEC_PER_MSEC);
++				thread_block(THREAD_CONTINUE_NULL);
++			}
++			const int64_t orc = elden_psci_enable_osi();
++			printf("ELDEN-PSCI-IDLE: set_suspend_mode(OSI) rc=%lld in_smc=%u\n",
++			    (long long)orc, __atomic_load_n(&elden_psci_in_smc, __ATOMIC_ACQUIRE));
++		}
++		__atomic_store_n(&elden_psci_idle_mode, m & 0xfu, __ATOMIC_RELEASE);
++		printf("ELDEN-PSCI-IDLE: set mode=0x%x osi=%d(rc=%d)\n",
++		    __atomic_load_n(&elden_psci_idle_mode, __ATOMIC_ACQUIRE),
++		    __atomic_load_n(&elden_psci_osi_ok, __ATOMIC_ACQUIRE),
++		    __atomic_load_n(&elden_psci_osi_rc, __ATOMIC_ACQUIRE));
++		return;
++	}
++	const uint64_t f = freq ? freq : 19200000ULL;
++	printf("ELDEN-PSCI-IDLE: mode=0x%x ready=%u osi=%d(rc=%d) mask=0x%x in_smc=%u\n",
++	    __atomic_load_n(&elden_psci_idle_mode, __ATOMIC_ACQUIRE),
++	    __atomic_load_n(&elden_psci_idle_ready, __ATOMIC_ACQUIRE),
++	    __atomic_load_n(&elden_psci_osi_ok, __ATOMIC_ACQUIRE),
++	    __atomic_load_n(&elden_psci_osi_rc, __ATOMIC_ACQUIRE),
++	    __atomic_load_n(&elden_psci_idle_mask, __ATOMIC_ACQUIRE),
++	    __atomic_load_n(&elden_psci_in_smc, __ATOMIC_ACQUIRE));
++	for (unsigned c = 0; c < 8u; c++) {
++		const struct elden_psci_cpu_stat s = elden_psci_stats[c];
++		printf("ELDEN-PSCI-IDLE: cpu=%u wfi=%llu c4=%llu(%llums) cl5=%llu(%llums) ss3=%llu(%llums) den=%u err=%u(rc=%d st=0x%x)\n",
++		    c, (unsigned long long)s.wfi_cnt,
++		    (unsigned long long)s.c4_cnt, (unsigned long long)(s.c4_ticks * 1000ULL / f),
++		    (unsigned long long)s.cl5_cnt, (unsigned long long)(s.cl5_ticks * 1000ULL / f),
++		    (unsigned long long)s.ss3_cnt, (unsigned long long)(s.ss3_ticks * 1000ULL / f),
++		    s.denied_cnt, s.err_cnt, s.last_err_rc, s.last_err_state);
++	}
++	printf("ELDEN-PSCI-IDLE: end\n");
++}
+ 
+ static void
+ elden_irqstat_command(void)
+@@ -1728,6 +1852,8 @@
+ 		} else {
+ 			printf("ELDEN-WIFI-PM: unavailable\n");
+ 		}
++	} else if ((uintptr_t)arg == 18) {
++		elden_psciidle_command();
+ 	} else if ((uintptr_t)arg == 8) {
+ 		char out[320];
+ 		if (elden_display_color_command) {
+@@ -1833,7 +1959,8 @@
+ 		strlcpy(elden_shot_args, cmd[4] ? cmd + 5 : "", sizeof(elden_shot_args));
+ 		elden_display_report_request = 13;
+ 		(void)dwc3_queue(dev(), "\r\nELDEN SHOT queued\r\n", 21);
+-	} else if (!cmd_overflow && !strcmp(cmd, "pmstats")) {
++	} else if (!cmd_overflow && !strncmp(cmd, "pmstats", 7) && (cmd[7] == 0 || cmd[7] == ' ')) {
++		strlcpy(elden_pmstats_args, cmd[7] ? cmd + 8 : "", sizeof(elden_pmstats_args));
+ 		elden_display_report_request = 14;
+ 		(void)dwc3_queue(dev(), "\r\nELDEN PMSTATS queued\r\n", 24);
+ 	} else if (!cmd_overflow && !strncmp(cmd, "irqstat", 7) && (cmd[7] == 0 || cmd[7] == ' ')) {
+@@ -1848,6 +1975,10 @@
+ 		strlcpy(elden_wifipm_args, cmd[6] ? cmd + 7 : "", sizeof(elden_wifipm_args));
+ 		elden_display_report_request = 17;
+ 		(void)dwc3_queue(dev(), "\r\nELDEN WIFIPM queued\r\n", 23);
++	} else if (!cmd_overflow && !strncmp(cmd, "psciidle", 8) && (cmd[8] == 0 || cmd[8] == ' ')) {
++		strlcpy(elden_psciidle_args, cmd[8] ? cmd + 9 : "", sizeof(elden_psciidle_args));
++		elden_display_report_request = 18;
++		(void)dwc3_queue(dev(), "\r\nELDEN PSCIIDLE queued\r\n", 25);
+ 	} else if (!cmd_overflow && !strncmp(cmd, "exittrace ", 10)) {
+ 		int on = (cmd[10] == '1') ? 1 : 0;
+ 		__atomic_store_n(&elden_exit_trace_live, on, __ATOMIC_RELEASE);
+@@ -1974,7 +2105,7 @@
+ 		if (usb_busy) { usb_active_until = usb_now + 100ull; }
+ 		uint32_t usb_sleep = (usb_now < usb_active_until) ? 1u : 6u;
+ 		if (usb_sleep > 1u && adreno830_screen_off() != 0u && usb_now >= usb_active_until + 1000ull) {
+-			usb_sleep = 80u;
++			usb_sleep = (usb_now >= usb_active_until + 3000ull) ? 200u : 80u;
+ 		}
+ 		assert_wait_timeout((event_t)(uintptr_t)&thread_running, THREAD_UNINT, usb_sleep, NSEC_PER_MSEC);
+ 		thread_block(THREAD_CONTINUE_NULL);
+@@ -2032,6 +2163,17 @@
+ 	thread_t t = THREAD_NULL;
+ 	if (PE_halt_restart == NULL) {
+ 		PE_halt_restart = elden_halt_restart;
++	}
++	if (&elden_psci_idle_ready != NULL && &elden_psci_idle_mode != NULL) {
++		const uint32_t m = (&elden_psci_idle_boot_mode != NULL) ? (elden_psci_idle_boot_mode & 0xfu) : 1u;
++		__atomic_store_n(&elden_psci_idle_mode, m, __ATOMIC_RELEASE);
++		if ((m & 6u) != 0u && elden_psci_enable_osi != NULL) {
++			(void)elden_psci_enable_osi();
++		}
++		__atomic_store_n(&elden_psci_idle_ready, 1u, __ATOMIC_RELEASE);
++		printf("ELDEN-PSCI-IDLE: armed mode=0x%x osi=%d(rc=%d)\n",
++		    m, (&elden_psci_osi_ok != NULL) ? __atomic_load_n(&elden_psci_osi_ok, __ATOMIC_ACQUIRE) : 0,
++		    (&elden_psci_osi_rc != NULL) ? __atomic_load_n(&elden_psci_osi_rc, __ATOMIC_ACQUIRE) : -1);
+ 	}
+ 	if (!capture) {
+ 		return;

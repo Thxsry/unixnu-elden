@@ -692,7 +692,7 @@ void pollThread(void *context, wait_result_t) {
                 __atomic_store_n(&inputState, InputIdle, __ATOMIC_RELEASE);
             }
             if (c->stopping) break;
-            assert_wait_timeout((event_t)&c->irqEvent, THREAD_UNINT, 500u, NSEC_PER_MSEC);
+            assert_wait_timeout((event_t)&c->irqEvent, THREAD_UNINT, 5000u, NSEC_PER_MSEC);
             if (__atomic_load_n(&c->suspendReq, __ATOMIC_ACQUIRE) == 0u ||
                 __atomic_load_n(&inputState, __ATOMIC_ACQUIRE) == InputPending ||
                 c->stopping) {

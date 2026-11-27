@@ -221,7 +221,13 @@ struct WifiPlatform {
     bool aspmEnabled = false;
     bool l1ssEnabled = false;
     bool l1ssManual = false;
-    uint32_t wifiPmMask = 3u;
+    uint32_t wifiPmMask = 0xfu;
+    uint32_t pcieMxAddr = 0, pcieCxAddr = 0, pcieSn4Addr = 0, pcieSh1Addr = 0;
+    uint32_t pcieActiveMxIdx = 0, pcieActiveCxIdx = 0, pcieActiveSn4 = 0;
+    uint32_t pcieLowMxIdx = 0, pcieLowCxIdx = 0;
+    uint32_t pcieFloorCur = 2u;
+    volatile uint32_t pcieFloorReq = 0xffffffffu;
+    bool pcieFloorManual = false;
     IOLock *dmaLock = nullptr;
     IOLock *fwLock = nullptr;
     struct FwSlot {
@@ -796,11 +802,78 @@ int preparePcieRootPower(WifiPlatform *p, unsigned maxGen)
         if (rc) return rc;
     }
     p->pciePwrPlan = plan;
+    p->pcieMxAddr = plan.commands[0].addr;
+    p->pcieCxAddr = plan.commands[1].addr;
+    p->pcieSn4Addr = plan.commands[8].addr;
+    p->pcieSh1Addr = plan.commands[9].addr;
+    p->pcieActiveMxIdx = plan.mx_index;
+    p->pcieActiveCxIdx = plan.cx_index;
+    p->pcieActiveSn4 = plan.sn4_applied;
+    p->pcieFloorCur = 2u;
+    {
+        /* Resolve minimum operational active corner (LOW_SVS = 0x40, strictly above 0x10 retention). */
+        Sm8750RpmhArc mxArc = {}, cxArc = {};
+        unsigned mxCnt = 0, cxCnt = 0;
+        uint32_t lowMx = plan.mx_index, lowCx = plan.cx_index;
+        if (Sm8750CmdDbArc(&p->cmdDb, "mx.lvl", &mxArc.addr, mxArc.vlvl, &mxCnt) == 0 && mxCnt >= 2u) {
+            mxArc.count = (uint8_t)mxCnt; mxArc.present = 1u;
+            (void)Sm8750RpmhArcLevel(&mxArc, Sm8750RpmhLowSvs, &lowMx);
+        }
+        if (Sm8750CmdDbArc(&p->cmdDb, "cx.lvl", &cxArc.addr, cxArc.vlvl, &cxCnt) == 0 && cxCnt >= 2u) {
+            cxArc.count = (uint8_t)cxCnt; cxArc.present = 1u;
+            (void)Sm8750RpmhArcLevel(&cxArc, Sm8750RpmhLowSvs, &lowCx);
+        }
+        p->pcieLowMxIdx = lowMx;
+        p->pcieLowCxIdx = lowCx;
+    }
     p->rootPowerReady = true;
-    printf("ELDEN-WIFI-P1: pcie pwr gen=%u mx=%u(%u) cx=%u(%u) sn4=%u(min=%u) rails=%u/%umV\n",
-           maxGen, plan.mx_index, plan.mx_level, plan.cx_index, plan.cx_level,
+    printf("ELDEN-WIFI-P1: pcie pwr gen=%u mx=%u(%u)/low=%u cx=%u(%u)/low=%u sn4=%u(min=%u) rails=%u/%umV\n",
+           maxGen, plan.mx_index, plan.mx_level, p->pcieLowMxIdx,
+           plan.cx_index, plan.cx_level, p->pcieLowCxIdx,
            plan.sn4_applied, plan.sn4_minimum, plan.rail_mv[0], plan.rail_mv[1]);
     return 0;
+}
+
+int setPcieRpmhFloor(WifiPlatform *p, unsigned level)
+{
+    if (!p || !p->rootPowerReady || p->rscUncertain ||
+        !p->pcieSn4Addr || !p->pcieSh1Addr)
+        return -19;
+    if (level > 2u) return -22;
+    if (level == p->pcieFloorCur) return 0;
+
+    /* UFS 4.0 (ufs@1d84000) runs at 403 MHz requiring VDD_CX=NOM (0x100) on DRV-2 while active;
+     * keep cx.lvl/mx.lvl at active NOM here and relax only PCIe0's SN4/SH1 interconnect votes.
+     * Full cx/mx collapse belongs in APSS RSC SLEEP_TCS when UFS is in Hibern8 + APSS in SS3. */
+    Sm8750RpmhCmd cmds[2] = {};
+    uint32_t sn4Val = 0, sh1Val = 0;
+    if (level == 2u) {
+        sn4Val = p->pcieActiveSn4;
+        sh1Val = 1u;
+        cmds[0] = { p->pcieSn4Addr, Sm8750BcmCommand(1, 1, sn4Val, sn4Val) };
+        cmds[1] = { p->pcieSh1Addr, Sm8750BcmCommand(1, 1, 0u, 1u) };
+    } else if (level == 1u) {
+        sn4Val = 1u;
+        sh1Val = 1u;
+        cmds[0] = { p->pcieSn4Addr, Sm8750BcmCommand(1, 1, 1u, 1u) };
+        cmds[1] = { p->pcieSh1Addr, Sm8750BcmCommand(1, 1, 0u, 1u) };
+    } else {
+        sn4Val = 0u;
+        sh1Val = 0u;
+        cmds[0] = { p->pcieSn4Addr, Sm8750BcmCommand(1, 0, 0u, 0u) };
+        cmds[1] = { p->pcieSh1Addr, Sm8750BcmCommand(1, 0, 0u, 0u) };
+    }
+    Sm8750RpmhResult res = {};
+    const int rc = rpmhWriteActiveRetry(p, cmds, 2u, 0x3u, &res);
+    const unsigned prev = p->pcieFloorCur;
+    if (rc == 0) {
+        p->pcieFloorCur = level;
+    } else if (res.step >= Sm8750RpmhStepProgram) {
+        p->rscUncertain = true;
+    }
+    printf("ELDEN-WIFI-PM: floor=%u->%u rc=%d sn4=%u sh1=%u\n",
+           prev, level, rc, sn4Val, sh1Val);
+    return rc;
 }
 
 int pcieAdmit(void *ctx, uint64_t epoch)
@@ -1619,7 +1692,7 @@ void runPhase2(WifiPlatform *p, unsigned mode)
     logWifiDiag(p, "stage2", false);
 
     if (startRc == 0) {
-        uint32_t wifiPm = 7u;
+        uint32_t wifiPm = 0xfu;
         PE_parse_boot_argn("wifipm", &wifiPm, sizeof(wifiPm));
         p->wifiPmMask = wifiPm;
 
@@ -1708,6 +1781,31 @@ void runPhase2(WifiPlatform *p, unsigned mode)
                         assocUpSince = 0;
                         if (p->l1ssEnabled)
                             (void)setPcieL1ss(p, 0u);
+                    }
+                }
+                /* Handle manual wifipm floor CLI requests on worker thread (serialized DRV-2 access). */
+                {
+                    const uint32_t req = __atomic_exchange_n(&p->pcieFloorReq, 0xffffffffu, __ATOMIC_ACQ_REL);
+                    if (req <= 2u) {
+                        p->pcieFloorManual = true;
+                        (void)setPcieRpmhFloor(p, req);
+                    } else if (req == 3u) {
+                        p->pcieFloorManual = false;
+                        printf("ELDEN-WIFI-PM: floor auto enabled\n");
+                    }
+                }
+                /* Automatic dark-screen PCIe0 RPMh floor relaxation (NOM/3773 <-> LOW_SVS/SN4=1). */
+                if (scanTriggered && (p->wifiPmMask & 8u) && !p->pcieFloorManual) {
+                    static uint64_t darkFloorSince = 0;
+                    const bool wantLow = (screenOff && p->l1ssEnabled && stNow.state == 6u);
+                    if (wantLow) {
+                        if (!darkFloorSince) darkFloorSince = now;
+                        if (p->pcieFloorCur != 1u && (now - darkFloorSince) >= 1000ull)
+                            (void)setPcieRpmhFloor(p, 1u);
+                    } else {
+                        darkFloorSince = 0;
+                        if (p->pcieFloorCur != 2u)
+                            (void)setPcieRpmhFloor(p, 2u);
                     }
                 }
                 static uint32_t lastTickStage = 0xffffffffu, lastTickState = 0xffffffffu;
@@ -2145,6 +2243,19 @@ extern "C" void elden_wifi_pm_command(const char *args)
         (void)setPcieL1ss(p, lvl);
         return;
     }
+    if (args && !strncmp(args, "floor ", 6)) {
+        uint32_t req = 0xffffffffu;
+        if (!strcmp(args + 6, "auto")) req = 3u;
+        else if (args[6] >= '0' && args[6] <= '2') req = (uint32_t)(args[6] - '0');
+        if (req != 0xffffffffu) {
+            __atomic_store_n(&p->pcieFloorReq, req, __ATOMIC_RELEASE);
+            msiWakeCb(p);
+            printf("ELDEN-WIFI-PM: floor req=%u queued\n", req);
+        } else {
+            printf("ELDEN-WIFI-PM: floor usage: wifipm floor <0|1|2|auto>\n");
+        }
+        return;
+    }
     /* Read RC-side LTSSM/PARF FIRST without waking the EP from PCIe L1. */
     uint32_t dbg0 = 0, parfLtssm = 0, parfPm = 0, rcLnk = 0, epLnk = 0, mhistat = 0;
     (void)p->pcieWin[EldenPcieDbi].rd32Checked(0x728u, &dbg0);
@@ -2156,12 +2267,12 @@ extern "C" void elden_wifi_pm_command(const char *args)
     if (args && !strcmp(args, "probe")) {
         (void)p->pcieWin[EldenPcieConfig].rd32Checked(0x80u, &epLnk);
         if (p->bar0Win.va) (void)p->bar0Win.rd32Checked(0x48u, &mhistat);
-        printf("ELDEN-WIFI-PM: mask=0x%x aspm=%u ltssm=%02x parf=%08x pm=%02x rc=%08x ep=%08x mhi=%04x %s\n",
-               p->wifiPmMask, p->aspmEnabled ? 1u : 0u, dbg0 & 0x3fu, parfLtssm, parfPm & 0xffu,
+        printf("ELDEN-WIFI-PM: mask=0x%x aspm=%u floor=%u ltssm=%02x parf=%08x pm=%02x rc=%08x ep=%08x mhi=%04x %s\n",
+               p->wifiPmMask, p->aspmEnabled ? 1u : 0u, p->pcieFloorCur, dbg0 & 0x3fu, parfLtssm, parfPm & 0xffu,
                rcLnk, epLnk, mhistat & 0xffffu, pmStats);
     } else {
-        printf("ELDEN-WIFI-PM: mask=0x%x aspm=%u ltssm=%02x parf=%08x pm=%02x rc=%08x %s\n",
-               p->wifiPmMask, p->aspmEnabled ? 1u : 0u, dbg0 & 0x3fu, parfLtssm, parfPm & 0xffu,
+        printf("ELDEN-WIFI-PM: mask=0x%x aspm=%u floor=%u ltssm=%02x parf=%08x pm=%02x rc=%08x %s\n",
+               p->wifiPmMask, p->aspmEnabled ? 1u : 0u, p->pcieFloorCur, dbg0 & 0x3fu, parfLtssm, parfPm & 0xffu,
                rcLnk, pmStats);
     }
 }
