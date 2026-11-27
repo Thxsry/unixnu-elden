@@ -165,7 +165,7 @@ public:
         A830Smmu *owner;
         uint32_t intid;
         uint8_t cb;
-        bool reset,programmed,enabled,irq_attached,irq_off;
+        bool reset,programmed,enabled,irq_attached,irq_off,irq_suspended;
         bool actlr_written;           /* false: the annibale profile left this bank's ACTLR as found (read, recorded) */
         bool ttbr0_switched;          /* true: per-process TTBR0 switching active on this bank */
         uint32_t no_progress,irq_readback;
@@ -199,6 +199,10 @@ private:
     bool initialized_=false,surveyed_=false;
     bool annibale_=false;             /* adreno830_sm8750_quirks() when init() ran */
     bool bringup_lite_=false;         /* adreno830_bringup_lite() when init() ran (Annibale only) */
+    volatile uint32_t cx_powered_=1u; /* 0 while GPU_CX is collapsed: table_io_ skips MMIO and marks dirty_tlb_ */
+    volatile uint32_t mmio_refs_=0u;  /* in-flight table_io_ MMIO calls drained by suspendPower() */
+    volatile uint32_t dirty_tlb_=0u;  /* 1 if any VM TLB invalidation was skipped while !cx_powered_ */
+    volatile uint32_t tlb_skips_=0u;  /* diagnostic counter of guarded TLB MMIO calls skipped during CX collapse */
     int read32(uint32_t offset,uint32_t *value) const;
     int write32(uint32_t offset,uint32_t value) const;
     int barrier() const;
@@ -311,10 +315,16 @@ public:
     unsigned restoreIrqs();
     uint32_t storms() const {return storms_;}
     /* Slumber with CX collapsed (ARCHITECTURE 4.17 P1, M13): routesIntact() tells whether the SMMU kept our state; restore()
-     * replays the take-over from the recorded images (claim, program, route, LPAC, aperture) over the unchanged tables. */
+     * replays the take-over from the recorded images (claim, program, route, LPAC, aperture) over the unchanged tables.
+     * suspendPower()/resumePower() gate concurrent VM TLB MMIOs and mask SPI 710/712 across GPU_CX collapse. */
     bool routesIntact();
     IOReturn save();
     IOReturn restore();
+    void suspendPower();
+    void resumePower(bool flushIfDirty);
+    void suspendIrqs();
+    void resumeIrqs();
+    uint32_t tlbSkips() const {return __atomic_load_n(&tlb_skips_,__ATOMIC_RELAXED);}
     /* The injected programmer of NativeAdrenoSmmuContext; streams map to A830SmmuStream {slot, bank, sid}. */
     const NativeAdrenoSmmuProgrammer *programmer();
     /* The TLB I/O the VM gives the kit (programmer()->io). Annibale: the kit's TLBIVA/TLBIVAA/TLBIVAL/TLBIVAAL, TLBIASID and

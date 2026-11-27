@@ -2173,20 +2173,37 @@ IOReturn stageMetal(Adreno830Device *d,Adreno830Failure *f)
 IOReturn opCxPowerOn(void *)
 {
     TraceScope scope("cxPowerOn");
+    /* Restore host DDR floor vote before turning GPU_CX / GMU back on. */
+    if(g830.board) {
+        const uint32_t floorKbps=adreno830_ddr_kbps(g830.board->knobs.ddr_floor);
+        (void)Sm8750RpmhHostDdr(&g830.host,floorKbps);
+    }
     g830.power={};
     if(Sm8750GpuPowerOn(&g830.power_io,&g830.power)!=Sm8750GpuPowerOk)return scope.end(kIOReturnIOError);
     /* CX_MISC lost the AHB timeouts with CX: the annibale profile writes them again as S1 did, read back exactly (the design's
      * pagani-gpu-ahbto=1 is A830PowerState's armAhbTimeout after this operation). */
     if(adreno830_annibale() && a830CxAhbTimeout(g830.cx_timer)!=kIOReturnSuccess)return scope.end(kIOReturnIOError);
+    /* If CX never actually lost power (Sm8750GpuOffCxStillOn), bringUp skips opSmmuRestore: flush any deferred
+     * VM TLB invalidation and re-open table_io_ here. When cxLost is true, opSmmuRestore() re-opens it after CB0/CB2 restore. */
+    if(!g830.power_state.cxLost())g830.smmu.resumePower(true);
     return scope.end(kIOReturnSuccess);
 }
 IOReturn opCxPowerOff(void *,uint32_t *warnings)
 {
     TraceScope scope("cxPowerOff");
+    /* Gate concurrent VM TLB MMIOs and mask SMMU CB0/CB2 SPIs (710/712) before cutting GPU_CX clocks/GDSC. */
+    g830.smmu.suspendPower();
     g830.power={};
     const Sm8750GpuPowerStatus status=Sm8750GpuPowerOff(&g830.power_io,&g830.power);
     if(warnings)*warnings=g830.power.warnings;
-    return scope.end(status==Sm8750GpuPowerOk?kIOReturnSuccess:kIOReturnIOError);
+    if(status!=Sm8750GpuPowerOk) {
+        g830.smmu.resumePower(true);
+        g830.smmu.resumeIrqs();
+        return scope.end(kIOReturnIOError);
+    }
+    /* Release host GPU DDR floor + HLOS ACV bit 0 while GPU_CX is collapsed (restored in opCxPowerOn). */
+    (void)Sm8750RpmhHostDdr(&g830.host,0u);
+    return scope.end(kIOReturnSuccess);
 }
 IOReturn opSmmuRestore(void *)
 {
@@ -2315,6 +2332,10 @@ void opIrqEnable(void *,uint32_t lines,bool enable)
         if(enable)g830.irq.cxGuard().resume();
         else g830.irq.cxGuard().suspend();
     }
+    if(lines&(A830PowerIrqSmmuCb0|A830PowerIrqSmmuCb2)) {
+        if(enable)g830.smmu.resumeIrqs();
+        else g830.smmu.suspendIrqs();
+    }
     if((lines&(A830PowerIrqHfi|A830PowerIrqGmu)) && enable)g830.gmu.reenableInterrupts();
 }
 uint32_t opLastSubmitted(void *) {return g830.ring.lastSubmitted();}
@@ -2378,8 +2399,8 @@ void bindPower(Adreno830Device *d)
     power.slumber=knobs.slumber==2?A830SlumberCxKeep:A830SlumberOff;
     power.ifpc=knobs.ifpc!=0;power.ahbTimeout=knobs.ahbto!=0;power.defaultLevel=d->level;power.defaultBus=d->bus;
     power.ifpcBurstMs=power.ifpc?40u:0u;
-    /* pagani-screenoff bit 1 / elden-a830-pwr bit 1: CxKeep slumber while the display is off (Full CX collapse blocked). */
-    power.screenSlumber=(knobs.screenoff&2u)?A830SlumberCxKeep:A830SlumberOff;
+    /* elden-a830-pwr bit 1: CxKeep slumber; bit 3 (8): Full CX collapse (with SMMU TLB power guards + SPI 710/712 mask). */
+    power.screenSlumber=(knobs.screenoff&8u)?A830SlumberFull:((knobs.screenoff&2u)?A830SlumberCxKeep:A830SlumberOff);
     d->power_state.init(power,d->power_win,d->power_env,d->power_ops);
     d->power_state.setFaultSink(powerFaultSink,nullptr);
     A830RecoveryConfig recovery;
@@ -2647,15 +2668,21 @@ extern "C" void elden_a830_pwr_report(void)
     const uint32_t ifpcFail = __atomic_load_n(&elden_a830_pwr_ifpc_fail, __ATOMIC_RELAXED);
     const uint32_t slumberFail = __atomic_load_n(&elden_a830_pwr_slumber_fail, __ATOMIC_RELAXED);
     printf("ELDEN-A830-PWR: pwr_mask=0x%x ifpcActive=%u slumberMode=%u screenSlumber=%u screenOff=%u "
-           "entries=%u wakes=%u ifpcCycles=%u ifpcFail=%u slumberFail=%u "
+           "cxOn=%u cxLost=%u warn=0x%x entries=%u wakes=%u wakeUs=%u/%u tlbSkip=%u ifpcCycles=%u ifpcFail=%u slumberFail=%u "
            "xoclk1_ifpc_ms=%llu xoclk4_raw=%llu wptr_retry=%u wptr_fail=%u irq_ka_to=%llu\n",
            unsigned(__atomic_load_n(&elden_a830_pwr_mask, __ATOMIC_RELAXED)),
            ps.ifpcActive() ? 1u : 0u,
            unsigned(cfg.slumber),
            unsigned(cfg.screenSlumber),
            ps.screenOff() ? 1u : 0u,
+           ps.cxOn() ? 1u : 0u,
+           ps.cxLost() ? 1u : 0u,
+           st.warnings,
            st.entries,
            st.wakes,
+           st.lastWakeUs,
+           st.maxWakeUs,
+           g830.smmu.tlbSkips(),
            st.ifpcCycles,
            ifpcFail,
            slumberFail,

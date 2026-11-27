@@ -177,20 +177,20 @@ void fillBoard(Adreno830Board &board, uint32_t soc)
         board.knobs.slumber = reqSlumber;
     /* Runtime GPU power control via /chosen u32 `elden-a830-pwr` (default 0 -> identical to v26) with a830x bits 10..12 fallback:
      *   bit 0 (1) / a830x 0x0400 -> ifpc=1 (autonomous HW GX collapse; CX+SMMU+GMU stay ON)
-     *   bit 1 (2) / a830x 0x0800 -> screenoff=2 (screenSlumber=CxKeep while screen off & idle >= 1 s; CX+SMMU stay ON)
+     *   bit 1 (2) / a830x 0x0800 -> screenoff=2 (screenSlumber=CxKeep while screen off & idle >= 1 s)
      *   bit 2 (4) / a830x 0x1000 -> slumber=2 (always-on CxKeep slumber after idleMs)
-     * Full CX collapse (slumber=1 / screenoff bit 3) remains disabled until SMMU TLB power guards & SPI 710/712 mask exist. */
+     *   bit 3 (8)                -> screenoff|=8 (screenSlumber=Full CX collapse + SMMU TLB power guards + SPI 710/712 mask + host DDR floor 0) */
     uint32_t pwrMask = readChosenU32("elden-a830-pwr", 0u);
     if (experiment & 0x400u) pwrMask |= 1u;
     if (experiment & 0x800u) pwrMask |= 2u;
     if (experiment & 0x1000u) pwrMask |= 4u;
     if (pwrMask & 1u) board.knobs.ifpc = 1u;
-    if (pwrMask & 2u) board.knobs.screenoff = 2u;
+    if (pwrMask & 2u) board.knobs.screenoff |= 2u;
     if (pwrMask & 4u) board.knobs.slumber = 2u;
+    if (pwrMask & 8u) board.knobs.screenoff |= 10u;
     if (board.knobs.slumber == 1u) board.knobs.slumber = 0u;
-    board.knobs.screenoff &= ~8u;
     const uint32_t effPwrMask = (board.knobs.ifpc ? 1u : 0u) | ((board.knobs.screenoff & 2u) ? 2u : 0u) |
-                                (board.knobs.slumber == 2u ? 4u : 0u);
+                                (board.knobs.slumber == 2u ? 4u : 0u) | ((board.knobs.screenoff & 8u) ? 8u : 0u);
     __atomic_store_n(&elden_a830_pwr_mask, effPwrMask, __ATOMIC_RELEASE);
     board.knobs.actlr = board.smmu_actlr;
     if (experiment & 128) {
