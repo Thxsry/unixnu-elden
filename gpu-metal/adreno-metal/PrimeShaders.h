@@ -418,9 +418,11 @@ static std::string library(id<MTLDevice> device, const std::string &path, const 
                             error = nil;
                             ok = [device newRenderPipelineStateWithDescriptor:d error:&error] != nil;
                         }
-                        // The render server's framebuffer is half-float (RGhA) on this board: its pipelines draw into RGBA16Float, a state
-                        // of its own to Turnip, so the same pair is made for it too.
-                        if (ok) {
+                        // Skip RGBA16Float priming on iPadOS when CA_FP16_MIN_HEADROOM disables RGhA scanout
+                        // (halves background prime compile work and shader cache disk footprint).
+                        const char *fp16Min = getenv("CA_FP16_MIN_HEADROOM");
+                        const bool primeHalf = !(fp16Min && fp16Min[0] == '1' && fp16Min[1] == 'e');
+                        if (ok && primeHalf) {
                             d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
                             NSError *half = nil;
                             if ([device newRenderPipelineStateWithDescriptor:d error:&half]) ++halfMade;

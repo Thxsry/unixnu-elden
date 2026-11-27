@@ -310,12 +310,25 @@ bool NativeAdrenoUserClient::isHighPriorityFor(int32_t fg,int32_t bg,int32_t *ou
 }
 bool NativeAdrenoUserClient::isFocalUiRole(int32_t role)
 {
-#if defined(KERNEL) && defined(PRIO_DARWIN_GPU_UI_FOCAL)
-    return role==PRIO_DARWIN_GPU_UI_FOCAL;
+#if defined(KERNEL) && defined(PRIO_DARWIN_GPU)
+    /* PRIO_DARWIN_GPU_* are C enum constants (bsd/sys/resource_private.h), NOT preprocessor macros.
+     * Include UI_FOCAL (7), UI (6), and UI_NON_FOCAL (5) so hosted visible scenes (PosterBoard,
+     * MercuryPosterExtension, Split-View, PiP) are never throttled like background batch jobs. */
+    return role==PRIO_DARWIN_GPU_UI_FOCAL || role==PRIO_DARWIN_GPU_UI || role==PRIO_DARWIN_GPU_UI_NON_FOCAL;
 #else
-    (void)role;
-    return false;
+    return role==7 || role==6 || role==5;
 #endif
+}
+bool NativeAdrenoUserClient::isInteractiveUi(int32_t role,int32_t fg)
+{
+    if(isFocalUiRole(role))return true;
+#if defined(KERNEL) && defined(PRIO_DARWIN_GPU)
+    if(role==PRIO_DARWIN_GPU_DENY || role==PRIO_DARWIN_GPU_BACKGROUND || role==PRIO_DARWIN_GPU_UTILITY)return false;
+#else
+    if(role==2 || role==3 || role==4)return false;
+#endif
+    /* Unmanaged system UI daemons (role=UNKNOWN/ALLOW with Normal/High MTLGPUPriority, never Low=2 or Bg=3). */
+    return fg==0 || fg==1 || fg==4 || fg==5;
 }
 bool NativeAdrenoUserClient::effectiveHighPriority(int32_t *out_role) const
 {

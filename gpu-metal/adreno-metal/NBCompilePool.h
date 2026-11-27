@@ -31,7 +31,7 @@ class Pool {
     static constexpr size_t kMslStackBytes = 16u << 20;   // 16 MiB for MTLCompiler/LLVM recursion
     static constexpr size_t kPipeStackBytes = 8u << 20;   // 8 MiB (>= 2 MiB for 0041 direct compile)
     static constexpr unsigned kPipeWorkers = 4;
-    static constexpr unsigned kPipeWorkersClient = 2;
+    static constexpr unsigned kPipeWorkersClient = 1;
 
     struct Lane {
         std::mutex lock;

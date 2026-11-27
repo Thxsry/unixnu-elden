@@ -72,7 +72,16 @@ inline std::string writerDirectory() {
 }  // namespace systemcache
 
 // Call before the first Vulkan device is opened, including the optional smoke path.
+// metal2vulkan-runtime already persists Turnip VkPipelineCache records in its own M2VPPL4 store
+// (shader_cache/driver.rs), so Mesa's second disk_cache spawns 4 redundant disk$0..3 worker threads
+// per Metal process (pushing MercuryPosterExtension over the 32-thread EXC_RESOURCE watermark) and
+// doubles APFS tx_flush writes. Disable Mesa's redundant disk cache by default (opt-in restore via
+// NATIVE_METAL_KEEP_MESA_CACHE=1).
 inline void configureShaderDiskCache(const std::string &root) {
+    if (!getenv("NATIVE_METAL_KEEP_MESA_CACHE")) {
+        setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+        return;
+    }
     if (root.empty()) return;
     const std::string ir3 = root + "/ir3";
     struct stat rst = {};

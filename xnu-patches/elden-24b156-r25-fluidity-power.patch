@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Round 25: System fluidity + active power breakthrough:
+# - PSCI C4 interactive inhibit & 2.5ms screen-on floor; CL5 screen-off only (stops Prime L2 thrash);
+# - 128B cache-line alignment on elden_psci_stats & elden_irq_stats;
+# - ml_delay_should_spin <=50us when cpu_idle_latency==0;
+# - Proportional screen-on cpugov=3 NCC0 ladder + 350ms touch wake + faster Prime touch ramp;
+# - CS_NATIVE4K_UNCACHED 128 MiB + 2 MiB parallel CS worker threshold;
+# - Skip redundant Class D xattr write on brand-new APFS file creation.
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -149,7 +149,7 @@
+ 	int32_t  last_err_rc;
+ 	uint32_t ufs_veto_cnt;
+ 	uint32_t drv2_veto_cnt;
+-};
++} __attribute__((aligned(128)));
+ extern uint32_t elden_psci_idle_boot_mode;
+ extern uint32_t elden_psci_idle_mode;
+ extern uint32_t elden_psci_idle_ready;
+@@ -165,6 +165,7 @@
+ extern volatile uint32_t native_ufs_active_io __attribute__((weak_import));
+ extern volatile uint64_t native_ufs_last_io_ticks __attribute__((weak_import));
+ extern volatile uint32_t sm8750_rpmh_drv2_owner __attribute__((weak_import));
++extern volatile uint64_t elden_cpugov_interactive_until_abs __attribute__((weak_import));
+ 
+ TUNABLE(uint32_t, elden_psci_idle_boot_mode, "elden-psci-idle", 7u);
+ uint32_t elden_psci_idle_mode = 7u;
+@@ -226,15 +227,25 @@
+ 	const bool scr_off = (&adreno830_screen_off != NULL && adreno830_screen_off() != 0u);
+ 	const uint32_t bit = 1u << cpu;
+ 	const uint32_t cl_mask = (cpu < 6u) ? 0x3fu : 0xc0u;
+-	const uint64_t min_c4 = (cpu < 6u) ? 10752ULL : 13171ULL; /* 560us / 686us @ 19.2MHz */
++	bool interactive = false;
++	if (!scr_off && &elden_cpugov_interactive_until_abs != NULL) {
++		const uint64_t iuntil = __atomic_load_n(&elden_cpugov_interactive_until_abs, __ATOMIC_RELAXED);
++		if (iuntil != 0ULL) {
++			if (now == 0ULL) { now = mach_absolute_time(); }
++			interactive = (now < iuntil);
++		}
++	}
++	/* Round 25: aggressive C4(560/686us)+CL5+SS3 when dark; while screen-on, inhibit C4 during
++	 * active touch/UI bursts, raise idle C4 floor to 2.5ms, and never enter CL5 (stops Prime L2 thrash). */
++	const uint64_t min_c4 = scr_off ? ((cpu < 6u) ? 10752ULL : 13171ULL) : 48000ULL;
+ 	const uint32_t mask = __atomic_or_fetch(&elden_psci_idle_mask, bit, __ATOMIC_ACQ_REL);
+ 	uint32_t state = 0u;
+ 	if (!(mode & 8u) || scr_off) {
+-		if ((mode & 1u) && rem_ticks >= min_c4) {
++		if ((mode & 1u) && !interactive && rem_ticks >= min_c4) {
+ 			state = 0x00000004u;
+ 		}
+-		if ((mode & 2u) && __atomic_load_n(&elden_psci_osi_ok, __ATOMIC_ACQUIRE) &&
+-		    (mask & cl_mask) == cl_mask && rem_ticks >= 175565ULL) { /* 9144us */
++		if ((mode & 2u) && scr_off && __atomic_load_n(&elden_psci_osi_ok, __ATOMIC_ACQUIRE) &&
++		    (mask & cl_mask) == cl_mask && rem_ticks >= 175565ULL) { /* 9144us, screen-off only */
+ 			state = 0x01000054u;
+ 		}
+ 		if ((mode & 4u) && __atomic_load_n(&elden_psci_osi_ok, __ATOMIC_ACQUIRE) &&
+--- a/osfmk/arm/machine_routines_common.c
++++ b/osfmk/arm/machine_routines_common.c
+@@ -986,7 +986,7 @@
+ 	uintptr_t max_lr2[2];     /* parent caller / vector */
+ 	uintptr_t max_lr3[2];     /* grandparent caller / 0 */
+ 	uint32_t  hist[2][6];     /* <50, <200, <400, <800, <1500, >=1500 us */
+-};
++} __attribute__((aligned(128)));
+ struct elden_irq_spike {
+ 	uint64_t  ticks;
+ 	uint64_t  when_ticks;
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2904,10 +2904,10 @@
+ 		return (interval < cdp->cpu_idle_latency) ? TRUE : FALSE;
+ 	} else {
+ 		/*
+-		 * Early boot, latency is unknown. Err on the side of blocking,
+-		 * which should always be safe, even if slow
++		 * Round 25: spin for <= 50 us (960 ticks @ 19.2 MHz) so short driver/SCMI/lock
++		 * delays avoid context-switch + timer FIQ overhead without touching cpu_idle_latency.
+ 		 */
+-		return FALSE;
++		return (interval <= 960ULL) ? TRUE : FALSE;
+ 	}
+ }
+ 
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -937,10 +937,13 @@
+ }
+ 
+ static volatile uint32_t elden_cpugov_wake_req;
++volatile uint64_t elden_cpugov_interactive_until_abs = 0ULL;
+ void elden_cpugov_wake_kick(void);
+ void
+ elden_cpugov_wake_kick(void)
+ {
++	const uint64_t until = mach_absolute_time() + 19200ULL * 350ULL;
++	__atomic_store_n(&elden_cpugov_interactive_until_abs, until, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&elden_cpugov_wake_req, 1u, __ATOMIC_RELEASE);
+ 	thread_wakeup((event_t)(uintptr_t)&elden_cpugov);
+ }
+@@ -1044,7 +1047,7 @@
+ 		const uint32_t cur_touch = __atomic_load_n(&pagani_input_touch_events, __ATOMIC_RELAXED);
+ 		if (cur_touch != seen_touch) {
+ 			seen_touch = cur_touch;
+-			touch_until = now + (turbo_mode ? 250ull : 1500ull);
++			touch_until = now + (turbo_mode ? 350ull : 1500ull);
+ 		}
+ 		const uint32_t cur_flips = __atomic_load_n(&native_legacy_direct[0], __ATOMIC_RELAXED);
+ 		const uint32_t cur_gpu = adreno830_cpu_hint();
+@@ -1115,7 +1118,7 @@
+ 				if (busy1_streak >= 2u) {
+ 					act1_until = (act1_until > now + 120ull) ? act1_until : (now + 120ull);
+ 				}
+-				if (!scr_off && busy1_streak >= 4u) {
++				if (!scr_off && (busy1_streak >= 4u || (now < touch_until && b1_heavy >= 1u && busy1_streak >= 2u))) {
+ 					high1_until = (high1_until > now + 140ull) ? high1_until : (now + 140ull);
+ 				}
+ 				if (!scr_off && b1_heavy >= 2u && busy1_streak >= 12u && elden_cpugov.cpu1_deci < 680) {
+@@ -1221,12 +1224,30 @@
+ 
+ 		uint32_t want0 = idle0, want1 = idle1;
+ 		if (turbo_mode) {
++			if (cur_scr_off) {
++				__atomic_store_n(&elden_cpugov_interactive_until_abs, 0ULL, __ATOMIC_RELEASE);
++			} else if (now < touch_until || now < high0_until || now < load0_until ||
++			    now < high1_until || now < load1_until || (now < flip_until && (b0 >= 1u || b1 >= 1u))) {
++				const uint64_t next_abs = mach_absolute_time() + 19200ULL * 120ULL;
++				if (next_abs > __atomic_load_n(&elden_cpugov_interactive_until_abs, __ATOMIC_RELAXED)) {
++					__atomic_store_n(&elden_cpugov_interactive_until_abs, next_abs, __ATOMIC_RELEASE);
++				}
++			}
+ 			if (now < load0_until) { want0 = boost0; }
+ 			else if (now < high0_until) { want0 = 13u; }      /* 3072 MHz sustained multi-core */
+-			else if (now < touch_until) { want0 = (b0_heavy > 0u || b0 >= 2u) ? active0 : 9u; } /* 2227 MHz touch / 2746 MHz heavy */
+-			else if (now < act0_until) { want0 = (cur_scr_off) ? 6u : 8u; } /* 1555 MHz screen-off / 1997 MHz screen-on */
++			else if (now < touch_until) { want0 = (b0_heavy > 0u || b0 >= 2u) ? active0 : 9u; } /* 2227-2746 MHz touch */
+ 			else if (now < boot_until) { want0 = boot0; }     /* 2400 MHz early boot */
+-			else if (now < flip_until && b0 > 0u) { want0 = 8u; } /* 1997 MHz only when NCC0 active during flips */
++			else if (cur_scr_off) {
++				if (now < act0_until) { want0 = 6u; }     /* 1555 MHz screen-off burst */
++			} else {
++				/* Round 25 proportional screen-on NCC0 ladder: low power on passive video/reading,
++				 * smooth ramp on UI/render bursts. */
++				if (max_pct0 >= 75u || b0_heavy >= 2u) { want0 = active0; }       /* 2746 MHz */
++				else if (max_pct0 >= 55u || b0_heavy >= 1u) { want0 = 9u; }       /* 2227 MHz */
++				else if (max_pct0 >= 35u || b0 >= 2u) { want0 = 7u; }             /* 1786 MHz */
++				else if (max_pct0 >= 20u || now < act0_until) { want0 = 5u; }     /* 1382 MHz */
++				else { want0 = 3u; }                                              /*  960 MHz floor */
++			}
+ 			if (!cur_scr_off && want0 < 3u) { want0 = 3u; }   /* 960 MHz screen-on floor prevents 384 MHz thread_lock spikes */
+ 
+ 			if (now < load1_until) { want1 = (now < touch_until && elden_cpugov.cpu1_deci < 720) ? boost1 : 13u; } /* 4090 MHz (4320 only on cool touch) */
+@@ -1859,7 +1880,7 @@
+ 	uintptr_t max_lr2[2];
+ 	uintptr_t max_lr3[2];
+ 	uint32_t  hist[2][6];
+-};
++} __attribute__((aligned(128)));
+ struct elden_irq_spike {
+ 	uint64_t  ticks;
+ 	uint64_t  when_ticks;
+@@ -1893,7 +1914,7 @@
+ 	int32_t  last_err_rc;
+ 	uint32_t ufs_veto_cnt;
+ 	uint32_t drv2_veto_cnt;
+-};
++} __attribute__((aligned(128)));
+ extern uint32_t elden_psci_idle_boot_mode __attribute__((weak_import));
+ extern uint32_t elden_psci_idle_mode __attribute__((weak_import));
+ extern uint32_t elden_psci_idle_ready __attribute__((weak_import));
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -5898,7 +5898,7 @@
+ /* One read covers 64 original blocks. Files above 32 MiB (the 3 GB dyld shared cache, read whole by launchd at every boot) are read
+  * uncached: through the page cache they left almost no free memory when the first daemons started. */
+ #define CS_NATIVE4K_CHUNK       (1024 * 1024)
+-#define CS_NATIVE4K_UNCACHED    (32 * 1024 * 1024)
++#define CS_NATIVE4K_UNCACHED    (128 * 1024 * 1024)
+ #define CS_NATIVE4K_WORKERS     6
+ extern kern_return_t thread_terminate(thread_t);
+ 
+@@ -6069,7 +6069,7 @@
+ 
+ 	/* Parallelize multi-MiB blobs (the 83 DSC subcaches, ~6.24 GB total) across 6 workers
+ 	 * matching NativeUfsBlock::kBounces=6 to cut cold-boot SHA-256 verification ~4-5x. */
+-	if (limit >= (uint64_t)4 * CS_NATIVE4K_CHUNK) {
++	if (limit >= (uint64_t)2 * CS_NATIVE4K_CHUNK) {
+ 		uint64_t nchunks = (limit + CS_NATIVE4K_CHUNK - 1) / CS_NATIVE4K_CHUNK;
+ 		int helpers = (int)MIN((uint64_t)(CS_NATIVE4K_WORKERS - 1), nchunks - 1);
+ 		for (int i = 0; i < helpers; i++) {
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -3686,7 +3686,8 @@
+ 	}
+ 	if (elden_dp_saved && _err == 0) {
+ 		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
+-		if (did_create && vpp != NULL && *vpp != NULLVP && elden_dp_class != PROTECTION_CLASS_DIR_NONE) {
++		if (did_create && vpp != NULL && *vpp != NULLVP &&
++		    elden_dp_class != PROTECTION_CLASS_DIR_NONE && elden_dp_class != PROTECTION_CLASS_D) {
+ 			native_dataprotect_store(*vpp, elden_dp_class, ctx);
+ 		}
+ 	}
+@@ -3751,7 +3752,7 @@
+ 	if (_err == 0 && *vpp) {
+ 		if (elden_dp_saved) {
+ 			VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
+-			if (elden_dp_class != PROTECTION_CLASS_DIR_NONE) native_dataprotect_store(*vpp, elden_dp_class, ctx);
++			if (elden_dp_class != PROTECTION_CLASS_DIR_NONE && elden_dp_class != PROTECTION_CLASS_D) native_dataprotect_store(*vpp, elden_dp_class, ctx);
+ 		}
+ 		DTRACE_FSINFO(create, vnode_t, *vpp);
+ 	}

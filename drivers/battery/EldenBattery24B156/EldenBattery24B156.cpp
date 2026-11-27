@@ -46,6 +46,8 @@ extern "C" {
 extern volatile int native_owner_data_status;
 __attribute__((weak)) volatile uint32_t sm8750_adc_owner;
 volatile int32_t elden_battery_stats[10];
+/* Round 24G: Live PMIC VBUS state for DWC3 USB hotplug/park: 0=unknown, 1=unplugged, 2=plugged. */
+volatile uint32_t elden_usb_vbus_state = 0u;
 uint32_t adreno830_screen_off(void) __attribute__((weak, noinline));
 void elden_bind_ncc0(unsigned core) __attribute__((weak, noinline));
 }
@@ -535,6 +537,7 @@ unsigned gPmicHead = 0, gPmicUsed = 0;
 volatile uint32_t gPmicUp = 0, gPmicEpoch = 0, gPmicOverflow = 0;
 volatile uint32_t gPmicForceSample = 0, gPmicForcePrint = 0;
 ShengAdspChannel *gPmicCh = nullptr;
+char gBattDiagLine[256];
 
 uint64_t absMs(uint64_t t)
 {
@@ -685,9 +688,49 @@ void runPmicBatteryWorker(unsigned mode)
                     elden_battery_stats[7] = grc;
                 }
 
+                const EldenChargeRawSnapshot &r = poll.committed;
+                const uint32_t usbOnline = r.value[EldenChargeUsbOnline].raw ? 1u : 0u;
+                /* Only publish VBUS state once battery gate is settled (grc == 0) so early boot USB-PD
+                 * re-negotiation transients during gate=-6 never prematurely park the boot USB console. */
+                if (grc == 0) {
+                    __atomic_store_n(&elden_usb_vbus_state, usbOnline ? 2u : 1u, __ATOMIC_RELEASE);
+                }
+                {
+                    char diagTmp[256];
+                    snprintf(diagTmp, sizeof(diagTmp),
+                             "cyc=%u gate=%d age=%llums soc=%d%% mv=%d ma=%d temp=%d ext=%u chg=%u cycCnt=%d rem=%d/%d/%d "
+                             "fg1=(%u%%,%umV,%dmA,%d) fg2=(%u%%,%umV,%dmA,%d) usb=(on=%u,%umV,%dmA,susp=%u,en=%u)",
+                             poll.cycles, grc, (unsigned long long)ageMs,
+                             grc == 0 ? snap.percent : (int)(r.value[EldenChargeCapacity].raw / 100u),
+                             grc == 0 ? snap.voltage_mv : (int)(r.value[EldenChargeVoltage].raw / 1000u),
+                             grc == 0 ? snap.current_ma : (int)(-r.value[EldenChargeCurrent].signed_value / 1000),
+                             grc == 0 ? snap.temperature_centi_c : (int)r.value[EldenChargeTemperature].signed_value,
+                             grc == 0 ? (unsigned)snap.external : usbOnline,
+                             grc == 0 ? (unsigned)snap.charging : 0u,
+                             grc == 0 ? snap.cycles : (int)r.value[EldenChargeCycles].raw,
+                             grc == 0 ? snap.remaining_mah : -1,
+                             grc == 0 ? snap.full_mah : -1,
+                             grc == 0 ? snap.design_mah : -1,
+                             r.value[EldenChargeFg1Soc].raw,
+                             r.value[EldenChargeFg1Voltage].raw / 1000u,
+                             (int)r.value[EldenChargeFg1Current].signed_value,
+                             (int)r.value[EldenChargeFg1Temperature].signed_value,
+                             r.value[EldenChargeFg2Soc].raw,
+                             r.value[EldenChargeFg2Voltage].raw / 1000u,
+                             (int)r.value[EldenChargeFg2Current].signed_value,
+                             (int)r.value[EldenChargeFg2Temperature].signed_value,
+                             usbOnline,
+                             r.value[EldenChargeUsbVoltage].raw / 1000u,
+                             (int)r.value[EldenChargeUsbCurrent].signed_value / 1000,
+                             r.value[EldenChargeInputSuspended].raw,
+                             r.value[EldenChargeEnabled].raw);
+                    IOLockLock(gPmicLock);
+                    strlcpy(gBattDiagLine, diagTmp, sizeof(gBattDiagLine));
+                    IOLockUnlock(gPmicLock);
+                }
+
                 const bool forcedPrint = (__atomic_exchange_n(&gPmicForcePrint, 0u, __ATOMIC_ACQ_REL) != 0u);
                 if (forcedPrint || poll.cycles <= 3u || (poll.cycles % 6u) == 0u || grc != 0) {
-                    const EldenChargeRawSnapshot &r = poll.committed;
                     printf("ELDEN-BATT-FG: cyc=%u gate=%d age=%llums soc=%d%% mv=%d ma=%d temp=%d ext=%u chg=%u cycCnt=%d rem=%d/%d/%d "
                            "fg1=(%u%%,%umV,%dmA,%d) fg2=(%u%%,%umV,%dmA,%d) usb=(on=%u,%umV,%dmA,susp=%u,en=%u)\n",
                            poll.cycles, grc, (unsigned long long)ageMs,
@@ -810,6 +853,18 @@ void workerEntry(void *arg, wait_result_t)
 }
 
 } // namespace
+
+extern "C" int elden_battery_format_diag(char *out, size_t cap)
+{
+    if (!out || cap < 2u) return 0;
+    if (!gPmicLock) {
+        return (int)snprintf(out, cap, "unavailable");
+    }
+    IOLockLock(gPmicLock);
+    const size_t n = strlcpy(out, gBattDiagLine[0] ? gBattDiagLine : "pending", cap);
+    IOLockUnlock(gPmicLock);
+    return (int)(n < cap ? n : cap - 1u);
+}
 
 extern "C" void elden_battery_command(const char *)
 {

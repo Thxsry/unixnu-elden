@@ -475,7 +475,10 @@ extern "C" void elden_bt_p2_run(void)
                    h->bridge.ibs.sleeps_sent, h->bridge.ibs.wakes_sent,
                    h->bridge.ibs.acks_seen, h->bridge.ibs.failures);
         }
-        const int ms = pb_bridge_effective_sleep_ms(rawMs, adreno830_screen_off() != 0u);
+        const bool ibsAsleep = (h->bridge.ibs.sleep_enabled != 0u &&
+                                h->bridge.ibs.tx == PbIbsAsleep &&
+                                h->bridge.ibs.peer_awake == 0u);
+        const int ms = pb_bridge_effective_sleep_ms(rawMs, (adreno830_screen_off() != 0u || ibsAsleep) ? 1 : 0);
         if (ms > 0) {
             IOLockLock(h->lock);
             if (!h->kick && !__atomic_load_n(&h->stopReq, __ATOMIC_ACQUIRE))

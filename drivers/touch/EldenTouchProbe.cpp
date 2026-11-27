@@ -668,7 +668,8 @@ int runInput(Controller *c, const EldenInputRequest &request) {
 void pollThread(void *context, wait_result_t) {
     auto *c = static_cast<Controller *>(context);
     thread_set_thread_name(current_thread(), "elden-touch");
-    elden_bind_ncc0(1);
+    /* Isolate 120 Hz touch delivery on dedicated NCC0 core 3 (away from 250 Hz sensors on core 1 and cpugov/usb on core 0). */
+    elden_bind_ncc0(3);
     uint64_t activeUntil = 0, holdTicks = 0;
     nanoseconds_to_absolutetime(2000ull * NSEC_PER_MSEC, &holdTicks);
     uint32_t lastEvents = c->events;

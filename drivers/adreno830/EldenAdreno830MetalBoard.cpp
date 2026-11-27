@@ -150,7 +150,14 @@ void fillBoard(Adreno830Board &board, uint32_t soc)
     uint32_t fenceCcu = 0;
     PE_parse_boot_argn("fccu", &fenceCcu, sizeof(fenceCcu));
     native_adreno_fence_ccu_flush = fenceCcu ? 1u : 0u;
-    if (experiment & 32) {
+    const uint32_t chosenDyn = readChosenU32("elden-a830-dyn", 0u);
+    if (chosenDyn == 2u) {
+        native_adreno_dyn_mode = 2;
+        board.pool_mib = 256;
+    } else if (chosenDyn == 1u) {
+        native_adreno_dyn_mode = 1;
+        board.pool_mib = 0;
+    } else if (experiment & 32) {
         native_adreno_dyn_mode = 1;
         board.pool_mib = 0;
     } else if (experiment & 64) {

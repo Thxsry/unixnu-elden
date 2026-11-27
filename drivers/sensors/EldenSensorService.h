@@ -202,10 +202,10 @@ static inline uint32_t elden_sns_hz_to_f32bits(uint32_t hz)
     return ((msb + 127u) << 23) | mant;
 }
 
-/* Clamp a requested HID ReportInterval (us) to [5000, 100000] (10..200 Hz). */
+/* Clamp a requested HID ReportInterval (us): 0 = pause, nonzero -> [5000, 100000] (10..200 Hz). */
 static inline uint32_t elden_sns_clamp_interval_us(uint32_t us)
 {
-    if (us == 0u) return ELDEN_SNS_DEFAULT_INTERVAL_US;
+    if (us == 0u) return 0u;
     if (us < ELDEN_SNS_MIN_INTERVAL_US) return ELDEN_SNS_MIN_INTERVAL_US;
     if (us > ELDEN_SNS_MAX_INTERVAL_US) return ELDEN_SNS_MAX_INTERVAL_US;
     return us;

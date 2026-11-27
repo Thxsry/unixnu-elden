@@ -1832,21 +1832,24 @@ struct EldenLatchProbe {
         store(v, 0x34, 0x03020001u);   // SSPP_SRC_UNPACK_PATTERN ({B,G,R,A/X})
         store(v, 0x38, 0x80000000u);   // SSPP_SRC_OP_MODE (PE_OVERRIDE)
 
-        // Pixel extension (required whenever PE_OVERRIDE bit 31 is set).
-        store(v, 0x100, 0u);           // SW_PIX_EXT_C0_LR
-        store(v, 0x104, 0u);           // SW_PIX_EXT_C0_TB
-        store(v, 0x108, srcSize);      // SW_PIX_EXT_C0_REQ_PIXELS
-        store(v, 0x110, 0u);           // SW_PIX_EXT_C1C2_LR
-        store(v, 0x114, 0u);           // SW_PIX_EXT_C1C2_TB
-        store(v, 0x118, srcSize);      // SW_PIX_EXT_C1C2_REQ_PIXELS
-        store(v, 0x120, 0u);           // SW_PIX_EXT_C3_LR
-        store(v, 0x124, 0u);           // SW_PIX_EXT_C3_TB
-        store(v, 0x128, srcSize);      // SW_PIX_EXT_C3_REQ_PIXELS
-
-        // QSEED3LITE v3.4 scaler at +0xa00 (verified against Linux dpu_hw_util.c + dpu_plane.c).
+        // Pixel extension + QSEED3LITE v3.4 scaler at +0xa00 (verified against Qualcomm sde_plane.c & dpu_hw_util.c).
         if (scaled) {
-            const uint32_t stepX = uint32_t(((uint64_t(1u << 21) * halfSrcW) / 952u) & 0xffffffu);
-            const uint32_t stepY = uint32_t(((uint64_t(1u << 21) * srcH) / 3040u) & 0xffffffu);
+            const uint32_t rightFtch = (i == 0u && halfSrcW >= 8u) ? 4u : 0u;
+            const uint32_t lrPe = (rightFtch << 24);
+            const uint32_t reqW = halfSrcW + rightFtch;
+            const uint32_t reqSize = (srcH << 16) | reqW;
+            store(v, 0x100, lrPe);     // SW_PIX_EXT_C0_LR
+            store(v, 0x104, 0u);       // SW_PIX_EXT_C0_TB
+            store(v, 0x108, reqSize);  // SW_PIX_EXT_C0_REQ_PIXELS
+            store(v, 0x110, lrPe);     // SW_PIX_EXT_C1C2_LR
+            store(v, 0x114, 0u);       // SW_PIX_EXT_C1C2_TB
+            store(v, 0x118, reqSize);  // SW_PIX_EXT_C1C2_REQ_PIXELS
+            store(v, 0x120, lrPe);     // SW_PIX_EXT_C3_LR
+            store(v, 0x124, 0u);       // SW_PIX_EXT_C3_TB
+            store(v, 0x128, reqSize);  // SW_PIX_EXT_C3_REQ_PIXELS
+
+            const uint32_t stepX = uint32_t(((uint64_t(1u << 21) * srcW + 952u) / 1904u) & 0xffffffu);
+            const uint32_t stepY = uint32_t(((uint64_t(1u << 21) * srcH + 1520u) / 3040u) & 0xffffffu);
             store(v, 0xa90, 0u);       // QSEED3_PHASE_INIT_Y_H
             store(v, 0xa94, 0u);       // QSEED3_PHASE_INIT_Y_V
             store(v, 0xa98, 0u);       // QSEED3_PHASE_INIT_UV_H
@@ -1856,13 +1859,22 @@ struct EldenLatchProbe {
             store(v, 0xa18, stepX);    // QSEED3_PHASE_STEP_UV_H
             store(v, 0xa1c, stepY);    // QSEED3_PHASE_STEP_UV_V
             store(v, 0xa20, 0x02040204u); // QSEED3_PRELOAD (QSEED4/v3.4: H=4, V=2)
-            store(v, 0xa40, srcSize);  // QSEED3_SRC_SIZE_Y_RGB_A
-            store(v, 0xa44, srcSize);  // QSEED3_SRC_SIZE_UV
+            store(v, 0xa40, reqSize);  // QSEED3_SRC_SIZE_Y_RGB_A
+            store(v, 0xa44, reqSize);  // QSEED3_SRC_SIZE_UV
             store(v, 0xa48, dstSize);  // QSEED3_DST_SIZE
             store(v, 0xa4c, 0u);       // QSEED3_COEF_LUT_CTRL (bilinear needs no LUT)
-            // BIT(0)=enable, (3<<16)=DPU_SCALE_BIL, BIT(31)=blend_cfg=1, BIT(14)=!DX (0 for 10-bit!)
+            // BIT(0)=enable, (3<<16)=Y/RGB DPU_SCALE_BIL, BIT(31)=blend_cfg=1, BIT(14)=!DX
             store(v, 0xa04, isDx10 ? 0x80030001u : 0x80034001u);
         } else {
+            store(v, 0x100, 0u);       // SW_PIX_EXT_C0_LR
+            store(v, 0x104, 0u);       // SW_PIX_EXT_C0_TB
+            store(v, 0x108, srcSize);  // SW_PIX_EXT_C0_REQ_PIXELS
+            store(v, 0x110, 0u);       // SW_PIX_EXT_C1C2_LR
+            store(v, 0x114, 0u);       // SW_PIX_EXT_C1C2_TB
+            store(v, 0x118, srcSize);  // SW_PIX_EXT_C1C2_REQ_PIXELS
+            store(v, 0x120, 0u);       // SW_PIX_EXT_C3_LR
+            store(v, 0x124, 0u);       // SW_PIX_EXT_C3_TB
+            store(v, 0x128, srcSize);  // SW_PIX_EXT_C3_REQ_PIXELS
             store(v, 0xa04, isDx10 ? 0x00000000u : 0x00004000u);
         }
     }

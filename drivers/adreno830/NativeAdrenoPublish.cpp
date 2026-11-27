@@ -326,6 +326,14 @@ class AGXDeviceUserClient : public IOUserClient {
             __atomic_load_n(&bg_prio_,__ATOMIC_ACQUIRE),out_role);
     }
     IOReturn waitFence(const void *input,size_t input_size,void *output,size_t output_size);
+    static bool isSystemUiProc(const char *procName) {
+        return procName && (strcmp(procName,"SpringBoard")==0 ||
+                            strcmp(procName,"backboardd")==0 ||
+                            strcmp(procName,"PosterBoard")==0);
+    }
+    bool isInteractiveClient(int32_t gpu_role,bool high_prio) const {
+        return high_prio || NativeAdrenoUserClient::isFocalUiRole(gpu_role) || isSystemUiProc(name_);
+    }
     IOReturn submit(const void *input,size_t input_size,void *output,size_t output_size);
     IOReturn allocBo(const void *input,size_t input_size,void *output,size_t output_size);
     IOReturn freeBo(const void *input,size_t input_size,void *output,size_t output_size);
@@ -1022,12 +1030,12 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
     const uint64_t submit_began=nowUs();
     int32_t gpu_role=0;
     const bool high_prio=effectiveHighPriority(&gpu_role);
-    /* Focal foreground UI/game apps (PRIO_DARWIN_GPU_UI_FOCAL) keep a 33 ms anti-starvation ceiling and bypass
-     * 200 ms heavy-background pacing so 60-120 fps foreground rendering stays fast; non-focal/background/poster
-     * clients (role != UI_FOCAL) use the full 200 ms heavy-pacing spacing + 225 ms anti-starvation ceiling so
-     * heavy background wallpaper/thumbnail batches cannot enter 28-33 ms lock-step resonance with the 120 Hz compositor. */
-    const bool focal_ui=!high_prio && NativeAdrenoUserClient::isFocalUiRole(gpu_role);
-    const uint64_t throttle_limit_us=focal_ui?33000u:950000u;
+    /* Interactive visible UI clients (UI_FOCAL/UI/UI_NON_FOCAL or unmanaged Normal/High foreground UI) keep a
+     * 16 ms anti-starvation ceiling and bypass heavy background pacing so 60-120 fps foreground rendering and
+     * synchronized orientation transitions never blow animation fences; genuine background/utility tasks keep
+     * full 250ms contention + 400-900ms heavy-pacing isolation. */
+    const bool focal_ui=!high_prio && isInteractiveClient(gpu_role,false);
+    const uint64_t throttle_limit_us=focal_ui?16000u:950000u;
     uint32_t retry_wait_us=0;
     const IOReturn status=NativeAdrenoSubmitWithRetry(
         [&](uint32_t *retry_fence)->IOReturn {
@@ -1155,8 +1163,9 @@ IOReturn AGXDeviceUserClient::setPriority(const void *input,size_t input_size,vo
         if(__atomic_load_n(&prioLogs,__ATOMIC_RELAXED)<32u && __atomic_fetch_add(&prioLogs,1u,__ATOMIC_RELAXED)<32u) {
             const bool hi=NativeAdrenoUserClient::isHighPriorityFor(static_cast<int32_t>(req.foreground),
                 static_cast<int32_t>(req.background));
-            IOLog("ELDEN-A830-PRIO: set proc=%s pid=%d fg=%u bg=%u role=%d high=%u\n",
-                name_,proc_selfpid(),req.foreground,req.background,role,hi?1u:0u);
+            const bool ui=isInteractiveClient(role,hi);
+            IOLog("ELDEN-A830-PRIO: set proc=%s pid=%d fg=%u bg=%u role=%d high=%u ui=%u\n",
+                name_,proc_selfpid(),req.foreground,req.background,role,hi?1u:0u,ui?1u:0u);
         }
     }
     return status;

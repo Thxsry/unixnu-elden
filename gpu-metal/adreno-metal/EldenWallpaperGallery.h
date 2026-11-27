@@ -157,7 +157,7 @@ static NSUInteger eldenWallpaperItemCount(id layout) {
             else tryLocal(NO);
         }
     };
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), queue, ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC), queue, ^{
         tryLocal(YES);
     });
     if (regenerate)

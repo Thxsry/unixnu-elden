@@ -3206,15 +3206,17 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  }
  if(manifest)fclose(manifest);
 }
+@class NBEncoder;
 @interface NBCommandBuffer : NBObject {
 @public
  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
  uint64_t createdUs;
  uint64_t traceNumber;
  uint32_t createCpu,createTid,commitCpu,commitTid;
- BOOL kernelGate;     // the render server's scheduled handlers wait for the kernel to accept this command buffer (didSchedule)
+ BOOL kernelGate;     // scheduled handlers wait for the kernel to accept this command buffer into RB0 FIFO (didSchedule)
  BOOL earlyEligible;   // made by the render server's thread: its completed handlers may run at submission (see fireEarly)
  BOOL scheduleStuckReported;   // the scheduling watchdog reported this command buffer (watchdogAt:)
+ BOOL _seedBumped;     // written IOSurfaces already received scanoutSeedBump (in didSchedule or finish)
  std::vector<WatchedSource> watched;
  std::mutex _tier2Lock;
  NSMutableSet<NBResidencySet *> *_residencySets;
@@ -3223,6 +3225,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  std::vector<NBResolveRecord> _counterResolves;
  uint32_t _encoderOrdinalNext;
  uint32_t _totalWorkOps;
+ __weak NBEncoder *_openEncoder;
 }
 @property(nonatomic) NmbCommandBuffer *handle;
 @property(nonatomic,strong) NBQueue *queue;
@@ -3232,7 +3235,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
 @property(nonatomic) uint64_t committedUs;
 @property(nonatomic) uint32_t commitIndex;
 @property(nonatomic,strong) NSMutableArray *scheduledHandlers,*completedHandlers;
-@property(nonatomic,strong) NSMutableSet *surfaces;
+@property(nonatomic,strong) NSMutableSet *surfaces,*writtenSurfaces;
 // Runtime handles retain GPU storage, but only the Objective-C owner retains
 // a no-copy deallocator, its memory owner and texture/heap ancestry.
 @property(nonatomic,strong) NSMutableSet *resourceOwners;
@@ -3367,6 +3370,8 @@ struct NBDrawTrace {
  NSUInteger _residencySetCount;
  NSMutableSet *_residencyApplied;
  std::vector<NBDeferredEndSample> _endSamples;
+ bool _ended;
+ bool _autoEndedOnCommit;
 }
 @property(nonatomic) NmbEncoder *handle;
 @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
@@ -3686,7 +3691,14 @@ static uint64_t encodeCommandOf(id object) {
 @implementation NBEncoder {
  std::unique_ptr<DrawStateNote> _drawNote;
 }
-- (void)dealloc {DetailSpan timing(16,(uintptr_t)_handle);if(_handle)nmb_encoder_discard(_handle);}
+- (void)dealloc {
+ DetailSpan timing(16,(uintptr_t)_handle);
+ if(NmbEncoder *h=_handle) {
+  _handle=nullptr;
+  if(gEncodeThread)encodeLaterRaw([h]{nmb_encoder_discard(h);});
+  else nmb_encoder_discard(h);
+ }
+}
 - (NBDrawTrace *)trace {
  if(!_drawTrace && gDrawTraceArmed.load(std::memory_order_relaxed))_drawTrace=std::make_shared<NBDrawTrace>();
  return _drawTrace.get();
@@ -3712,6 +3724,11 @@ static uint64_t encodeCommandOf(id object) {
  return ok;
 }
 - (void)endEncoding {
+ if(_ended) {
+  if(_autoEndedOnCommit)return;
+ }
+ _ended=true;
+ if(_commandBuffer && _commandBuffer->_openEncoder==self)_commandBuffer->_openEncoder=nil;
  if(!_endSamples.empty() && _commandBuffer) {
   const uint32_t workNow=_commandBuffer->_totalWorkOps;
   for(const NBDeferredEndSample &s:_endSamples)
@@ -3817,7 +3834,10 @@ static uint64_t encodeCommandOf(id object) {
  if(texture){[_commandBuffer own:texture];}
  if(NBDrawTrace *t=[self trace])t->texture(stage,index,texture);
  [self dumpBind:texture index:index stage:stage+4];
- if(texture && [(NBTexture *)texture surface])[_commandBuffer.surfaces addObject:texture];
+ if(texture && [(NBTexture *)texture surface]) {
+  [_commandBuffer.surfaces addObject:texture];
+  if(stage==0 && (texture.usage&MTLTextureUsageShaderWrite))[_commandBuffer.writtenSurfaces addObject:texture];
+ }
  if(texture && gWatchSources)[_commandBuffer watchTexture:(NBTexture *)texture];
  ENCODE([self check:nmb_encoder_set_texture(self->_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"]);
 }
@@ -3974,6 +3994,7 @@ static void nbSampleCounters(NBEncoder *encoder,id<MTLCounterSampleBuffer> sampl
  uint32_t _fanFrom,_fanN;bool _inFan;   // the GL fan or loop being drawn as a list (bd# lines)
  uint32_t _tracedDraw;   // the last bd# number this pass printed (its store action is told at endEncoding)
  bool _glClip;   // the bound pipeline's vertex function stores OpenGL's clip volume (NBRenderPipeline.glClip): GL depth range
+ uint8_t _cullMode,_windingMode,_fillMode;   // direct ivars replacing per-draw objc_get/setAssociatedObject hash locks
 }
 @property(nonatomic,strong) MTLRenderPassDescriptor *tracePass;   // bili black video: the pass as asked, once the process is armed
 @property(nonatomic) uint64_t passKey;   // colour 0 format | load << 16 | surface << 18 | big << 19
@@ -4314,7 +4335,7 @@ static void glDepthRange(double &n,double &f) {
  if(singleSample()){static std::atomic<int> told{0};if(told.fetch_add(1)<4)NBLOG(@"native-metal: late resolve target ignored (single-sample mode)");return;}
  NBTexture *target=(NBTexture *)texture;
  if(target)[self.commandBuffer own:target];
- if(target.surface)[self.commandBuffer.surfaces addObject:target];
+ if(target.surface){[self.commandBuffer.surfaces addObject:target];[self.commandBuffer.writtenSurfaces addObject:target];}
  NmbTexture *handle=target?target.handle:nullptr;
  ENCODE([self check:nmb_render_set_color_resolve_target(self.handle,handle,slice,depthPlane,level,(uint32_t)index) what:"setColorResolveTexture"]);
 }
@@ -4338,15 +4359,14 @@ static void glDepthRange(double &n,double &f) {
 }
 // The runtime takes cull mode, winding and fill mode together; this encoder keeps Metal's defaults until each is set.
 - (void)raster {
- NSNumber *cull=objc_getAssociatedObject(self,"cull"),*winding=objc_getAssociatedObject(self,"winding"),*fill=objc_getAssociatedObject(self,"fill");
- if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u cull %llu winding %llu fill %llu",self.commandBuffer.dumpPasses,
-                                                 cull.unsignedLongLongValue,winding.unsignedLongLongValue,fill.unsignedLongLongValue]);
- if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];const uint64_t wind=winding.unsignedLongLongValue^(_yInvert?1:0);   // mirrored rows swap the winding (unset: clockwise)
- ENCODE([self check:nmb_render_set_raster(self.handle,cull.unsignedLongLongValue,wind,fill.unsignedLongLongValue) what:"raster state"]);
+ if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u cull %u winding %u fill %u",self.commandBuffer.dumpPasses,
+                                                 (unsigned)_cullMode,(unsigned)_windingMode,(unsigned)_fillMode]);
+ if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];const uint64_t wind=(uint64_t)_windingMode^(_yInvert?1:0);   // mirrored rows swap the winding (unset: clockwise)
+ ENCODE([self check:nmb_render_set_raster(self.handle,_cullMode,wind,_fillMode) what:"raster state"]);
 }
-- (void)setCullMode:(MTLCullMode)m {objc_setAssociatedObject(self,"cull",@(m),OBJC_ASSOCIATION_RETAIN);[self raster];}
-- (void)setFrontFacingWinding:(MTLWinding)w {objc_setAssociatedObject(self,"winding",@(w),OBJC_ASSOCIATION_RETAIN);[self raster];}
-- (void)setTriangleFillMode:(MTLTriangleFillMode)f {objc_setAssociatedObject(self,"fill",@(f),OBJC_ASSOCIATION_RETAIN);[self raster];}
+- (void)setCullMode:(MTLCullMode)m {_cullMode=(uint8_t)m;[self raster];}
+- (void)setFrontFacingWinding:(MTLWinding)w {_windingMode=(uint8_t)w;[self raster];}
+- (void)setTriangleFillMode:(MTLTriangleFillMode)f {_fillMode=(uint8_t)f;[self raster];}
 - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
  if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"]);
 }
@@ -4619,8 +4639,8 @@ static std::vector<uint32_t> nbFanLoopIndices(bool fan,const uint8_t *source,uns
  const bool fan=t==kNBPrimitiveTriangleFan;
  const MTLPrimitiveType as=fan?MTLPrimitiveTypeTriangle:MTLPrimitiveTypeLine;
  static std::atomic<uint32_t> converted{0};
- if(++converted==1)kernelLine("converting GL %s draws (private primitive type %u)",fan?"triangle fan":"line loop",(unsigned)t);
- if(!isRenderServer())gDrawTraceArmed=true;
+ if(diagOn() && ++converted==1)kernelLine("converting GL %s draws (private primitive type %u)",fan?"triangle fan":"line loop",(unsigned)t);
+ if(diagOn() && !isRenderServer())gDrawTraceArmed=true;
  _inFan=true;_fanFrom=(uint32_t)s;_fanN=(uint32_t)n;
  struct Done {NBRenderEncoder *e;~Done(){e->_inFan=false;}} done{self};
  if(!ib && fan) {   // the common case (a video quad): the shared fan list, no per-draw buffer
@@ -4829,6 +4849,7 @@ static std::vector<uint32_t> nbFanLoopIndices(bool fan,const uint8_t *source,uns
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
               toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dO {
  if(![self textures:NB_OBJECTS(s,d) count:2])return;
+ if([(NBTexture *)d surface])[self.commandBuffer.writtenSurfaces addObject:d];
  self.commandBuffer->_totalWorkOps++;
  if(scanoutCoverOn() && [(NBTexture *)d surface]) {   // elden-scanout-cover: a copy into an IOSurface, its destination box
   const uint32_t box[4]={(uint32_t)dO.x,(uint32_t)dO.y,(uint32_t)(dO.x+z.width),(uint32_t)(dO.y+z.height)};
@@ -4865,6 +4886,7 @@ static std::vector<uint32_t> nbFanLoopIndices(bool fan,const uint8_t *source,uns
             sourceSize:(MTLSize)z toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level
      destinationOrigin:(MTLOrigin)dO {
  if(![self buffers:NB_OBJECTS(s) count:1] || ![self textures:NB_OBJECTS(d) count:1])return;
+ if([(NBTexture *)d surface])[self.commandBuffer.writtenSurfaces addObject:d];
  if(gLogTextures && textureLogTurn()) {
   const NmbTextureDescriptor t=[(NBTexture *)d descriptor];
   GLOG(@"native-metal: texture-log %llu bufferToTexture size %lux%lu origin %lu,%lu level %lu slice %lu | rows %lu image %lu offset %lu "
@@ -5276,7 +5298,7 @@ static char kUserDictionaryKey;
 - (instancetype)init {
  if((self=[super init])) {
   _scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];
-  _surfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];
+  _surfaces=[NSMutableSet set];_writtenSurfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];
   _residencySets=[NSMutableSet set];_residencyMutation.store(0,std::memory_order_relaxed);
   _encoderOrdinalNext=0;_totalWorkOps=0;
   _handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();
@@ -5580,6 +5602,7 @@ static char kUserDictionaryKey;
 - (id)encoder:(NBEncoder *)encoder make:(NmbEncoder *(^)(void))make what:(NSString *)what {
  if(self.committed){[self refuse:[what stringByAppendingString:@" after commit"]];return nil;}
  encoder.commandBuffer=self;
+ _openEncoder=encoder;
  encoder->_encoderOrdinal=_encoderOrdinalNext++;
  encoder->_encoderStartWork=_totalWorkOps;
  make=[make copy];   // the caller's block literal is on its stack; the encoding thread calls it later
@@ -5666,14 +5689,14 @@ static char kUserDictionaryKey;
   const unsigned attachmentIndex=traceAttachment++;
   if(!a.texture)return true;
   if(![(id)a.texture isKindOfClass:[NBTexture class]])return false;
-  NBTexture *texture=(NBTexture *)a.texture;if(texture.surface){[_surfaces addObject:texture];nbVerifyStanding(texture);}
+  NBTexture *texture=(NBTexture *)a.texture;if(texture.surface){[_surfaces addObject:texture];if(a.storeAction!=MTLStoreActionDontCare)[_writtenSurfaces addObject:texture];nbVerifyStanding(texture);}
   [self own:texture];
   const size_t copiesBefore=resolveCopies.size();
   out.texture=texture.handle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
   if(a.resolveTexture) {
    if(![(id)a.resolveTexture isKindOfClass:[NBTexture class]])return false;
    NBTexture *resolve=(NBTexture *)a.resolveTexture;
-   [self own:resolve];if(resolve.surface){[_surfaces addObject:resolve];nbVerifyStanding(resolve);}
+   [self own:resolve];if(resolve.surface){[_surfaces addObject:resolve];if(a.storeAction==MTLStoreActionMultisampleResolve || a.storeAction==MTLStoreActionStoreAndMultisampleResolve)[_writtenSurfaces addObject:resolve];nbVerifyStanding(resolve);}
    const bool resolves=a.storeAction==MTLStoreActionMultisampleResolve || a.storeAction==MTLStoreActionStoreAndMultisampleResolve;
    if(singleSample()) {
     if(resolves) {
@@ -5839,7 +5862,13 @@ static char kUserDictionaryKey;
  };
  // Run on the runtime's scheduled-handler thread, preserving its ordering and own-wait
  // deadlock checks. The queue's completionQueue routes completed handlers only.
- if(kernelGate)[self waitKernelAccepted];
+ if(kernelGate) {
+  [self waitKernelAccepted];
+  if(!isRenderServer() && scanoutSeedBumpOn() && !self.failedLocally && _writtenSurfaces.count && !_seedBumped) {
+   _seedBumped=YES;
+   scanoutSeedBump(_writtenSurfaces);
+  }
+ }
  run();
 }
 // Bounded (50 ms): the group holding the batch is sent at once (the signal query wakes the scheduler as a completion wait does).
@@ -5848,7 +5877,7 @@ static char kUserDictionaryKey;
  const auto probe=nativeScanoutPending();
  uint64_t signal[3]={};bool installed=false;uint64_t published=0;bool first=true,waited=false;
  while(probe && nowUs()-began<50000) {
-  if(!signal[2] && !nmb_command_buffer_scanout_submission_signal(_handle,signal)){signal[2]=0;first=false;waited=true;continue;}
+  if(!signal[2] && !nmb_command_buffer_scanout_submission_signal(_handle,signal)){signal[2]=0;first=false;waited=true;usleep(25);continue;}
   if(first && !published)gGateFirstHit++;else if(waited && !published)gGateWaited++;
   if(!published)published=nowUs();
   if(probe(signal[0],signal[1],signal[2])){installed=true;break;}
@@ -5869,7 +5898,7 @@ static char kUserDictionaryKey;
  frontStage(traceNumber,self.commitIndex,8);
  const uint64_t flushed=flushSurfaces(_surfaces);
  frontStage(traceNumber,self.commitIndex,9,flushed,(uint32_t)_surfaces.count);
- if(scanoutSeedBumpOn() && !self.failedLocally && _surfaces.count)scanoutSeedBump(_surfaces);
+ if(scanoutSeedBumpOn() && !self.failedLocally && _writtenSurfaces.count && !_seedBumped){_seedBumped=YES;scanoutSeedBump(_writtenSurfaces);}
  if(diagOn() && !isRenderServer() && !self.failedLocally && _surfaces.count) {   // bili black video: what the GL draw wrote, after completion
   bool video=false;
   for(NBTexture *texture in _surfaces)if(texture.surface && nbVideoFormat(IOSurfaceGetPixelFormat(texture.surface)))video=true;
@@ -5908,7 +5937,7 @@ static char kUserDictionaryKey;
  // Actual GPU completion (or a local refusal that never submitted) is the
  // release point. A retained completed command must not pin every old frame.
  frontStage(traceNumber,self.commitIndex,10);
- [_surfaces removeAllObjects];[self disown];
+ [_surfaces removeAllObjects];[_writtenSurfaces removeAllObjects];[self disown];
  self.wallpaperOutput=nil;
  @synchronized(gInFlight){[gInFlight removeObject:self];}
  // Surfaces this command buffer kept alive may now have no other owner: their held imports go.
@@ -5969,6 +5998,14 @@ static char kUserDictionaryKey;
 }
 - (void)commit {
  if(self.committed){NBLOG(@"native-metal: commit twice");return;}
+ // Guard against GLES-on-Metal (AppleMetalGLRenderer) committing while an encoder is still open
+ // (bili-universal sched-late cb=7508 Problem::EncoderOpen). Auto-end cleanly before submit.
+ if(NBEncoder *open=_openEncoder) {
+  if(!open->_ended) {
+   open->_autoEndedOnCommit=true;
+   [open endEncoding];
+  }
+ }
  self.committed=YES;
  self.committedUs=nowUs();
  commitCpu=threadCpuUs();commitTid=threadIdLow();
@@ -6017,7 +6054,7 @@ static char kUserDictionaryKey;
   const bool capture=appIndex && range.first && appIndex>=range.first && appIndex<(uint64_t)range.first+range.second;
   if(capture && dumpAtPassEnd()){self.dumpAppIndex=appIndex;dumpReadback(self,appIndex);}
   frontStage(traceNumber,self.commitIndex,6);
-  kernelGate=earlyEligible && _surfaces.count && kernelGateOn() && nativeScanoutPending() && nmb_command_buffer_track_scanout_submission(_handle);
+  kernelGate=(earlyEligible ? _surfaces.count : _writtenSurfaces.count) && kernelGateOn() && nativeScanoutPending() && nmb_command_buffer_track_scanout_submission(_handle);
   if(nmb_command_buffer_on_completed(_handle,completed,context) &&
      nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle)) {
    frontStage(traceNumber,self.commitIndex,7);
@@ -7779,7 +7816,7 @@ static NSData *stitchBitcode(NBFunction *function,NSString **why) {
  std::vector<NmbBinaryArchive *> archives;
  if(!pipelineArchives(d.binaryArchives,archives,error)){delete p;return nil;}
  const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
- const uint64_t pipelineBegan=nowUs();const NBCost costBegan=NBCost::now();
+ const uint64_t pipelineBegan=nowUs();const NBCost costBegan=gJournalPath.empty()?NBCost{}:NBCost::now();
  uint64_t cacheBefore[10]={};if(!gJournalPath.empty())nmb_device_work_stats(gDevice,cacheBefore);
  NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);gTimePipeline.add(pipelineBegan);
  // With diagnostics on: which Metal functions the program Turnip just built for this pipeline belongs to (tu_darwin_last_program gives
@@ -7825,7 +7862,7 @@ static NSData *stitchBitcode(NBFunction *function,NSString **why) {
  }
  NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;state.stateFormat=(uint32_t)d.colorAttachments[0].pixelFormat;
  state.glClip=d.vertexFunction && objc_getAssociatedObject(d.vertexFunction,sel_registerName("nbGLESIRBlob"))!=nil;gPipelines++;if(error)*error=nil;
- if(!isRenderServer()){std::array<uint32_t,31> strides{};state.traceInfo=pipelineTraceInfo(d,strides);state.traceStrides=strides;}
+ if(!isRenderServer() && gDrawTraceArmed.load(std::memory_order_relaxed)){std::array<uint32_t,31> strides{};state.traceInfo=pipelineTraceInfo(d,strides);state.traceStrides=strides;}
  if(dumpRange().first)state.dumpInfo=renderDumpInfo(d);
  return (id<MTLRenderPipelineState>)state;
 }
@@ -8039,7 +8076,7 @@ static NSData *stitchBitcode(NBFunction *function,NSString **why) {
  NmbDepthStencil *handle=nmb_depth_stencil_new(gDevice,&s);
  if(!handle){NBLOG(@"native-metal: depth/stencil state refused: %@",lastError());return nil;}
  NBDepthStencil *state=[NBDepthStencil new];state.handle=handle;
- if(!isRenderServer()) {   // bd# lines: compare, write; each face's stencil compare, fail/depth-fail/pass ops, read/write masks
+ if(!isRenderServer() && gDrawTraceArmed.load(std::memory_order_relaxed)) {   // bd# lines: compare, write; each face's stencil compare, fail/depth-fail/pass ops, read/write masks
   MTLStencilDescriptor *f=d.frontFaceStencil,*b=d.backFaceStencil;
   state.traceInfo=[NSString stringWithFormat:@"dc%lu dw%d sf c%lu o%lu,%lu,%lu m%x/%x sb c%lu o%lu,%lu,%lu m%x/%x",(unsigned long)d.depthCompareFunction,
    d.depthWriteEnabled,(unsigned long)f.stencilCompareFunction,(unsigned long)f.stencilFailureOperation,(unsigned long)f.depthFailureOperation,
@@ -9287,7 +9324,7 @@ static NSData *glvmBitcode(NSData *blob) {
 // "gir#<n> h tag<tag> t<function type> <length>B fnv<FNV-1a 32> glir|glvm|refused", the reason where it was not taken as GL IR, then
 // "gir#<n> <hex offset> <24 bytes in hex>" lines. At most 64 blobs per process.
 static void nbGlirDump(NSData *blob,NSUInteger type,bool made,bool viaGlvm,NSString *why) {
- static const bool on=[]{const char *n=getprogname();return (n && !strcmp(n,"bili-universal")) || getenv("NATIVE_METAL_GLIR_DUMP")!=nullptr;}();
+ static const bool on=(getenv("NATIVE_METAL_GLIR_DUMP")!=nullptr);
  if(!on || !blob.length || isRenderServer())return;
  const uint8_t *p=(const uint8_t *)blob.bytes;
  uint32_t h=2166136261u;for(NSUInteger i=0;i<blob.length;i++){h^=p[i];h*=16777619u;}

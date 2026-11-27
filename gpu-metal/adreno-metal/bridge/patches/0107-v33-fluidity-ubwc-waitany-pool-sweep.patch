@@ -1,0 +1,283 @@
+diff --git a/crates/metal2vulkan-runtime/src/event.rs b/crates/metal2vulkan-runtime/src/event.rs
+index e5582be..aa7fdc2 100644
+--- a/crates/metal2vulkan-runtime/src/event.rs
++++ b/crates/metal2vulkan-runtime/src/event.rs
+@@ -984,16 +984,32 @@ struct Watched {
+     running: bool,
+ }
+ 
+-/// The watcher's thread (the module docs): wait for each reserved signal to land, in reservation
+-/// order, and observe it; end once none was left for [`WATCH_LINGER`], or where none will land (a
+-/// lost device, the process exiting), letting go of every event it held.
++/// Maximum semaphores waited together in one `VK_SEMAPHORE_WAIT_ANY_BIT` call (matches Turnip's
++/// `NativeAdrenoAbiMaxSyncPoints = 16` single-ioctl batch limit).
++const WATCH_BATCH_MAX: usize = 16;
++
++/// Short slice for multi-event `WAIT_ANY` polling so newly added reservations are folded into the
++/// wait set within <=8 ms while any already-watched semaphore wakes immediately (<0.1 ms).
++const WATCH_ANY_SLICE: Duration = Duration::from_millis(8);
++
++/// The watcher's thread (the module docs): wait for reserved/cross-process signals using batched
++/// `VK_SEMAPHORE_WAIT_ANY_BIT` (eliminating 100 ms head-of-line blocking when multiple cross-process
++/// `MTLSharedEvent`s are active simultaneously), and observe every landed entry immediately.
+ fn watch(signals: &CallerSignals) {
++    let mut batch: Vec<(Arc<EventShared>, u64)> = Vec::with_capacity(WATCH_BATCH_MAX);
++    let mut sems: Vec<vk::Semaphore> = Vec::with_capacity(WATCH_BATCH_MAX);
++    let mut vals: Vec<u64> = Vec::with_capacity(WATCH_BATCH_MAX);
+     loop {
+-        let (event, index) = {
++        batch.clear();
++        let total_pending = {
+             let mut watched = lock(&signals.state);
+             loop {
+-                if let Some((event, index)) = watched.pending.front() {
+-                    break (Arc::clone(event), *index);
++                if !watched.pending.is_empty() {
++                    let take = watched.pending.len().min(WATCH_BATCH_MAX);
++                    for (ev, idx) in watched.pending.iter().take(take) {
++                        batch.push((Arc::clone(ev), *idx));
++                    }
++                    break watched.pending.len();
+                 }
+                 let (now, waited) = signals
+                     .wake
+@@ -1006,38 +1022,120 @@ fn watch(signals: &CallerSignals) {
+                 }
+             }
+         };
+-        // A carried event's semaphore here went: as on the lost device it was carried from.
+-        let landed = event.host_use().and_then(|_use| {
+-            let landed = event.wait_landed(index, WATCH_SLICE);
+-            if landed == Some(true) {
+-                event.landed(index);
++
++        let Some(_busy) = exit_guard::enter() else {
++            let mut watched = lock(&signals.state);
++            watched.pending.clear();
++            watched.running = false;
++            return;
++        };
++
++        // Acquire host_use guards for every live entry; drop any carried/lost entries immediately.
++        let mut live_indices: Vec<usize> = Vec::with_capacity(batch.len());
++        let mut dropped_any = false;
++        let mut host_guards = Vec::with_capacity(batch.len());
++        for (i, (ev, _)) in batch.iter().enumerate() {
++            if let Some(guard) = ev.host_use() {
++                if !ev.device.is_lost() {
++                    host_guards.push(guard);
++                    live_indices.push(i);
++                } else {
++                    dropped_any = true;
++                }
++            } else {
++                dropped_any = true;
+             }
+-            landed
+-        });
+-        match landed {
+-            Some(true) => {
+-                lock(&signals.state).pending.pop_front();
++        }
++        if dropped_any {
++            let mut watched = lock(&signals.state);
++            for (i, (ev, idx)) in batch.iter().enumerate() {
++                if !live_indices.contains(&i) {
++                    if let Some(pos) = watched
++                        .pending
++                        .iter()
++                        .position(|(e, at)| Arc::ptr_eq(e, ev) && *at == *idx)
++                    {
++                        watched.pending.remove(pos);
++                    }
++                }
+             }
+-            Some(false) => {
+-                // A direct (cross-process) event's value may be set by another process at any time
+-                // and in any order, so one far-off value must not hold back every other listener:
+-                // move it behind the rest. Indexed events keep reservation order (their signals land
+-                // in that order).
+-                if event.direct {
+-                    let mut watched = lock(&signals.state);
+-                    if watched.pending.len() > 1
+-                        && watched
+-                            .pending
+-                            .front()
+-                            .is_some_and(|(front, at)| Arc::ptr_eq(front, &event) && *at == index)
++            if live_indices.is_empty() {
++                continue;
++            }
++        }
++
++        let dev_shared = batch[live_indices[0]].0.device.shared();
++        let raw = dev_shared.vk();
++        sems.clear();
++        vals.clear();
++        for &i in &live_indices {
++            let (ref ev, idx) = batch[i];
++            sems.push(ev.semaphore);
++            vals.push(idx);
++        }
++        let info = vk::SemaphoreWaitInfo::default()
++            .flags(vk::SemaphoreWaitFlags::ANY)
++            .semaphores(&sems)
++            .values(&vals);
++        let nanos = u64::try_from(WATCH_ANY_SLICE.as_nanos()).unwrap_or(u64::MAX);
++        // SAFETY: every semaphore in `sems` is kept alive by `batch` + `host_guards` on `raw`.
++        let waited = unsafe { raw.wait_semaphores(&info, nanos) };
++        exit_guard::called(Call::WaitSemaphores);
++
++        match waited {
++            Ok(()) => {
++                let mut completed: Vec<(Arc<EventShared>, u64)> = Vec::new();
++                for &i in &live_indices {
++                    let (ref ev, idx) = batch[i];
++                    let cur = unsafe { raw.get_semaphore_counter_value(ev.semaphore) }.unwrap_or(0);
++                    if cur >= idx {
++                        if !ev.direct {
++                            // Zero-timeout wait establishes Vulkan host memory visibility for indexed signals.
++                            let one_s = [ev.semaphore];
++                            let one_v = [idx];
++                            let one_info = vk::SemaphoreWaitInfo::default()
++                                .semaphores(&one_s)
++                                .values(&one_v);
++                            let _ = unsafe { raw.wait_semaphores(&one_info, 0) };
++                        }
++                        completed.push((Arc::clone(ev), idx));
++                    }
++                }
++                drop(host_guards);
++                if !completed.is_empty() {
+                     {
++                        let mut watched = lock(&signals.state);
++                        for (ev, idx) in &completed {
++                            if let Some(pos) = watched
++                                .pending
++                                .iter()
++                                .position(|(e, at)| Arc::ptr_eq(e, ev) && *at == *idx)
++                            {
++                                watched.pending.remove(pos);
++                            }
++                        }
++                    }
++                    for (ev, idx) in completed {
++                        ev.landed(idx);
++                    }
++                }
++            }
++            Err(vk::Result::TIMEOUT) => {
++                drop(host_guards);
++                // When more than WATCH_BATCH_MAX reservations exist, rotate the window so later
++                // entries are polled on the next 8 ms slice.
++                if total_pending > WATCH_BATCH_MAX {
++                    let mut watched = lock(&signals.state);
++                    let rot = batch.len().min(watched.pending.len());
++                    for _ in 0..rot {
+                         if let Some(entry) = watched.pending.pop_front() {
+                             watched.pending.push_back(entry);
+                         }
+                     }
+                 }
+             }
+-            None => {
++            Err(_) => {
++                drop(host_guards);
+                 let mut watched = lock(&signals.state);
+                 watched.pending.clear();
+                 watched.running = false;
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index ad91800..b7196f1 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -231,16 +231,13 @@ pub(crate) fn is_render_server() -> bool {
+     })
+ }
+ 
+-/// Maximum pooled block size for this process: 32 MiB for the Apple render server and 16 MiB for
+-/// regular Apple processes (vs 64 MiB on non-Apple desktop GPUs).
++/// Maximum pooled block size for this process: 32 MiB for both the Apple render server and
++/// regular Apple processes (a single 1904x3040 RGBA8 poster/UI surface is 23 MiB; capping at
++/// 16 MiB forced per-frame dedicated kernel BoAlloc/BoFree churn during rotation & PosterBoard).
+ pub(super) fn max_pooled_block_bytes() -> u64 {
+     #[cfg(target_vendor = "apple")]
+     {
+-        if is_render_server() {
+-            32 << 20
+-        } else {
+-            16 << 20
+-        }
++        32 << 20
+     }
+     #[cfg(not(target_vendor = "apple"))]
+     {
+@@ -262,15 +259,15 @@ pub(super) fn allow_prealloc() -> bool {
+     }
+ }
+ 
+-/// Per-process cap on kept empty block bytes: 64 MiB for the Apple render server, 16 MiB for
+-/// regular Apple processes.
++/// Per-process cap on kept empty block bytes: 64 MiB for the Apple render server, 32 MiB for
++/// regular Apple processes (holds one 32 MiB pooled block across drawables/rotations).
+ pub(super) fn kept_empty_bytes_limit() -> u64 {
+     #[cfg(target_vendor = "apple")]
+     {
+         if is_render_server() {
+             64 << 20
+         } else {
+-            16 << 20
++            32 << 20
+         }
+     }
+     #[cfg(not(target_vendor = "apple"))]
+diff --git a/crates/metal2vulkan-runtime/src/shader_cache/store.rs b/crates/metal2vulkan-runtime/src/shader_cache/store.rs
+index afcc1bd..0554cc8 100644
+--- a/crates/metal2vulkan-runtime/src/shader_cache/store.rs
++++ b/crates/metal2vulkan-runtime/src/shader_cache/store.rs
+@@ -953,6 +953,24 @@ impl Store {
+         let Some(directory) = &self.directory else {
+             return;
+         };
++        // Deduplicate concurrent startup sweeps when multiple extension instances (e.g. 4-5
++        // MercuryPosterExtension processes) share one container cache directory: if another
++        // process swept this directory within the last 60 s, skip the redundant directory walk
++        // and APFS unlink/stat storm.
++        if unused_builds {
++            let stamp = directory.layout_dir().join(".m2v-sweep-stamp");
++            if let Ok(meta) = fs::metadata(&stamp) {
++                if let Ok(modified) = meta.modified() {
++                    if let Ok(age) = SystemTime::now().duration_since(modified) {
++                        if age < Duration::from_secs(60) {
++                            self.scanned.store(true, Ordering::Release);
++                            return;
++                        }
++                    }
++                }
++            }
++            let _ = fs::write(&stamp, b"1");
++        }
+         let now = SystemTime::now();
+         let own = hex(&directory.build);
+         let chunks = directory.chunks();
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 2fa7c28..c972614 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4730,6 +4730,18 @@ impl Device {
+     ) -> Option<(ImagePlan, vk::Image, Placement)> {
+         let shared = self.shared();
+         shared.host_copies.as_ref()?;
++        // Do not attach VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT to render targets or storage images:
++        // on Adreno/Turnip, HOST_TRANSFER disables UBWC (tu_image.cc:392) and forces BGRA8/BGR10A2
++        // to TILE6_LINEAR (tu_image.cc:554), kicking offscreen blur/material/UI passes out of 12 MiB
++        // GMEM into SYSMEM and multiplying DRAM bandwidth & transient BO allocations. Returning None
++        // preserves UBWC + TILE6_3 + GMEM while falling back cleanly to staging copies on CPU reads/writes.
++        if plan.usage.intersects(
++            ImageUsageFlags::COLOR_ATTACHMENT
++                | ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
++                | ImageUsageFlags::STORAGE,
++        ) {
++            return None;
++        }
+         // An image whose texel block holds more than one texel takes no host copies on a driver
+         // that copies such an image out of its host-visible memory as the memory is bound, through
+         // a row pitch whose own check it fails (`texture/host_copy.rs`, `driver_defects.rs`).

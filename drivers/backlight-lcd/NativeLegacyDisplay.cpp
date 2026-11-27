@@ -30,6 +30,7 @@ extern "C" bool native_legacy_gpu_offer_flip(void *, IOMemoryDescriptor *, uint6
                                             uint32_t, uint64_t, uint32_t, bool *);
 extern "C" int elden_mmcx_set_vote(uint32_t client_bit, uint32_t vlvl) __attribute__((weak_import));
 extern "C" int elden_disp_mm0_set(int active) __attribute__((weak_import));
+extern "C" void elden_cpugov_wake_kick(void) __attribute__((weak_import));
 extern "C" boolean_t ml_set_interrupts_enabled(boolean_t enable);
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
 #include <IOKit/IODeviceTreeSupport.h>
@@ -966,20 +967,34 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         mdp[(vig+0x30)/4]=fmt;
         mdp[(vig+0x34)/4]=unpack;
         mdp[(vig+0x38)/4]=0x80000000u;
-        mdp[(vig+0x100)/4]=0u;mdp[(vig+0x104)/4]=0u;mdp[(vig+0x108)/4]=srcSize;
-        mdp[(vig+0x110)/4]=0u;mdp[(vig+0x114)/4]=0u;mdp[(vig+0x118)/4]=srcSize;
-        mdp[(vig+0x120)/4]=0u;mdp[(vig+0x124)/4]=0u;mdp[(vig+0x128)/4]=srcSize;
         if(scaled) {
-            const uint32_t stepX=uint32_t(((uint64_t(1u<<21)*halfSrcW)/952u)&0xffffffu);
-            const uint32_t stepY=uint32_t(((uint64_t(1u<<21)*srcH)/3040u)&0xffffffu);
-            mdp[(vig+0xa90)/4]=0u;mdp[(vig+0xa94)/4]=0u;mdp[(vig+0xa98)/4]=0u;mdp[(vig+0xa9c)/4]=0u;
+            // Dual-SSPP QSEED3LITE cross-seam overfetch strictly obeying Qualcomm
+            // _sde_plane_validate_scaler_v2: REQ_PIXELS == QSEED3_SRC_SIZE == src + ftch (rpt=0).
+            // VIG0 fetches +4px across x=760 so x=951 (src 759.20) blends real px759+px760;
+            // VIG1 starts cleanly at src 760.00 (phase_init=0, 21-bit safe, 0.0001px seam error).
+            const uint32_t rightFtch=(i==0u && halfSrcW>=8u)?4u:0u;
+            const uint32_t lrPe=(rightFtch<<24);
+            const uint32_t reqW=halfSrcW+rightFtch;
+            const uint32_t reqSize=(srcH<<16)|reqW;
+            mdp[(vig+0x100)/4]=lrPe;mdp[(vig+0x104)/4]=0u;mdp[(vig+0x108)/4]=reqSize;
+            mdp[(vig+0x110)/4]=lrPe;mdp[(vig+0x114)/4]=0u;mdp[(vig+0x118)/4]=reqSize;
+            mdp[(vig+0x120)/4]=lrPe;mdp[(vig+0x124)/4]=0u;mdp[(vig+0x128)/4]=reqSize;
+
+            const uint32_t stepX=uint32_t(((uint64_t(1u<<21)*srcW+952u)/1904u)&0xffffffu);
+            const uint32_t stepY=uint32_t(((uint64_t(1u<<21)*srcH+1520u)/3040u)&0xffffffu);
+            mdp[(vig+0xa90)/4]=0u;mdp[(vig+0xa94)/4]=0u;
+            mdp[(vig+0xa98)/4]=0u;mdp[(vig+0xa9c)/4]=0u;
             mdp[(vig+0xa10)/4]=stepX;mdp[(vig+0xa14)/4]=stepY;
             mdp[(vig+0xa18)/4]=stepX;mdp[(vig+0xa1c)/4]=stepY;
             mdp[(vig+0xa20)/4]=0x02040204u;
-            mdp[(vig+0xa40)/4]=srcSize;mdp[(vig+0xa44)/4]=srcSize;
+            mdp[(vig+0xa40)/4]=reqSize;mdp[(vig+0xa44)/4]=reqSize;
             mdp[(vig+0xa48)/4]=dstSize;mdp[(vig+0xa4c)/4]=0u;
+            // BIT(0)=EN, (3<<16)=Y/RGB bilinear, BIT(31)=blend_cfg, BIT(14)=!DX (RGB: BIT(12)=0).
             mdp[(vig+0xa04)/4]=isDx10?0x80030001u:0x80034001u;
         } else {
+            mdp[(vig+0x100)/4]=0u;mdp[(vig+0x104)/4]=0u;mdp[(vig+0x108)/4]=srcSize;
+            mdp[(vig+0x110)/4]=0u;mdp[(vig+0x114)/4]=0u;mdp[(vig+0x118)/4]=srcSize;
+            mdp[(vig+0x120)/4]=0u;mdp[(vig+0x124)/4]=0u;mdp[(vig+0x128)/4]=srcSize;
             mdp[(vig+0xa04)/4]=isDx10?0x00000000u:0x00004000u;
         }
     }
@@ -1535,7 +1550,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(nativeBgra(format,planes)){fmt=0x236ffu;unpack=0x03020001u;}   // XRGB8888, bytes B,G,R,A
         else if(half && dflipMode>=2 && !dflipFp16Off){fmt=0x336ffu;unpack=0x03010002u;bpp=8;}   // downstream SDE XBGR16161616F
         else reason=(half && dflipMode>=2)?7:4;
-        if(!reason && !((srcW==1904u && srcH==3040u) || (srcW==1520u && srcH==2432u)))reason=5;
+        if(!reason && !((srcW&1u)==0u && srcW<=1904u && srcH<=3040u && srcW*4u>=1904u && srcH*4u>=3040u))reason=5;
         if(!reason && (stride<uint64_t(srcW)*bpp || (stride&15) || stride>0xffffu))reason=5;
         if(!reason && (allocation>(32ull<<20) || memory->getLength()>(32ull<<20)))reason=6;
         if(!reason) {
@@ -2102,6 +2117,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             return;
         }
         if(!__atomic_load_n(&displaySleeping,__ATOMIC_ACQUIRE))return;
+        if(&elden_cpugov_wake_kick)elden_cpugov_wake_kick();
         const uint64_t t0=nowUs();
         const uint32_t wasMask=dispStateMask;
         int mmcxRc=0,mm0Rc=0;
@@ -2178,10 +2194,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             dispDsi0[0x110/4]=0x01010001u;
             dispDsi1[0x110/4]=0x01010001u;
             __asm__ volatile("dsb sy" ::: "memory");
-            // Start INTF1 and INTF2 back-to-back with IRQs disabled (<1 us bonded phase lock).
+            // Enable SLAVE INTF2 before MASTER INTF1 back-to-back with IRQs disabled
+            // (matches Linux dpu_encoder.c slave-before-master bonded video timing lock).
             const boolean_t prevIrq=ml_set_interrupts_enabled(FALSE);
-            intf1[0]=1u;
             intf2[0]=1u;
+            intf1[0]=1u;
             __asm__ volatile("dsb sy" ::: "memory");
             (void)ml_set_interrupts_enabled(prevIrq);
             intfResumed=false;
@@ -2191,8 +2208,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 if((intfSt1&1u) && (intfSt2&1u)){intfResumed=true;break;}
                 IODelay(100);
             }
-            line1=intf1[0x0b0/4]&0xffffu;
+            const uint32_t line1a=intf1[0x0b0/4]&0xffffu;
             line2=intf2[0x0b0/4]&0xffffu;
+            const uint32_t line1b=intf1[0x0b0/4]&0xffffu;
+            line1=(line1a==line1b)?line1a:line1b;
             fc1=intf1[0x0ac/4];
             fc2=intf2[0x0ac/4];
             if(!intfResumed)++dispWakeFailCount;

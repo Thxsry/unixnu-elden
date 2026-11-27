@@ -173,6 +173,7 @@ public:
     static bool isHighPriorityValue(int32_t p) {return p==0 || p==4 || p==5;}
     static bool isHighPriorityFor(int32_t fg,int32_t bg,int32_t *out_role=nullptr);
     static bool isFocalUiRole(int32_t role);
+    static bool isInteractiveUi(int32_t role,int32_t fg);
     IOReturn setPriority(const NativeAdrenoAbiPriority *request,bool *changed=nullptr,int32_t *out_role=nullptr);
     bool effectiveHighPriority(int32_t *out_role=nullptr) const;
     bool highPriority() const {return __atomic_load_n(&high_prio_,__ATOMIC_ACQUIRE);}

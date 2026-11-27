@@ -89,10 +89,13 @@ void A830PowerState::setFaultSink(void (*sink)(void *,uint8_t,uint64_t),void *co
 
 /* ---- active-burst OOB_GPU lease (IFPC WPTR retry elimination) ------------------------------------------------------ */
 
-void A830PowerState::touchBurstOob(uint64_t nowNs)
+void A830PowerState::touchBurstOob(uint64_t nowNs,uint32_t burstMs)
 {
-    if(!config_.ifpcBurstMs || !ifpcActive())return;
-    __atomic_store_n(&burstUntilNs_,nowNs+uint64_t(config_.ifpcBurstMs)*NsPerMs,__ATOMIC_RELEASE);
+    const uint32_t durMs=burstMs?burstMs:config_.ifpcBurstMs;
+    if(!durMs || !ifpcActive())return;
+    const uint64_t cand=nowNs+uint64_t(durMs)*NsPerMs;
+    uint64_t prev=__atomic_load_n(&burstUntilNs_,__ATOMIC_RELAXED);
+    while(cand>prev && !__atomic_compare_exchange_n(&burstUntilNs_,&prev,cand,true,__ATOMIC_RELEASE,__ATOMIC_RELAXED)){}
     uint32_t expected=0u;
     if(__atomic_compare_exchange_n(&burstOobState_,&expected,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {
         if(ops_.oobSet(ops_.context)==kIOReturnSuccess) {
@@ -151,8 +154,11 @@ void A830PowerState::release()
 {
     const uint64_t t=now();
     __atomic_store_n(&lastActivity_,t,__ATOMIC_RELEASE);
-    if(config_.ifpcBurstMs && ifpcActive())
-        __atomic_store_n(&burstUntilNs_,t+uint64_t(config_.ifpcBurstMs)*NsPerMs,__ATOMIC_RELEASE);
+    if(config_.ifpcBurstMs && ifpcActive()) {
+        const uint64_t cand=t+uint64_t(config_.ifpcBurstMs)*NsPerMs;
+        uint64_t prev=__atomic_load_n(&burstUntilNs_,__ATOMIC_RELAXED);
+        while(cand>prev && !__atomic_compare_exchange_n(&burstUntilNs_,&prev,cand,true,__ATOMIC_RELEASE,__ATOMIC_RELAXED)){}
+    }
     if(__atomic_load_n(&refs_,__ATOMIC_SEQ_CST))__atomic_fetch_sub(&refs_,1u,__ATOMIC_SEQ_CST);
 }
 
@@ -204,7 +210,7 @@ void A830PowerState::noteTouch()
     __atomic_store_n(&lastActivity_,t,__ATOMIC_RELEASE);
     touchPending_=true;
     /* Proactively wake GX out of IFPC before the finger's first frame submission hits CP_RB_WPTR. */
-    if(phase()==A830PowerActive)touchBurstOob(t);
+    if(phase()==A830PowerActive)touchBurstOob(t,config_.ifpcTouchBurstMs?config_.ifpcTouchBurstMs:config_.ifpcBurstMs);
 }
 
 void A830PowerState::setScreenOff(bool off,uint64_t now)

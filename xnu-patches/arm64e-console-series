@@ -196,3 +196,6 @@ elden-24b156-irq-hygiene-diag.patch
 elden-24b156-psci-idle.patch
 # Round 24C: Stock iPadOS 27 IOPMrootDomain S2Idle system sleep (arm64_platform_sleep_hook, HAS_CONTINUOUS_HWCLOCK, s2idle CLI).
 elden-24b156-platform-sleep.patch
+elden-24b156-r24g-usb-pm-diag.patch
+elden-24b156-r24h-apfs-reboot-and-deep-pmstats.patch
+elden-24b156-r25-fluidity-power.patch

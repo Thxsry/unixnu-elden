@@ -187,11 +187,25 @@ extern "C" IOService *elden_touch_hid_create(bool buttons) {
 }
 extern "C" volatile uint32_t pagani_input_touch_events = 0;
 extern "C" void adreno830_dcvs_touch(void);
+extern "C" void elden_cpugov_wake_kick(void) __attribute__((weak_import));
+
+static inline void elden_touch_kick_cpugov(void) {
+    if (!elden_cpugov_wake_kick) return;
+    static uint64_t lastKickTicks = 0;
+    const uint64_t now = mach_absolute_time();
+    const uint64_t prev = __atomic_load_n(&lastKickTicks, __ATOMIC_RELAXED);
+    /* Wake cpugov immediately on finger-down / burst start, rate-limited to <=20 Hz (50 ms @ 19.2 MHz). */
+    if (!prev || now < prev || (now - prev) >= 960000ULL) {
+        __atomic_store_n(&lastKickTicks, now, __ATOMIC_RELAXED);
+        elden_cpugov_wake_kick();
+    }
+}
 
 extern "C" int elden_touch_hid_deliver(IOService *device, const struct elden_touch_frame *frame) {
     if (frame && frame->active_slots) {
         __atomic_fetch_add(&pagani_input_touch_events, 1u, __ATOMIC_RELAXED);
         adreno830_dcvs_touch();
+        elden_touch_kick_cpugov();
     }
     auto *self = OSDynamicCast(EldenTouchHid, device);
     return self ? self->deliver(frame) : (int)kIOReturnBadArgument;
@@ -200,6 +214,7 @@ extern "C" int elden_touch_hid_buttons(IOService *device, uint8_t mask) {
     if (mask) {
         __atomic_fetch_add(&pagani_input_touch_events, 1u, __ATOMIC_RELAXED);
         adreno830_dcvs_touch();
+        elden_touch_kick_cpugov();
     }
     auto *self = OSDynamicCast(EldenTouchHid, device);
     return self ? self->deliver(nullptr, mask) : (int)kIOReturnBadArgument;

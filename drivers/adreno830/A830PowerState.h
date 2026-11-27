@@ -159,7 +159,8 @@ struct A830PowerConfig {
      * (screenBlocked; the recovery takes the GPU back as for any power failure). Off: the screen state is not looked at. */
     uint8_t screenSlumber=A830SlumberOff;
     uint32_t screenIdleMs=1000;
-    uint32_t ifpcBurstMs=0;           /* Active-burst OOB_GPU lease (ms) under P2 IFPC; 0 keeps raw 300 us IFPC */
+    uint32_t ifpcBurstMs=0;           /* Non-touch OOB_GPU lease (ms) under P2 IFPC (e.g. 12 ms -> video enters IFPC between frames) */
+    uint32_t ifpcTouchBurstMs=0;      /* Touch/interactive OOB_GPU lease (ms) under P2 IFPC (e.g. 45 ms -> zero scroll GX wake stutter) */
 };
 
 struct A830PowerStats {
@@ -266,7 +267,7 @@ private:
     uint32_t rd(uint8_t window,uint32_t offset) const {return io_.read32(io_.context,window,offset);}
     void wr(uint8_t window,uint32_t offset,uint32_t value) const {io_.write32(io_.context,window,offset,value);}
     void publishSlumber(uint64_t now);
-    void touchBurstOob(uint64_t nowNs);
+    void touchBurstOob(uint64_t nowNs,uint32_t burstMs=0);
     void releaseBurstOob(bool force);
 
     A830PowerConfig config_{};

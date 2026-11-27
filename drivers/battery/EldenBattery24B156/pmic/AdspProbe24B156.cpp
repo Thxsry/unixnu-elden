@@ -840,6 +840,41 @@ extern "C" void elden_adsp_glink_snapshot(uint32_t *unknown_opens, char *names, 
     }
 }
 
+extern "C" void elden_adsp_dump_sleep_stats(void)
+{
+    if (!gSmemW.va) {
+        printf("ELDEN-SMEM-SLEEP: smem unmapped\n");
+        return;
+    }
+    static const struct { const char *name; uint16_t h0; uint16_t h1; uint16_t item; } kSubsys[] = {
+        { "apss",        QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, 631u },
+        { "adsp",        QCOM_SMEM_HOST_APPS,   2u,                    606u },
+        { "adsp_island", QCOM_SMEM_HOST_APPS,   2u,                    613u },
+        { "cdsp",        QCOM_SMEM_HOST_APPS,   5u,                    607u },
+        { "modem",       QCOM_SMEM_HOST_APPS,   1u,                    605u },
+    };
+    for (unsigned i = 0; i < sizeof(kSubsys) / sizeof(kSubsys[0]); ++i) {
+        QcomSmemPartition part = {};
+        uint32_t at = 0, size = 0;
+        if (qcom_smem_partition(&gSmem, kSubsys[i].h0, kSubsys[i].h1, &part) != 0 ||
+            qcom_smem_find(&gSmem, &part, kSubsys[i].item, &at, &size) != 0 || size < 32u) {
+            printf("ELDEN-SMEM-SLEEP: %-11s absent\n", kSubsys[i].name);
+            continue;
+        }
+        const uint32_t tag = qcom_smem_read32(&gSmem, at + 0u);
+        const uint32_t cnt = qcom_smem_read32(&gSmem, at + 4u);
+        const uint64_t tin = (uint64_t)qcom_smem_read32(&gSmem, at + 8u) |
+                             ((uint64_t)qcom_smem_read32(&gSmem, at + 12u) << 32);
+        const uint64_t tout = (uint64_t)qcom_smem_read32(&gSmem, at + 16u) |
+                              ((uint64_t)qcom_smem_read32(&gSmem, at + 20u) << 32);
+        const uint64_t acc = (uint64_t)qcom_smem_read32(&gSmem, at + 24u) |
+                             ((uint64_t)qcom_smem_read32(&gSmem, at + 28u) << 32);
+        printf("ELDEN-SMEM-SLEEP: %-11s tag=0x%08x cnt=%u acc_ms=%llu in=%llu out=%llu sz=%u\n",
+               kSubsys[i].name, tag, cnt, (unsigned long long)(acc / 19200ULL),
+               (unsigned long long)tin, (unsigned long long)tout, size);
+    }
+}
+
 extern "C" int elden_adsp_start(unsigned mode)
 {
     if (mode < 1 || mode > 2) return -1;

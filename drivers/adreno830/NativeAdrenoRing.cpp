@@ -181,11 +181,11 @@ IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool table,uint32
         if(n)n=packet(words,n,RingFenceOpcode,&invalidate,1);
         const uint32_t sram[6]={RingWaitWriteEq,regs_.sram_init_status,0,1,1,0};
         if(n)n=packet(words,n,RingWaitRegMem,sram,6);
+        const uint32_t flush=RingCacheFlush7,invalidate7=RingCacheInvalidate7;
+        if(n)n=packet(words,n,RingFenceOpcode,&flush,1);
+        if(n)n=packet(words,n,RingFenceOpcode,&invalidate7,1);
+        if(n)n=packet(words,n,RingWaitForIdle,nullptr,0);
     }
-    const uint32_t flush=RingCacheFlush7,invalidate7=RingCacheInvalidate7;
-    if(n)n=packet(words,n,RingFenceOpcode,&flush,1);
-    if(n)n=packet(words,n,RingFenceOpcode,&invalidate7,1);
-    if(n)n=packet(words,n,RingWaitForIdle,nullptr,0);
     if(n)n=packet(words,n,RingThreadControl,&both,1);
     if(n)n=packet(words,n,RingSetMarker,&marker,1);
     if(n!=count)return poison();

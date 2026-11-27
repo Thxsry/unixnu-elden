@@ -79,23 +79,22 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
         if(config_.governor) {
             config_.windowMs=8u;
             config_.teWindowVsyncs=1u;
-            config_.touchBoostKhz=967000u;
-            config_.touchHoldMs=550u;
-            config_.wakeBoostKhz=967000u;
-            config_.wakeBoostMs=150u;
-            config_.sustainKhz=1100000u;
+            config_.touchBoostKhz=660000u;
+            config_.touchHoldMs=300u;
+            config_.wakeBoostKhz=660000u;
+            config_.wakeBoostMs=350u;
+            config_.sustainKhz=967000u;
             config_.sustainWindows=1u;
-            /* Responsive 120 Hz DCVS (v30b): 1-TE (8.33 ms) window, 967 MHz (OPP 12 + bus=7 18.6 GB/s max DDR) /
-             * 550 ms touch boost + 150 ms wake boost, 45% busy target (3.75 ms @120Hz), 68% fast ramp, 200 ms idle
-             * hysteresis to avoid mid-animation 160 MHz drops while preserving 160 MHz idle + IFPC + 95 C thermal loop. */
-            config_.targetBusyPermille=450u;
-            config_.upBusyPermille=680u;
-            config_.downMarginPermille=880u;
-            config_.downWindows=8u;
-            config_.downWindowsAfterUp=12u;
-            config_.idleMs=200u;
+            /* Round 25 balanced 120 Hz DCVS: 660 MHz (OPP 8, bus=6) touch/wake boost for smooth scroll &
+             * hands-off lockscreen rotation, 967 MHz sustain headroom, 55%/72% snappy 1-TE ramp, 80 ms idle. */
+            config_.targetBusyPermille=550u;
+            config_.upBusyPermille=720u;
+            config_.downMarginPermille=850u;
+            config_.downWindows=4u;
+            config_.downWindowsAfterUp=6u;
+            config_.idleMs=80u;
             config_.lateBusyPermille=400u;
-            config_.lateHoldMs=300u;
+            config_.lateHoldMs=250u;
             if(config_.hostFloorKbps) {
                 for(uint8_t b=1;b<table_.ddrLevels;++b) {
                     gMinBus=b;
@@ -257,7 +256,16 @@ void A830Dcvs::noteSubmit()
 void A830Dcvs::noteTouchWake()
 {
     __atomic_fetch_add(&touchHook_,1u,__ATOMIC_RELAXED);
-    if(initialized_ && config_.governor && env_.wake)env_.wake(env_.context);
+    if(!initialized_ || !config_.governor || !env_.wake)return;
+    /* Rate-limit DCVS thread wakeups during 120 Hz continuous drag to <=20 Hz (50 ms) unless slumbering. */
+    if(power_->phase()==A830PowerActive && env_.nowNs) {
+        static uint64_t lastTouchWakeNs=0;
+        const uint64_t now=env_.nowNs(env_.context);
+        const uint64_t prev=__atomic_load_n(&lastTouchWakeNs,__ATOMIC_RELAXED);
+        if(prev && now>=prev && (now-prev)<ms(50))return;
+        __atomic_store_n(&lastTouchWakeNs,now,__ATOMIC_RELAXED);
+    }
+    env_.wake(env_.context);
 }
 
 void A830Dcvs::noteVsync()
@@ -448,7 +456,7 @@ void A830Dcvs::window(uint64_t now)
             const uint8_t base=max8(policy_,level_);
             const uint8_t step=(lateUs>=8000u || busy>config_.lateBusyPermille)?2u:1u;
             uint8_t target=min8(uint8_t(base+step),ceiling());
-            if(lateUs>=8000u)target=min8(max8(target,levelAtLeast(config_.touchBoostKhz)),ceiling());
+            if(lateUs>=8000u)target=min8(max8(target,levelAtLeast(config_.sustainKhz?config_.sustainKhz:config_.touchBoostKhz)),ceiling());
             lateLevel_=target;
             const uint32_t holdMs=(lateUs>=8000u && config_.lateHoldMs<450u)?450u:config_.lateHoldMs;
             lateUntil_=now+ms(holdMs);
@@ -457,10 +465,10 @@ void A830Dcvs::window(uint64_t now)
     }
     const bool submitted=__atomic_load_n(&submits_,__ATOMIC_RELAXED)!=windowSubmits_;
     windowSubmits_=__atomic_load_n(&submits_,__ATOMIC_RELAXED);
-    /* Keep interactive animation tails (1.5-2.0s NC/CC/App transitions) boosted while actively submitting, capped at 1.8s from touch. */
-    if((submitted || power_->inFlight()) && now<touchUntil_ && touchStart_ && now<touchStart_+ms(1800)) {
+    /* Keep interactive animation tails boosted while actively submitting, capped at 1.0s from touch. */
+    if((submitted || power_->inFlight()) && now<touchUntil_ && touchStart_ && now<touchStart_+ms(1000)) {
         const uint64_t ext=now+ms(160);
-        const uint64_t cap=touchStart_+ms(1800);
+        const uint64_t cap=touchStart_+ms(1000);
         const uint64_t nextTouch=ext<cap?ext:cap;
         if(nextTouch>touchUntil_)touchUntil_=nextTouch;
     }

@@ -3374,3 +3374,110 @@ void NativeUfs::stop (IOService *provider)
   fMap.reset ();
   IOService::stop (provider);
 }
+
+#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
+extern "C" volatile uint32_t elden_ufs_s2idle_clk_gate = 1u;
+static OSSharedPtr<IOMemoryMap> gUfsPmGccMap;
+static uintptr_t gUfsPmGcc = 0;
+static uint32_t gUfsPmSavedMask = 0u;
+
+extern "C" int elden_ufs_system_sleep (uint32_t suspend)
+{
+  /* Root-to-leaf order matching SM8750 GCC_UFS_PHY_* CBCRs (GccUfs.h).
+   * Never touch GCC_UFS_PHY_GDSCR (0x77004) or GCC_UFS_MEM_PHY_GDSCR (0x9e000): keep full state retained. */
+  static const uint32_t kCbcrOffs[9] = {
+    GCC_UFS_PHY_AHB_ENABLE - 0x77000,         /* 0: 0x28 (HWCG) */
+    GCC_AGGRE_UFS_PHY_AXI_ENABLE - 0x77000,   /* 1: 0xf0 (HWCG) */
+    GCC_UFS_PHY_AXI_ENABLE - 0x77000,         /* 2: 0x18 */
+    GCC_UFS_PHY_PHY_AUX_ENABLE - 0x77000,     /* 3: 0xbc */
+    GCC_UFS_PHY_RX_SYMBOL0_ENABLE - 0x77000,  /* 4: 0x30 */
+    GCC_UFS_PHY_RX_SYMBOL1_ENABLE - 0x77000,  /* 5: 0xd8 */
+    GCC_UFS_PHY_TX_SYMBOL0_ENABLE - 0x77000,  /* 6: 0x2c */
+    GCC_UFS_PHY_UNIPRO_CORE_ENABLE - 0x77000, /* 7: 0x6c */
+    GCC_UFS_PHY_ICE_CORE_ENABLE - 0x77000,    /* 8: 0x7c */
+  };
+  if (!gHost.ready || gHost.poisoned || !gHost.hc) return 0;
+  if (suspend) {
+    if (__atomic_load_n (&elden_ufs_s2idle_clk_gate, __ATOMIC_ACQUIRE) == 0u) return 0;
+    if (gUfsPmSavedMask != 0u) return 0;
+    if (!gUfsPmGcc) {
+      gUfsPmGcc = mapPhys (GCC_BASE + 0x77000, 0x1000, gUfsPmGccMap);
+      if (!gUfsPmGcc) return -12;
+    }
+    /* Wait up to 40 ms for zero in-flight UFS I/O + AHIT Hibern8 settle (>=15 ms idle). */
+    for (unsigned i = 0; i < 40u; ++i) {
+      const uint32_t act = __atomic_load_n (&native_ufs_active_io, __ATOMIC_ACQUIRE);
+      const uint32_t dbr = read32 (gHost.hc, 0x58);
+      const uint64_t now = mach_absolute_time ();
+      const uint64_t last = __atomic_load_n (&native_ufs_last_io_ticks, __ATOMIC_ACQUIRE);
+      if (act == 0u && dbr == 0u && (last == 0ULL || (now >= last && (now - last) >= 288000ULL))) break;
+      IOSleep (1);
+    }
+    if (__atomic_load_n (&native_ufs_active_io, __ATOMIC_ACQUIRE) != 0u || read32 (gHost.hc, 0x58) != 0u) {
+      printf ("ELDEN-UFS-PM: sleep=1 skip busy act=%u dbr=0x%x\n",
+              __atomic_load_n (&native_ufs_active_io, __ATOMIC_ACQUIRE), read32 (gHost.hc, 0x58));
+      return -16;
+    }
+    const uint32_t ahit = read32 (gHost.hc, 0x18);
+    uint32_t saved = 0u, offMask = 0u;
+    /* Gate leaf -> root (indices 8..0); skip HWCG AHB/AGGRE unless explicitly bit0-enabled. */
+    for (int i = 8; i >= 0; --i) {
+      const uint32_t v = read32 (gUfsPmGcc, kCbcrOffs[i]);
+      if (v & GCC_UFS_BRANCH_ENABLE_BIT) {
+        saved |= (1u << unsigned (i));
+        write32 (gUfsPmGcc, kCbcrOffs[i], v & ~GCC_UFS_BRANCH_ENABLE_BIT);
+        __asm__ volatile ("dsb sy" ::: "memory");
+        for (unsigned p = 0; p < 100u; ++p) {
+          if (read32 (gUfsPmGcc, kCbcrOffs[i]) & 0x80000000U) { offMask |= (1u << unsigned (i)); break; }
+          IODelay (10);
+        }
+      }
+    }
+    gUfsPmSavedMask = saved;
+    printf ("ELDEN-UFS-PM: sleep=1 saved=0x%x off=0x%x ahit=0x%x post=(axi=%08x uni=%08x ice=%08x aux=%08x agg=%08x)\n",
+            saved, offMask, ahit,
+            read32 (gUfsPmGcc, kCbcrOffs[2]), read32 (gUfsPmGcc, kCbcrOffs[7]),
+            read32 (gUfsPmGcc, kCbcrOffs[8]), read32 (gUfsPmGcc, kCbcrOffs[3]),
+            read32 (gUfsPmGcc, kCbcrOffs[1]));
+    static bool gUfsPmDumped = false;
+    if (!gUfsPmDumped && offMask != saved) {
+      gUfsPmDumped = true;
+      OSSharedPtr<IOMemoryMap> memGdscMap;
+      const uintptr_t memGdscVa = mapPhys (GCC_BASE + GCC_UFS_MEM_PHY_GDSCR, 0x1000, memGdscMap);
+      const uint32_t memGdsc = memGdscVa ? read32 (memGdscVa, 0) : 0xdeadbeefU;
+      printf ("ELDEN-UFS-PM: diag phy_gdscr=%08x mem_gdscr=%08x hc=(is=%08x hcs=%08x hce=%08x cfg1=%08x)\n",
+              read32 (gUfsPmGcc, GCC_UFS_PHY_GDSCR - 0x77000), memGdsc,
+              read32 (gHost.hc, 0x20), read32 (gHost.hc, 0x30),
+              read32 (gHost.hc, 0x34), read32 (gHost.hc, 0x104));
+      for (uint32_t off = 0; off < 0x100u; off += 16u) {
+        const uint32_t v0 = read32 (gUfsPmGcc, off + 0u);
+        const uint32_t v1 = read32 (gUfsPmGcc, off + 4u);
+        const uint32_t v2 = read32 (gUfsPmGcc, off + 8u);
+        const uint32_t v3 = read32 (gUfsPmGcc, off + 12u);
+        if (v0 || v1 || v2 || v3) {
+          printf ("ELDEN-UFS-PM: gcc+77%02x: %08x %08x %08x %08x\n", off, v0, v1, v2, v3);
+        }
+      }
+    }
+    return 0;
+  } else {
+    const uint32_t saved = gUfsPmSavedMask;
+    if (!saved || !gUfsPmGcc) return 0;
+    uint32_t onMask = 0u;
+    for (unsigned i = 0; i < 9u; ++i) {
+      if (!(saved & (1u << i))) continue;
+      const uint32_t v = read32 (gUfsPmGcc, kCbcrOffs[i]);
+      write32 (gUfsPmGcc, kCbcrOffs[i], v | GCC_UFS_BRANCH_ENABLE_BIT);
+      __asm__ volatile ("dsb sy" ::: "memory");
+      for (unsigned p = 0; p < 200u; ++p) {
+        const uint32_t rb = read32 (gUfsPmGcc, kCbcrOffs[i]);
+        if (!(rb & 0x80000000U) || (rb & 2u)) { onMask |= (1u << i); break; }
+        IODelay (10);
+      }
+    }
+    gUfsPmSavedMask = 0u;
+    printf ("ELDEN-UFS-PM: sleep=0 saved=0x%x on=0x%x\n", saved, onMask);
+    return (onMask == saved) ? 0 : -110;
+  }
+}
+#endif

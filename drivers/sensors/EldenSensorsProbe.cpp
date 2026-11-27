@@ -197,6 +197,8 @@ struct SensorsState {
     volatile int proxStreamType;
     bool         alsSubscribedOnChange;
     bool         alsFallbackTried;
+    bool         accelPaused;
+    bool         gyroPaused;
     bool         alsPaused;
     bool         magPaused;
     bool         screenOffPaused;
@@ -1082,10 +1084,16 @@ static int sendSscSuidsReq(SensorsState *st, uint32_t node, uint32_t port, const
     return rc;
 }
 
+static int sendSscEmptyReq(SensorsState *st, uint32_t node, uint32_t port,
+                           const SscSuid *suid, uint32_t msgId, uint32_t delivery);
+
 static int sendSscRateConfig(SensorsState *st, uint32_t node, uint32_t port,
                              const SscSuid *suid, uint32_t intervalUs)
 {
     uint32_t clampedUs = elden_sns_clamp_interval_us(intervalUs);
+    if (clampedUs == 0u) {
+        return sendSscEmptyReq(st, node, port, suid, SSC_MSG_DISABLE_REQ, SSC_DELIVERY_NO_WAKEUP);
+    }
     uint32_t hz = (1000000u + clampedUs / 2u) / clampedUs;
     if (hz < 10u) hz = 10u;
     if (hz > 200u) hz = 200u;
@@ -1461,21 +1469,23 @@ static void sensorsMainThread(void *arg, wait_result_t)
     /* 6. Publish IOHIDEventService instances and start streaming (accel/gyro first, then als/hall/mag/prox). */
     publishHidServices(st);
 
-    st->accelIntervalUs = ELDEN_SNS_DEFAULT_INTERVAL_US;
-    st->gyroIntervalUs  = ELDEN_SNS_DEFAULT_INTERVAL_US;
+    /* Power-aware boot defaults (Round 25): start accel at 25 Hz (40 ms, instant rotation;
+     * CoreMotion dynamically bumps when active), and keep gyro/mag paused until a HID client
+     * sets a non-zero ReportInterval. Skip prox SSC subscription when proxMode == 0. */
+    st->accelIntervalUs = 40000u;
+    st->gyroIntervalUs  = 0u;
     st->alsIntervalUs   = ELDEN_ALS_DEFAULT_INTERVAL_US;
-    st->magIntervalUs   = ELDEN_MAG_DEFAULT_INTERVAL_US;
+    st->magIntervalUs   = 0u;
+    st->accelPaused     = false;
+    st->gyroPaused      = true;
+    st->magPaused       = true;
     __atomic_store_n(&gSensorsState, st, __ATOMIC_RELEASE);
     const bool startOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
     st->screenOffPaused = startOff;
     if (!startOff) {
         if (st->hasAccelSuid) {
             int arc = sendSscRateConfig(st, sscNode, sscPort, &st->accelSuid, st->accelIntervalUs);
-            printf("ELDEN-SNS-P2: start accel 100Hz rc=%d\n", arc);
-        }
-        if (st->hasGyroSuid) {
-            int grc = sendSscRateConfig(st, sscNode, sscPort, &st->gyroSuid, st->gyroIntervalUs);
-            printf("ELDEN-SNS-P2: start gyro 100Hz rc=%d\n", grc);
+            printf("ELDEN-SNS-P2: start accel 25Hz rc=%d (gyro/mag on-demand)\n", arc);
         }
     }
     if (st->hasAlsSuid) {
@@ -1495,13 +1505,11 @@ static void sensorsMainThread(void *arg, wait_result_t)
         int hrc = sendSscEmptyReq(st, sscNode, sscPort, &st->hallSuid, SSC_MSG_ON_CHANGE_CONFIG, SSC_DELIVERY_WAKEUP);
         printf("ELDEN-SNS-P2: start hall on-change(514) rc=%d\n", hrc);
     }
-    if (!startOff && st->hasMagSuid && st->magEnabled) {
-        int mrc = sendSscMagRateConfig(st, sscNode, sscPort, &st->magSuid, st->magIntervalUs);
-        printf("ELDEN-SNS-P2: start mag 50Hz(513) rc=%d\n", mrc);
-    }
-    if (st->hasProxSuid) {
+    if (st->hasProxSuid && st->proxMode >= 1u) {
         int prc = sendSscEmptyReq(st, sscNode, sscPort, &st->proxSuid, SSC_MSG_ON_CHANGE_CONFIG, SSC_DELIVERY_NO_WAKEUP);
         printf("ELDEN-SNS-P2: start prox on-change(514) rc=%d mode=%u\n", prc, st->proxMode);
+    } else if (st->hasProxSuid) {
+        printf("ELDEN-SNS-P2: prox skipped (mode=0)\n");
     }
     if (startOff) {
         printf("ELDEN-SNS-P2: screen_off=1 deferred periodic streams (accel/gyro/mag)\n");
@@ -1510,6 +1518,9 @@ static void sensorsMainThread(void *arg, wait_result_t)
     /* 7. Steady-state sample dispatch + dynamic setProperties("ReportInterval") re-rate loop. */
     uint32_t loggedAccel = 0u, loggedGyro = 0u, loggedAls = 0u, loggedHall = 0u, loggedMag = 0u, loggedProx = 0u;
     uint32_t loggedAccelRate = 0u, loggedGyroRate = 0u;
+    bool alsHasDispatched = false;
+    uint32_t alsLastLux = 0u, alsSuppressed = 0u;
+    uint64_t alsLastDispAbs = 0u;
     for (;;) {
         uint32_t wakeBefore = __atomic_load_n(&st->sampleWake, __ATOMIC_ACQUIRE);
 
@@ -1521,7 +1532,7 @@ static void sensorsMainThread(void *arg, wait_result_t)
             st->screenOffPaused = wantOff;
             int arc = 0, grc = 0, mrc = 0;
             if (st->hasAccelSuid) {
-                enum EldenSnsGateAction act = elden_sns_screen_gate_action(prevOff, wantOff, false);
+                enum EldenSnsGateAction act = elden_sns_screen_gate_action(prevOff, wantOff, st->accelPaused);
                 if (act == ELDEN_SNS_GATE_PAUSE) {
                     arc = sendSscEmptyReq(st, sscNode, sscPort, &st->accelSuid, SSC_MSG_DISABLE_REQ, SSC_DELIVERY_NO_WAKEUP);
                 } else if (act == ELDEN_SNS_GATE_RESUME) {
@@ -1529,7 +1540,7 @@ static void sensorsMainThread(void *arg, wait_result_t)
                 }
             }
             if (st->hasGyroSuid) {
-                enum EldenSnsGateAction act = elden_sns_screen_gate_action(prevOff, wantOff, false);
+                enum EldenSnsGateAction act = elden_sns_screen_gate_action(prevOff, wantOff, st->gyroPaused);
                 if (act == ELDEN_SNS_GATE_PAUSE) {
                     grc = sendSscEmptyReq(st, sscNode, sscPort, &st->gyroSuid, SSC_MSG_DISABLE_REQ, SSC_DELIVERY_NO_WAKEUP);
                 } else if (act == ELDEN_SNS_GATE_RESUME) {
@@ -1549,18 +1560,24 @@ static void sensorsMainThread(void *arg, wait_result_t)
         }
 
         uint32_t dirty = __atomic_exchange_n(&st->rateDirtyMask, 0u, __ATOMIC_ACQ_REL);
-        if ((dirty & kRateDirtyAccel) && st->hasAccelSuid && !st->screenOffPaused) {
+        if ((dirty & kRateDirtyAccel) && st->hasAccelSuid) {
             uint32_t us = __atomic_load_n(&st->accelIntervalUs, __ATOMIC_ACQUIRE);
-            int rc = sendSscRateConfig(st, sscNode, sscPort, &st->accelSuid, us);
-            if (++loggedAccelRate <= 12u) {
-                printf("ELDEN-SNS-P2: accel rate #%u us=%u rc=%d\n", loggedAccelRate, us, rc);
+            st->accelPaused = (us == 0u);
+            if (!st->screenOffPaused) {
+                int rc = sendSscRateConfig(st, sscNode, sscPort, &st->accelSuid, us);
+                if (++loggedAccelRate <= 12u) {
+                    printf("ELDEN-SNS-P2: accel rate #%u us=%u rc=%d\n", loggedAccelRate, us, rc);
+                }
             }
         }
-        if ((dirty & kRateDirtyGyro) && st->hasGyroSuid && !st->screenOffPaused) {
+        if ((dirty & kRateDirtyGyro) && st->hasGyroSuid) {
             uint32_t us = __atomic_load_n(&st->gyroIntervalUs, __ATOMIC_ACQUIRE);
-            int rc = sendSscRateConfig(st, sscNode, sscPort, &st->gyroSuid, us);
-            if (++loggedGyroRate <= 12u) {
-                printf("ELDEN-SNS-P2: gyro rate #%u us=%u rc=%d\n", loggedGyroRate, us, rc);
+            st->gyroPaused = (us == 0u);
+            if (!st->screenOffPaused) {
+                int rc = sendSscRateConfig(st, sscNode, sscPort, &st->gyroSuid, us);
+                if (++loggedGyroRate <= 12u) {
+                    printf("ELDEN-SNS-P2: gyro rate #%u us=%u rc=%d\n", loggedGyroRate, us, rc);
+                }
             }
         }
         if ((dirty & kRateDirtyAls) && st->hasAlsSuid) {
@@ -1579,6 +1596,7 @@ static void sensorsMainThread(void *arg, wait_result_t)
                     rc = sendSscAlsRateConfig(st, sscNode, sscPort, &st->alsSuid, us);
                 }
                 if (wasPaused) {
+                    alsHasDispatched = false;
                     printf("ELDEN-SNS-P2: als resume(%s) us=%u rc=%d\n",
                            st->alsSubscribedOnChange ? "on-change" : "rate", us, rc);
                 }
@@ -1693,15 +1711,32 @@ static void sensorsMainThread(void *arg, wait_result_t)
             drained = true;
             uint32_t lux = elden_sns_f32_to_u32_clamped(alsItem.luxBits, ELDEN_ALS_MAX_LUX);
             uint32_t adc = elden_sns_f32_to_u32_clamped(alsItem.adcBits, UINT32_MAX);
-            if (st->alsSvc) {
-                (void)elden_als_service_dispatch(st->alsSvc, lux, adc, alsItem.hostTs);
+            /* Plan A (stock-aligned): forward every real lux change immediately (respecting
+             * CoreBrightness's ReportInterval) and drop only pure ADC 1-LSB jitter packets
+             * where the calibrated lux value is completely unchanged. */
+            uint64_t dtNs = 0u;
+            if (alsHasDispatched && alsItem.hostTs > alsLastDispAbs) {
+                absolutetime_to_nanoseconds(alsItem.hostTs - alsLastDispAbs, &dtNs);
             }
-            if (loggedAls < 10u || (st->verboseLog && (loggedAls % 100u) == 0u)) {
-                printf("ELDEN-SNS-P2: als#%u cnt=%u raw=(%08x,%08x) lux=%u adc=%u st=%d\n",
-                       loggedAls, alsItem.count, alsItem.luxBits, alsItem.adcBits,
-                       lux, adc, alsItem.status);
+            const uint64_t minNs = (uint64_t)__atomic_load_n(&st->alsIntervalUs, __ATOMIC_ACQUIRE) * 1000ull;
+            const bool shouldDispatch = !alsHasDispatched ||
+                                        (lux != alsLastLux && dtNs >= minNs);
+            if (shouldDispatch) {
+                alsHasDispatched = true;
+                alsLastLux = lux;
+                alsLastDispAbs = alsItem.hostTs;
+                if (st->alsSvc) {
+                    (void)elden_als_service_dispatch(st->alsSvc, lux, adc, alsItem.hostTs);
+                }
+                if (loggedAls < 10u || (st->verboseLog && (loggedAls % 100u) == 0u)) {
+                    printf("ELDEN-SNS-P2: als#%u cnt=%u raw=(%08x,%08x) lux=%u adc=%u st=%d sup=%u\n",
+                           loggedAls, alsItem.count, alsItem.luxBits, alsItem.adcBits,
+                           lux, adc, alsItem.status, alsSuppressed);
+                }
+                ++loggedAls;
+            } else {
+                ++alsSuppressed;
             }
-            ++loggedAls;
         }
 
         /* Drain Hall / Smart Cover FIFO (every edge preserved, never dropped by IMU). */

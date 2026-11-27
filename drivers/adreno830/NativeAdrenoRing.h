@@ -106,8 +106,8 @@ struct NativeAdrenoRingWptrStats {
     uint32_t failures;   /* writes still dropped after the last retry: the ring is poisoned, the device goes to recovery */
 };
 enum : uint32_t {
-    NativeAdrenoRingPrologueWords = 11,      /* framed prologue without the context entry */
-    NativeAdrenoRingResetWords = 28,         /* a6xx_set_pagetable()'s A8XX context entry (two SRAM init writes) */
+    NativeAdrenoRingPrologueWords = 6,       /* framed prologue without context switch (BR + BOTH + IFPC_DISABLE) */
+    NativeAdrenoRingResetWords = 33,         /* a6xx_set_pagetable() A8XX context entry + CACHE_FLUSH7/INVAL7/WFI */
     NativeAdrenoRingTableWords = 7,          /* CP_SMMU_TABLE_UPDATE (5) + CP_THREAD_CONTROL SYNC|BR (2) */
     NativeAdrenoRingFenceWords = 7,          /* kernel submissions: CP_SCRATCH_GLOBAL[2] + CACHE_CLEAN|IRQ timestamp */
     NativeAdrenoRingFramedFenceWords = 31,   /* user submissions: scratch, BV timestamp, BR wait, ring timestamp */

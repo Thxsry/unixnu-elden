@@ -1,0 +1,514 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Round 24G: VBUS-aware DWC3 park/unpark + auto-recover + kern.elden_pm_diag/klog/pm_cmd sysctls.
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+index 3d30c63..5a1174f 100644
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -72,6 +72,7 @@
+ #include <sys/kdebug.h>
+ #include <sys/kauth.h>
+ #include <sys/sysctl.h>
++#include <kern/kalloc.h>
+ 
+ uint32_t system_inshutdown = 0;
+ uint32_t final_shutdown_stage = 0;
+@@ -884,3 +885,90 @@ SYSCTL_PROC(_kern, OID_AUTO, elden_fb_shot,
+     CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED,
+     0, 0, sysctl_elden_fb_shot, "S,elden_fb_shot_req",
+     "Capture latched DPU scanout BGRA8 into user buffer (root only)");
++
++extern size_t elden_pm_diag_format(char *out, size_t cap);
++extern int elden_pm_cmd_submit(const char *cmd);
++extern uint64_t elden_usb_ring_total(void);
++extern size_t elden_usb_ring_copy(uint64_t from, void *out, size_t cap, uint64_t *next);
++
++static int
++sysctl_elden_pm_diag(__unused struct sysctl_oid *oidp, __unused void *arg1,
++    __unused int arg2, struct sysctl_req *req)
++{
++	if (!kauth_cred_issuser(kauth_cred_get())) {
++		return EPERM;
++	}
++	char *buf = kalloc_data(2048u, Z_WAITOK | Z_ZERO);
++	if (!buf) {
++		return ENOMEM;
++	}
++	size_t n = elden_pm_diag_format(buf, 2048u);
++	int error = SYSCTL_OUT(req, buf, n + 1u);
++	kfree_data(buf, 2048u);
++	return error;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, elden_pm_diag,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_elden_pm_diag, "A",
++    "Read live PM/S2Idle/pmstats/USB/battery diagnostics (root only)");
++
++static int
++sysctl_elden_klog(__unused struct sysctl_oid *oidp, __unused void *arg1,
++    __unused int arg2, struct sysctl_req *req)
++{
++	if (!kauth_cred_issuser(kauth_cred_get())) {
++		return EPERM;
++	}
++	size_t want = 16384u;
++	if (req->oldptr != USER_ADDR_NULL && req->oldlen > 0 && req->oldlen < want) {
++		want = req->oldlen;
++	}
++	char *buf = kalloc_data(want, Z_WAITOK);
++	if (!buf) {
++		return ENOMEM;
++	}
++	uint64_t total = elden_usb_ring_total();
++	uint64_t from = total > want ? (total - want) : 0ULL;
++	size_t got = elden_usb_ring_copy(from, buf, want, NULL);
++	int error = SYSCTL_OUT(req, buf, got);
++	kfree_data(buf, want);
++	return error;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, elden_klog,
++    CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_elden_klog, "A",
++    "Read tail of Elden kernel console ring buffer (root only)");
++
++static int
++sysctl_elden_pm_cmd(__unused struct sysctl_oid *oidp, __unused void *arg1,
++    __unused int arg2, struct sysctl_req *req)
++{
++	if (!kauth_cred_issuser(kauth_cred_get())) {
++		return EPERM;
++	}
++	if (req->newptr == USER_ADDR_NULL) {
++		const char *st = "ready";
++		return SYSCTL_OUT(req, st, strlen(st) + 1u);
++	}
++	char buf[96];
++	size_t n = req->newlen;
++	if (n == 0 || n >= sizeof(buf)) {
++		return EINVAL;
++	}
++	int error = SYSCTL_IN(req, buf, n);
++	if (error) {
++		return error;
++	}
++	buf[n] = '\0';
++	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == '\0')) {
++		buf[--n] = '\0';
++	}
++	return elden_pm_cmd_submit(buf);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, elden_pm_cmd,
++    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_elden_pm_cmd, "A",
++    "Submit allowlisted PM/S2Idle diagnostic command (root only)");
+diff --git a/osfmk/arm64/elden/elden_usb_console.c b/osfmk/arm64/elden/elden_usb_console.c
+index 330b776..f1a3896 100644
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -77,6 +77,8 @@ uint32_t elden_usb_console_pet_age_ms(void);
+ void elden_usb_panic_note(unsigned kind, const char *fmt, va_list *args, unsigned long caller, uint64_t opts);
+ void elden_request_fastboot_reboot(const char *reason);
+ int elden_request_reboot_action(int action, const char *reason);
++size_t elden_pm_diag_format(char *out, size_t cap);
++int elden_pm_cmd_submit(const char *arg);
+ 
+ static uint8_t ring[ELDEN_RING_BYTES];
+ static uint64_t ring_end, tx_cursor, ring_lost;
+@@ -98,6 +100,12 @@ int (*elden_usb_input_hook)(const char *);
+ static uint32_t trace_ev, trace_a, trace_b;
+ static const char *hw_err;
+ static volatile uint32_t handed_off;
++/* Round 24G: VBUS-aware DWC3 park/unpark & error recovery (never touches GCC USB GDSCR/clocks). */
++extern volatile uint32_t elden_usb_vbus_state __attribute__((weak_import));
++extern int elden_battery_format_diag(char *out, size_t cap) __attribute__((weak_import));
++static volatile uint32_t usb_vbus_parked, usb_vbus_auto = 1u, usb_reinit_req;
++static uint32_t usb_park_count, usb_unpark_count, usb_recover_count, usb_recover_streak;
++static uint64_t usb_vbus_low_since_ms, usb_last_recover_ms;
+ /* Set by EldenUsb24B156 while it owns the controller: undo its SMMU context and soft-reset the core to the device role (0 = ready). */
+ int (*elden_usb_panic_reclaim_cb)(void);
+ static const char *hw_init(void);
+@@ -306,13 +314,59 @@ hw_init(void)
+ 	return NULL;
+ }
+ 
++/* Caller holds dev_lock. Park DWC3 cleanly when VBUS=0 (unplugged) without touching GCC clocks or SUSPHY
++ * (SM8750 hardware errata: snps,dis_u2_susphy_quirk & snps,dis_u3_susphy_quirk forbid setting SUSPHY=1). */
++static int
++usb_vbus_park_locked(void)
++{
++	if (!active || !regs || !qs) {
++		return -1;
++	}
++	int rc = dwc3_stop(dev());
++	if (rc != 0) {
++		return rc;
++	}
++	/* Clear forced VBUS/session overrides while unplugged; leave GUSB2PHYCFG/GUSB3PIPECTL SUSPHY untouched. */
++	wr(qs, 0x10, rd(qs, 0x10) & ~((1u << 20) | (1u << 28)));
++	wr(qs, 0x30, rd(qs, 0x30) & ~(1u << 24));
++	active = 0;
++	usb_vbus_parked = 1;
++	usb_park_count++;
++	usb_recover_streak = 0;
++	return 0;
++}
++
++/* Caller holds dev_lock. Restore QSCRATCH VBUS override and re-init DWC3 on replug. */
++static const char *
++usb_vbus_unpark_locked(void)
++{
++	if (!regs || !qs) {
++		return "unmapped";
++	}
++	wr(qs, 0x10, rd(qs, 0x10) | (1u << 20) | (1u << 28));
++	wr(qs, 0x30, rd(qs, 0x30) | (1u << 24));
++	spin_us(100);
++	const char *err = console_reinit();
++	if (err == NULL) {
++		active = 1;
++		usb_vbus_parked = 0;
++		usb_unpark_count++;
++		usb_recover_streak = 0;
++	}
++	return err;
++}
++
+ /* Caller holds dev_lock. */
+-static void
++static int
+ pump(unsigned budget)
+ {
+ 	uint8_t buf[2048];
+-	if (!active || dwc3_poll(dev(), budget) < 0) {
+-		return;
++	if (!active) {
++		return 0;
++	}
++	int done = dwc3_poll(dev(), budget);
++	if (done < 0) {
++		return done;
+ 	}
+ 	if (dwc3_ready(dev())) {
+ 		size_t room = DWC3_TX_BYTES - dwc3_queued(dev()), n;
+@@ -321,6 +375,7 @@ pump(unsigned budget)
+ 			(void)dwc3_queue(dev(), buf, n);
+ 		}
+ 	}
++	return done;
+ }
+ 
+ static int
+@@ -1975,6 +2030,41 @@ elden_s2idle_command(void)
+ 		}
+ 		return;
+ 	}
++	if (!strncmp(a, "usbpark ", 8)) {
++		uint32_t on = elden_parse_u32(a + 8) ? 1u : 0u;
++		__atomic_store_n(&usb_vbus_auto, on, __ATOMIC_RELEASE);
++		printf("ELDEN-S2IDLE: usbpark=%u\n", on);
++		return;
++	}
++	if (!strcmp(a, "usbreinit")) {
++		__atomic_store_n(&usb_reinit_req, 1u, __ATOMIC_RELEASE);
++		thread_wakeup((event_t)(uintptr_t)&thread_running);
++		printf("ELDEN-S2IDLE: usbreinit queued\n");
++		return;
++	}
++	if (!strcmp(a, "usb")) {
++		const uint32_t vbus = (&elden_usb_vbus_state != NULL) ? __atomic_load_n(&elden_usb_vbus_state, __ATOMIC_ACQUIRE) : 0u;
++		struct dwc3_snapshot snap;
++		memset(&snap, 0, sizeof(snap));
++		bool hasSnap = false;
++		if (trylock(&dev_lock)) {
++			if (active) {
++				dwc3_snapshot(dev(), &snap);
++				hasSnap = true;
++			}
++			unlock(&dev_lock);
++		}
++		const uint32_t gdsc = gcc ? rd(gcc, ELDEN_USB_GDSCR) : 0u;
++		const uint32_t qs10 = qs ? rd(qs, 0x10) : 0u;
++		const uint32_t qs30 = qs ? rd(qs, 0x30) : 0u;
++		const uint32_t u2 = regs ? rd(regs, 0xc200) : 0u;
++		printf("ELDEN-USB-PM: act=%u park=%u auto=%u vbus=%u cnt=(p=%u,u=%u,r=%u) gdsc=%08x qs=%08x/%08x u2=%08x snap=%u(cfg=%u,dtr=%u,fail=%d,ev=%u,dsts=%08x,dctl=%08x)\n",
++		    active, usb_vbus_parked, __atomic_load_n(&usb_vbus_auto, __ATOMIC_ACQUIRE), vbus,
++		    usb_park_count, usb_unpark_count, usb_recover_count,
++		    gdsc, qs10, qs30, u2, hasSnap ? 1u : 0u,
++		    snap.configured, snap.dtr, snap.failed, snap.events, snap.dsts, snap.dctl);
++		return;
++	}
+ 	if (!strcmp(a, "reset")) {
+ 		if (&armcpu_sleep_psci_ok != NULL) {
+ 			__atomic_store_n(&armcpu_sleep_psci_ok, 0u, __ATOMIC_RELEASE);
+@@ -2398,24 +2488,96 @@ worker(void *arg, wait_result_t wr_)
+ 	uint64_t last_ring_end = ring_end;
+ 	for (;;) {
+ 		bool usb_busy = false;
++		const uint64_t usb_now = elden_cpugov_now_ms();
++		const uint32_t vbus = (&elden_usb_vbus_state != NULL) ? __atomic_load_n(&elden_usb_vbus_state, __ATOMIC_ACQUIRE) : 0u;
++		const bool want_auto = (__atomic_load_n(&usb_vbus_auto, __ATOMIC_ACQUIRE) != 0u);
++		const bool want_reinit = (__atomic_exchange_n(&usb_reinit_req, 0u, __ATOMIC_ACQ_REL) != 0u);
++		int log_event = 0; /* 1=parked, 2=unparked, 3=recovered, 4=reinit */
++		int log_rc = 0;
++		const char *log_err = NULL;
++
+ 		if (trylock(&dev_lock)) {
+-			pump(64);
+-			size_t n = active ? dwc3_read(dev(), rx, sizeof(rx)) : 0;
+-			if (n > 0 || ring_end != last_ring_end || (active && dwc3_queued(dev()) > 0)) {
+-				last_ring_end = ring_end;
++			if (want_reinit && !handed_off && !panic_once && !in_reset) {
++				if (active) {
++					(void)dwc3_stop(dev());
++					active = 0;
++					spin_us(5000);
++				}
++				log_err = usb_vbus_unpark_locked();
++				log_event = 4;
++				usb_busy = true;
++			} else if (usb_vbus_parked && !handed_off && !panic_once && !in_reset &&
++			    (vbus == 2u || !want_auto)) {
++				log_err = usb_vbus_unpark_locked();
++				log_event = 2;
++				usb_vbus_low_since_ms = 0;
+ 				usb_busy = true;
++			} else if (active && !handed_off && !panic_once && !in_reset && want_auto && vbus == 1u && usb_now >= 25000ull) {
++				if (!usb_vbus_low_since_ms) {
++					usb_vbus_low_since_ms = usb_now ? usb_now : 1ull;
++				} else if (usb_now >= usb_vbus_low_since_ms + 3000ull) {
++					log_rc = usb_vbus_park_locked();
++					log_event = 1;
++					usb_vbus_low_since_ms = 0;
++				}
++			} else {
++				usb_vbus_low_since_ms = 0;
+ 			}
+-			for (size_t i = 0; i < n; i++) {
+-				if (rx[i] == '\r' || rx[i] == '\n') {
+-					command();
+-				} else if (rx[i] >= 32 && rx[i] < 127 && cmd_len < sizeof(cmd) - 1) {
+-					cmd[cmd_len++] = (char)rx[i];
+-				} else {
+-					cmd_overflow = true;
++
++			if (active) {
++				int prc = pump(64);
++				if (prc < 0 && !handed_off && !panic_once && !in_reset &&
++				    usb_now >= usb_last_recover_ms + 500ull) {
++					usb_last_recover_ms = usb_now;
++					usb_recover_count++;
++					usb_recover_streak++;
++					if (usb_recover_streak >= 2u) {
++						(void)dwc3_stop(dev());
++						active = 0;
++						spin_us(5000);
++						log_err = usb_vbus_unpark_locked();
++						log_event = 4;
++					} else {
++						log_rc = dwc3_recover(dev());
++						log_event = 3;
++					}
++					usb_busy = true;
++				} else if (prc > 0) {
++					usb_busy = true;
++					if (dwc3_ready(dev())) {
++						usb_recover_streak = 0;
++					}
++				}
++				size_t n = active ? dwc3_read(dev(), rx, sizeof(rx)) : 0;
++				if (n > 0 || ring_end != last_ring_end || (active && dwc3_queued(dev()) > 0)) {
++					last_ring_end = ring_end;
++					usb_busy = true;
++				}
++				for (size_t i = 0; i < n; i++) {
++					if (rx[i] == '\r' || rx[i] == '\n') {
++						command();
++					} else if (rx[i] >= 32 && rx[i] < 127 && cmd_len < sizeof(cmd) - 1) {
++						cmd[cmd_len++] = (char)rx[i];
++					} else {
++						cmd_overflow = true;
++					}
+ 				}
+ 			}
+ 			unlock(&dev_lock);
+ 		}
++		if (log_event == 1) {
++			printf("ELDEN_USB: vbus=0 parked DWC3+PHY rc=%d parks=%u\n", log_rc, usb_park_count);
++		} else if (log_event == 2) {
++			printf("ELDEN_USB: vbus=1 unpark reinit err=%s unparks=%u\n", log_err ? log_err : "ok", usb_unpark_count);
++			usb_active_until = usb_now + 10000ull;
++		} else if (log_event == 3) {
++			printf("ELDEN_USB: dwc3_recover rc=%d recovers=%u\n", log_rc, usb_recover_count);
++			usb_active_until = usb_now + 5000ull;
++		} else if (log_event == 4) {
++			printf("ELDEN_USB: dwc3_reinit err=%s unparks=%u recovers=%u\n",
++			    log_err ? log_err : "ok", usb_unpark_count, usb_recover_count);
++			usb_active_until = usb_now + 10000ull;
++		}
+ 		a830_metal_dispatch();
+ 		elden_display_report_dispatch();
+ 		if (sync_reboot_requested) {
+@@ -2423,11 +2585,14 @@ worker(void *arg, wait_result_t wr_)
+ 			(void)elden_request_reboot_action(2, "usb-reboot-sync");
+ 		}
+ 		tick();
+-		const uint64_t usb_now = elden_cpugov_now_ms();
+ 		if (usb_busy) { usb_active_until = usb_now + 100ull; }
+ 		uint32_t usb_sleep = (usb_now < usb_active_until) ? 1u : 6u;
+-		if (usb_sleep > 1u && adreno830_screen_off() != 0u && usb_now >= usb_active_until + 1000ull) {
+-			usb_sleep = (usb_now >= usb_active_until + 3000ull) ? 200u : 80u;
++		if (usb_vbus_parked) {
++			usb_sleep = 200u;
++		} else if (usb_sleep > 1u && adreno830_screen_off() != 0u && usb_now >= usb_active_until + 1000ull) {
++			/* Keep <= 10 ms poll while plugged in & unenumerated so host EP0 SETUP never times out. */
++			usb_sleep = (active && !dwc3_ready(dev())) ? 10u :
++			    ((usb_now >= usb_active_until + 3000ull) ? 200u : 80u);
+ 		}
+ 		assert_wait_timeout((event_t)(uintptr_t)&thread_running, THREAD_UNINT, usb_sleep, NSEC_PER_MSEC);
+ 		thread_block(THREAD_CONTINUE_NULL);
+@@ -2631,6 +2796,8 @@ elden_usb_panic(unsigned site, unsigned long ra)
+ 	 */
+ 	if (!active && handed_off && (elden_usb_panic_reclaim_cb == NULL || elden_usb_panic_reclaim_cb() == 0)) {
+ 		active = console_reinit() == NULL;
++	} else if (!active && usb_vbus_parked && !handed_off) {
++		(void)usb_vbus_unpark_locked();
+ 	}
+ 	/* After a handoff the host must enumerate the console again and its reader reopen the port: wait at least 30 s for it. */
+ 	uint64_t until = ticks() + (uint64_t)(handed_off && panic_wait < 30 ? 30 : panic_wait) * freq;
+@@ -2801,3 +2968,134 @@ elden_usb_console_pet_age_ms(void)
+ 	uint64_t last = next_pet > 5 * freq ? next_pet - 5 * freq : 0, now = ticks();
+ 	return !keepalive || !freq ? 0xffffffffu : (uint32_t)((now > last ? now - last : 0) * 1000u / freq);
+ }
++
++/* Round 24G: Live PM/S2Idle/pmstats/USB/battery diagnostics for Wi-Fi GET /pm (root-only sysctl). */
++size_t
++elden_pm_diag_format(char *out, size_t cap)
++{
++	if (!out || cap < 2u) {
++		return 0;
++	}
++	size_t pos = 0;
++	const uint64_t f = freq ? freq : 19200000ULL;
++	const uint64_t abs_ms = mach_absolute_time() * 1000ULL / f;
++	const uint64_t cont_ms = mach_continuous_time() * 1000ULL / f;
++
++	if (!elden_pmstats_va) {
++		elden_pmstats_va = (volatile uint32_t *)ml_io_map(0x0c3f0000ULL, 0x400);
++	}
++	uint32_t aosd_cnt = 0, cxsd_cnt = 0, ddr_cnt = 0;
++	uint64_t aosd_ms = 0, cxsd_ms = 0, ddr_ms = 0;
++	if (elden_pmstats_va) {
++		for (unsigned off = 0; off + 32u <= 0x200u; off += 4u) {
++			const uint32_t tag = elden_pmstats_va[off / 4u];
++			const uint32_t cnt = elden_pmstats_va[off / 4u + 1u];
++			const uint64_t acc = (uint64_t)elden_pmstats_va[off / 4u + 6u] |
++			    ((uint64_t)elden_pmstats_va[off / 4u + 7u] << 32);
++			if (tag == 0x64736f61u || tag == 0x44534f41u) {
++				aosd_cnt = cnt; aosd_ms = acc / 19200ULL; off += 28u;
++			} else if (tag == 0x64737863u || tag == 0x44535843u) {
++				cxsd_cnt = cnt; cxsd_ms = acc / 19200ULL; off += 28u;
++			} else if (tag == 0x20726464u || tag == 0x20524444u) {
++				ddr_cnt = cnt; ddr_ms = acc / 19200ULL; off += 28u;
++			}
++		}
++	}
++	int n = snprintf(out + pos, cap - pos,
++	    "pmstats: aosd=%u(%llums) cxsd=%u(%llums) ddr=%u(%llums)\n",
++	    aosd_cnt, (unsigned long long)aosd_ms,
++	    cxsd_cnt, (unsigned long long)cxsd_ms,
++	    ddr_cnt, (unsigned long long)ddr_ms);
++	if (n > 0) pos += ((size_t)n < cap - pos) ? (size_t)n : (cap - pos - 1u);
++
++	if (&armcpu_sleep_stats != NULL) {
++		n = snprintf(out + pos, cap - pos,
++		    "s2idle: entries=%u phase=%u asleep=%llums last_id=%u reason=%u cpu_off_fail=%u spur=%u wakeflags=0x%x abs=%llums cont=%llums diff=%llums scrOff=%u\n",
++		    armcpu_sleep_stats.entries, armcpu_sleep_stats.phase,
++		    (unsigned long long)(armcpu_sleep_stats.asleep_ticks * 1000ULL / f),
++		    armcpu_sleep_stats.last_intid, armcpu_sleep_stats.last_reason,
++		    armcpu_sleep_stats.cpu_off_failures, armcpu_sleep_stats.spurious,
++		    __atomic_load_n(&elden_s2idle_wakeflags, __ATOMIC_ACQUIRE),
++		    (unsigned long long)abs_ms, (unsigned long long)cont_ms,
++		    (unsigned long long)(cont_ms >= abs_ms ? cont_ms - abs_ms : 0ULL),
++		    adreno830_screen_off());
++		if (n > 0) pos += ((size_t)n < cap - pos) ? (size_t)n : (cap - pos - 1u);
++	}
++	if (&armcpu_sleep_psci_ok != NULL) {
++		n = snprintf(out + pos, cap - pos,
++		    "psci: ok=%u(%llums) den=%u err=%u last_rc=%d\n",
++		    armcpu_sleep_psci_ok, (unsigned long long)(armcpu_sleep_psci_ticks * 1000ULL / f),
++		    armcpu_sleep_psci_den, armcpu_sleep_psci_err, armcpu_sleep_psci_last_rc);
++		if (n > 0) pos += ((size_t)n < cap - pos) ? (size_t)n : (cap - pos - 1u);
++	}
++	const uint32_t vbus = (&elden_usb_vbus_state != NULL) ? __atomic_load_n(&elden_usb_vbus_state, __ATOMIC_ACQUIRE) : 0u;
++	struct dwc3_snapshot snap;
++	memset(&snap, 0, sizeof(snap));
++	bool hasSnap = false;
++	if (trylock(&dev_lock)) {
++		if (active) {
++			dwc3_snapshot(dev(), &snap);
++			hasSnap = true;
++		}
++		unlock(&dev_lock);
++	}
++	n = snprintf(out + pos, cap - pos,
++	    "usb: act=%u park=%u auto=%u vbus=%u cnt=(p=%u,u=%u,r=%u) snap=%u(cfg=%u,dtr=%u,fail=%d,ev=%u,dsts=%08x,dctl=%08x) ring=%llu lost=%llu\n",
++	    active, usb_vbus_parked, __atomic_load_n(&usb_vbus_auto, __ATOMIC_ACQUIRE), vbus,
++	    usb_park_count, usb_unpark_count, usb_recover_count, hasSnap ? 1u : 0u,
++	    snap.configured, snap.dtr, snap.failed, snap.events, snap.dsts, snap.dctl,
++	    (unsigned long long)ring_end, (unsigned long long)ring_lost);
++	if (n > 0) pos += ((size_t)n < cap - pos) ? (size_t)n : (cap - pos - 1u);
++
++	char bbuf[256];
++	bbuf[0] = '\0';
++	if (elden_battery_format_diag != NULL) {
++		(void)elden_battery_format_diag(bbuf, sizeof(bbuf));
++	}
++	n = snprintf(out + pos, cap - pos, "batt: %s\n", bbuf[0] ? bbuf : "unavailable");
++	if (n > 0) pos += ((size_t)n < cap - pos) ? (size_t)n : (cap - pos - 1u);
++	return pos;
++}
++
++int
++elden_pm_cmd_submit(const char *arg)
++{
++	if (!arg || !arg[0]) {
++		return EINVAL;
++	}
++	unsigned kind = 0;
++	if (!strncmp(arg, "s2idle", 6) && (arg[6] == 0 || arg[6] == ' ')) {
++		strlcpy(elden_s2idle_args, arg[6] ? arg + 7 : "", sizeof(elden_s2idle_args));
++		kind = 20;
++	} else if (!strncmp(arg, "batt", 4) && (arg[4] == 0 || arg[4] == ' ')) {
++		strlcpy(elden_batt_args, arg[4] ? arg + 5 : "", sizeof(elden_batt_args));
++		kind = 21;
++	} else if (!strncmp(arg, "sleeptcs", 8) && (arg[8] == 0 || arg[8] == ' ')) {
++		strlcpy(elden_sleeptcs_args, arg[8] ? arg + 9 : "", sizeof(elden_sleeptcs_args));
++		kind = 19;
++	} else if (!strncmp(arg, "wifipm", 6) && (arg[6] == 0 || arg[6] == ' ')) {
++		strlcpy(elden_wifipm_args, arg[6] ? arg + 7 : "", sizeof(elden_wifipm_args));
++		kind = 17;
++	} else if (!strncmp(arg, "pmstats", 7) && (arg[7] == 0 || arg[7] == ' ')) {
++		strlcpy(elden_pmstats_args, arg[7] ? arg + 8 : "", sizeof(elden_pmstats_args));
++		kind = 14;
++	} else if (!strncmp(arg, "irqstat", 7) && (arg[7] == 0 || arg[7] == ' ')) {
++		strlcpy(elden_irqstat_args, arg[7] ? arg + 8 : "", sizeof(elden_irqstat_args));
++		kind = 15;
++	} else if (!strncmp(arg, "color ", 6)) {
++		strlcpy(elden_color_args, arg + 6, sizeof(elden_color_args));
++		kind = 8;
++	} else {
++		return EINVAL;
++	}
++	if (__atomic_exchange_n(&elden_display_report_busy, true, __ATOMIC_ACQ_REL)) {
++		return EBUSY;
++	}
++	thread_t thread = THREAD_NULL;
++	if (kernel_thread_start(elden_display_report_worker, (void *)(uintptr_t)kind, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++		return 0;
++	}
++	__atomic_store_n(&elden_display_report_busy, false, __ATOMIC_RELEASE);
++	return EAGAIN;
++}

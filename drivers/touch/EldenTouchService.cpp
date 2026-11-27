@@ -398,10 +398,21 @@ extern "C" IOService *elden_touch_service_create(void) {
     return svc;
 }
 
+extern "C" void elden_cpugov_wake_kick(void) __attribute__((weak_import));
+
 extern "C" int elden_touch_service_deliver(IOService *service, const struct elden_touch_frame *frame, uint64_t timestamp) {
     if (frame && frame->active_slots) {
         __atomic_fetch_add(&pagani_input_touch_events, 1u, __ATOMIC_RELAXED);
         adreno830_dcvs_touch();
+        if (elden_cpugov_wake_kick) {
+            static uint64_t lastKickTicks = 0;
+            const uint64_t now = mach_absolute_time();
+            const uint64_t prev = __atomic_load_n(&lastKickTicks, __ATOMIC_RELAXED);
+            if (!prev || now < prev || (now - prev) >= 960000ULL) {
+                __atomic_store_n(&lastKickTicks, now, __ATOMIC_RELAXED);
+                elden_cpugov_wake_kick();
+            }
+        }
     }
     auto *self = OSDynamicCast(EldenTouchService, service);
     return self ? self->deliver(frame, timestamp) : (int)kIOReturnBadArgument;

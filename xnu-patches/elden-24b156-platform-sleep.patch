@@ -48,7 +48,7 @@
  	}
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
-@@ -565,6 +565,18 @@
+@@ -565,6 +565,20 @@
  
  static uint32_t         gNoIdleFlag = 0;
  static uint32_t         gSleepDisabledFlag = 0;
@@ -64,10 +64,12 @@
 +static volatile uint32_t gEldenPmSnapBooting = 1;
 +static volatile uint32_t gEldenPmSnapAc = 0;
 +extern "C" int elden_wifi_system_sleep(uint32_t suspend) __attribute__((weak_import));
++extern "C" int elden_ufs_system_sleep(uint32_t suspend) __attribute__((weak_import));
++extern "C" void elden_buttons_s2idle_arm(uint32_t enable) __attribute__((weak_import));
  static uint32_t         gSwdPanic = 1;
  static uint32_t         gSwdSleepTimeout = 0;
  static uint32_t         gSwdWakeTimeout = 0;
-@@ -3214,10 +3226,31 @@
+@@ -3214,10 +3227,49 @@
  		}
  #endif
  
@@ -81,11 +83,29 @@
 +				IOLog("ELDEN-S2IDLE-PM: wifi suspend rc=%d\n", wrc);
 +			}
 +		}
++		if (elden_ufs_system_sleep != NULL) {
++			int urc = elden_ufs_system_sleep(1u);
++			if (urc != 0) {
++				IOLog("ELDEN-S2IDLE-PM: ufs suspend rc=%d\n", urc);
++			}
++		}
++		if (elden_buttons_s2idle_arm != NULL) {
++			elden_buttons_s2idle_arm(1u);
++		}
 +
  		getPlatform()->sleepKernel();
  
  		// The CPU(s) are off at this point,
  		// Code will resume execution here upon wake.
++		if (elden_buttons_s2idle_arm != NULL) {
++			elden_buttons_s2idle_arm(0u);
++		}
++		if (elden_ufs_system_sleep != NULL) {
++			int urc = elden_ufs_system_sleep(0u);
++			if (urc != 0) {
++				IOLog("ELDEN-S2IDLE-PM: ufs resume rc=%d\n", urc);
++			}
++		}
 +		if (elden_wifi_system_sleep != NULL) {
 +			int wrc = elden_wifi_system_sleep(0u);
 +			if (wrc != 0) {
@@ -203,7 +223,7 @@
 +} /* extern "C" */
 --- a/osfmk/arm64/elden/elden_usb_console.c
 +++ b/osfmk/arm64/elden/elden_usb_console.c
-@@ -1567,9 +1567,123 @@
+@@ -1567,9 +1567,128 @@
  static char elden_pmstats_args[32];
  static char elden_psciidle_args[32];
  static char elden_sleeptcs_args[64];
@@ -215,6 +235,9 @@
 +extern void elden_pm_sleep_set_disabled(uint32_t disabled) __attribute__((weak_import));
 +extern int elden_pm_demand_sleep(uint32_t force) __attribute__((weak_import));
 +extern void elden_pm_dump_state(void) __attribute__((weak_import));
++extern volatile uint32_t elden_ufs_s2idle_clk_gate __attribute__((weak_import));
++static volatile uint32_t *elden_ufs_gcc_va;
++static volatile uint32_t *elden_spmi_intr_va;
 +extern uint64_t mach_continuous_time(void);
 +
 +struct elden_armcpu_sleep_board {
@@ -315,6 +338,8 @@
 +	if (__atomic_load_n(&elden_s2idle_board_reg, __ATOMIC_ACQUIRE) != 0u) {
 +		return;
 +	}
++	/* Default: arm physical Power Button (SPMI PMIC Arbiter EE0 INTID 778 = bit 0) for S2Idle wake. */
++	elden_s2idle_apply_wakeflags(1u);
 +	int rc = armcpu_sleep_register(&elden_s2idle_board);
 +	if (rc == 0) {
 +		__atomic_store_n(&elden_s2idle_board_reg, 1u, __ATOMIC_RELEASE);
@@ -327,7 +352,7 @@
  elden_pmstats_command(void)
  {
  	if (!elden_pmstats_va) {
-@@ -1759,6 +1871,138 @@
+@@ -1759,6 +1874,174 @@
  	printf("ELDEN-PSCI-IDLE: end\n");
  }
  
@@ -390,6 +415,42 @@
 +		uint32_t wf = elden_parse_u32(a + 10);
 +		elden_s2idle_apply_wakeflags(wf);
 +		printf("ELDEN-S2IDLE: wakeflags=0x%x spi_count=%u\n", wf, elden_s2idle_board.wake_spi_count);
++		return;
++	}
++	if (!strncmp(a, "ufsclk ", 7)) {
++		uint32_t on = elden_parse_u32(a + 7) ? 1u : 0u;
++		if (&elden_ufs_s2idle_clk_gate != NULL) {
++			__atomic_store_n(&elden_ufs_s2idle_clk_gate, on, __ATOMIC_RELEASE);
++			printf("ELDEN-S2IDLE: ufsclk=%u\n", on);
++		} else {
++			printf("ELDEN-S2IDLE: ufsclk unavailable\n");
++		}
++		return;
++	}
++	if (!strcmp(a, "ufsgcc")) {
++		if (!elden_ufs_gcc_va) elden_ufs_gcc_va = (volatile uint32_t *)ml_io_map(0x00177000ULL, 0x1000);
++		if (elden_ufs_gcc_va) {
++			printf("ELDEN-UFS-GCC: gdsc=%08x axi=%08x ahb=%08x txs=%08x rxs0=%08x rxs1=%08x uni=%08x ice=%08x aux=%08x agg=%08x\n",
++			    elden_ufs_gcc_va[0x04 / 4u], elden_ufs_gcc_va[0x18 / 4u], elden_ufs_gcc_va[0x28 / 4u],
++			    elden_ufs_gcc_va[0x2c / 4u], elden_ufs_gcc_va[0x30 / 4u], elden_ufs_gcc_va[0xd8 / 4u],
++			    elden_ufs_gcc_va[0x6c / 4u], elden_ufs_gcc_va[0x7c / 4u], elden_ufs_gcc_va[0xbc / 4u],
++			    elden_ufs_gcc_va[0xf0 / 4u]);
++		}
++		return;
++	}
++	if (!strcmp(a, "spmi")) {
++		if (!elden_spmi_intr_va) elden_spmi_intr_va = (volatile uint32_t *)ml_io_map(0x0c4c0000ULL, 0x1000);
++		if (elden_spmi_intr_va) {
++			uint32_t nz = 0u;
++			for (unsigned w = 0; w < 32u; w++) {
++				const uint32_t v = elden_spmi_intr_va[w];
++				if (v) {
++					printf("ELDEN-SPMI-PIC: ee0[%u]=0x%08x (apids %u..%u)\n", w, v, w * 32u, w * 32u + 31u);
++					nz++;
++				}
++			}
++			printf("ELDEN-SPMI-PIC: ee0 nonzero=%u\n", nz);
++		}
 +		return;
 +	}
 +	if (!strcmp(a, "reset")) {
@@ -466,7 +527,7 @@
  static void
  elden_irqstat_command(void)
  {
-@@ -1869,6 +2115,14 @@
+@@ -1869,6 +2136,14 @@
  		} else {
  			printf("ELDEN-SLEEPTCS: unavailable\n");
  		}
@@ -481,7 +542,7 @@
  	} else if ((uintptr_t)arg == 8) {
  		char out[320];
  		if (elden_display_color_command) {
-@@ -1998,6 +2252,14 @@
+@@ -1998,6 +2273,14 @@
  		strlcpy(elden_sleeptcs_args, cmd[8] ? cmd + 9 : "", sizeof(elden_sleeptcs_args));
  		elden_display_report_request = 19;
  		(void)dwc3_queue(dev(), "\r\nELDEN SLEEPTCS queued\r\n", 25);
@@ -496,7 +557,7 @@
  	} else if (!cmd_overflow && !strncmp(cmd, "exittrace ", 10)) {
  		int on = (cmd[10] == '1') ? 1 : 0;
  		__atomic_store_n(&elden_exit_trace_live, on, __ATOMIC_RELEASE);
-@@ -2194,6 +2444,7 @@
+@@ -2194,6 +2465,7 @@
  		    m, (&elden_psci_osi_ok != NULL) ? __atomic_load_n(&elden_psci_osi_ok, __ATOMIC_ACQUIRE) : 0,
  		    (&elden_psci_osi_rc != NULL) ? __atomic_load_n(&elden_psci_osi_rc, __ATOMIC_ACQUIRE) : -1);
  	}

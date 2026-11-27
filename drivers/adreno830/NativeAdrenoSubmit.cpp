@@ -431,7 +431,8 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                     ++stats_.retries;
                     return NativeAdrenoSubmitRetry;
                 }
-                if(still_recent && own_unfinished>=1u) {
+                const uint32_t max_in_flight=allow_heavy_pace?1u:3u;
+                if(still_recent && own_unfinished>=max_in_flight) {
                     if(retry_fence)*retry_fence=own_oldest;
                     __atomic_fetch_add(&native_adreno_prio_stats[4],1u,__ATOMIC_RELAXED);
                     ++stats_.retries;
