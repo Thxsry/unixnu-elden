@@ -771,7 +771,7 @@ int preparePcieRootPower(WifiPlatform *p, unsigned maxGen)
         if (rc) return rc;
     }
     EldenPciePowerPlan plan = {};
-    int rc = elden_pcie_power_plan(&p->cmdDb, before, nullptr, maxGen, EldenPciePowerFullOnDiagnostic, &plan);
+    int rc = elden_pcie_power_plan(&p->cmdDb, before, nullptr, maxGen, EldenPciePowerMinimum, &plan);
     if (rc) return rc;
     Sm8750RpmhResult res = {};
     rc = rpmhWriteActiveRetry(p, plan.commands, plan.count, plan.wait_mask, &res);
@@ -792,6 +792,9 @@ int preparePcieRootPower(WifiPlatform *p, unsigned maxGen)
     }
     p->pciePwrPlan = plan;
     p->rootPowerReady = true;
+    printf("ELDEN-WIFI-P1: pcie pwr gen=%u mx=%u(%u) cx=%u(%u) sn4=%u(min=%u) rails=%u/%umV\n",
+           maxGen, plan.mx_index, plan.mx_level, plan.cx_index, plan.cx_level,
+           plan.sn4_applied, plan.sn4_minimum, plan.rail_mv[0], plan.rail_mv[1]);
     return 0;
 }
 

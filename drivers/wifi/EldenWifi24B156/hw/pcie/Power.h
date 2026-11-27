@@ -19,7 +19,7 @@ typedef struct {
  * lowering such votes; SH1 is boolean enable. No MC0/ACV/GPU vote is emitted.
  * This is NOT a daily power-saving policy and must not be enabled by default.
  * Retain successful votes until platform reset; no guessed restoration. */
-enum {EldenPciePowerFullOnDiagnostic=1};
+enum {EldenPciePowerFullOnDiagnostic=1,EldenPciePowerMinimum=2};
 int elden_pcie_power_plan(const Sm8750CmdDb *,const EldenPcieRail before[2],const uint16_t retained_mv[2],unsigned max_gen,unsigned policy,EldenPciePowerPlan *);
 /* Provisional WLAN lease is sufficient here; endpoint cannot identify itself
  * before root power/link. Native implementation checks explicit boot intent. */

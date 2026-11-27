@@ -122,7 +122,7 @@
  __attribute__((noinline))
  static int
  cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
-@@ -5908,7 +6014,7 @@
+@@ -5908,7 +6015,7 @@
  	vm_offset_t storage = 0;
  	vm_size_t allocation = 0, count = 0;
  	uint8_t *buffer = NULL;
@@ -131,7 +131,7 @@
  	int error = EBADEXEC, ioflags;
  	kern_return_t kr;
  
-@@ -5945,59 +6051,50 @@
+@@ -5945,59 +6052,50 @@
  	}
  	/* Executables are faulted in right after their signature is added and stay cached. */
  	ioflags = limit > CS_NATIVE4K_UNCACHED ? IO_NOCACHE : 0;
@@ -329,7 +329,45 @@
 +		}
  		n++;
  	}
-@@ -1535,6 +1558,7 @@
+@@ -1535,6 +1558,45 @@
++static volatile uint32_t *elden_pmstats_va;
++
++static void
++elden_pmstats_command(void)
++{
++	if (!elden_pmstats_va) {
++		elden_pmstats_va = (volatile uint32_t *)ml_io_map(0x0c3f0000ULL, 0x400);
++	}
++	if (!elden_pmstats_va) {
++		printf("ELDEN-PMSTATS: map failed\n");
++		return;
++	}
++	printf("ELDEN-PMSTATS: raw0=%08x %08x %08x %08x %08x %08x %08x %08x\n",
++	    elden_pmstats_va[0], elden_pmstats_va[1], elden_pmstats_va[2], elden_pmstats_va[3],
++	    elden_pmstats_va[4], elden_pmstats_va[5], elden_pmstats_va[6], elden_pmstats_va[7]);
++	for (unsigned off = 0; off + 32u <= 0x200u; off += 4u) {
++		const uint32_t tag = elden_pmstats_va[off / 4u];
++		if (tag == 0x64736f61u || tag == 0x44534f41u || /* aosd / AOSD */
++		    tag == 0x64737863u || tag == 0x44535843u || /* cxsd / CXSD */
++		    tag == 0x20726464u || tag == 0x20524444u) { /* ddr  / DDR  */
++			const uint32_t cnt = elden_pmstats_va[off / 4u + 1u];
++			const uint64_t t_in = (uint64_t)elden_pmstats_va[off / 4u + 2u] |
++			    ((uint64_t)elden_pmstats_va[off / 4u + 3u] << 32);
++			const uint64_t t_out = (uint64_t)elden_pmstats_va[off / 4u + 4u] |
++			    ((uint64_t)elden_pmstats_va[off / 4u + 5u] << 32);
++			const uint64_t acc = (uint64_t)elden_pmstats_va[off / 4u + 6u] |
++			    ((uint64_t)elden_pmstats_va[off / 4u + 7u] << 32);
++			char nm[5] = {(char)(tag & 0xff), (char)((tag >> 8) & 0xff),
++			    (char)((tag >> 16) & 0xff), (char)((tag >> 24) & 0xff), 0};
++			printf("ELDEN-PMSTATS: off=0x%02x %s count=%u acc_ms=%llu in=%llu out=%llu\n",
++			    off, nm, cnt, (unsigned long long)(acc / 19200ULL),
++			    (unsigned long long)t_in, (unsigned long long)t_out);
++			off += 28u;
++		}
++	}
++	printf("ELDEN-PMSTATS: end\n");
++}
++
  static void
  elden_display_report_worker(void *arg, wait_result_t result __unused)
  {
@@ -337,7 +375,26 @@
  	if ((uintptr_t)arg == 1) {
  		elden_native_present_report();
  	} else if ((uintptr_t)arg == 2) {
-@@ -1788,7 +1812,10 @@
+@@ -1561,6 +1623,8 @@
+ 		elden_bsd_bt_report(elden_bt_args);
+ 	} else if ((uintptr_t)arg == 13) {
+ 		elden_shot_command();
++	} else if ((uintptr_t)arg == 14) {
++		elden_pmstats_command();
+ 	} else if ((uintptr_t)arg == 8) {
+ 		char out[320];
+ 		if (elden_display_color_command) {
+@@ -1664,6 +1728,9 @@
+ 		strlcpy(elden_shot_args, cmd[4] ? cmd + 5 : "", sizeof(elden_shot_args));
+ 		elden_display_report_request = 13;
+ 		(void)dwc3_queue(dev(), "\r\nELDEN SHOT queued\r\n", 21);
++	} else if (!cmd_overflow && !strcmp(cmd, "pmstats")) {
++		elden_display_report_request = 14;
++		(void)dwc3_queue(dev(), "\r\nELDEN PMSTATS queued\r\n", 24);
+ 	} else if (!cmd_overflow && !strncmp(cmd, "exittrace ", 10)) {
+ 		int on = (cmd[10] == '1') ? 1 : 0;
+ 		__atomic_store_n(&elden_exit_trace_live, on, __ATOMIC_RELEASE);
+@@ -1788,7 +1855,10 @@
  		tick();
  		const uint64_t usb_now = elden_cpugov_now_ms();
  		if (usb_busy) { usb_active_until = usb_now + 100ull; }
