@@ -60,7 +60,7 @@ enum {
     PbBridgeActiveMs       = 64,
     PbBridgeBusyPollMs     = 1,
     PbBridgeIdlePollMs     = 16,
-    PbBridgeScreenOffPollMs = 48,
+    PbBridgeScreenOffPollMs = 120,
     PbBridgeNoClientPollMs = 100,
     PbBridgeVscMax         = 64,
     PbBridgeRecent         = 16,
@@ -152,6 +152,7 @@ typedef struct {
 } PbBridge;
 
 void pb_bridge_init(PbBridge *b, const PbBridgeIo *io, const uint8_t address[6]);
+void pb_bridge_set_ibs_sleep(PbBridge *b, int enabled);
 int  pb_bridge_connect(PbBridge *b, uint32_t unit, int pid);
 void pb_bridge_disconnect(PbBridge *b, uint32_t unit);
 void pb_bridge_write(PbBridge *b, uint32_t unit, const uint8_t *data, uint32_t bytes);

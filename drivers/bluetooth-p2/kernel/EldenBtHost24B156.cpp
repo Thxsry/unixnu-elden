@@ -15,6 +15,7 @@
 #include <libkern/c++/OSData.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/kern_control.h>
 #include <sys/kpi_mbuf.h>
@@ -434,6 +435,9 @@ extern "C" int elden_bt_p2_publish(const EldenWcnStartupIo *uart, uint64_t epoch
     h->uart = *uart;
     h->io = { h, lockCb, nowMs, uartWriteCb, uartReadCb, clientPutCb, kickCb, waitRoomCb, wakeRoomCb, logCb };
     pb_bridge_init(&h->bridge, &h->io, wire_address);
+    unsigned ibsEn = 1u;
+    (void)PE_parse_boot_argn("elden-bt-ibs", &ibsEn, sizeof(ibsEn));
+    pb_bridge_set_ibs_sleep(&h->bridge, ibsEn != 0u ? 1 : 0);
     pb_bridge_up(&h->bridge, rx, rest, (uint32_t)rest_bytes);
 
     if (!registerCtl(h) || !publishRegistry(h, written)) {
@@ -442,7 +446,7 @@ extern "C" int elden_bt_p2_publish(const EldenWcnStartupIo *uart, uint64_t epoch
         return -ENODEV;
     }
     bootWrite(h, EldenBtBootReady, epoch, manufacturer, patch_version, 0, written);
-    printf("ELDEN-BT-P2: READY ctl=1 svc=1 patch=%04x\n", (unsigned)patch_version);
+    printf("ELDEN-BT-P2: READY ctl=1 svc=1 patch=%04x ibs=%u\n", (unsigned)patch_version, ibsEn ? 1u : 0u);
     return 0;
 }
 
@@ -450,6 +454,8 @@ extern "C" void elden_bt_p2_run(void)
 {
     HostState *h = __atomic_load_n(&gBtHost, __ATOMIC_ACQUIRE);
     if (!h) return;
+    bool loggedFirstIbsSleep = false;
+    bool loggedFirstIbsWake = false;
     for (;;) {
         if (__atomic_load_n(&h->stopReq, __ATOMIC_ACQUIRE)) {
             pb_bridge_down(&h->bridge);
@@ -457,6 +463,18 @@ extern "C" void elden_bt_p2_run(void)
         }
         const int rawMs = pb_bridge_step(&h->bridge);
         if (rawMs < 0) break;
+        if (!loggedFirstIbsSleep && h->bridge.ibs.sleeps_sent > 0u) {
+            loggedFirstIbsSleep = true;
+            printf("ELDEN-BT-IBS: %s %u/%u/%u/%u\n", "sleep",
+                   h->bridge.ibs.sleeps_sent, h->bridge.ibs.wakes_sent,
+                   h->bridge.ibs.acks_seen, h->bridge.ibs.failures);
+        }
+        if (!loggedFirstIbsWake && h->bridge.ibs.acks_seen > 0u) {
+            loggedFirstIbsWake = true;
+            printf("ELDEN-BT-IBS: %s %u/%u/%u/%u\n", "wake",
+                   h->bridge.ibs.sleeps_sent, h->bridge.ibs.wakes_sent,
+                   h->bridge.ibs.acks_seen, h->bridge.ibs.failures);
+        }
         const int ms = pb_bridge_effective_sleep_ms(rawMs, adreno830_screen_off() != 0u);
         if (ms > 0) {
             IOLockLock(h->lock);
@@ -468,8 +486,9 @@ extern "C" void elden_bt_p2_run(void)
     }
     const int err = h->bridge.guard ? -(int)h->bridge.guard : -EIO;
     retractAll(h, err);
-    printf("ELDEN-BT-P2: stop g=%u out=%u up=%u vsc=%u\n",
-           h->bridge.guard, h->bridge.packets_out, h->bridge.frames_up, h->bridge.vsc_answered);
+    printf("ELDEN-BT-P2: stop g=%u out=%u up=%u vsc=%u ibs=%u/%u/%u/%u\n",
+           h->bridge.guard, h->bridge.packets_out, h->bridge.frames_up, h->bridge.vsc_answered,
+           h->bridge.ibs.sleeps_sent, h->bridge.ibs.wakes_sent, h->bridge.ibs.acks_seen, h->bridge.ibs.failures);
 }
 
 extern "C" void elden_bt_p2_stop(void)

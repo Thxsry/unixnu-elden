@@ -69,7 +69,7 @@ enum {
 
 /* Polling & debounce timing (ms). */
 #define ELDEN_BTN_POLL_MS            8u
-#define ELDEN_BTN_SCREEN_OFF_POLL_MS 40u
+#define ELDEN_BTN_SCREEN_OFF_POLL_MS 120u
 #define ELDEN_BTN_PON_STABLE_MS      16u
 #define ELDEN_BTN_PON_RELOCK_MS      32u
 #define ELDEN_BTN_GPIO_STABLE_MS     24u

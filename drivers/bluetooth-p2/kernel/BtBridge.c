@@ -338,6 +338,17 @@ void pb_bridge_init(PbBridge *b, const PbBridgeIo *io, const uint8_t address[6])
     pb_ibs_init(&b->ibs, PbIbsTriesHal, 0);
 }
 
+void pb_bridge_set_ibs_sleep(PbBridge *b, int enabled)
+{
+    if (!b) return;
+    lock(b);
+    b->ibs.sleep_enabled = enabled ? 1u : 0u;
+    if (b->ibs.sleep_enabled && b->ibs.tx == PbIbsAwake && !b->ibs.idle_at) {
+        b->ibs.idle_at = now_ms(b) + PbIbsIdleMs;
+    }
+    unlock(b);
+}
+
 int pb_bridge_connect(PbBridge *b, uint32_t unit, int pid)
 {
     int rc = PbBridgeOk;
@@ -409,6 +420,8 @@ void pb_bridge_up(PbBridge *b, const PbH4Rx *rx, const uint8_t *rest, uint32_t r
         if (rx) b->rx = *rx;
         b->link = PbLinkUp;
         b->up_at = b->active_at = now;
+        b->ibs.tx = PbIbsAwake;
+        b->ibs.idle_at = now + PbIbsIdleMs;
         note(b, NoteUp, ring_used(&b->to_uart), b->client);
         if (rest && rest_bytes) feed(b, rest, rest_bytes, now);
         b->io->kick(b->io->ctx);
@@ -446,6 +459,7 @@ int pb_bridge_step(PbBridge *b)
 {
     const PbBridgeIo *io = b->io;
     int moved = 0;
+    uint8_t wake_ibs = 0;
     lock(b);
     if (b->link != PbLinkUp) {
         const int stop = (b->link == PbLinkDead);
@@ -457,18 +471,38 @@ int pb_bridge_step(PbBridge *b)
         (uint16_t)(b->out[1] | ((uint16_t)b->out[2] << 8)) != PbOpHostCompleted) {
         bytes = 0;
     }
+    if (bytes && b->ibs.sleep_enabled) {
+        const unsigned act = pb_ibs_want_tx(&b->ibs, now_ms(b));
+        if (act & PbIbsSendWake) {
+            wake_ibs = PbIbsWake;
+            bytes = 0;
+        } else if (!(act & PbIbsTxReady)) {
+            bytes = 0;
+        }
+    }
     if (bytes) {
         ring_drop(&b->to_uart, bytes);
         io->wake_room(io->ctx);
     }
     unlock(b);
 
-    if (bytes) {
+    if (wake_ibs) {
+        const int rc = io->uart_write(io->ctx, &wake_ibs, 1u, PbBridgeWriteMs);
+        if (rc) {
+            lock(b);
+            trip(b, PbGuardWrite);
+            unlock(b);
+        }
+        moved = 1;
+    } else if (bytes) {
         const int rc = io->uart_write(io->ctx, b->out, bytes, PbBridgeWriteMs);
         const uint64_t now = now_ms(b);
         lock(b);
         if (rc) trip(b, PbGuardWrite);
-        else after_write(b, now);
+        else {
+            after_write(b, now);
+            if (b->ibs.sleep_enabled) pb_ibs_tx_done(&b->ibs, now);
+        }
         unlock(b);
         moved = 1;
     }
@@ -509,13 +543,40 @@ int pb_bridge_step(PbBridge *b)
         }
     }
 
+    uint8_t tick_ibs = 0;
     const uint64_t now = now_ms(b);
+    lock(b);
+    if (b->link == PbLinkUp && b->ibs.sleep_enabled) {
+        if (b->ibs.tx == PbIbsWaking) {
+            const unsigned tact = pb_ibs_tick(&b->ibs, now);
+            if (tact & PbIbsSendWake) tick_ibs = PbIbsWake;
+            else if (tact & PbIbsFailed) {
+                /* Never deadlock BT TX if peer ignores IBS wake: fall back to awake mode. */
+                b->ibs.sleep_enabled = 0u;
+                b->ibs.tx = PbIbsAwake;
+            }
+        } else if (b->ibs.tx == PbIbsAwake && !ring_used(&b->to_uart) && !b->pending) {
+            const unsigned tact = pb_ibs_tick(&b->ibs, now);
+            if (tact & PbIbsSendSleep) tick_ibs = PbIbsSleep;
+        }
+    }
+    unlock(b);
+    if (tick_ibs) {
+        const int rc = io->uart_write(io->ctx, &tick_ibs, 1u, PbBridgeWriteMs);
+        if (rc) {
+            lock(b);
+            trip(b, PbGuardWrite);
+            unlock(b);
+        }
+    }
+
     int sleep_ms;
     lock(b);
     if (moved) b->active_at = now;
     flush_client(b);
     if (b->link == PbLinkUp) check_guards(b, now);
     if (b->link != PbLinkUp) sleep_ms = PbBridgeStop;
+    else if (b->ibs.sleep_enabled && b->ibs.tx == PbIbsWaking) sleep_ms = PbBridgeBusyPollMs;
     else if (ring_used(&b->to_uart)) sleep_ms = b->pending ? PbBridgeBusyPollMs : 0;
     else if (b->pending || now < b->active_at + PbBridgeActiveMs) sleep_ms = PbBridgeBusyPollMs;
     else sleep_ms = b->client ? PbBridgeIdlePollMs : PbBridgeNoClientPollMs;

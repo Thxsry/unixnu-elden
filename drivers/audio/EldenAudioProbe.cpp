@@ -66,6 +66,8 @@ struct AudioState {
     bool hasSpeakers;
     bool micReady;
     bool micPrmVoted;
+    bool micPmEnabled;
+    bool micHwAwake;
     bool adspReady;
 
     /* Native 'bltn' Speaker + DigitalMic CoreAudio IOAudio2Device state (independent RX/TX engines). */
@@ -817,11 +819,68 @@ static bool bringUpAndProbeMicInner(AudioState *st)
            stats.peak_l, stats.peak_r, meanL, meanR, hzL, hzR, stats.nonzero_l, stats.nonzero_r);
 
     st->micReady = (got > 0u && rerr < got);
+    st->micHwAwake = st->micReady;
     if (st->micMode < 2u || !st->micReady) {
+        (void)elden_wcd_suspend(&st->wcd);
         (void)micPrmEnable(st, false);
+        (void)elden_wcd_disable_rails(&st->wcd);
+        st->micHwAwake = false;
         unmapWcdWindows(st);
+    } else if (st->micPmEnabled) {
+        /* Release ADSP PRM clocks, SoundWire2, WCD9395 MICBIAS/ADCs, and RPMh rail votes while no recording is active. */
+        int src = elden_wcd_suspend(&st->wcd);
+        int prc = micPrmEnable(st, false);
+        int rrc = elden_wcd_disable_rails(&st->wcd);
+        st->micHwAwake = false;
+        printf("ELDEN-MIC: idle suspend swr=%d prm=%d rails=%d (on-demand resume ready)\n", src, prc, rrc);
     }
     return st->micReady;
+}
+
+static void suspendMicHw(AudioState *st)
+{
+    if (!st || !st->micHwAwake || !st->micPmEnabled) return;
+    int src = elden_wcd_suspend(&st->wcd);
+    int prc = micPrmEnable(st, false);
+    int rrc = elden_wcd_disable_rails(&st->wcd);
+    st->micHwAwake = false;
+    printf("ELDEN-MIC: idle suspend swr=%d prm=%d rails=%d\n", src, prc, rrc);
+}
+
+static bool resumeMicHw(AudioState *st)
+{
+    if (!st || !st->micReady) return false;
+    if (st->micHwAwake) return true;
+    int rc = elden_wcd_enable_rails(&st->wcd);
+    if (rc != 0) {
+        printf("ELDEN-MIC: resume rails fail rc=%d\n", rc);
+        return false;
+    }
+    rc = elden_wcd_reset_codec(&st->wcd);
+    if (rc != 0) {
+        printf("ELDEN-MIC: resume reset fail rc=%d\n", rc);
+        (void)elden_wcd_disable_rails(&st->wcd);
+        return false;
+    }
+    rc = micPrmEnable(st, true);
+    if (rc != 0) {
+        printf("ELDEN-MIC: resume prm fail rc=%d\n", rc);
+        (void)micPrmEnable(st, false);
+        (void)elden_wcd_disable_rails(&st->wcd);
+        return false;
+    }
+    rc = elden_wcd_swr_bringup(&st->wcd);
+    if (rc == 0) rc = elden_wcd_codec_configure(&st->wcd, (uint8_t)st->micChannels, (uint8_t)st->micGain);
+    if (rc != 0) {
+        printf("ELDEN-MIC: resume codec fail rc=%d\n", rc);
+        (void)elden_wcd_suspend(&st->wcd);
+        (void)micPrmEnable(st, false);
+        (void)elden_wcd_disable_rails(&st->wcd);
+        return false;
+    }
+    st->micHwAwake = true;
+    printf("ELDEN-MIC: resume ok dev=%u bank=%u\n", (unsigned)st->wcd.swr_dev_num, (unsigned)st->wcd.swr_bank);
+    return true;
 }
 
 static bool bringUpAndProbeMic(AudioState *st)
@@ -1157,10 +1216,12 @@ struct TxSession {
 static bool startTxPath(AudioState *st, TxSession &tx, uint32_t session)
 {
     if (tx.active || !st->micReady) return tx.active;
+    if (!st->micHwAwake && !resumeMicHw(st)) return false;
     flushCapDone(st);
     const uint32_t capPeriodBytes = ELDEN_AUD_PERIOD_FRAMES * st->micChannels * 2u;
     if (startTxGraphs(st, tx.beOpen, tx.feOpen, tx.beStarted, tx.feStarted, 120u) != 0) {
         stopTxGraphs(st, tx.beOpen, tx.feOpen, tx.beStarted, tx.feStarted);
+        suspendMicHw(st);
         return false;
     }
     tx.sessionId = session;
@@ -1187,6 +1248,7 @@ static void stopTxPath(AudioState *st, TxSession &tx)
                tx.sessionId, tx.done, st->readErrCount, tx.peakL, tx.peakR, tx.nonzero);
     }
     stopTxGraphs(st, tx.beOpen, tx.feOpen, tx.beStarted, tx.feStarted);
+    suspendMicHw(st);
     tx.active = false;
     tx.inFlight = 0u;
 }
@@ -1553,6 +1615,7 @@ extern "C" void elden_audio_probe(void)
     st->volMax      = readConfigU32("elden-audio-vol-max", 900u);
     st->ceilingDb   = readConfigU32("elden-audio-ceil", ELDEN_LIM_DEFAULT_DB);
     st->micMode     = micMode;
+    st->micPmEnabled = (readConfigU32("elden-mic-pm", 1u) != 0u);
     st->micGain     = readConfigU32("elden-mic-gain", ELDEN_WCD_DEFAULT_ADC_GAIN);
     st->micChannels = readConfigU32("elden-mic-ch", 2u);
     if (st->micChannels != 1u && st->micChannels != 2u) st->micChannels = 2u;

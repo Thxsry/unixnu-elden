@@ -258,6 +258,14 @@
  	} else if (!cmd_overflow && !strncmp(cmd, "exittrace ", 10)) {
  		int on = (cmd[10] == '1') ? 1 : 0;
  		__atomic_store_n(&elden_exit_trace_live, on, __ATOMIC_RELEASE);
+@@ -1858,6 +1975,6 @@
+ 		uint32_t usb_sleep = (usb_now < usb_active_until) ? 1u : 6u;
+ 		if (usb_sleep > 1u && adreno830_screen_off() != 0u && usb_now >= usb_active_until + 1000ull) {
+-			usb_sleep = 25u;
++			usb_sleep = 80u;
+ 		}
+ 		assert_wait_timeout((event_t)(uintptr_t)&thread_running, THREAD_UNINT, usb_sleep, NSEC_PER_MSEC);
+ 		thread_block(THREAD_CONTINUE_NULL);
 @@ -2080,6 +2197,27 @@
  			    (unsigned long long)n->mpidr, ml_get_cpu_number((uint32_t)n->mpidr), (unsigned long long)(n->when - notes[0].when),
  			    (unsigned long long)n->caller, (unsigned long long)n->opts, n->dbgcpu, n->text);

@@ -1554,6 +1554,24 @@ static bool hostBringUp (const char **why)
 #endif
       gHost.ready = true;
       hostEnableInterrupt ();
+#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
+      {
+        uint32_t ah8Arg = 1U;
+        (void) PE_parse_boot_argn ("native-ufs-ah8", &ah8Arg, sizeof (ah8Arg));
+        const uint32_t hcCap = read32 (gHost.hc, 0x00);
+        if (ah8Arg != 0U && (hcCap & (1U << 23))) {
+          /* JEDEC UFSHCI AHIT (0x18): scale=3 (1 ms), timer=10 -> 10 ms Auto-Hibern8 (0x0C0A). */
+          const uint32_t wantAhit = (ah8Arg == 1U) ? 0x0C0AU : (ah8Arg & 0x1FFFU);
+          hostWrite (0x18, wantAhit);
+          const uint32_t rbAhit = read32 (gHost.hc, 0x18);
+          gRootDiagnostic.ahit = rbAhit;
+          IOLog ("NativeUfs: auto-hibern8 ahit=0x%x (boot=0x%x cap=0x%x)\n",
+                 rbAhit, gRootDiagnostic.linkAhit, hcCap);
+        } else {
+          IOLog ("NativeUfs: auto-hibern8 disabled arg=%u cap=0x%x\n", ah8Arg, hcCap);
+        }
+      }
+#endif
       return true;
     }
     if (gHost.poisoned) break;
@@ -1977,6 +1995,10 @@ extern "C" int native_ufs_dme_get (uint32_t attribute, uint32_t selector, uint32
   IOLockLock (gHost.lock);
   int ok = 0;
   *value = 0xffffffffU;
+#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
+  const uint32_t savedAhit = read32 (gHost.hc, 0x18);
+  if (savedAhit) hostWrite (0x18, 0);
+#endif
   if (hostWaitRegister (0x30, 1U << 3, 1U << 3)) {
     hostWrite (0x20, 1U << 10);                       // clear a stale UIC completion
     hostWrite (0x94, (attribute << 16) | (selector & 0xffff));
@@ -1990,6 +2012,9 @@ extern "C" int native_ufs_dme_get (uint32_t attribute, uint32_t selector, uint32
       hostWrite (0x20, 1U << 10);
     }
   }
+#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
+  if (savedAhit) hostWrite (0x18, savedAhit);
+#endif
   IOLockUnlock (gHost.lock);
   return ok;
 }

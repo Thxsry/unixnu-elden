@@ -668,3 +668,69 @@ int elden_wcd_set_hpf(EldenWcd9395 *w, uint8_t hpf_sel)
     udelay(w, 6000u);
     return 0;
 }
+
+int elden_wcd_suspend(EldenWcd9395 *w)
+{
+    if (!w) return -22;
+    if (w->codec_ready && w->swr_ready && w->swr_dev_num) {
+        const uint8_t dev = w->swr_dev_num;
+        /* 1. Mute & gate LPASS TX Macro DEC0/DEC1 clocks. */
+        reg_rmw(w, EldenWcdWinTx, 0x400u, 0x30u, 0x10u); /* PGA_MUTE=1, CLK_EN=0 */
+        if (w->ch_mask & 0x02u) {
+            reg_rmw(w, EldenWcdWinTx, 0x480u, 0x30u, 0x10u);
+        }
+        /* 2. Power down WCD9395 MICBIAS1/4, analog/digital TX clocks, and ANA_BIAS over SoundWire2. */
+        (void)elden_wcd_swr_update(w, dev, ELDEN_WCD_REG_ANA_MICB1, 0xc0u, 0x00u);
+        if (w->ch_mask & 0x02u) {
+            (void)elden_wcd_swr_update(w, dev, ELDEN_WCD_REG_ANA_MICB4, 0xc0u, 0x00u);
+        }
+        (void)elden_wcd_swr_update(w, dev, ELDEN_WCD_REG_CDC_ANA_TX_CLK_CTL, 0x01u, 0x00u);
+        (void)elden_wcd_swr_update(w, dev, ELDEN_WCD_REG_CDC_ANA_CLK_CTL, 0x18u, 0x00u);
+        (void)elden_wcd_swr_update(w, dev, ELDEN_WCD_REG_CDC_DIG_CLK_CTL, 0xf0u, 0x00u);
+        (void)elden_wcd_swr_update(w, dev, ELDEN_WCD_REG_ANA_BIAS, 0xc0u, 0x00u);
+    }
+    if (w->swr_ready) {
+        /* 3. Stop SoundWire2 Master and gate TX/VA Macro SWR + MCLK clocks before dropping ADSP PRM votes. */
+        wr(w, EldenWcdWinSwr2, ELDEN_SWRM_IRQ_CPU_EN, 0u);
+        wr(w, EldenWcdWinSwr2, ELDEN_SWRM_COMP_CFG, 0u);
+        wr(w, EldenWcdWinSwr2, ELDEN_SWRM_CLK_CTRL, 0u);
+        reg_rmw(w, EldenWcdWinTx, 0x08u, 1u, 0u); /* TX SWR_CLK disable */
+        reg_rmw(w, EldenWcdWinTx, 0x04u, 1u, 0u); /* TX FS_CNT disable */
+        reg_rmw(w, EldenWcdWinTx, 0x00u, 1u, 0u); /* TX MCLK disable */
+        reg_rmw(w, EldenWcdWinVa, 0x08u, 1u, 0u); /* VA SWR_CLK disable */
+        reg_rmw(w, EldenWcdWinVa, 0x04u, 1u, 0u); /* VA FS_CNT disable */
+        reg_rmw(w, EldenWcdWinVa, 0x00u, 1u, 0u); /* VA MCLK disable */
+    }
+    /* 4. Hold AP TLMM GPIO 101 ACTIVE_LOW reset asserted while WCD9395 is idle. */
+    if (rd(w, EldenWcdWinResetPin, 0u) != UINT32_MAX) {
+        wr(w, EldenWcdWinResetPin, 4u, 0u);
+    }
+    w->codec_ready = false;
+    w->swr_ready = false;
+    w->tx_muted = true;
+    return 0;
+}
+
+int elden_wcd_disable_rails(EldenWcd9395 *w)
+{
+    if (!w) return -22;
+    if (!w->rails_enabled) return 0;
+
+    RpmhCmd cmds[3];
+    unsigned n = 0;
+    if (w->vrm_ldob15) cmds[n++] = (RpmhCmd){ w->vrm_ldob15 + 4u, 0u };
+    if (w->vrm_bob1)   cmds[n++] = (RpmhCmd){ w->vrm_bob1   + 4u, 0u };
+    if (w->vrm_ldoi2)  cmds[n++] = (RpmhCmd){ w->vrm_ldoi2  + 4u, 0u };
+    if (!n) {
+        w->rails_enabled = false;
+        return 0;
+    }
+
+    if (w->io.rpmh_lock(w->io.ctx, true) != 0) return -16;
+    int rc = rsc_send_active(w, cmds, n);
+    int uerr = w->io.rpmh_lock(w->io.ctx, false);
+    if (rc != 0) return rc;
+    if (uerr != 0) return uerr;
+    w->rails_enabled = false;
+    return 0;
+}

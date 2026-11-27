@@ -198,6 +198,12 @@ int elden_wcd_set_mute(EldenWcd9395 *w, bool muted);
 /* Step 6: Switch TX Macro HPF cutoff (0 = 4 Hz normal capture, 2 = 150 Hz DC-settle on start). */
 int elden_wcd_set_hpf(EldenWcd9395 *w, uint8_t hpf_sel);
 
+/* Idle power-down: power down WCD9395 MICBIAS/ADCs/ANA_BIAS, stop SoundWire2 & VA/TX Macro clocks, hold reset LOW. */
+int elden_wcd_suspend(EldenWcd9395 *w);
+
+/* Drop APPS RSC DRV2 active votes on ldob15/bobb1/ldoi2 after elden_wcd_suspend() + ADSP PRM release. */
+int elden_wcd_disable_rails(EldenWcd9395 *w);
+
 /* Polled SoundWire2 slave register access helpers (exposed for unit tests / diagnostics). */
 int elden_wcd_swr_write(EldenWcd9395 *w, uint8_t dev, uint16_t reg, uint8_t val);
 int elden_wcd_swr_read(EldenWcd9395 *w, uint8_t dev, uint16_t reg, uint8_t *val);
