@@ -76,6 +76,7 @@ extern int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first
 extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst) __attribute__((weak_import));
 extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *ctx, uint32_t *flags, uint64_t *router) __attribute__((weak_import));
 extern IOReturn armcpu_spi_mask(uint32_t intid, bool mask) __attribute__((weak_import));
+extern volatile uint32_t pagani_screen_state __attribute__((weak_import));
 __attribute__((weak)) volatile uint32_t sm8750_aoss_qmp_owner;
 __attribute__((weak)) volatile uint32_t sm8750_gcc_vote_owner;
 volatile int32_t elden_wifi_stats[12];
@@ -217,6 +218,8 @@ struct WifiPlatform {
     volatile uint32_t scanDoneCount = 0;
     uint32_t rtLogCount = 0;
     bool logVerbose = false;
+    bool aspmEnabled = false;
+    uint32_t wifiPmMask = 3u;
     IOLock *dmaLock = nullptr;
     IOLock *fwLock = nullptr;
     struct FwSlot {
@@ -1387,6 +1390,112 @@ void netStart()
     sheng_wifi_net_start(status.mac);
 }
 
+void findPcieExtCap(const MmioWin &win, uint16_t wantId, uint32_t *outOff,
+                    uint32_t *outCap, uint32_t *outCtl1, uint32_t *outCtl2)
+{
+    *outOff = 0; *outCap = 0; *outCtl1 = 0; *outCtl2 = 0;
+    uint32_t off = 0x100u;
+    for (unsigned step = 0; step < 32u && off >= 0x100u && off <= 0xff0u && !(off & 3u); ++step) {
+        uint32_t hdr = 0;
+        if (win.rd32Checked(off, &hdr) != 0 || hdr == 0u || hdr == 0xffffffffu) break;
+        if ((hdr & 0xffffu) == wantId) {
+            *outOff = off;
+            (void)win.rd32Checked(off + 4u, outCap);
+            (void)win.rd32Checked(off + 8u, outCtl1);
+            (void)win.rd32Checked(off + 12u, outCtl2);
+            return;
+        }
+        const uint32_t next = (hdr >> 20) & 0xffcu;
+        if (!next || next == off) break;
+        off = next;
+    }
+}
+
+int setPcieAspmL1(WifiPlatform *p, bool enable, bool verbose)
+{
+    if (!p || !p->endpointConfirmed || !p->pcieRoot.clocks_ready || !p->pcieRoot.perst_high)
+        return -19;
+    const uint32_t rcCapOff = p->pcieRoot.root_pcie_cap ? p->pcieRoot.root_pcie_cap : 0x70u;
+    const uint32_t epCapOff = p->pcieCfg.pcie_cap ? p->pcieCfg.pcie_cap : 0x70u;
+    uint32_t rcLnkCap = 0, rcLnk = 0, epLnkCap = 0, epLnk = 0, parfPm = 0;
+    int rc = p->pcieWin[EldenPcieDbi].rd32Checked(rcCapOff + 0x0cu, &rcLnkCap);
+    if (!rc) rc = p->pcieWin[EldenPcieDbi].rd32Checked(rcCapOff + 0x10u, &rcLnk);
+    if (!rc) rc = p->pcieWin[EldenPcieConfig].rd32Checked(epCapOff + 0x0cu, &epLnkCap);
+    if (!rc) rc = p->pcieWin[EldenPcieConfig].rd32Checked(epCapOff + 0x10u, &epLnk);
+    if (!rc) rc = p->pcieWin[EldenPcieParf].rd32Checked(0x20u, &parfPm);
+
+    uint32_t rcL1Off = 0, rcL1Cap = 0, rcL1Ctl1 = 0, rcL1Ctl2 = 0;
+    uint32_t epL1Off = 0, epL1Cap = 0, epL1Ctl1 = 0, epL1Ctl2 = 0;
+    if (verbose) {
+        findPcieExtCap(p->pcieWin[EldenPcieDbi], 0x001eu, &rcL1Off, &rcL1Cap, &rcL1Ctl1, &rcL1Ctl2);
+        findPcieExtCap(p->pcieWin[EldenPcieConfig], 0x001eu, &epL1Off, &epL1Cap, &epL1Ctl1, &epL1Ctl2);
+    }
+
+    const uint32_t oldRcCtl = rcLnk & 0xffffu;
+    const uint32_t oldEpCtl = epLnk & 0xffffu;
+    uint32_t newRcCtl = oldRcCtl, newEpCtl = oldEpCtl, newParfPm = parfPm;
+
+    if (!rc && enable) {
+        const bool rcSupL1 = (rcLnkCap & (1u << 11)) != 0u;
+        const bool epSupL1 = (epLnkCap & (1u << 11)) != 0u;
+        if (!rcSupL1 || !epSupL1) {
+            rc = -95;
+        } else {
+            /* PCIe spec order: enable ASPM L1 (0x2, never L0s) on RC first, then EP (+CLKPM if supported), then clear PARF REQ_NOT_ENTR_L1. */
+            const uint32_t wantRc = (oldRcCtl & ~3u) | 2u;
+            rc = p->pcieWin[EldenPcieDbi].wr32Checked(rcCapOff + 0x10u, wantRc & 0xffffu);
+            if (!rc) {
+                uint32_t rb = 0;
+                rc = p->pcieWin[EldenPcieDbi].rd32Checked(rcCapOff + 0x10u, &rb);
+                if (!rc) newRcCtl = rb & 0xffffu;
+                if (!rc && newRcCtl != wantRc) rc = -71;
+            }
+            if (!rc) {
+                uint32_t wantEp = (oldEpCtl & ~3u) | 2u;
+                if (epLnkCap & (1u << 18)) wantEp |= 0x0100u; /* Clock Power Management (CLKREQ#) */
+                rc = elden_pcie_cfg_write(&p->pcieCfg, (int)(0x80000000u | 0x10u), 2, wantEp, false);
+                if (!rc) {
+                    uint32_t rb = 0;
+                    rc = elden_pcie_cfg_read(&p->pcieCfg, (int)(0x80000000u | 0x10u), 2, &rb, false);
+                    if (!rc) newEpCtl = rb & 0xffffu;
+                }
+            }
+            if (!rc) {
+                const uint32_t wantPm = parfPm & ~(1u << 5);
+                rc = p->pcieWin[EldenPcieParf].wr32Checked(0x20u, wantPm);
+                if (!rc) rc = p->pcieWin[EldenPcieParf].rd32Checked(0x20u, &newParfPm);
+                if (!rc && (newParfPm & (1u << 5))) rc = -71;
+            }
+            if (!rc) p->aspmEnabled = true;
+        }
+    } else if (!rc && !enable) {
+        /* Disable in reverse order: block L1 in PARF, then clear EP CLKPM/ASPM, then RC ASPM. */
+        const uint32_t wantPm = parfPm | (1u << 5);
+        rc = p->pcieWin[EldenPcieParf].wr32Checked(0x20u, wantPm);
+        if (!rc) rc = p->pcieWin[EldenPcieParf].rd32Checked(0x20u, &newParfPm);
+        if (!rc) {
+            const uint32_t wantEp = oldEpCtl & ~(3u | 0x0100u);
+            rc = elden_pcie_cfg_write(&p->pcieCfg, (int)(0x80000000u | 0x10u), 2, wantEp, false);
+            if (!rc) newEpCtl = wantEp;
+        }
+        if (!rc) {
+            const uint32_t wantRc = oldRcCtl & ~3u;
+            rc = p->pcieWin[EldenPcieDbi].wr32Checked(rcCapOff + 0x10u, wantRc & 0xffffu);
+            if (!rc) newRcCtl = wantRc;
+        }
+        if (!rc) p->aspmEnabled = false;
+    }
+
+    if (verbose || rc) {
+        printf("ELDEN-WIFI-PCIE-PM: en=%u mask=0x%x rcCap=%08x epCap=%08x rcL1ss=%x/%08x epL1ss=%x/%08x rcCtl=%04x->%04x epCtl=%04x->%04x pm=%02x->%02x rc=%d\n",
+               enable ? 1u : 0u, p->wifiPmMask, rcLnkCap, epLnkCap,
+               rcL1Off, rcL1Cap, epL1Off, epL1Cap,
+               oldRcCtl, newRcCtl, oldEpCtl, newEpCtl,
+               parfPm & 0xffu, newParfPm & 0xffu, rc);
+    }
+    return rc;
+}
+
 void runPhase2(WifiPlatform *p, unsigned mode)
 {
     static const struct lx_platform plat = {
@@ -1437,7 +1546,12 @@ void runPhase2(WifiPlatform *p, unsigned mode)
     logWifiDiag(p, "stage2", false);
 
     if (startRc == 0) {
+        uint32_t wifiPm = 3u;
+        PE_parse_boot_argn("wifipm", &wifiPm, sizeof(wifiPm));
+        p->wifiPmMask = wifiPm;
+
         bool scanTriggered = false, apsLogged = false, firstTickDiag = false;
+        bool lastScreenOff = false;
         uint64_t scanDoneAt = 0;
         uint64_t nextStatus = rtNowMs() + 3000ull;
         const uint64_t deadline = rtNowMs() + 45000ull;
@@ -1449,6 +1563,12 @@ void runPhase2(WifiPlatform *p, unsigned mode)
             const int busy = nw_wifi_step();
             if (!busy && !pulled) pulled = sheng_wifi_net_pull_tx();
             const uint64_t now = rtNowMs();
+            const bool screenOff = (&pagani_screen_state != nullptr) &&
+                                   ((__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u);
+            if (screenOff != lastScreenOff) {
+                lastScreenOff = screenOff;
+                nw_wifi_set_screen_off(screenOff ? 1 : 0);
+            }
 
             if (!scanTriggered && nw_wifi_stats.stage >= 4u) {
                 struct nw_wifi_status st = {};
@@ -1458,6 +1578,8 @@ void runPhase2(WifiPlatform *p, unsigned mode)
                        st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5],
                        st.channels, p->pcieMsi.irq_count);
                 logWifiDiag(p, "ready4", false);
+                if (p->wifiPmMask & 2u) (void)setPcieAspmL1(p, true, true);
+                if (p->wifiPmMask & 1u) nw_wifi_set_power_save(1, 100);
                 if (mode >= 3u) {
                     netStart();
                 } else {
@@ -1514,20 +1636,21 @@ void runPhase2(WifiPlatform *p, unsigned mode)
                     lastTickStage = nw_wifi_stats.stage;
                     lastTickState = stNow.state;
                     lastTickErr = nw_wifi_stats.last_err;
-                    struct nw_control_stats cs = {};
-                    nw_wifi_control_stats_get(&cs);
-                    uint32_t lnk = 0, mhistat = 0;
+                    /* Sample RC LTSSM & PARF PM BEFORE touching EP config/BAR0 so L1_IDLE (0x14) is observed undisturbed. */
+                    uint32_t dbg0 = 0, parfPm = 0, lnk = 0, mhistat = 0;
+                    (void)p->pcieWin[EldenPcieDbi].rd32Checked(0x728u, &dbg0);
+                    (void)p->pcieWin[EldenPcieParf].rd32Checked(0x20u, &parfPm);
                     (void)p->pcieWin[EldenPcieConfig].rd32Checked(0x80u, &lnk);
                     if (p->bar0Win.va) (void)p->bar0Win.rd32Checked(0x48u, &mhistat);
-                    printf("ELDEN-WIFI-P%u: tick t=%llums stage=%u st=%u bss=%d scans=%u frames=%u err=%d msi=%u lnk=%04x mhi=%04x ctrl=(sess=%llu,disp=%llu,last=%u/%u) arena=%u/%u\n",
+                    char pmStats[96] = {};
+                    nw_wifi_pm_stats(pmStats, sizeof(pmStats));
+                    printf("ELDEN-WIFI-P%u: tick t=%llums st=%u bss=%d fr=%u err=%d msi=%u ltssm=%02x pm=%02x lnk=%04x mhi=%04x %s\n",
                            mode >= 3u ? 3u : 2u,
                            (unsigned long long)(now - tStart),
-                           nw_wifi_stats.stage, stNow.state, nw_wifi_bss_count(),
-                           nw_wifi_stats.scans, nw_wifi_stats.frames, nw_wifi_stats.last_err,
-                           p->pcieMsi.irq_count, lnk >> 16, mhistat & 0xffffu,
-                           (unsigned long long)cs.active_session, (unsigned long long)cs.dispatched,
-                           cs.last_operation, cs.last_status,
-                           p->dmaArena.used, p->dmaArena.peak);
+                           stNow.state, nw_wifi_bss_count(),
+                           nw_wifi_stats.frames, nw_wifi_stats.last_err,
+                           p->pcieMsi.irq_count, dbg0 & 0x3fu, parfPm & 0xffu,
+                           lnk >> 16, mhistat & 0xffffu, pmStats);
                     if (!firstTickDiag) {
                         firstTickDiag = true;
                         logWifiDiag(p, "tick1", false);
@@ -1537,7 +1660,7 @@ void runPhase2(WifiPlatform *p, unsigned mode)
 
             if (!busy && !pulled) {
                 busyStreak = 0;
-                const unsigned waitMs = nw_wifi_wait_ms(200u);
+                const unsigned waitMs = nw_wifi_wait_ms(screenOff ? 1000u : 200u);
                 if (waitMs) rtMsiWait(p, waitMs);
             } else if ((++busyStreak & 7u) == 0u) {
                 thread_yield_to_preemption();
@@ -1906,6 +2029,47 @@ extern "C" __attribute__((weak)) unsigned boot_cpu_kick(char *out, unsigned size
 {
     if (out && size) out[0] = 0;
     return 0;
+}
+
+extern "C" void elden_wifi_pm_command(const char *args)
+{
+    WifiPlatform *p = gPlat;
+    if (!p || !p->endpointConfirmed) {
+        printf("ELDEN-WIFI-PM: not ready\n");
+        return;
+    }
+    if (args && !strncmp(args, "ps ", 3)) {
+        const int on = (args[3] == '1') ? 1 : 0;
+        nw_wifi_set_power_save(on, 100);
+        msiWakeCb(p);
+        printf("ELDEN-WIFI-PM: set ps=%d queued\n", on);
+        return;
+    }
+    if (args && !strncmp(args, "aspm ", 5)) {
+        const bool on = (args[5] == '1');
+        const int rc = setPcieAspmL1(p, on, true);
+        printf("ELDEN-WIFI-PM: set aspm=%u rc=%d\n", on ? 1u : 0u, rc);
+        return;
+    }
+    /* Read RC-side LTSSM/PARF FIRST without waking the EP from PCIe L1. */
+    uint32_t dbg0 = 0, parfLtssm = 0, parfPm = 0, rcLnk = 0, epLnk = 0, mhistat = 0;
+    (void)p->pcieWin[EldenPcieDbi].rd32Checked(0x728u, &dbg0);
+    (void)p->pcieWin[EldenPcieParf].rd32Checked(0x1b0u, &parfLtssm);
+    (void)p->pcieWin[EldenPcieParf].rd32Checked(0x20u, &parfPm);
+    (void)p->pcieWin[EldenPcieDbi].rd32Checked(0x80u, &rcLnk);
+    char pmStats[96] = {};
+    nw_wifi_pm_stats(pmStats, sizeof(pmStats));
+    if (args && !strcmp(args, "probe")) {
+        (void)p->pcieWin[EldenPcieConfig].rd32Checked(0x80u, &epLnk);
+        if (p->bar0Win.va) (void)p->bar0Win.rd32Checked(0x48u, &mhistat);
+        printf("ELDEN-WIFI-PM: mask=0x%x aspm=%u ltssm=%02x parf=%08x pm=%02x rc=%08x ep=%08x mhi=%04x %s\n",
+               p->wifiPmMask, p->aspmEnabled ? 1u : 0u, dbg0 & 0x3fu, parfLtssm, parfPm & 0xffu,
+               rcLnk, epLnk, mhistat & 0xffffu, pmStats);
+    } else {
+        printf("ELDEN-WIFI-PM: mask=0x%x aspm=%u ltssm=%02x parf=%08x pm=%02x rc=%08x %s\n",
+               p->wifiPmMask, p->aspmEnabled ? 1u : 0u, dbg0 & 0x3fu, parfLtssm, parfPm & 0xffu,
+               rcLnk, pmStats);
+    }
 }
 
 extern "C" void elden_wifi_probe(void)

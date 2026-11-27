@@ -427,6 +427,19 @@ int nw_cfg80211_begin_attempt(void) {
   int result = dev_open(primary, NULL); rtnl_unlock();
   return result;
 }
+int nw_cfg80211_set_power_save(int enabled, int timeout_ms) {
+  if (!primary || !primary->ieee80211_ptr) return -ENODEV;
+  struct cfg80211_registered_device *rdev = wiphy_to_rdev(primary->ieee80211_ptr->wiphy);
+  if (!rdev || !rdev->ops || !rdev->ops->set_power_mgmt) return -EOPNOTSUPP;
+  if (timeout_ms <= 0) timeout_ms = 100;
+  rtnl_lock();
+  wiphy_lock(&rdev->wiphy);
+  int result = rdev->ops->set_power_mgmt(&rdev->wiphy, primary, !!enabled, timeout_ms);
+  wiphy_unlock(&rdev->wiphy);
+  rtnl_unlock();
+  lx_log(6, "wifi: power_save enabled=%d timeout=%dms rc=%d", !!enabled, timeout_ms, result);
+  return result;
+}
 int nw_cfg80211_set_power(int enabled) {
   if (!primary) return -ENODEV;
   if (radio_enabled == !!enabled && (!enabled || netif_running(primary))) return 0;

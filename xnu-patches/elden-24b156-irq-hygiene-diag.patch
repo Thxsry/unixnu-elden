@@ -125,7 +125,7 @@
  		return;
  	}
  	if (cpu_number() == ml_get_boot_cpu_number() && trylock(&dev_lock)) {
-@@ -1592,8 +1599,90 @@
+@@ -1592,8 +1599,92 @@
  	}
  	printf("ELDEN-PMSTATS: end\n");
  }
@@ -151,8 +151,10 @@
 +extern volatile uint32_t elden_irq_spike_total __attribute__((weak_import));
 +extern unsigned armcpu_stats_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 +extern void elden_iris_pm_command(const char *args) __attribute__((weak_import));
++extern void elden_wifi_pm_command(const char *args) __attribute__((weak_import));
 +static char elden_irqstat_args[32];
 +static char elden_irispm_args[64];
++static char elden_wifipm_args[64];
  
  static void
 +elden_irqstat_command(void)
@@ -216,7 +218,7 @@
  elden_display_report_worker(void *arg, wait_result_t result __unused)
  {
  	thread_set_thread_name(current_thread(), "elden-report");
-@@ -1623,6 +1712,14 @@
+@@ -1623,6 +1714,20 @@
  		elden_shot_command();
  	} else if ((uintptr_t)arg == 14) {
  		elden_pmstats_command();
@@ -228,10 +230,16 @@
 +		} else {
 +			printf("ELDEN-IRIS-PM: unavailable\n");
 +		}
++	} else if ((uintptr_t)arg == 17) {
++		if (elden_wifi_pm_command) {
++			elden_wifi_pm_command(elden_wifipm_args);
++		} else {
++			printf("ELDEN-WIFI-PM: unavailable\n");
++		}
  	} else if ((uintptr_t)arg == 8) {
  		char out[320];
  		if (elden_display_color_command) {
-@@ -1731,6 +1828,14 @@
+@@ -1731,6 +1836,18 @@
  	} else if (!cmd_overflow && !strcmp(cmd, "pmstats")) {
  		elden_display_report_request = 14;
  		(void)dwc3_queue(dev(), "\r\nELDEN PMSTATS queued\r\n", 24);
@@ -243,10 +251,14 @@
 +		strlcpy(elden_irispm_args, cmd[6] ? cmd + 7 : "", sizeof(elden_irispm_args));
 +		elden_display_report_request = 16;
 +		(void)dwc3_queue(dev(), "\r\nELDEN IRISPM queued\r\n", 23);
++	} else if (!cmd_overflow && !strncmp(cmd, "wifipm", 6) && (cmd[6] == 0 || cmd[6] == ' ')) {
++		strlcpy(elden_wifipm_args, cmd[6] ? cmd + 7 : "", sizeof(elden_wifipm_args));
++		elden_display_report_request = 17;
++		(void)dwc3_queue(dev(), "\r\nELDEN WIFIPM queued\r\n", 23);
  	} else if (!cmd_overflow && !strncmp(cmd, "exittrace ", 10)) {
  		int on = (cmd[10] == '1') ? 1 : 0;
  		__atomic_store_n(&elden_exit_trace_live, on, __ATOMIC_RELEASE);
-@@ -2080,6 +2185,27 @@
+@@ -2080,6 +2197,27 @@
  			    (unsigned long long)n->mpidr, ml_get_cpu_number((uint32_t)n->mpidr), (unsigned long long)(n->when - notes[0].when),
  			    (unsigned long long)n->caller, (unsigned long long)n->opts, n->dbgcpu, n->text);
  		}

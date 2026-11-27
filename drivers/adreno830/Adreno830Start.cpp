@@ -2667,12 +2667,11 @@ extern "C" void elden_a830_pwr_report(void)
     samplePwrXoclk(&x1Ticks, &x4Ticks);
     const uint32_t ifpcFail = __atomic_load_n(&elden_a830_pwr_ifpc_fail, __ATOMIC_RELAXED);
     const uint32_t slumberFail = __atomic_load_n(&elden_a830_pwr_slumber_fail, __ATOMIC_RELAXED);
-    printf("ELDEN-A830-PWR: pwr_mask=0x%x ifpcActive=%u slumberMode=%u screenSlumber=%u screenOff=%u "
-           "cxOn=%u cxLost=%u warn=0x%x entries=%u wakes=%u wakeUs=%u/%u tlbSkip=%u ifpcCycles=%u ifpcFail=%u slumberFail=%u "
-           "xoclk1_ifpc_ms=%llu xoclk4_raw=%llu wptr_retry=%u wptr_fail=%u irq_ka_to=%llu\n",
+    printf("ELDEN-A830-PWR: pwr_mask=0x%x ifpcActive=%u screenSlumber=%u screenOff=%u "
+           "cxOn=%u cxLost=%u warn=0x%x entries=%u wakes=%u wakeUs=%u/%u tlbSkip=%u ifpcFail=%u slumberFail=%u "
+           "xoclk1_ifpc_ms=%llu x4=%llu wptr=%u/%u ka_to=%llu\n",
            unsigned(__atomic_load_n(&elden_a830_pwr_mask, __ATOMIC_RELAXED)),
            ps.ifpcActive() ? 1u : 0u,
-           unsigned(cfg.slumber),
            unsigned(cfg.screenSlumber),
            ps.screenOff() ? 1u : 0u,
            ps.cxOn() ? 1u : 0u,
@@ -2683,7 +2682,6 @@ extern "C" void elden_a830_pwr_report(void)
            st.lastWakeUs,
            st.maxWakeUs,
            g830.smmu.tlbSkips(),
-           st.ifpcCycles,
            ifpcFail,
            slumberFail,
            static_cast<unsigned long long>(x1Ticks / 19200ull),

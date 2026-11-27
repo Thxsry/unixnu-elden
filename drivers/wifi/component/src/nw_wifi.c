@@ -24,6 +24,25 @@ extern unsigned int ath12k_debug_mask;
 struct nw_wifi_stats nw_wifi_stats;
 static struct ieee80211_hw *g_hw;
 void nw_wifi_hw_ready(struct ieee80211_hw *hw) { g_hw = hw; }
+static volatile int g_wifi_screen_off;
+extern volatile int elden_ath12k_ps_active;
+void nw_wifi_set_screen_off(int screen_off) { __atomic_store_n(&g_wifi_screen_off, screen_off ? 1 : 0, __ATOMIC_RELEASE); }
+void nw_wifi_pm_stats(char *text, int size) {
+  if (!text || size <= 0) return;
+  text[0] = 0;
+  if (!g_hw || nw_wifi_stats.stage < 4) return;
+  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0);
+  struct ath12k_base *ab = ar ? ar->ab : NULL;
+  struct mhi_controller *mc = ab ? ath12k_pci_priv(ab)->mhi_ctrl : NULL;
+  int dyn_to = g_hw->conf.dynamic_ps_timeout;
+  int ps_on = __atomic_load_n(&elden_ath12k_ps_active, __ATOMIC_ACQUIRE);
+  if (mc) {
+    snprintf(text, size, "mhi_st=%d M0=%u M2=%u M3=%u wake=%d ps=%d/%dms",
+             (int)mc->dev_state, mc->M0, mc->M2, mc->M3, atomic_read(&mc->dev_wake), ps_on, dyn_to);
+  } else {
+    snprintf(text, size, "mhi=none ps=%d/%dms", ps_on, dyn_to);
+  }
+}
 int lx_init_cfg80211_init(void);
 int lx_init_ieee80211_init(void);
 void lx_exit_cfg80211_exit(void);
@@ -289,7 +308,7 @@ int nw_wifi_step(void) {
   static unsigned last_frames; nw_wifi_control_poll(); nw_mainline_run(); lx_pump(); wmi_stuck();
   static u64 next_signal;
   if (g_hw && lx_now_ms() >= next_signal) {
-    next_signal = lx_now_ms() + 1000;
+    next_signal = lx_now_ms() + (__atomic_load_n(&g_wifi_screen_off, __ATOMIC_ACQUIRE) ? 10000u : 1000u);
     char link[128]; nw_wifi_link_state(link, sizeof(link));
     receive_report();
   }

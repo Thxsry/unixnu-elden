@@ -74,6 +74,9 @@ int nw_wifi_bss_get(int i, struct nw_bss_info *out);                     /* 0 on
 int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen);   /* pass NULL: open network */
 void nw_wifi_disconnect(void);
 void nw_wifi_power(int enabled);                  /* queue radio on/off on the wireless worker */
+void nw_wifi_set_power_save(int enabled, int timeout_ms); /* queue 802.11 STA PS on the wireless worker */
+void nw_wifi_set_screen_off(int screen_off);              /* throttle idle link polling while display is off */
+void nw_wifi_pm_stats(char *text, int size);              /* MHI M0/M2/M3 and STA PS snapshot */
 int nw_wifi_tx(const uint8_t *eth, size_t len);                          /* 0 queued */
 /* A successful queue takes ownership; release runs once on the wireless worker.
  * A rejected queue leaves ownership with the caller. No payload copy here. */

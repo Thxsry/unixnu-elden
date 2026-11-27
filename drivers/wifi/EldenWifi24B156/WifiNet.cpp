@@ -66,6 +66,7 @@ extern "C" void sheng_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends
 extern "C" int sheng_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
 extern "C" int boot_kthread_report(const char *name, char *out, unsigned size);   // BootUiTraceProbe.c
 extern "C" unsigned boot_cpu_kick(char *out, unsigned size);                      // BootUiTraceProbe.c
+extern "C" volatile uint32_t pagani_screen_state __attribute__((weak_import));
 extern "C" __attribute__((weak, noinline)) void elden_bind_ncc0(unsigned) {}
 
 namespace {
@@ -139,6 +140,7 @@ uint8_t gMac[6];
 lck_grp_t *gGrp;
 lck_mtx_t *gLock;
 bool gPower = true;
+uint32_t gPowerSave = 1u;
 bool gLinkSuppressed;   // hide the old station snapshot while an explicit disconnect drains
 bool gKeepJoin;         // wifi-aj=2: the unattended test join owns the association; the wireless daemon's disconnects are not carried out
 bool gKeyed;   // the last join used a passphrase
@@ -725,7 +727,23 @@ int apple80211(bool set, apple80211req &rq) {
       memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a);
       return r ? EINVAL : 0; }
     case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); disconnect_user(); return 0;
-    case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey:
+    case kPowerSave: {
+      uint32_t reqMode = rq.req_val ? 1u : 0u;
+      if (rq.req_len >= 8 && rq.req_data) {
+        uint32_t in[2] = {};
+        if (!copy_in(rq, in, sizeof in)) reqMode = in[1] ? 1u : 0u;
+      }
+      const bool screenOff = (&pagani_screen_state != nullptr) &&
+                             ((__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u);
+      const uint32_t eff = screenOff ? 1u : reqMode;
+      gPowerSave = eff;
+      static unsigned psLogged;
+      if (psLogged++ < 16) log(6, "wifi-net: power save set req=%u eff=%u (screenOff=%u)", reqMode, eff, screenOff ? 1u : 0u);
+      nw_wifi_set_power_save(eff ? 1 : 0, 100);
+      sheng_wifi_wake();
+      return 0;
+    }
+    case kScanCacheClear: case kLocale: case kCountryCode: case kAuthType: case kCipherKey:
     case 473: case 481: case 483: case 485: case 512: case 564: case 566: case 572: case 582:
       return 0;
     case kAbortScan: {
@@ -742,7 +760,7 @@ int apple80211(bool set, apple80211req &rq) {
   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
   case kOpMode: return answer_value(rq, 1);   // station
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
-  case kPowerSave: return answer_value(rq, 0);
+  case kPowerSave: return answer_value(rq, gPowerSave);
   case kCardCaps: sheng_wifi_caps_fill(out.raw); return answer_bytes(rq, out.raw, SHENG_WIFI_CAPS_BYTES);   // WifiScan.h
   case kPhyMode: w[0] = 1; w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40; w[2] = st.state == NW_STA_UP ? 0x8 : 0; return copy_out(rq, w, 12);
   case kSsid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.ssid, st.ssid_len);
@@ -1035,8 +1053,13 @@ void trafficLog(void *, wait_result_t) {
   bool firstUpLogged = false;
   uint32_t lastErr = 0, lastNoBuf = 0, lastTxRef = 0, lastStalls = 0;
   uint64_t lastAllocFail = 0;
-  for (unsigned second = 1;; ++second) {
-    IOSleep(1000); nw_wifi_status st; nw_wifi_status_get(&st);
+  for (unsigned second = 1;;) {
+    const bool screenOff = (&pagani_screen_state != nullptr) &&
+                           ((__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u);
+    const unsigned step = (!diagnostics && firstUpLogged && screenOff) ? 5u : 1u;
+    IOSleep(step * 1000u);
+    second += step;
+    nw_wifi_status st; nw_wifi_status_get(&st);
     age_rx_spares();
 #if SHENG_WIFI_ETHERNET
     if (!gIf) { gIf = sheng_ethernet_ifnet(); if (!gIf) continue; }

@@ -499,6 +499,230 @@ def stage_component(out: Path) -> Path:
     )
     lxos_h.write_text(lxos_txt)
 
+    # 10) Round 21: WMI STA Power Save (WMI_STA_PS_MODE_ENABLED), dark-screen poll throttle, and MHI PM telemetry
+    abi_txt = abi_h.read_text()
+    abi_ps_target = 'void nw_wifi_power(int enabled);                  /* queue radio on/off on the wireless worker */'
+    assert abi_txt.count(abi_ps_target) == 1, 'nw_abi power_save target mismatch'
+    abi_txt = abi_txt.replace(
+        abi_ps_target,
+        abi_ps_target + '\n'
+        'void nw_wifi_set_power_save(int enabled, int timeout_ms); /* queue 802.11 STA PS on the wireless worker */\n'
+        'void nw_wifi_set_screen_off(int screen_off);              /* throttle idle link polling while display is off */\n'
+        'void nw_wifi_pm_stats(char *text, int size);              /* MHI M0/M2/M3 and STA PS snapshot */',
+        1,
+    )
+    abi_h.write_text(abi_txt)
+
+    ctlh_txt = ctl_h.read_text()
+    assert ctlh_txt.count(ctlh_target) == 1, 'nw_cfg80211_control.h ps target mismatch'
+    ctlh_txt = ctlh_txt.replace(
+        ctlh_target,
+        ctlh_target + '\nint nw_cfg80211_set_power_save(int enabled, int timeout_ms);',
+        1,
+    )
+    ctl_h.write_text(ctlh_txt)
+
+    ctlc_txt = ctl_c.read_text()
+    ctlc_ps_target = 'int nw_cfg80211_set_power(int enabled) {'
+    assert ctlc_txt.count(ctlc_ps_target) == 1, 'nw_cfg80211_control.c ps target mismatch'
+    ctlc_txt = ctlc_txt.replace(
+        ctlc_ps_target,
+        'int nw_cfg80211_set_power_save(int enabled, int timeout_ms) {\n'
+        '  if (!primary || !primary->ieee80211_ptr) return -ENODEV;\n'
+        '  struct cfg80211_registered_device *rdev = wiphy_to_rdev(primary->ieee80211_ptr->wiphy);\n'
+        '  if (!rdev || !rdev->ops || !rdev->ops->set_power_mgmt) return -EOPNOTSUPP;\n'
+        '  if (timeout_ms <= 0) timeout_ms = 100;\n'
+        '  rtnl_lock();\n'
+        '  wiphy_lock(&rdev->wiphy);\n'
+        '  int result = rdev->ops->set_power_mgmt(&rdev->wiphy, primary, !!enabled, timeout_ms);\n'
+        '  wiphy_unlock(&rdev->wiphy);\n'
+        '  rtnl_unlock();\n'
+        '  lx_log(6, "wifi: power_save enabled=%d timeout=%dms rc=%d", !!enabled, timeout_ms, result);\n'
+        '  return result;\n'
+        '}\n' + ctlc_ps_target,
+        1,
+    )
+    ctl_c.write_text(ctlc_txt)
+
+    ml_txt = mainline_c.read_text()
+    ml_radio_target = 'static struct { bool pending, enabled; unsigned revision; } radio;'
+    assert ml_txt.count(ml_radio_target) == 1, 'nw_mainline radio target mismatch'
+    ml_txt = ml_txt.replace(
+        ml_radio_target,
+        ml_radio_target + '\nstatic struct { bool pending, enabled; int timeout_ms; unsigned revision; } ps_req;',
+        1,
+    )
+    ml_init_target = '  memset(&radio, 0, sizeof(radio)); radio.enabled = true; scan_waiting = false; scan_deadline = 0;'
+    assert ml_txt.count(ml_init_target) == 1, 'nw_mainline ps_req init target mismatch'
+    ml_txt = ml_txt.replace(
+        ml_init_target,
+        ml_init_target + ' memset(&ps_req, 0, sizeof(ps_req)); ps_req.timeout_ms = 100;',
+        1,
+    )
+    ml_port_target = '      status.state = NW_STA_UP; status.result = NW_RES_OK;\n      lx_shared_spin_unlock(&boundary_lock); if (nw_events.connect_done) nw_events.connect_done(NW_RES_OK); return;'
+    assert ml_txt.count(ml_port_target) == 1, 'nw_mainline set_port ps target mismatch'
+    ml_txt = ml_txt.replace(
+        ml_port_target,
+        '      status.state = NW_STA_UP; status.result = NW_RES_OK;\n      if (ps_req.enabled) ps_req.pending = true;\n      lx_shared_spin_unlock(&boundary_lock); if (nw_events.connect_done) nw_events.connect_done(NW_RES_OK); return;',
+        1,
+    )
+    ml_pwr_fn_target = 'void nw_wifi_power(int enabled) {'
+    assert ml_txt.count(ml_pwr_fn_target) == 1, 'nw_mainline nw_wifi_power target mismatch'
+    ml_txt = ml_txt.replace(
+        ml_pwr_fn_target,
+        'void nw_wifi_set_power_save(int enabled, int timeout_ms) {\n'
+        '  lx_shared_spin_lock(&boundary_lock);\n'
+        '  ps_req.pending = true; ps_req.enabled = !!enabled;\n'
+        '  ps_req.timeout_ms = timeout_ms > 0 ? timeout_ms : 100;\n'
+        '  ps_req.revision++;\n'
+        '  lx_shared_spin_unlock(&boundary_lock);\n'
+        '}\n' + ml_pwr_fn_target,
+        1,
+    )
+    ml_run_ps_target = '  if (power_changing) { memzero_explicit(&pending, sizeof(pending)); nw_mainline_poll(); return; }'
+    assert ml_txt.count(ml_run_ps_target) == 1, 'nw_mainline run ps target mismatch'
+    ml_txt = ml_txt.replace(
+        ml_run_ps_target,
+        ml_run_ps_target + '\n'
+        '  bool ps_pending, ps_enabled; int ps_timeout; unsigned ps_revision;\n'
+        '  lx_shared_spin_lock(&boundary_lock);\n'
+        '  ps_pending = ps_req.pending; ps_enabled = ps_req.enabled; ps_timeout = ps_req.timeout_ms; ps_revision = ps_req.revision;\n'
+        '  lx_shared_spin_unlock(&boundary_lock);\n'
+        '  if (ps_pending) {\n'
+        '    struct net_device *dev = nw_cfg80211_primary();\n'
+        '    if (dev && dev->ieee80211_ptr) {\n'
+        '      struct ieee80211_hw *hw = wiphy_to_ieee80211_hw(dev->ieee80211_ptr->wiphy);\n'
+        '      if (hw) hw->conf.dynamic_ps_timeout = ps_timeout > 0 ? ps_timeout : 100;\n'
+        '    }\n'
+        '    int ps_rc = nw_cfg80211_set_power_save(ps_enabled, ps_timeout);\n'
+        '    if (ps_rc != -ENODEV) {\n'
+        '      lx_shared_spin_lock(&boundary_lock); if (ps_req.revision == ps_revision) ps_req.pending = false; lx_shared_spin_unlock(&boundary_lock);\n'
+        '    }\n'
+        '  }',
+        1,
+    )
+    mainline_c.write_text(ml_txt)
+
+    nww_txt = nwwifi_c.read_text()
+    nww_sig_target = (
+        '  static u64 next_signal;\n'
+        '  if (g_hw && lx_now_ms() >= next_signal) {\n'
+        '    next_signal = lx_now_ms() + 1000;\n'
+        '    char link[128]; nw_wifi_link_state(link, sizeof(link));\n'
+        '    receive_report();\n'
+        '  }'
+    )
+    assert nww_txt.count(nww_sig_target) == 1, 'nw_wifi next_signal target mismatch'
+    nww_txt = nww_txt.replace(
+        nww_sig_target,
+        '  static u64 next_signal;\n'
+        '  if (g_hw && lx_now_ms() >= next_signal) {\n'
+        '    next_signal = lx_now_ms() + (__atomic_load_n(&g_wifi_screen_off, __ATOMIC_ACQUIRE) ? 10000u : 1000u);\n'
+        '    char link[128]; nw_wifi_link_state(link, sizeof(link));\n'
+        '    receive_report();\n'
+        '  }',
+        1,
+    )
+    nww_hw_target = 'static struct ieee80211_hw *g_hw;\nvoid nw_wifi_hw_ready(struct ieee80211_hw *hw) { g_hw = hw; }'
+    assert nww_txt.count(nww_hw_target) == 1, 'nw_wifi g_hw target mismatch'
+    nww_txt = nww_txt.replace(
+        nww_hw_target,
+        nww_hw_target + '\n'
+        'static volatile int g_wifi_screen_off;\n'
+        'extern volatile int elden_ath12k_ps_active;\n'
+        'void nw_wifi_set_screen_off(int screen_off) { __atomic_store_n(&g_wifi_screen_off, screen_off ? 1 : 0, __ATOMIC_RELEASE); }\n'
+        'void nw_wifi_pm_stats(char *text, int size) {\n'
+        '  if (!text || size <= 0) return;\n'
+        '  text[0] = 0;\n'
+        '  if (!g_hw || nw_wifi_stats.stage < 4) return;\n'
+        '  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0);\n'
+        '  struct ath12k_base *ab = ar ? ar->ab : NULL;\n'
+        '  struct mhi_controller *mc = ab ? ath12k_pci_priv(ab)->mhi_ctrl : NULL;\n'
+        '  int dyn_to = g_hw->conf.dynamic_ps_timeout;\n'
+        '  int ps_on = __atomic_load_n(&elden_ath12k_ps_active, __ATOMIC_ACQUIRE);\n'
+        '  if (mc) {\n'
+        '    snprintf(text, size, "mhi_st=%d M0=%u M2=%u M3=%u wake=%d ps=%d/%dms",\n'
+        '             (int)mc->dev_state, mc->M0, mc->M2, mc->M3, atomic_read(&mc->dev_wake), ps_on, dyn_to);\n'
+        '  } else {\n'
+        '    snprintf(text, size, "mhi=none ps=%d/%dms", ps_on, dyn_to);\n'
+        '  }\n'
+        '}',
+        1,
+    )
+    nwwifi_c.write_text(nww_txt)
+
+    mac_c = module / 'out/ath12k-src/mac.c'
+    mac_txt = mac_c.read_text()
+    # Fix upstream Linux 7.0 ath12k bug: mac80211 delivers BSS_CHANGED_PS via vif_cfg_changed(),
+    # NOT link_info_changed(), so ath12k_mac_op_vif_cfg_changed() must invoke ath12k_mac_vif_setup_ps().
+    mac_vif_head = 'void ath12k_mac_op_vif_cfg_changed(struct ieee80211_hw *hw,'
+    assert mac_txt.count(mac_vif_head) == 1, 'ath12k mac vif_cfg_changed head mismatch'
+    mac_txt = mac_txt.replace(
+        mac_vif_head,
+        'volatile int elden_ath12k_ps_active;\n'
+        'static void ath12k_mac_vif_setup_ps(struct ath12k_link_vif *arvif);\n\n' + mac_vif_head,
+        1,
+    )
+    mac_vif_end = (
+        '\t\t\t} else {\n'
+        '\t\t\t\tath12k_bss_disassoc(ar, arvif);\n'
+        '\t\t\t}\n'
+        '\t\t}\n'
+        '\t}\n'
+        '}\n'
+        'EXPORT_SYMBOL(ath12k_mac_op_vif_cfg_changed);'
+    )
+    assert mac_txt.count(mac_vif_end) == 1, 'ath12k mac vif_cfg_changed end mismatch'
+    mac_txt = mac_txt.replace(
+        mac_vif_end,
+        '\t\t\t} else {\n'
+        '\t\t\t\tath12k_bss_disassoc(ar, arvif);\n'
+        '\t\t\t}\n'
+        '\t\t}\n'
+        '\t}\n'
+        '\n'
+        '\tif (changed & BSS_CHANGED_PS) {\n'
+        '\t\tlinks = ahvif->links_map;\n'
+        '\t\tfor_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {\n'
+        '\t\t\tarvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);\n'
+        '\t\t\tif (!arvif || !arvif->ar)\n'
+        '\t\t\t\tcontinue;\n'
+        '\t\t\tar = arvif->ar;\n'
+        '\t\t\tif (ar->ab->hw_params->supports_sta_ps) {\n'
+        '\t\t\t\tahvif->ps = vif->cfg.ps;\n'
+        '\t\t\t\tath12k_mac_vif_setup_ps(arvif);\n'
+        '\t\t\t}\n'
+        '\t\t}\n'
+        '\t}\n'
+        '}\n'
+        'EXPORT_SYMBOL(ath12k_mac_op_vif_cfg_changed);',
+        1,
+    )
+    mac_ps_target = (
+        '\tath12k_dbg(ar->ab, ATH12K_DBG_MAC, "mac vdev %d psmode %s\\n",\n'
+        '\t\t   arvif->vdev_id, psmode ? "enable" : "disable");\n'
+        '\n'
+        '\tret = ath12k_wmi_pdev_set_ps_mode(ar, arvif->vdev_id, psmode);\n'
+        '\tif (ret)\n'
+        '\t\tath12k_warn(ar->ab, "failed to set sta power save mode %d for vdev %d: %d\\n",\n'
+        '\t\t\t    psmode, arvif->vdev_id, ret);'
+    )
+    assert mac_txt.count(mac_ps_target) == 1, 'ath12k mac ps target mismatch'
+    mac_txt = mac_txt.replace(
+        mac_ps_target,
+        '\tret = ath12k_wmi_pdev_set_ps_mode(ar, arvif->vdev_id, psmode);\n'
+        '\tif (ret)\n'
+        '\t\tath12k_warn(ar->ab, "failed to set sta power save mode %d for vdev %d: %d\\n",\n'
+        '\t\t\t    psmode, arvif->vdev_id, ret);\n'
+        '\telse {\n'
+        '\t\t__atomic_store_n(&elden_ath12k_ps_active, enable_ps ? 1 : 0, __ATOMIC_RELEASE);\n'
+        '\t\tath12k_info(ar->ab, "mac vdev %d psmode %s timeout %d ok\\n",\n'
+        '\t\t\t    arvif->vdev_id, psmode ? "enable" : "disable", enable_ps ? timeout : 0);\n'
+        '\t}',
+        1,
+    )
+    mac_c.write_text(mac_txt)
+
     (module / 'out/elden-24b156-prepared.json').write_text(json.dumps(identity, indent=2) + '\n')
     print('[stage] prepared Peach HW2.0 component tree cleanly')
     return module
@@ -586,7 +810,8 @@ def build_kernel_runtime(module: Path, out: Path) -> Path:
         '_nw_wifi_start', '_nw_wifi_step', '_nw_wifi_stop', '_nw_wifi_stats', '_nw_wifi_set_events',
         '_nw_wifi_scan', '_nw_wifi_scan_frequencies', '_nw_wifi_abort_scan', '_nw_wifi_bss_count', '_nw_wifi_bss_get',
         '_nw_wifi_connect', '_nw_wifi_disconnect', '_nw_wifi_tx', '_nw_wifi_status_get', '_nw_wifi_where',
-        '_nw_wifi_power', '_nw_wifi_tx_packet', '_nw_wifi_link_state', '_nw_wifi_tx_reasons',
+        '_nw_wifi_power', '_nw_wifi_set_power_save', '_nw_wifi_set_screen_off', '_nw_wifi_pm_stats',
+        '_nw_wifi_tx_packet', '_nw_wifi_link_state', '_nw_wifi_tx_reasons',
         '_nw_wifi_buffer_stats_get', '_nw_wifi_buffer_pool_configure', '_nw_wifi_buffer_pool_trim',
         '_nw_wifi_irq_mode', '_nw_wifi_irq_pending', '_nw_wifi_wait_ms', '_nw_wifi_poll',
         '_nw_wifi_control_transport_set', '_nw_wifi_control_attach', '_nw_wifi_control_detach',

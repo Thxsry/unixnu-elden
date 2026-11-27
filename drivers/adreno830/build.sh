@@ -18,6 +18,7 @@ SOURCES=(
   A830Dcvs
   A830Irq
   A830PowerState
+  A830Smmu
   Adreno830Start
   EldenAdreno830MetalBoard
   NativeAdrenoMemory
@@ -40,7 +41,7 @@ obj_dir = pathlib.Path(sys.argv[1])
 ref_archive = pathlib.Path(sys.argv[2])
 xnu_unpre = pathlib.Path(sys.argv[3])
 objs = sorted(obj_dir.glob('*.o'))
-assert len(objs) == 9, f'expected 9 .o files, got {len(objs)}: {[o.name for o in objs]}'
+assert len(objs) == 10, f'expected 10 .o files, got {len(objs)}: {[o.name for o in objs]}'
 
 fp_re = re.compile(r'\b([vqdsh][0-9]+|fmov|fadd|fsub|fmul|fdiv|fcmp|fcvt|movi|ld[1-4]|st[1-4])\b')
 pac_re = re.compile(r'\b(pacibsp|paciasp|retab|retaa|pacda|pacdb|pacia|pacib|autda|autdb|autia|autib|blraa|blrab)\b')
