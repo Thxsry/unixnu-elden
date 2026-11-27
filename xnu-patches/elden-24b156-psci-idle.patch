@@ -1,6 +1,6 @@
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
-@@ -124,6 +124,149 @@
+@@ -124,6 +124,195 @@
   * retention states, so default to 0 (override with elden-idle-flush=1 for A/B).
   */
  static TUNABLE(unsigned int, elden_idle_cache_flush, "elden-idle-flush", 0);
@@ -12,7 +12,7 @@
 + * Mode bitmask (boot-arg elden-psci-idle=<mask>, runtime USB cmd `psciidle mode <hex>`):
 + *   bit 0 (0x1): C4 per-core retention (safe default = 1)
 + *   bit 1 (0x2): CL5 cluster retention (enables PSCI OSI mode)
-+ *   bit 2 (0x4): SS3 APSS subsystem sleep when screen dark & all 8 CPUs idle
++ *   bit 2 (0x4): SS3 APSS subsystem sleep when screen dark, UFS in H8, DRV-2 idle & all 8 CPUs idle
 + *   bit 3 (0x8): restrict C4/CL5 to screen-off only (A/B helper)
 + */
 +struct elden_psci_cpu_stat {
@@ -27,23 +27,32 @@
 +	uint32_t err_cnt;
 +	uint32_t last_err_state;
 +	int32_t  last_err_rc;
++	uint32_t ufs_veto_cnt;
++	uint32_t drv2_veto_cnt;
 +};
 +extern uint32_t elden_psci_idle_boot_mode;
 +extern uint32_t elden_psci_idle_mode;
 +extern uint32_t elden_psci_idle_ready;
 +extern uint32_t elden_psci_idle_mask;
 +extern uint32_t elden_psci_in_smc;
++extern uint32_t elden_psci_ss3_inhibit;
++extern uint32_t elden_psci_in_ss3;
 +extern int32_t  elden_psci_osi_ok;
 +extern int32_t  elden_psci_osi_rc;
 +extern struct elden_psci_cpu_stat elden_psci_stats[8];
 +extern int64_t  elden_psci_enable_osi(void);
 +extern uint32_t adreno830_screen_off(void) __attribute__((weak_import));
++extern volatile uint32_t native_ufs_active_io __attribute__((weak_import));
++extern volatile uint64_t native_ufs_last_io_ticks __attribute__((weak_import));
++extern volatile uint32_t sm8750_rpmh_drv2_owner __attribute__((weak_import));
 +
-+TUNABLE(uint32_t, elden_psci_idle_boot_mode, "elden-psci-idle", 1u);
-+uint32_t elden_psci_idle_mode = 1u;
++TUNABLE(uint32_t, elden_psci_idle_boot_mode, "elden-psci-idle", 7u);
++uint32_t elden_psci_idle_mode = 7u;
 +uint32_t elden_psci_idle_ready = 0u;
 +uint32_t elden_psci_idle_mask = 0u;
 +uint32_t elden_psci_in_smc = 0u;
++uint32_t elden_psci_ss3_inhibit = 0u;
++uint32_t elden_psci_in_ss3 = 0u;
 +int32_t  elden_psci_osi_ok = 0;
 +int32_t  elden_psci_osi_rc = -1;
 +struct elden_psci_cpu_stat elden_psci_stats[8];
@@ -88,9 +97,10 @@
 +	}
 +	struct elden_psci_cpu_stat *st = &elden_psci_stats[cpu];
 +	const uint64_t pop = cdp->rtcPop;
++	uint64_t now = 0ULL;
 +	uint64_t rem_ticks = ~0ULL;
 +	if (pop != 0ULL && pop != EndOfAllTime) {
-+		const uint64_t now = mach_absolute_time();
++		now = mach_absolute_time();
 +		rem_ticks = (pop > now) ? (pop - now) : 0ULL;
 +	}
 +	const bool scr_off = (&adreno830_screen_off != NULL && adreno830_screen_off() != 0u);
@@ -109,11 +119,44 @@
 +		}
 +		if ((mode & 4u) && __atomic_load_n(&elden_psci_osi_ok, __ATOMIC_ACQUIRE) &&
 +		    mask == 0xffu && scr_off && rem_ticks >= 194880ULL) { /* 10150us */
-+			state = 0x0200c354u;
++			bool ss3_ok = (__atomic_load_n(&elden_psci_ss3_inhibit, __ATOMIC_ACQUIRE) == 0u);
++			if (ss3_ok && &sm8750_rpmh_drv2_owner != NULL &&
++			    __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE) != 0u) {
++				ss3_ok = false;
++				st->drv2_veto_cnt++;
++			}
++			if (ss3_ok && &native_ufs_active_io != NULL) {
++				if (now == 0ULL) { now = mach_absolute_time(); }
++				const uint32_t uio = __atomic_load_n(&native_ufs_active_io, __ATOMIC_ACQUIRE);
++				const uint64_t ulast = (&native_ufs_last_io_ticks != NULL) ?
++				    __atomic_load_n(&native_ufs_last_io_ticks, __ATOMIC_ACQUIRE) : 0ULL;
++				/* Require zero outstanding UFS commands AND >=12ms since last I/O (>10ms AHIT H8). */
++				if (uio != 0u || (ulast != 0ULL && (now < ulast || (now - ulast) < 230400ULL))) {
++					ss3_ok = false;
++					st->ufs_veto_cnt++;
++				}
++			}
++			if (ss3_ok) {
++				state = 0x0200c354u;
++			}
 +		}
 +	}
 +	if (state != 0u) {
++		bool ss3_entered = false;
 +		__atomic_fetch_add(&elden_psci_in_smc, 1u, __ATOMIC_ACQ_REL);
++		if (state == 0x0200c354u) {
++			__atomic_fetch_add(&elden_psci_in_ss3, 1u, __ATOMIC_ACQ_REL);
++			ss3_entered = true;
++			if (__atomic_load_n(&elden_psci_ss3_inhibit, __ATOMIC_ACQUIRE) != 0u ||
++			    (&sm8750_rpmh_drv2_owner != NULL &&
++			     __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE) != 0u) ||
++			    (&native_ufs_active_io != NULL &&
++			     __atomic_load_n(&native_ufs_active_io, __ATOMIC_ACQUIRE) != 0u)) {
++				__atomic_fetch_sub(&elden_psci_in_ss3, 1u, __ATOMIC_RELEASE);
++				ss3_entered = false;
++				state = 0x01000054u;
++			}
++		}
 +		if (__atomic_load_n(&elden_psci_idle_mode, __ATOMIC_ACQUIRE) != 0u) {
 +			const uint64_t t0 = ml_get_timebase();
 +			int64_t rc = elden_psci_smc(0xC4000001ULL, (uint64_t)state, 0ULL, 0ULL);
@@ -140,6 +183,9 @@
 +			st->wfi_cnt++;
 +			__builtin_arm_wfi();
 +		}
++		if (ss3_entered) {
++			__atomic_fetch_sub(&elden_psci_in_ss3, 1u, __ATOMIC_RELEASE);
++		}
 +		__atomic_fetch_sub(&elden_psci_in_smc, 1u, __ATOMIC_RELEASE);
 +	} else {
 +		st->wfi_cnt++;
@@ -150,7 +196,7 @@
  #endif /* !defined(APPLE_ARM64_ARCH_FAMILY) */
  #if DEVELOPMENT || DEBUG
  
-@@ -623,7 +766,11 @@
+@@ -623,7 +812,11 @@
  #if HAS_RETENTION_STATE
  		arm64_retention_wfi();
  #else
@@ -173,17 +219,19 @@
  		}
  		assert_wait_timeout((event_t)(uintptr_t)&elden_cpugov, THREAD_UNINT, gov_sleep, NSEC_PER_MSEC);
  		thread_block(THREAD_CONTINUE_NULL);
-@@ -1563,6 +1563,9 @@
+@@ -1563,6 +1563,11 @@
  }
  
  static volatile uint32_t *elden_pmstats_va;
 +static volatile uint32_t *elden_rsc_va;
 +static char elden_pmstats_args[32];
 +static char elden_psciidle_args[32];
++static char elden_sleeptcs_args[64];
++extern void elden_sleeptcs_command(const char *args) __attribute__((weak_import));
  
  static void
  elden_pmstats_command(void)
-@@ -1595,6 +1598,38 @@
+@@ -1595,6 +1600,39 @@
  			    off, nm, cnt, (unsigned long long)(acc / 19200ULL),
  			    (unsigned long long)t_in, (unsigned long long)t_out);
  			off += 28u;
@@ -193,9 +241,10 @@
 +		if (!elden_rsc_va) elden_rsc_va = (volatile uint32_t *)ml_io_map(0x16520000ULL, 0x10000);
 +		if (elden_rsc_va) {
 +			const uint32_t hw = elden_rsc_va[0];
++			const uint32_t solver = elden_rsc_va[0x04 / 4u];
 +			const uint32_t cfg = elden_rsc_va[0x0c / 4u];
-+			printf("ELDEN-PMSTATS: rsc hw=0x%08x cfg=0x%08x irq_en=0x%08x irq_st=0x%08x\n",
-+			    hw, cfg, elden_rsc_va[0xd00 / 4u], elden_rsc_va[0xd04 / 4u]);
++			printf("ELDEN-PMSTATS: rsc hw=0x%08x solver=0x%08x cfg=0x%08x irq_en=0x%08x irq_st=0x%08x\n",
++			    hw, solver, cfg, elden_rsc_va[0xd00 / 4u], elden_rsc_va[0xd04 / 4u]);
 +			const uint32_t major = (hw >> 16) & 0xffu;
 +			const uint32_t ow = (major == 2u) ? 0x10u : 0x20u;
 +			const uint32_t oc = (major == 2u) ? 0x14u : 0x24u;
@@ -213,16 +262,16 @@
 +					for (unsigned i = 0; i < 16u; i++) {
 +						if (!(en & (1u << i))) continue;
 +						const uint32_t a = b + om + i * st;
-+						printf("ELDEN-PMSTATS:   tcs%u[%u] id=0x%x addr=0x%x data=0x%x\n",
++						printf("ELDEN-PMSTATS:   tcs%u[%u] id=0x%x addr=0x%x data=0x%x cmdst=0x%x\n",
 +						    t, i, elden_rsc_va[a / 4u], elden_rsc_va[(a + 4u) / 4u],
-+						    elden_rsc_va[(a + 8u) / 4u]);
++						    elden_rsc_va[(a + 8u) / 4u], elden_rsc_va[(a + 12u) / 4u]);
 +					}
 +				}
 +			}
  		}
  	}
  	printf("ELDEN-PMSTATS: end\n");
-@@ -1625,6 +1660,95 @@
+@@ -1625,6 +1663,101 @@
  static char elden_irqstat_args[32];
  static char elden_irispm_args[64];
  static char elden_wifipm_args[64];
@@ -239,12 +288,16 @@
 +	uint32_t err_cnt;
 +	uint32_t last_err_state;
 +	int32_t  last_err_rc;
++	uint32_t ufs_veto_cnt;
++	uint32_t drv2_veto_cnt;
 +};
 +extern uint32_t elden_psci_idle_boot_mode __attribute__((weak_import));
 +extern uint32_t elden_psci_idle_mode __attribute__((weak_import));
 +extern uint32_t elden_psci_idle_ready __attribute__((weak_import));
 +extern uint32_t elden_psci_idle_mask __attribute__((weak_import));
 +extern uint32_t elden_psci_in_smc __attribute__((weak_import));
++extern uint32_t elden_psci_ss3_inhibit __attribute__((weak_import));
++extern uint32_t elden_psci_in_ss3 __attribute__((weak_import));
 +extern int32_t  elden_psci_osi_ok __attribute__((weak_import));
 +extern int32_t  elden_psci_osi_rc __attribute__((weak_import));
 +extern struct elden_psci_cpu_stat elden_psci_stats[8] __attribute__((weak_import));
@@ -297,37 +350,45 @@
 +		return;
 +	}
 +	const uint64_t f = freq ? freq : 19200000ULL;
-+	printf("ELDEN-PSCI-IDLE: mode=0x%x ready=%u osi=%d(rc=%d) mask=0x%x in_smc=%u\n",
++	printf("ELDEN-PSCI-IDLE: mode=0x%x ready=%u osi=%d(rc=%d) mask=0x%x in_smc=%u inhib=%u in_ss3=%u\n",
 +	    __atomic_load_n(&elden_psci_idle_mode, __ATOMIC_ACQUIRE),
 +	    __atomic_load_n(&elden_psci_idle_ready, __ATOMIC_ACQUIRE),
 +	    __atomic_load_n(&elden_psci_osi_ok, __ATOMIC_ACQUIRE),
 +	    __atomic_load_n(&elden_psci_osi_rc, __ATOMIC_ACQUIRE),
 +	    __atomic_load_n(&elden_psci_idle_mask, __ATOMIC_ACQUIRE),
-+	    __atomic_load_n(&elden_psci_in_smc, __ATOMIC_ACQUIRE));
++	    __atomic_load_n(&elden_psci_in_smc, __ATOMIC_ACQUIRE),
++	    (&elden_psci_ss3_inhibit != NULL) ? __atomic_load_n(&elden_psci_ss3_inhibit, __ATOMIC_ACQUIRE) : 0u,
++	    (&elden_psci_in_ss3 != NULL) ? __atomic_load_n(&elden_psci_in_ss3, __ATOMIC_ACQUIRE) : 0u);
 +	for (unsigned c = 0; c < 8u; c++) {
 +		const struct elden_psci_cpu_stat s = elden_psci_stats[c];
-+		printf("ELDEN-PSCI-IDLE: cpu=%u wfi=%llu c4=%llu(%llums) cl5=%llu(%llums) ss3=%llu(%llums) den=%u err=%u(rc=%d st=0x%x)\n",
++		printf("ELDEN-PSCI-IDLE: cpu=%u wfi=%llu c4=%llu(%llums) cl5=%llu(%llums) ss3=%llu(%llums) den=%u veto=%u/%u err=%u(rc=%d st=0x%x)\n",
 +		    c, (unsigned long long)s.wfi_cnt,
 +		    (unsigned long long)s.c4_cnt, (unsigned long long)(s.c4_ticks * 1000ULL / f),
 +		    (unsigned long long)s.cl5_cnt, (unsigned long long)(s.cl5_ticks * 1000ULL / f),
 +		    (unsigned long long)s.ss3_cnt, (unsigned long long)(s.ss3_ticks * 1000ULL / f),
-+		    s.denied_cnt, s.err_cnt, s.last_err_rc, s.last_err_state);
++		    s.denied_cnt, s.ufs_veto_cnt, s.drv2_veto_cnt, s.err_cnt, s.last_err_rc, s.last_err_state);
 +	}
 +	printf("ELDEN-PSCI-IDLE: end\n");
 +}
  
  static void
  elden_irqstat_command(void)
-@@ -1728,6 +1852,8 @@
+@@ -1728,6 +1861,14 @@
  		} else {
  			printf("ELDEN-WIFI-PM: unavailable\n");
  		}
 +	} else if ((uintptr_t)arg == 18) {
 +		elden_psciidle_command();
++	} else if ((uintptr_t)arg == 19) {
++		if (elden_sleeptcs_command) {
++			elden_sleeptcs_command(elden_sleeptcs_args);
++		} else {
++			printf("ELDEN-SLEEPTCS: unavailable\n");
++		}
  	} else if ((uintptr_t)arg == 8) {
  		char out[320];
  		if (elden_display_color_command) {
-@@ -1833,7 +1959,8 @@
+@@ -1833,7 +1974,8 @@
  		strlcpy(elden_shot_args, cmd[4] ? cmd + 5 : "", sizeof(elden_shot_args));
  		elden_display_report_request = 13;
  		(void)dwc3_queue(dev(), "\r\nELDEN SHOT queued\r\n", 21);
@@ -337,7 +398,7 @@
  		elden_display_report_request = 14;
  		(void)dwc3_queue(dev(), "\r\nELDEN PMSTATS queued\r\n", 24);
  	} else if (!cmd_overflow && !strncmp(cmd, "irqstat", 7) && (cmd[7] == 0 || cmd[7] == ' ')) {
-@@ -1848,6 +1975,10 @@
+@@ -1848,6 +1990,14 @@
  		strlcpy(elden_wifipm_args, cmd[6] ? cmd + 7 : "", sizeof(elden_wifipm_args));
  		elden_display_report_request = 17;
  		(void)dwc3_queue(dev(), "\r\nELDEN WIFIPM queued\r\n", 23);
@@ -345,10 +406,14 @@
 +		strlcpy(elden_psciidle_args, cmd[8] ? cmd + 9 : "", sizeof(elden_psciidle_args));
 +		elden_display_report_request = 18;
 +		(void)dwc3_queue(dev(), "\r\nELDEN PSCIIDLE queued\r\n", 25);
++	} else if (!cmd_overflow && !strncmp(cmd, "sleeptcs", 8) && (cmd[8] == 0 || cmd[8] == ' ')) {
++		strlcpy(elden_sleeptcs_args, cmd[8] ? cmd + 9 : "", sizeof(elden_sleeptcs_args));
++		elden_display_report_request = 19;
++		(void)dwc3_queue(dev(), "\r\nELDEN SLEEPTCS queued\r\n", 25);
  	} else if (!cmd_overflow && !strncmp(cmd, "exittrace ", 10)) {
  		int on = (cmd[10] == '1') ? 1 : 0;
  		__atomic_store_n(&elden_exit_trace_live, on, __ATOMIC_RELEASE);
-@@ -1974,7 +2105,7 @@
+@@ -1974,7 +2124,7 @@
  		if (usb_busy) { usb_active_until = usb_now + 100ull; }
  		uint32_t usb_sleep = (usb_now < usb_active_until) ? 1u : 6u;
  		if (usb_sleep > 1u && adreno830_screen_off() != 0u && usb_now >= usb_active_until + 1000ull) {
@@ -357,7 +422,7 @@
  		}
  		assert_wait_timeout((event_t)(uintptr_t)&thread_running, THREAD_UNINT, usb_sleep, NSEC_PER_MSEC);
  		thread_block(THREAD_CONTINUE_NULL);
-@@ -2032,6 +2163,17 @@
+@@ -2032,6 +2182,17 @@
  	thread_t t = THREAD_NULL;
  	if (PE_halt_restart == NULL) {
  		PE_halt_restart = elden_halt_restart;

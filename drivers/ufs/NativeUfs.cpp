@@ -1060,6 +1060,8 @@ static void hostWrite (unsigned offset, uint32_t value)
 // Completion interrupt hooks of RootCommands.h; defined after it.
 static uint32_t hostCompletionCount (unsigned slot);
 extern volatile uint32_t gIrqCountForDump;   // Elden: alias of gIrqCount for the RootCommands.h timeout snapshot
+extern "C" volatile uint32_t native_ufs_active_io = 0;
+extern "C" volatile uint64_t native_ufs_last_io_ticks = 0;
 static bool hostInterruptMode (void);
 static void hostWaitCompletion (unsigned slot, uint32_t seen, uint64_t started);
 static void hostWaitDone (uint64_t started);

@@ -3,7 +3,9 @@
  *
  * Coordinates:
  *   - Phase 1 hardware layer (EldenUsbHostHw)
- *   - Phase 2 Type-C PMIC GLINK / UCSI role & orientation coordinator (EldenUsbTypecRole)
+ *   - QUPv3 Wrap1 SE5 dual-mode FIFO + SE-DMA I2C5 driver (EldenI2c5Dma) fixing `ptn_rc=-19`
+ *     when TZ/XBL qupv3fw locks SE5 with GENI_IF_DISABLE_RO bit 0 (FIFO_IF_DISABLE) == 1
+ *   - Phase 2 Type-C PMIC GLINK UCSI (32779) & USBC_PAN (32780) role/orientation coordinator
  *   - Phase 2 late-registered AppleUSBXHCI subclass (EldenUsbXhciDevice)
  *
  * Footprint & safety invariants:
@@ -13,10 +15,12 @@
  *   - 100% inert when elden-usb-host == 0 (or absent)
  */
 #include "EldenUsbXhciProbe.h"
+#include "EldenI2c5Dma.h"
 #include "EldenUsbHostHw.h"
 #include "EldenUsbTypecRole.h"
 #include "EldenUsbXhciDevice.h"
 
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
@@ -28,6 +32,8 @@
 
 extern "C" {
 __attribute__((weak)) volatile uint32_t sm8750_gcc_vote_owner;
+void flush_dcache64(addr64_t addr, unsigned count, int phys);
+void invalidate_dcache64(addr64_t addr, unsigned count, int phys);
 }
 
 namespace {
@@ -42,6 +48,11 @@ struct UsbXhciProbeState {
     IOMemoryMap *maps[EldenUsbHostWinCount];
     uintptr_t bases[EldenUsbHostWinCount];
     uint32_t sizes[EldenUsbHostWinCount];
+
+    /* 32-bit physical SE-DMA bounce page for QUPv3 Wrap1 SE5 (SID 0xa3 identity CB0). */
+    IOBufferMemoryDescriptor *i2c5DmaDesc;
+    EldenI2c5DmaBuf i2c5DmaBuf;
+    EldenI2c5Bus i2c5Bus;
 
     IOLock *roleLock;
     EldenUsbHostHw hw;
@@ -76,6 +87,46 @@ static unsigned readConfigU32(const char *key, unsigned fallback)
         }
     }
     return fallback;
+}
+
+static void freeI2c5DmaBuf(UsbXhciProbeState *st)
+{
+    if (st->i2c5DmaDesc) {
+        st->i2c5DmaDesc->complete();
+        OSSafeReleaseNULL(st->i2c5DmaDesc);
+    }
+    memset(&st->i2c5DmaBuf, 0, sizeof(st->i2c5DmaBuf));
+}
+
+static void allocI2c5DmaBuf(UsbXhciProbeState *st)
+{
+    /* Allocate a single 4 KiB physically-contiguous < 4 GiB bounce page (split TX +0, RX +256)
+     * so QUPv3 Wrap1 SE5 SE-DMA works directly through Wrap1 SID 0xa3 identity mapping. */
+    IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task,
+        (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous,
+        4096u,
+        0x00000000fffff000ULL);
+    if (!desc) return;
+    if (desc->prepare() != kIOReturnSuccess) {
+        desc->release();
+        return;
+    }
+    IOByteCount segLen = 0;
+    const addr64_t pa = desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+    auto *va = static_cast<uint8_t *>(desc->getBytesNoCopy());
+    if (!pa || !va || segLen < 512u || (pa + 512u) > 0x100000000ULL) {
+        desc->complete();
+        desc->release();
+        return;
+    }
+    memset(va, 0, 512u);
+    st->i2c5DmaDesc         = desc;
+    st->i2c5DmaBuf.tx_virt  = va;
+    st->i2c5DmaBuf.tx_phys  = (uint64_t)pa;
+    st->i2c5DmaBuf.rx_virt  = va + 256u;
+    st->i2c5DmaBuf.rx_phys  = (uint64_t)pa + 256ULL;
+    st->i2c5DmaBuf.capacity = 256u;
 }
 
 static void unmapWindows(UsbXhciProbeState *st)
@@ -176,22 +227,77 @@ static int hwGccLock(void *, bool acquire)
     return ELDEN_USBH_ERR_BUSY;
 }
 
+static enum EldenUsbHostWin i2c5WinToUsbWin(enum EldenI2c5Win w)
+{
+    switch (w) {
+    case EldenI2c5WinSe:      return EldenUsbHostWinI2c5Se;
+    case EldenI2c5WinGcc:     return EldenUsbHostWinGcc;
+    case EldenI2c5WinTlmmSda: return EldenUsbHostWinI2c5Sda;
+    case EldenI2c5WinTlmmScl: return EldenUsbHostWinI2c5Scl;
+    default:                  return EldenUsbHostWinCount;
+    }
+}
+
+static uint32_t i2c5Read32(void *ctx, enum EldenI2c5Win w, uint32_t off)
+{
+    return hwRead32(ctx, i2c5WinToUsbWin(w), off);
+}
+
+static void i2c5Write32(void *ctx, enum EldenI2c5Win w, uint32_t off, uint32_t val)
+{
+    hwWrite32(ctx, i2c5WinToUsbWin(w), off, val);
+}
+
+static void i2c5CacheClean(void *, uint64_t phys, uint32_t len)
+{
+    flush_dcache64((addr64_t)phys, len < 64u ? 64u : len, 1);
+}
+
+static void i2c5CacheInvalidate(void *, uint64_t phys, uint32_t len)
+{
+    invalidate_dcache64((addr64_t)phys, len < 64u ? 64u : len, 1);
+}
+
+static int surveyPtn3222ViaSeDma(UsbXhciProbeState *st)
+{
+    memset(&st->ptn, 0, sizeof(st->ptn));
+    int rc = elden_i2c5_acquire(&st->i2c5Bus);
+    if (rc != ELDEN_I2C5_OK) return rc;
+
+    rc = elden_i2c5_read_reg(&st->i2c5Bus, ELDEN_USBH_PTN3222_I2C_ADDR,
+                             ELDEN_PTN3222_REG_ID0, st->ptn.id_bytes, 3u);
+    if (rc == ELDEN_I2C5_OK) {
+        st->ptn.id24 = ((uint32_t)st->ptn.id_bytes[0] << 16) |
+                       ((uint32_t)st->ptn.id_bytes[1] << 8) |
+                       (uint32_t)st->ptn.id_bytes[2];
+        st->ptn.id_valid = (st->ptn.id24 == ELDEN_PTN3222_EXPECTED_ID);
+        if (!st->ptn.id_valid) {
+            rc = ELDEN_USBH_ERR_NODEV;
+        } else {
+            (void)elden_i2c5_read8(&st->i2c5Bus, ELDEN_USBH_PTN3222_I2C_ADDR, ELDEN_PTN3222_REG_TUNE_06, &st->ptn.tune_06);
+            (void)elden_i2c5_read8(&st->i2c5Bus, ELDEN_USBH_PTN3222_I2C_ADDR, ELDEN_PTN3222_REG_TUNE_07, &st->ptn.tune_07);
+            (void)elden_i2c5_read8(&st->i2c5Bus, ELDEN_USBH_PTN3222_I2C_ADDR, ELDEN_PTN3222_REG_TUNE_08, &st->ptn.tune_08);
+            (void)elden_i2c5_read8(&st->i2c5Bus, ELDEN_USBH_PTN3222_I2C_ADDR, ELDEN_PTN3222_REG_TUNE_0A, &st->ptn.tune_0a);
+        }
+    }
+    (void)elden_i2c5_release(&st->i2c5Bus);
+    return rc;
+}
+
 static void runSurvey(UsbXhciProbeState *st)
 {
     const int dwcRc  = elden_usbh_dwc3_survey(&st->hw, &st->survey);
     const int muxRc  = elden_usbh_mux_read(&st->hw, &st->mux);
     const int xhciRc = (dwcRc == ELDEN_USBH_OK) ? elden_usbh_xhci_read_caps(&st->hw, &st->caps) : dwcRc;
-    int ptnRc = elden_usbh_i2c5_init(&st->hw);
-    if (ptnRc == ELDEN_USBH_OK) {
-        ptnRc = elden_usbh_ptn3222_read_state(&st->hw, &st->ptn);
-        (void)elden_usbh_i2c5_release(&st->hw);
-    }
+    const int ptnRc  = surveyPtn3222ViaSeDma(st);
 
-    printf("ELDEN-USBH-P2: survey mode=%u early=%u dwc_rc=%d snpsid=%08x gctl=%08x prtcap=%u | mux_rc=%d port=%s | ptn_rc=%d id=%06x(%u) | xhci_rc=%d ver=%04x ports=%u\n",
+    printf("ELDEN-USBH-P2: survey mode=%u early=%u dwc_rc=%d snpsid=%08x gctl=%08x prtcap=%u | mux_rc=%d port=%s | ptn_rc=%d id=%06x(%u) i2c5_fw=%04x ifdis=%x dma=%u | xhci_rc=%d ver=%04x ports=%u\n",
            st->mode, (unsigned)st->usbEarlyEnabled, dwcRc, st->survey.snpsid, st->survey.gctl,
            st->survey.prtcapdir, muxRc,
            (st->mux.port == EldenUsbPortShortEdge) ? "short-edge" : "long-edge",
            ptnRc, st->ptn.id24, (unsigned)st->ptn.id_valid,
+           st->i2c5Bus.se_fw & 0xffffu, st->i2c5Bus.if_disable & 0xfu,
+           (unsigned)(st->i2c5Bus.if_disable & ELDEN_I2C5_IF_DISABLE_FIFO),
            xhciRc, (unsigned)st->caps.hciversion, (unsigned)st->caps.max_ports);
 }
 
@@ -233,11 +339,27 @@ static void handlePendingTypecUpdate(UsbXhciProbeState *st)
     }
 
     IOLockLock(st->roleLock);
-    const int applyRc = elden_usb_typec_apply_transition(&st->typec, &st->hw, &plan, true, true);
+    const int applyRc = elden_usb_typec_apply_transition(&st->typec, &st->hw, &plan, false, true);
     IOLockUnlock(st->roleLock);
     if (applyRc != ELDEN_USBH_OK) {
         printf("ELDEN-USBH-P2: Type-C mux transition failed rc=%d\n", applyRc);
         return;
+    }
+
+    /* Apply Long-Edge C1 PTN3222 tuning via dual-mode SE-DMA I2C5 when needed. */
+    if (plan.need_ptn3222_tune && st->ptn.id_valid) {
+        static const struct { uint8_t reg; uint8_t val; } kTune[4] = {
+            { ELDEN_PTN3222_REG_TUNE_06, 0x40u },
+            { ELDEN_PTN3222_REG_TUNE_07, 0x22u },
+            { ELDEN_PTN3222_REG_TUNE_08, 0x65u },
+            { ELDEN_PTN3222_REG_TUNE_0A, 0x03u },
+        };
+        if (elden_i2c5_acquire(&st->i2c5Bus) == ELDEN_I2C5_OK) {
+            for (unsigned i = 0; i < 4u; ++i) {
+                (void)elden_i2c5_write8(&st->i2c5Bus, ELDEN_USBH_PTN3222_I2C_ADDR, kTune[i].reg, kTune[i].val);
+            }
+            (void)elden_i2c5_release(&st->i2c5Bus);
+        }
     }
 
     if (plan.need_enter_new && plan.new_role == EldenTypecRoleHost && !st->xhci) {
@@ -284,6 +406,15 @@ static void xhciProbeWorker(void *arg, wait_result_t)
         return;
     }
 
+    allocI2c5DmaBuf(st);
+    const EldenI2c5Io i2cIo = {
+        st, i2c5Read32, i2c5Write32, hwDelayUs, hwBarrier, hwGccLock,
+        i2c5CacheClean, i2c5CacheInvalidate
+    };
+    (void)elden_i2c5_init_ctx(&st->i2c5Bus, &i2cIo,
+                              st->i2c5DmaDesc ? &st->i2c5DmaBuf : nullptr,
+                              true /* 100 kHz safe default matching Linux TB322FC DTS */);
+
     const EldenUsbHostIo hwIo = { st, hwRead32, hwWrite32, hwDelayUs, hwBarrier, hwGccLock };
     (void)elden_usbh_init(&st->hw, &hwIo);
     elden_usb_typec_init(&st->typec);
@@ -293,6 +424,7 @@ static void xhciProbeWorker(void *arg, wait_result_t)
 
     if (policy == EldenUsbHostP2SurveyOnly) {
         gProbeState = nullptr;
+        freeI2c5DmaBuf(st);
         unmapWindows(st);
         if (st->roleLock) IOLockFree(st->roleLock);
         IOFreeData(st, sizeof(*st));
@@ -304,6 +436,7 @@ static void xhciProbeWorker(void *arg, wait_result_t)
     if (!waitForIobsd(st->waitSeconds)) {
         printf("ELDEN-USBH-P2: IOBSD not ready after %us; aborting\n", st->waitSeconds);
         gProbeState = nullptr;
+        freeI2c5DmaBuf(st);
         unmapWindows(st);
         if (st->roleLock) IOLockFree(st->roleLock);
         IOFreeData(st, sizeof(*st));
@@ -335,6 +468,7 @@ static void xhciProbeWorker(void *arg, wait_result_t)
     if (pubRc != ELDEN_USBH_OK) {
         printf("ELDEN-USBH-P2: publish failed rc=%d\n", pubRc);
         gProbeState = nullptr;
+        freeI2c5DmaBuf(st);
         unmapWindows(st);
         if (st->roleLock) IOLockFree(st->roleLock);
         IOFreeData(st, sizeof(*st));
@@ -378,6 +512,7 @@ static void xhciProbeWorker(void *arg, wait_result_t)
         (void)elden_usb_xhci_device_teardown(st->xhci, true);
         st->xhci = nullptr;
     }
+    freeI2c5DmaBuf(st);
     unmapWindows(st);
     if (st->roleLock) IOLockFree(st->roleLock);
     IOFreeData(st, sizeof(*st));

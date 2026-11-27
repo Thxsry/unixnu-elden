@@ -51,6 +51,8 @@ extern uint64_t armcpu_spi_count(uint32_t intid) __attribute__((weak_import));
 extern void flush_dcache64(addr64_t addr, unsigned length, boolean_t phys);
 extern IOReturn native_legacy_surface_lock(OSObject *surf, uint32_t options);
 extern IOReturn native_legacy_surface_unlock(OSObject *surf, uint32_t options);
+extern uint32_t elden_psci_ss3_inhibit __attribute__((weak_import));
+extern uint32_t elden_psci_in_ss3 __attribute__((weak_import));
 void elden_iris_probe(void);
 void elden_bind_ncc0(unsigned core) __attribute__((weak, noinline));
 }
@@ -291,6 +293,15 @@ struct IrisCtx {
     uint32_t resumeCount = 0u;
     uint32_t pcBusyStreak = 0u;
 
+    /* Round 24B: APSS RSC DRV-2 SLEEP_TCS (TCS 3..4) & WAKE_TCS (TCS 5..6) controller. */
+    uint32_t sleepTcsAutoMask = 0u;
+    uint32_t sleepTcsCurMask = 0u;
+    volatile uint32_t sleepTcsArmed = 0u;
+    uint32_t sleepTcsArmCount = 0u;
+    uint32_t sleepTcsDisarmCount = 0u;
+    int32_t  sleepTcsLastRc = 0;
+    uint64_t sleepTcsScreenOffAtUs = 0u;
+
     EldenIrisHfi hfi;
     EldenIrisHfiOps hfiOps;
 
@@ -301,6 +312,9 @@ struct IrisCtx {
     uint8_t cmdPktBuf[IRIS_HFI_CORE_PKT_MAX];
     uint8_t msgPktBuf[IRIS_HFI_CORE_PKT_MAX];
 };
+
+static int irisProgramSleepTcsLocked(IrisCtx *c, uint32_t mask);
+static int irisDisarmSleepTcsLocked(IrisCtx *c);
 
 /* ---------- RPMh callbacks ---------- */
 static uint32_t rpmhRd(void *ctx, uint32_t off)
@@ -804,6 +818,27 @@ static int irisVoteRpmh(IrisCtx *c)
 
     rc = irisVoteRpmhPower(c, true);
     if (rc) return rc;
+
+    /* Ensure DRV-2 holds active mx.lvl/cx.lvl = NOM (0x100) for UFS 4.0 @ 403 MHz (sm8750.dtsi)
+     * independent of Wi-Fi boot timing; APSS RSC SLEEP_TCS drops cx/mx to 0 during dark SS3. */
+    {
+        Sm8750RpmhArc mxArc = {}, cxArc = {};
+        unsigned mxCnt = 0u, cxCnt = 0u;
+        uint32_t mxNom = 5u, cxNom = 5u;
+        if (Sm8750CmdDbArc(&c->cmdDb, "mx.lvl", &mxArc.addr, mxArc.vlvl, &mxCnt) == 0 && mxCnt >= 2u &&
+            Sm8750CmdDbArc(&c->cmdDb, "cx.lvl", &cxArc.addr, cxArc.vlvl, &cxCnt) == 0 && cxCnt >= 2u) {
+            mxArc.count = (uint8_t)mxCnt; mxArc.present = 1u;
+            cxArc.count = (uint8_t)cxCnt; cxArc.present = 1u;
+            if (Sm8750RpmhArcLevel(&mxArc, 0x100u, &mxNom) == 0 &&
+                Sm8750RpmhArcLevel(&cxArc, 0x100u, &cxNom) == 0) {
+                Sm8750RpmhIo rscIo = { &c->rsc, rpmhRd, rpmhWr, rpmhDelay };
+                Sm8750RpmhResult res = {};
+                const Sm8750RpmhCmd cmds[2] = { { mxArc.addr, mxNom }, { cxArc.addr, cxNom } };
+                int crc = Sm8750RpmhWriteActive(&rscIo, cmds, 2u, 0x3u, &res);
+                printf("ELDEN-IRIS: UFS-safe active floor mx=%u cx=%u rc=%d\n", mxNom, cxNom, crc);
+            }
+        }
+    }
 
     printf("ELDEN-IRIS: RPMh OK mxc=0x%x(hlvl=%u) mmcx=0x%x(hlvl=%u/idle=%u) MM1=0x%x(cmd=0x%08x) MM0=0x%x(cmd=0x%08x)\n",
            mxc.addr, mxcHlvl, mmcx.addr, mmcxHlvl, mmcxIdleHlvl, mm1Addr, mm1Cmd, c->mm0Addr, c->mm0ActiveCmd);
@@ -2617,6 +2652,7 @@ static void irisThreadEntry(void *param, wait_result_t)
            c->encEnabled, c->pmEnabled, c->pmMask, c->numOutSlots);
 
     /* Persistent MSGQ + SPI 206 event loop + 0-session runtime PM collapse. */
+    c->sleepTcsAutoMask = readConfigU32("elden-sleeptcs", 0x07u);
     for (;;) {
         const bool isPowered = (__atomic_load_n(&c->powered, __ATOMIC_ACQUIRE) != 0u);
         bool gotAny = false;
@@ -2694,6 +2730,24 @@ static void irisThreadEntry(void *param, wait_result_t)
                 }
                 if (__atomic_load_n(&c->powered, __ATOMIC_ACQUIRE) == 0u) {
                     waitMs = 60000u;
+                    const bool scrOff = (__atomic_load_n(&c->screenOff, __ATOMIC_ACQUIRE) != 0u);
+                    if (scrOff && c->sleepTcsAutoMask != 0u &&
+                        __atomic_load_n(&c->sleepTcsArmed, __ATOMIC_ACQUIRE) == 0u) {
+                        const uint64_t now = nowUs();
+                        const uint64_t due = c->sleepTcsScreenOffAtUs + 2000000ULL;
+                        if (now >= due) {
+                            IOLockLock(c->pwrLock);
+                            if (__atomic_load_n(&c->screenOff, __ATOMIC_ACQUIRE) != 0u &&
+                                c->sleepTcsAutoMask != 0u &&
+                                __atomic_load_n(&c->sleepTcsArmed, __ATOMIC_ACQUIRE) == 0u) {
+                                (void)irisProgramSleepTcsLocked(c, c->sleepTcsAutoMask);
+                            }
+                            IOLockUnlock(c->pwrLock);
+                        } else {
+                            uint64_t remMs = (due - now + 999ULL) / 1000ULL;
+                            waitMs = (remMs < 50ULL) ? 50u : (remMs > 2000ULL ? 2000u : (uint32_t)remMs);
+                        }
+                    }
                 } else {
                     const uint64_t now = nowUs();
                     const bool scrOff = (__atomic_load_n(&c->screenOff, __ATOMIC_ACQUIRE) != 0u);
@@ -2779,13 +2833,441 @@ extern "C" int elden_disp_mm0_set(int active)
     return rc;
 }
 
+namespace {
+
+static uint32_t cmddbLe16(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8);
+}
+
+static uint32_t cmddbLe32(const uint8_t *p)
+{
+    return cmddbLe16(p) | (cmddbLe16(p + 2) << 16);
+}
+
+static void irisSleepTcsInhibitEnter(void)
+{
+    if (&elden_psci_ss3_inhibit != nullptr)
+        __atomic_fetch_add(&elden_psci_ss3_inhibit, 1u, __ATOMIC_ACQ_REL);
+    if (&elden_psci_in_ss3 != nullptr) {
+        for (unsigned i = 0; i < 200u && __atomic_load_n(&elden_psci_in_ss3, __ATOMIC_ACQUIRE) != 0u; ++i)
+            IODelay(100u);
+    }
+}
+
+static void irisSleepTcsInhibitExit(void)
+{
+    if (&elden_psci_ss3_inhibit != nullptr)
+        __atomic_fetch_sub(&elden_psci_ss3_inhibit, 1u, __ATOMIC_RELEASE);
+}
+
+static int rscWriteChecked(MmioWin &rsc, uint32_t off, uint32_t val)
+{
+    if (rsc.wr32(off, val) != 0) return -5;
+    uint32_t seen = ~val;
+    for (unsigned i = 0; i < 100u; ++i) {
+        if (rsc.rd32(off, &seen) == 0 && seen == val) return 0;
+        IODelay(1u);
+    }
+    return -5;
+}
+
+static int irisRscLayout(MmioWin &rsc, uint32_t *ow, uint32_t *oc, uint32_t *os, uint32_t *oe,
+                         uint32_t *om, uint32_t *stride, uint32_t *ntcs, uint32_t *ncmd)
+{
+    uint32_t hw = 0u, cfg = 0u;
+    if (rsc.rd32(0x00u, &hw) != 0 || rsc.rd32(0x0cu, &cfg) != 0) return -5;
+    const uint32_t major = (hw >> 16) & 0xffu;
+    const uint32_t nT = (cfg >> 12) & 0x3fu;
+    const uint32_t nC = (cfg >> 27) & 0x1fu;
+    if ((major != 2u && major != 3u) || nT < 7u || nC < 4u || nC > 16u) return -95;
+    *ow = (major == 2u) ? 0x10u : 0x20u;
+    *oc = (major == 2u) ? 0x14u : 0x24u;
+    *os = (major == 2u) ? 0x18u : 0x28u;
+    *oe = (major == 2u) ? 0x1cu : 0x2cu;
+    *om = (major == 2u) ? 0x30u : 0x34u;
+    *stride = (major == 2u) ? 20u : 24u;
+    *ntcs = nT;
+    *ncmd = nC;
+    return 0;
+}
+
+static int irisDisarmSleepTcsLocked(IrisCtx *c)
+{
+    if (!c || !c->rsc.va) return -19;
+    uint32_t ow = 0, oc = 0, os = 0, oe = 0, om = 0, st = 0, ntcs = 0, ncmd = 0;
+    int rc = irisRscLayout(c->rsc, &ow, &oc, &os, &oe, &om, &st, &ntcs, &ncmd);
+    if (rc) return rc;
+
+    irisSleepTcsInhibitEnter();
+    Sm8750RpmhIo rscIo = { &c->rsc, rpmhRd, rpmhWr, rpmhDelay };
+    uint32_t waits = 0u;
+    rc = Sm8750RpmhDrv2Acquire(&rscIo, 0x534c5054u /* 'SLPT' */, &waits);
+    if (rc == 0) {
+        for (unsigned t = 3u; t < 7u; ++t) {
+            const uint32_t b = Sm8750RpmhTcsBase + t * Sm8750RpmhTcsStride;
+            int r1 = rscWriteChecked(c->rsc, b + oc, 0u);
+            int r2 = rscWriteChecked(c->rsc, b + oe, 0u);
+            int r3 = rscWriteChecked(c->rsc, b + ow, 0u);
+            if (!rc) rc = r1 ? r1 : (r2 ? r2 : r3);
+        }
+        Sm8750RpmhDrv2Release();
+    }
+    irisSleepTcsInhibitExit();
+
+    __atomic_store_n(&c->sleepTcsArmed, 0u, __ATOMIC_RELEASE);
+    c->sleepTcsCurMask = 0u;
+    c->sleepTcsDisarmCount++;
+    c->sleepTcsLastRc = rc;
+    printf("ELDEN-SLEEPTCS: disarmed rc=%d waits=%u count=%u\n", rc, waits, c->sleepTcsDisarmCount);
+    return rc;
+}
+
+static bool irisResolveArcHlvl(const Sm8750CmdDb *db, const char *name, uint32_t wantVlvl,
+                               uint32_t *outAddr, uint32_t *outHlvl)
+{
+    Sm8750RpmhArc arc = {};
+    unsigned cnt = 0u;
+    int rc = Sm8750CmdDbArc(db, name, &arc.addr, arc.vlvl, &cnt);
+    if (rc == Sm8750RpmhOk && cnt > 0u) {
+        arc.count = (uint8_t)cnt;
+        arc.present = 1u;
+        *outAddr = arc.addr;
+        if (wantVlvl == 0u) { *outHlvl = 0u; return true; }
+        if (Sm8750RpmhArcLevel(&arc, wantVlvl, outHlvl) != 0)
+            (void)Sm8750RpmhArcTop(&arc, outHlvl);
+        return true;
+    }
+    Sm8750CmdDbEntry e = {};
+    if (Sm8750CmdDbFind(db, name, Sm8750CmdDbSlaveArc, &e) == Sm8750RpmhOk && e.addr) {
+        *outAddr = e.addr;
+        *outHlvl = wantVlvl;
+        return true;
+    }
+    return false;
+}
+
+static int irisProgramSleepTcsLocked(IrisCtx *c, uint32_t mask)
+{
+    if (!c || !c->rsc.va || c->cmdDb.bytes != Sm8750CmdDbBytes) return -19;
+    if (mask == 0u) return irisDisarmSleepTcsLocked(c);
+
+    uint32_t ow = 0, oc = 0, os = 0, oe = 0, om = 0, st = 0, ntcs = 0, ncmd = 0;
+    int rc = irisRscLayout(c->rsc, &ow, &oc, &os, &oe, &om, &st, &ntcs, &ncmd);
+    if (rc) return rc;
+
+    Sm8750RpmhCmd sleepCmds[32] = {};
+    Sm8750RpmhCmd wakeCmds[32] = {};
+    unsigned sn = 0u, wn = 0u;
+    auto pushSleep = [&](uint32_t addr, uint32_t data) {
+        if (addr && sn < 32u) sleepCmds[sn++] = { addr, data };
+    };
+    auto pushWake = [&](uint32_t addr, uint32_t data) {
+        if (addr && wn < 32u) wakeCmds[wn++] = { addr, data };
+    };
+
+    /* Resolve optional resources from cmd-db. */
+    uint32_t xoAddr = 0u, xoHlvl = 3u;
+    const bool hasXo = irisResolveArcHlvl(&c->cmdDb, "xo.lvl", 3u, &xoAddr, &xoHlvl);
+    uint32_t mxAddr = 0u, mxNom = 5u, cxAddr = 0u, cxNom = 5u;
+    const bool hasMx = irisResolveArcHlvl(&c->cmdDb, "mx.lvl", 0x100u, &mxAddr, &mxNom);
+    const bool hasCx = irisResolveArcHlvl(&c->cmdDb, "cx.lvl", 0x100u, &cxAddr, &cxNom);
+    uint32_t mmcxAddr = 0u, mmcxDark = 1u, mxcAddr = 0u, mxcZero = 0u;
+    const bool hasMmcx = irisResolveArcHlvl(&c->cmdDb, "mmcx.lvl", 0x30u, &mmcxAddr, &mmcxDark);
+    const bool hasMxc = irisResolveArcHlvl(&c->cmdDb, "mxc.lvl", 0u, &mxcAddr, &mxcZero);
+    uint32_t ebiAddr = 0u, ebiWake = 0u, lcxAddr = 0u, lcxWake = 0u, lmxAddr = 0u, lmxWake = 0u;
+    const bool hasEbi = irisResolveArcHlvl(&c->cmdDb, "ebi.lvl", 0x40u, &ebiAddr, &ebiWake);
+    const bool hasLcx = irisResolveArcHlvl(&c->cmdDb, "lcx.lvl", 0x100u, &lcxAddr, &lcxWake);
+    const bool hasLmx = irisResolveArcHlvl(&c->cmdDb, "lmx.lvl", 0x100u, &lmxAddr, &lmxWake);
+
+    /* ---- WAKE order: XO -> MX -> CX -> MMCX -> LMX/LCX/EBI -> active BCMs ---- */
+    if ((mask & 0x04u) && hasXo) {
+        /* Linux clk-rpmh.c DEFINE_CLK_RPMH_ARC(bi_tcxo, "xo.lvl", 0x3, 2): active = 3. */
+        pushWake(xoAddr, 3u);
+    }
+    if (mask & 0x02u) {
+        if (hasMx) pushWake(mxAddr, mxNom);
+        if (hasCx) pushWake(cxAddr, cxNom);
+    }
+    if ((mask & 0x80u) && hasMmcx) {
+        /* Only touch mmcx.lvl when bit 0x80 is explicitly requested (requires full MDSS GDSC collapse;
+         * Display Level A keeps MDSS_GDSC + DSI0/1 PLLs alive at mmcx=0x38 MIN_SVS). */
+        pushWake(mmcxAddr, c->mmcxCurHlvl ? c->mmcxCurHlvl : mmcxDark);
+    }
+    if (mask & 0x08u) {
+        if (hasLmx) pushWake(lmxAddr, lmxWake);
+        if (hasLcx) pushWake(lcxAddr, lcxWake);
+        if (hasEbi) pushWake(ebiAddr, ebiWake);
+    }
+    if (mask & 0x01u) {
+        static const struct { const char *name; uint32_t wakeData; } kWakeBcms[] = {
+            { "SH0", 0x60004001u }, /* commit=1 valid=1 x=1 y=1 */
+            { "MC0", 0x60004001u }, /* commit=1 valid=1 x=1 y=1 */
+            { "CN0", Sm8750RpmhCn0On }, /* 0x60000001 */
+            { "SN4", 0x60004001u }, /* commit=1 valid=1 x=1 y=1 */
+            { "SH1", 0x60000001u }, /* commit=1 valid=1 x=0 y=1 */
+        };
+        for (unsigned i = 0; i < 5u; ++i) {
+            Sm8750CmdDbEntry e = {};
+            if (Sm8750CmdDbFind(&c->cmdDb, kWakeBcms[i].name, Sm8750CmdDbSlaveBcm, &e) == Sm8750RpmhOk)
+                pushWake(e.addr, kWakeBcms[i].wakeData);
+        }
+    }
+
+    /* ---- SLEEP order: BCMs -> idle subsystem ARCs -> MXC -> EBI/LCX/LMX -> CX -> MX -> XO ---- */
+    if (mask & 0x01u) {
+        static const char *const kSleepBcms[] = { "SN4", "SH1", "MM0", "MM1", "CN0", "ACV", "SH0", "MC0" };
+        for (unsigned i = 0; i < 8u; ++i) {
+            Sm8750CmdDbEntry e = {};
+            if (Sm8750CmdDbFind(&c->cmdDb, kSleepBcms[i], Sm8750CmdDbSlaveBcm, &e) == Sm8750RpmhOk)
+                pushSleep(e.addr, Sm8750BcmCommand(1, 0, 0u, 0u));
+        }
+    }
+    if (mask & 0x40u) {
+        static const char *const kIdleArcs[] = { "gfx.lvl", "gmxc.lvl", "gbx.lvl", "nsp.lvl", "nsp2.lvl" };
+        for (unsigned i = 0; i < 5u; ++i) {
+            Sm8750CmdDbEntry e = {};
+            if (Sm8750CmdDbFind(&c->cmdDb, kIdleArcs[i], Sm8750CmdDbSlaveArc, &e) == Sm8750RpmhOk)
+                pushSleep(e.addr, 0u);
+        }
+    }
+    if ((mask & 0x80u) && hasMmcx) {
+        pushSleep(mmcxAddr, 0u);
+    }
+    if (mask & 0x02u) {
+        if (hasMxc)  pushSleep(mxcAddr, 0u);
+    }
+    if (mask & 0x08u) {
+        if (hasEbi) pushSleep(ebiAddr, 0u);
+        if (hasLcx) pushSleep(lcxAddr, 0u);
+        if (hasLmx) pushSleep(lmxAddr, 0u);
+    }
+    if (mask & 0x02u) {
+        if (hasCx) pushSleep(cxAddr, 0u);
+        if (hasMx) pushSleep(mxAddr, 0u);
+    }
+    if ((mask & 0x04u) && hasXo) {
+        pushSleep(xoAddr, 0u);
+    }
+
+    if (sn == 0u || wn == 0u || sn > 2u * ncmd || wn > 2u * ncmd) {
+        printf("ELDEN-SLEEPTCS: invalid plan mask=0x%x sn=%u wn=%u ncmd=%u\n", mask, sn, wn, ncmd);
+        return -22;
+    }
+
+    irisSleepTcsInhibitEnter();
+    Sm8750RpmhIo rscIo = { &c->rsc, rpmhRd, rpmhWr, rpmhDelay };
+    uint32_t waits = 0u;
+    rc = Sm8750RpmhDrv2Acquire(&rscIo, 0x534c5054u /* 'SLPT' */, &waits);
+    if (rc == 0) {
+        /* Confirm ACTIVE TCS 0..2 are idle before touching SLEEP/WAKE TCS 3..6. */
+        for (unsigned t = 0; t < 3u; ++t) {
+            const uint32_t b = Sm8750RpmhTcsBase + t * Sm8750RpmhTcsStride;
+            uint32_t ctrl = 0, en = 0, stat = 0;
+            (void)c->rsc.rd32(b + oc, &ctrl);
+            (void)c->rsc.rd32(b + oe, &en);
+            (void)c->rsc.rd32(b + os, &stat);
+            if (ctrl != 0u || en != 0u || stat != 1u) { rc = -16; break; }
+        }
+        /* Clear TCS 3..6 first (exact Linux tcs_invalidate). */
+        for (unsigned t = 3u; !rc && t < 7u; ++t) {
+            const uint32_t b = Sm8750RpmhTcsBase + t * Sm8750RpmhTcsStride;
+            rc = rscWriteChecked(c->rsc, b + oc, 0u);
+            if (!rc) rc = rscWriteChecked(c->rsc, b + oe, 0u);
+            if (!rc) rc = rscWriteChecked(c->rsc, b + ow, 0u);
+        }
+        /* Program SLEEP_TCS (TCS 3, spill to TCS 4). */
+        const uint32_t sleepMsgId = (mask & 0x20u) ? 0x00010108u : 0x00010008u;
+        for (unsigned slot = 0; !rc && slot < 2u; ++slot) {
+            const unsigned offIdx = slot * ncmd;
+            if (offIdx >= sn) break;
+            const unsigned cnt = (sn - offIdx > ncmd) ? ncmd : (sn - offIdx);
+            const uint32_t b = Sm8750RpmhTcsBase + (3u + slot) * Sm8750RpmhTcsStride;
+            for (unsigned i = 0; !rc && i < cnt; ++i) {
+                const uint32_t a = b + om + i * st;
+                rc = rscWriteChecked(c->rsc, a, sleepMsgId);
+                if (!rc) rc = rscWriteChecked(c->rsc, a + 4u, sleepCmds[offIdx + i].addr);
+                if (!rc) rc = rscWriteChecked(c->rsc, a + 8u, sleepCmds[offIdx + i].data);
+            }
+            if (!rc) rc = rscWriteChecked(c->rsc, b + ow, 0u);
+            if (!rc) rc = rscWriteChecked(c->rsc, b + oc, 0u);
+            if (!rc) rc = rscWriteChecked(c->rsc, b + oe, (1u << cnt) - 1u);
+        }
+        /* Program WAKE_TCS (TCS 5, spill to TCS 6). */
+        for (unsigned slot = 0; !rc && slot < 2u; ++slot) {
+            const unsigned offIdx = slot * ncmd;
+            if (offIdx >= wn) break;
+            const unsigned cnt = (wn - offIdx > ncmd) ? ncmd : (wn - offIdx);
+            const uint32_t b = Sm8750RpmhTcsBase + (5u + slot) * Sm8750RpmhTcsStride;
+            const uint32_t maskBits = (1u << cnt) - 1u;
+            for (unsigned i = 0; !rc && i < cnt; ++i) {
+                const uint32_t a = b + om + i * st;
+                rc = rscWriteChecked(c->rsc, a, 0x00010108u); /* WRITE | RESP_REQ | 8 */
+                if (!rc) rc = rscWriteChecked(c->rsc, a + 4u, wakeCmds[offIdx + i].addr);
+                if (!rc) rc = rscWriteChecked(c->rsc, a + 8u, wakeCmds[offIdx + i].data);
+            }
+            if (!rc) rc = rscWriteChecked(c->rsc, b + ow, (mask & 0x10u) ? maskBits : 0u);
+            if (!rc) rc = rscWriteChecked(c->rsc, b + oc, 0u);
+            if (!rc) rc = rscWriteChecked(c->rsc, b + oe, maskBits);
+        }
+        if (rc != 0) {
+            for (unsigned t = 3u; t < 7u; ++t) {
+                const uint32_t b = Sm8750RpmhTcsBase + t * Sm8750RpmhTcsStride;
+                (void)rscWriteChecked(c->rsc, b + oe, 0u);
+            }
+        }
+        Sm8750RpmhDrv2Release();
+    }
+    irisSleepTcsInhibitExit();
+
+    c->sleepTcsLastRc = rc;
+    if (rc == 0) {
+        __atomic_store_n(&c->sleepTcsArmed, 1u, __ATOMIC_RELEASE);
+        c->sleepTcsCurMask = mask;
+        c->sleepTcsArmCount++;
+    } else {
+        __atomic_store_n(&c->sleepTcsArmed, 0u, __ATOMIC_RELEASE);
+        c->sleepTcsCurMask = 0u;
+    }
+    printf("ELDEN-SLEEPTCS: armed mask=0x%x rc=%d sleep=%u wake=%u waits=%u xo=0x%x mx=0x%x(%u) cx=0x%x(%u) mmcx=0x%x(%u)\n",
+           mask, rc, sn, wn, waits, xoAddr, mxAddr, mxNom, cxAddr, cxNom, mmcxAddr,
+           c->mmcxCurHlvl ? c->mmcxCurHlvl : mmcxDark);
+    return rc;
+}
+
+static void irisDumpCmdDb(const Sm8750CmdDb *db, const char *filter)
+{
+    if (!db || db->bytes != Sm8750CmdDbBytes) {
+        printf("ELDEN-CMDDB: unavailable\n");
+        return;
+    }
+    const bool wantArc = (!filter || !filter[0] || !strcmp(filter, "all") || !strcmp(filter, "arc"));
+    const bool wantBcm = (!filter || !filter[0] || !strcmp(filter, "all") || !strcmp(filter, "bcm"));
+    const bool wantVrm = (!filter || !filter[0] || !strcmp(filter, "all") || !strcmp(filter, "vrm"));
+    printf("ELDEN-CMDDB: ver=0x%08x magic=0x%08x\n", cmddbLe32(db->snapshot), cmddbLe32(db->snapshot + 4));
+    for (unsigned s = 0; s < Sm8750CmdDbSlaves; ++s) {
+        const uint8_t *h = db->snapshot + 8u + 16u * s;
+        const uint32_t slv = cmddbLe16(h);
+        if (!slv) break;
+        const uint32_t tbl = Sm8750CmdDbDataOffset + cmddbLe16(h + 2);
+        const uint32_t dat = Sm8750CmdDbDataOffset + cmddbLe16(h + 4);
+        const uint32_t cnt = cmddbLe16(h + 6);
+        printf("ELDEN-CMDDB: slave=%u entries=%u\n", slv, cnt);
+        if (tbl > db->bytes || cnt > (db->bytes - tbl) / Sm8750CmdDbEntryBytes || dat > db->bytes) continue;
+        if (slv == Sm8750CmdDbSlaveVrm && wantVrm) {
+            char line[160];
+            size_t pos = 0;
+            unsigned inLine = 0;
+            for (uint32_t n = 0; n < cnt; ++n) {
+                const uint8_t *e = db->snapshot + tbl + Sm8750CmdDbEntryBytes * n;
+                char nm[9] = {};
+                memcpy(nm, e, 8);
+                const uint32_t addr = cmddbLe32(e + 16);
+                pos += (size_t)snprintf(line + pos, sizeof(line) - pos, "%s%-8s=0x%05x",
+                                        inLine ? " " : "", nm, addr);
+                inLine++;
+                if (inLine == 4u || n + 1u == cnt) {
+                    printf("ELDEN-CMDDB: VRM %s\n", line);
+                    pos = 0; inLine = 0;
+                }
+            }
+            continue;
+        }
+        for (uint32_t n = 0; n < cnt; ++n) {
+            const uint8_t *e = db->snapshot + tbl + Sm8750CmdDbEntryBytes * n;
+            char nm[9] = {};
+            memcpy(nm, e, 8);
+            const uint32_t addr = cmddbLe32(e + 16);
+            const uint32_t auxLen = cmddbLe16(e + 20);
+            const uint32_t auxOff = dat + cmddbLe16(e + 22);
+            if (slv == Sm8750CmdDbSlaveArc && wantArc) {
+                char lvls[128] = {};
+                size_t p = 0;
+                const uint32_t n16 = (auxOff <= db->bytes && auxLen <= db->bytes - auxOff) ? (auxLen / 2u) : 0u;
+                for (uint32_t k = 0; k < n16 && k < 16u; ++k) {
+                    const uint32_t v = cmddbLe16(db->snapshot + auxOff + 2u * k);
+                    if (k > 0u && v == 0u && cmddbLe16(db->snapshot + auxOff + 2u * (k - 1u)) != 0u) break;
+                    p += (size_t)snprintf(lvls + p, sizeof(lvls) - p, "%s0x%x", k ? "," : "", v);
+                }
+                printf("ELDEN-CMDDB: ARC %-8s addr=0x%06x aux=%u [%s]\n", nm, addr, auxLen, lvls);
+            } else if (slv == Sm8750CmdDbSlaveBcm && wantBcm) {
+                uint32_t unit = 0u, w = 0u, vcd = 0u;
+                if (auxLen >= 8u && auxOff <= db->bytes && auxLen <= db->bytes - auxOff) {
+                    unit = cmddbLe32(db->snapshot + auxOff);
+                    w = cmddbLe16(db->snapshot + auxOff + 4u);
+                    vcd = db->snapshot[auxOff + 6u];
+                }
+                printf("ELDEN-CMDDB: BCM %-8s addr=0x%06x aux=%u unit=%u w=%u vcd=%u\n",
+                       nm, addr, auxLen, unit, w, vcd);
+            }
+        }
+    }
+    printf("ELDEN-CMDDB: end\n");
+}
+
+} // namespace
+
+static unsigned parseU32Simple(const char *s, unsigned fallback);
+
 extern "C" void elden_iris_set_screen_off(int off)
 {
     IrisCtx *c = __atomic_load_n(&gIrisCtx, __ATOMIC_ACQUIRE);
     if (!c || reinterpret_cast<uintptr_t>(c) <= 1u) return;
     __atomic_store_n(&c->screenOff, off ? 1u : 0u, __ATOMIC_RELEASE);
-    if (off)
+    if (off) {
+        c->sleepTcsScreenOffAtUs = nowUs();
         thread_wakeup((event_t)&c->wakeToken);
+    } else if (__atomic_load_n(&c->sleepTcsArmed, __ATOMIC_ACQUIRE) != 0u && c->pwrLock) {
+        IOLockLock(c->pwrLock);
+        if (__atomic_load_n(&c->sleepTcsArmed, __ATOMIC_ACQUIRE) != 0u)
+            (void)irisDisarmSleepTcsLocked(c);
+        IOLockUnlock(c->pwrLock);
+    }
+}
+
+extern "C" void elden_sleeptcs_command(const char *args)
+{
+    IrisCtx *c = __atomic_load_n(&gIrisCtx, __ATOMIC_ACQUIRE);
+    if (!c || reinterpret_cast<uintptr_t>(c) <= 1u || !c->pwrLock) {
+        printf("ELDEN-SLEEPTCS: not ready\n");
+        return;
+    }
+    const char *a = (args && args[0]) ? args : "status";
+    while (*a == ' ') a++;
+    if (!strncmp(a, "cmddb", 5) && (a[5] == 0 || a[5] == ' ')) {
+        const char *f = a[5] ? a + 6 : "all";
+        while (*f == ' ') f++;
+        irisDumpCmdDb(&c->cmdDb, f);
+        return;
+    }
+    if (!strncmp(a, "arm ", 4)) {
+        const uint32_t m = parseU32Simple(a + 4, 0x07u);
+        IOLockLock(c->pwrLock);
+        (void)irisProgramSleepTcsLocked(c, m);
+        IOLockUnlock(c->pwrLock);
+        return;
+    }
+    if (!strcmp(a, "disarm")) {
+        IOLockLock(c->pwrLock);
+        (void)irisDisarmSleepTcsLocked(c);
+        IOLockUnlock(c->pwrLock);
+        return;
+    }
+    if (!strncmp(a, "auto ", 5)) {
+        const uint32_t m = parseU32Simple(a + 5, 0u);
+        IOLockLock(c->pwrLock);
+        c->sleepTcsAutoMask = m;
+        if (m == 0u && __atomic_load_n(&c->sleepTcsArmed, __ATOMIC_ACQUIRE) != 0u)
+            (void)irisDisarmSleepTcsLocked(c);
+        IOLockUnlock(c->pwrLock);
+        printf("ELDEN-SLEEPTCS: auto=0x%x\n", m);
+        return;
+    }
+    printf("ELDEN-SLEEPTCS: armed=%u cur=0x%x auto=0x%x arms=%u disarms=%u last_rc=%d scrOff=%u\n",
+           __atomic_load_n(&c->sleepTcsArmed, __ATOMIC_ACQUIRE),
+           c->sleepTcsCurMask, c->sleepTcsAutoMask,
+           c->sleepTcsArmCount, c->sleepTcsDisarmCount, c->sleepTcsLastRc,
+           __atomic_load_n(&c->screenOff, __ATOMIC_ACQUIRE));
 }
 
 static unsigned parseU32Simple(const char *s, unsigned fallback)

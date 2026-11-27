@@ -1,6 +1,6 @@
 version = 1
 [boot]
-timeout = 5
+timeout = 2
 default = "xnu"
 auto_confirm_selection = true
 [ui]

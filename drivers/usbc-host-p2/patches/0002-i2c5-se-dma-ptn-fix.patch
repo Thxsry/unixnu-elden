@@ -1,0 +1,295 @@
+--- a/EldenUsbHostHw.h	2026-11-27 17:27:50
++++ b/EldenUsbHostHw.h	2026-11-27 17:27:50
+@@ -266,11 +266,33 @@
+ #define ELDEN_GENI_RX_FIFO              0x780u
+ #define ELDEN_GENI_RX_FIFO_STATUS       0x804u
+ #define ELDEN_GENI_TX_WATERMARK         0x80cu
++#define ELDEN_GENI_DMA_TX_PTR_L         0xc30u
++#define ELDEN_GENI_DMA_TX_PTR_H         0xc34u
++#define ELDEN_GENI_DMA_TX_ATTR          0xc38u
++#define ELDEN_GENI_DMA_TX_LEN           0xc3cu
++#define ELDEN_GENI_DMA_TX_IRQ_STAT      0xc40u
++#define ELDEN_GENI_DMA_TX_IRQ_CLR       0xc44u
++#define ELDEN_GENI_DMA_TX_IRQ_EN_SET    0xc4cu
++#define ELDEN_GENI_DMA_TX_FSM_RST       0xc58u
++#define ELDEN_GENI_DMA_RX_PTR_L         0xd30u
++#define ELDEN_GENI_DMA_RX_PTR_H         0xd34u
++#define ELDEN_GENI_DMA_RX_ATTR          0xd38u
++#define ELDEN_GENI_DMA_RX_LEN           0xd3cu
++#define ELDEN_GENI_DMA_RX_IRQ_STAT      0xd40u
++#define ELDEN_GENI_DMA_RX_IRQ_CLR       0xd44u
++#define ELDEN_GENI_DMA_RX_IRQ_EN_SET    0xd4cu
++#define ELDEN_GENI_DMA_RX_FSM_RST       0xd58u
+ #define ELDEN_GENI_GSI_EVENT_EN         0xe18u
+ #define ELDEN_GENI_SE_IRQ_EN            0xe1cu
+ #define ELDEN_GENI_DMA_GENERAL_CFG      0xe30u
+ 
++#define ELDEN_GENI_DMA_DONE             (1u << 0)
++#define ELDEN_GENI_DMA_EOT              (1u << 1)
++#define ELDEN_GENI_DMA_SBE              (1u << 2)
++#define ELDEN_GENI_DMA_RESET_DONE       (1u << 3)
+ #define ELDEN_GENI_PROTO_I2C            3u
++#define ELDEN_GENI_I2C_CLK_100K         ((7u << 4) | 1u)
++#define ELDEN_GENI_I2C_SCL_100K         ((10u << 20) | (11u << 10) | 26u)
+ #define ELDEN_GENI_I2C_CLK_400K         ((2u << 4) | 1u)
+ #define ELDEN_GENI_I2C_SCL_400K         ((5u << 20) | (11u << 10) | 22u)
+ 
+@@ -348,6 +370,13 @@
+     void (*delay_us)(void *ctx, unsigned us);
+     void (*barrier)(void *ctx);
+     int (*gcc_lock)(void *ctx, bool acquire);
++    /* Optional SE-DMA bounce buffer & cache hooks (required when GENI_IF_DISABLE_RO & 1 == 1 on TB322FC). */
++    uint8_t *i2c5_dma_tx_virt;
++    uint64_t i2c5_dma_tx_phys;
++    uint8_t *i2c5_dma_rx_virt;
++    uint64_t i2c5_dma_rx_phys;
++    void (*dma_cache_clean)(void *ctx, uint64_t phys, uint32_t len);
++    void (*dma_cache_invalidate)(void *ctx, uint64_t phys, uint32_t len);
+ } EldenUsbHostIo;
+ 
+ typedef struct {
+@@ -474,11 +503,14 @@
+     /* I2C5 (QUPv3 Wrap1 SE5) state */
+     bool i2c5_clocks_on;
+     bool i2c5_ready;
++    bool i2c5_dma_mode;
+     uint32_t i2c5_added_votes;
+     uint32_t i2c5_se_fw;
++    uint32_t i2c5_if_disable;
+     uint32_t i2c5_transfers;
+     uint32_t i2c5_failures;
+     uint32_t i2c5_last_irq_status;
++    uint32_t i2c5_last_dma_irq_status;
+ 
+     /* xHCI operational snapshot */
+     EldenXhciCaps caps;
+--- a/EldenUsbHostHw.c	2026-11-27 17:27:50
++++ b/EldenUsbHostHw.c	2026-11-27 17:27:50
+@@ -418,30 +418,39 @@
+         return ELDEN_USBH_ERR_IO;
+     }
+ 
+-    /* 5. Verify GENI I2C firmware on SE5 and configure FIFO poll mode (GIC SPI 358 stays masked). */
++    /* 5. Verify GENI I2C firmware on SE5. On TB322FC, qupv3fw sets GENI_IF_DISABLE_RO bit 0
++     * (FIFO_IF_DISABLE=1) on Wrap1 SE5 (0x00a94000); use GENI SE-DMA when FIFO is disabled. */
+     hw->i2c5_se_fw = rd32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_FW_REVISION);
+-    if (((hw->i2c5_se_fw >> 8) & 0xffu) != ELDEN_GENI_PROTO_I2C ||
+-        (rd32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_IF_DISABLE) & 1u) != 0u) {
++    hw->i2c5_if_disable = rd32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_IF_DISABLE);
++    if (hw->i2c5_se_fw == UINT32_MAX || hw->i2c5_if_disable == UINT32_MAX ||
++        ((hw->i2c5_se_fw >> 8) & 0xffu) != ELDEN_GENI_PROTO_I2C) {
++        (void)elden_usbh_i2c5_release(hw);
++        return ELDEN_USBH_ERR_NODEV;
++    }
++
++    const bool fifo_disabled = (hw->i2c5_if_disable & 1u) != 0u;
++    const bool has_dma = hw->io.i2c5_dma_tx_virt && hw->io.i2c5_dma_rx_virt &&
++                         hw->io.i2c5_dma_tx_phys != 0ULL && hw->io.i2c5_dma_rx_phys != 0ULL;
++    if (fifo_disabled && !has_dma) {
+         (void)elden_usbh_i2c5_release(hw);
+         return ELDEN_USBH_ERR_NODEV;
+     }
+ 
+     geni_abort_if_busy(hw);
++    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_CGC_CTRL,
++         rd32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_CGC_CTRL) | 0x7fu);
++    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_GENERAL_CFG,
++         rd32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_GENERAL_CFG) | 0x1eu);
++    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_OUTPUT_CTRL, 0x7fu);
++    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_FORCE_DEFAULT, 1u);
++    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_GSI_EVENT_EN, 0u);
++    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_CLK_SEL, 0u);
+     if ((rd32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_CLK_CFG) & 1u) == 0u ||
+         rd32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_SCL_COUNTERS) == 0u) {
+-        wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_CGC_CTRL,
+-             rd32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_CGC_CTRL) | 0x7fu);
+-        wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_GENERAL_CFG,
+-             rd32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_GENERAL_CFG) | 0xfu);
+-        wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_OUTPUT_CTRL, 0x7fu);
+-        wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_FORCE_DEFAULT, 1u);
+-        wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_GSI_EVENT_EN, 0u);
+-        wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_CLK_SEL, 0u);
+-        wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_CLK_CFG, ELDEN_GENI_I2C_CLK_400K);
+-        wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_SCL_COUNTERS, ELDEN_GENI_I2C_SCL_400K);
++        wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_CLK_CFG, ELDEN_GENI_I2C_CLK_100K);
++        wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_SCL_COUNTERS, ELDEN_GENI_I2C_SCL_100K);
+     }
+ 
+-    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_MODE, 0u);
+     /* 8-bit words, 4 per FIFO word, LSB first (matches GeniI2c.c). */
+     wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_TX_PACK0, 0x7f8feu);
+     wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_TX_PACK1, 0xffefeu);
+@@ -451,9 +460,21 @@
+     wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_TX_WATERMARK, 0u);
+     wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_SE_IRQ_EN, 0u); /* poll mode: keep SPI masked */
+     wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_M_IRQ_CLEAR, 0xffffffffu);
++    if (fifo_disabled) {
++        wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_MODE, 1u);
++        wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_TX_IRQ_CLR, 0xffffffffu);
++        wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_RX_IRQ_CLR, 0xffffffffu);
++        wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_TX_IRQ_EN_SET,
++             ELDEN_GENI_DMA_DONE | ELDEN_GENI_DMA_EOT | ELDEN_GENI_DMA_SBE);
++        wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_RX_IRQ_EN_SET,
++             ELDEN_GENI_DMA_DONE | ELDEN_GENI_DMA_EOT | ELDEN_GENI_DMA_SBE);
++    } else {
++        wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_MODE, 0u);
++    }
+     wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_M_IRQ_EN, GENI_M_IRQ_WANTED);
+     mb(hw);
+ 
++    hw->i2c5_dma_mode = fifo_disabled;
+     hw->i2c5_ready = true;
+     return ELDEN_USBH_OK;
+ }
+@@ -502,15 +523,139 @@
+         if (st != UINT32_MAX && st) {
+             wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_M_IRQ_CLEAR, st);
+             if (st & GENI_M_CMD_ABORT) break;
++        }
++        udelay(hw, 10u);
++    }
++    return ELDEN_USBH_ERR_TIMEOUT;
++}
++
++static void geni_dma_fsm_reset(EldenUsbHostHw *hw, bool is_tx)
++{
++    const uint32_t rst = is_tx ? ELDEN_GENI_DMA_TX_FSM_RST : ELDEN_GENI_DMA_RX_FSM_RST;
++    const uint32_t st  = is_tx ? ELDEN_GENI_DMA_TX_IRQ_STAT : ELDEN_GENI_DMA_RX_IRQ_STAT;
++    const uint32_t clr = is_tx ? ELDEN_GENI_DMA_TX_IRQ_CLR : ELDEN_GENI_DMA_RX_IRQ_CLR;
++    wr32(hw, EldenUsbHostWinI2c5Se, rst, 1u);
++    mb(hw);
++    for (unsigned n = 0; n < 200u; ++n) {
++        const uint32_t v = rd32(hw, EldenUsbHostWinI2c5Se, st);
++        if (v != UINT32_MAX && (v & ELDEN_GENI_DMA_RESET_DONE) != 0u) {
++            wr32(hw, EldenUsbHostWinI2c5Se, clr, v);
++            return;
++        }
++        udelay(hw, 10u);
++    }
++    wr32(hw, EldenUsbHostWinI2c5Se, clr, 0xffffffffu);
++}
++
++static int geni_i2c5_tx_phase_dma(EldenUsbHostHw *hw, uint8_t addr, const uint8_t *bytes,
++                                  uint32_t len, bool hold_stop)
++{
++    memcpy(hw->io.i2c5_dma_tx_virt, bytes, len);
++    if (hw->io.dma_cache_clean) hw->io.dma_cache_clean(hw->io.ctx, hw->io.i2c5_dma_tx_phys, len);
++    mb(hw);
++    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_M_IRQ_CLEAR, 0xffffffffu);
++    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_TX_IRQ_CLR, 0xffffffffu);
++    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_TX_LEN, len);
++    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_M_CMD0,
++         (GENI_OP_WRITE << 27) | ((uint32_t)(addr & 0x7fu) << 9) |
++         (hold_stop ? GENI_STOP_STRETCH : 0u));
++    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_TX_PTR_L, (uint32_t)(hw->io.i2c5_dma_tx_phys & 0xffffffffULL));
++    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_TX_PTR_H, (uint32_t)(hw->io.i2c5_dma_tx_phys >> 32));
++    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_TX_ATTR, 0u);
++    mb(hw);
++    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_TX_LEN, len);
++    mb(hw);
++
++    bool dma_done = false, cmd_done = false;
++    for (unsigned n = 0; n < 1000u; ++n) {
++        const uint32_t dst = rd32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_TX_IRQ_STAT);
++        const uint32_t mst = rd32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_M_IRQ_STATUS);
++        if (dst == UINT32_MAX || mst == UINT32_MAX) {
++            hw->i2c5_last_dma_irq_status = dst;
++            hw->i2c5_last_irq_status = mst;
++            hw->i2c5_ready = false;
++            return ELDEN_USBH_ERR_IO;
++        }
++        if (dst) wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_TX_IRQ_CLR, dst);
++        if (mst) wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_M_IRQ_CLEAR, mst);
++        if ((dst & ELDEN_GENI_DMA_SBE) != 0u || (mst & GENI_M_ERRORS) != 0u) {
++            hw->i2c5_last_dma_irq_status = dst;
++            hw->i2c5_last_irq_status = mst;
++            geni_abort_if_busy(hw);
++            geni_dma_fsm_reset(hw, true);
++            return ELDEN_USBH_ERR_IO;
++        }
++        if (dst & (ELDEN_GENI_DMA_DONE | ELDEN_GENI_DMA_EOT)) dma_done = true;
++        if (mst & GENI_M_CMD_DONE) cmd_done = true;
++        if (dma_done && cmd_done) return ELDEN_USBH_OK;
++        udelay(hw, 10u);
++    }
++    hw->i2c5_last_dma_irq_status = rd32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_TX_IRQ_STAT);
++    hw->i2c5_last_irq_status = rd32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_M_IRQ_STATUS);
++    (void)geni_poll_cancel_abort(hw);
++    geni_dma_fsm_reset(hw, true);
++    return ELDEN_USBH_ERR_TIMEOUT;
++}
++
++static int geni_i2c5_rx_phase_dma(EldenUsbHostHw *hw, uint8_t addr, uint8_t *buf, uint32_t len)
++{
++    memset(hw->io.i2c5_dma_rx_virt, 0, len);
++    if (hw->io.dma_cache_clean) hw->io.dma_cache_clean(hw->io.ctx, hw->io.i2c5_dma_rx_phys, len);
++    mb(hw);
++    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_M_IRQ_CLEAR, 0xffffffffu);
++    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_RX_IRQ_CLR, 0xffffffffu);
++    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_RX_LEN, len);
++    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_M_CMD0,
++         (GENI_OP_READ << 27) | ((uint32_t)(addr & 0x7fu) << 9));
++    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_RX_PTR_L, (uint32_t)(hw->io.i2c5_dma_rx_phys & 0xffffffffULL));
++    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_RX_PTR_H, (uint32_t)(hw->io.i2c5_dma_rx_phys >> 32));
++    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_RX_ATTR, 0u);
++    mb(hw);
++    wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_RX_LEN, len);
++    mb(hw);
++
++    bool dma_done = false, cmd_done = false;
++    for (unsigned n = 0; n < 1000u; ++n) {
++        const uint32_t dst = rd32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_RX_IRQ_STAT);
++        const uint32_t mst = rd32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_M_IRQ_STATUS);
++        if (dst == UINT32_MAX || mst == UINT32_MAX) {
++            hw->i2c5_last_dma_irq_status = dst;
++            hw->i2c5_last_irq_status = mst;
++            hw->i2c5_ready = false;
++            return ELDEN_USBH_ERR_IO;
+         }
++        if (dst) wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_RX_IRQ_CLR, dst);
++        if (mst) wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_M_IRQ_CLEAR, mst);
++        if ((dst & ELDEN_GENI_DMA_SBE) != 0u || (mst & GENI_M_ERRORS) != 0u) {
++            hw->i2c5_last_dma_irq_status = dst;
++            hw->i2c5_last_irq_status = mst;
++            geni_abort_if_busy(hw);
++            geni_dma_fsm_reset(hw, false);
++            return ELDEN_USBH_ERR_IO;
++        }
++        if (dst & (ELDEN_GENI_DMA_DONE | ELDEN_GENI_DMA_EOT)) dma_done = true;
++        if (mst & GENI_M_CMD_DONE) cmd_done = true;
++        if (dma_done && cmd_done) {
++            if (hw->io.dma_cache_invalidate) hw->io.dma_cache_invalidate(hw->io.ctx, hw->io.i2c5_dma_rx_phys, len);
++            mb(hw);
++            memcpy(buf, hw->io.i2c5_dma_rx_virt, len);
++            return ELDEN_USBH_OK;
++        }
+         udelay(hw, 10u);
+     }
++    hw->i2c5_last_dma_irq_status = rd32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_DMA_RX_IRQ_STAT);
++    hw->i2c5_last_irq_status = rd32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_M_IRQ_STATUS);
++    (void)geni_poll_cancel_abort(hw);
++    geni_dma_fsm_reset(hw, false);
+     return ELDEN_USBH_ERR_TIMEOUT;
+ }
+ 
+ static int geni_i2c5_tx_phase(EldenUsbHostHw *hw, uint8_t addr, const uint8_t *bytes,
+                               uint32_t len, bool hold_stop)
+ {
++    if (hw->i2c5_dma_mode) {
++        return geni_i2c5_tx_phase_dma(hw, addr, bytes, len, hold_stop);
++    }
+     uint32_t word = 0;
+     for (uint32_t i = 0; i < len; ++i) {
+         word |= ((uint32_t)bytes[i]) << (8u * i);
+@@ -564,6 +709,11 @@
+         ++hw->i2c5_failures;
+         return rc;
+     }
++    if (hw->i2c5_dma_mode) {
++        rc = geni_i2c5_rx_phase_dma(hw, addr, buf, len);
++        if (rc != ELDEN_USBH_OK) ++hw->i2c5_failures;
++        return rc;
++    }
+ 
+     wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_RX_LEN, len);
+     wr32(hw, EldenUsbHostWinI2c5Se, ELDEN_GENI_M_CMD0,

@@ -202,45 +202,56 @@ enum EldenTypecParseKind elden_usb_typec_parse_glink_message(EldenTypecCoordinat
         return EldenTypecParseIgnored;
     }
 
-    /* ---- 2. Qualcomm PMIC GLINK Type-C AltMode / CC Orientation Notify (owner 32778) ----
-     * Wire layout (pmic_glink_altmode_notify, 32 B):
-     *   [0..11]  pmic_glink_hdr { owner=32778, type=2, opcode=0x10 }
-     *   [12..15] port_index (0 = Long-Edge C1, 1 = Short-Edge C2)
-     *   [16..19] orientation (0 = disconnected/unknown, 1 = CC1 normal, 2 = CC2 flipped)
-     *   [20..23] mode/mux_state (bit 0 = USB connected, bit 1 = host/UFP, bit 2 = device/DFP)
-     *   [24..31] reserved / svid_hpd
+    /* ---- 2. Qualcomm PMIC GLINK USBC_PAN Notify (owner 32780, USBC_NOTIFY_IND = 0x16) ----
+     * Verified wire layout (drivers/soc/qcom/pmic_glink_altmode.c struct usbc_notify, 32 B):
+     *   [0..11]  pmic_glink_hdr { owner=32780, type=2 (NOTIFY), opcode=(svid<<16)|0x16 }
+     *   [12]     u8 port_idx (0 = Long-Edge C1, 1 = Short-Edge C2)
+     *   [13]     u8 orientation (0 = NORMAL/CC1, 1 = REVERSE/CC2, >=2 = NONE)
+     *   [14]     u8 mux_ctrl (0=NO_CONN, 1=USB3_ONLY, 2=DP4LN, 3=USB3_DP, 4=TUNNELING)
+     *   [15]     u8 res
+     *   [16..17] le16 vid
+     *   [18..19] le16 svid
+     *   [20..27] extended_data (for DP svid 0xff01: byte 20 bits[5:0]=pin, bit6=hpd, bit7=irq)
+     *   [28..31] u32 reserved
      */
-    if (owner == ELDEN_GLINK_OWNER_ALTMODE &&
+    if (owner == ELDEN_GLINK_OWNER_USBC_PAN &&
         type == ELDEN_GLINK_TYPE_NOTIFY &&
-        opcode == ELDEN_GLINK_ALTMODE_OP_NOTIFY) {
+        (opcode & 0xffu) == ELDEN_GLINK_PAN_OP_NOTIFY_IND) {
         if (bytes < ELDEN_GLINK_ALTMODE_PKT_BYTES) {
             return EldenTypecParseError;
         }
-        const uint32_t port_idx = rd_le32(msg + 12u);
-        const uint32_t orient   = rd_le32(msg + 16u);
-        const uint32_t flags    = rd_le32(msg + 20u);
-        if (port_idx >= ELDEN_TYPEC_MAX_PORTS || orient > (uint32_t)EldenTypecOrientFlipped) {
+        const uint8_t port_idx   = msg[12];
+        const uint8_t raw_orient = msg[13];
+        const uint8_t mux_ctrl   = msg[14];
+        if (port_idx >= ELDEN_TYPEC_MAX_PORTS) {
             return EldenTypecParseError;
         }
 
         EldenTypecPortState *p = &coord->ports[port_idx];
-        p->orientation = (enum EldenTypecOrientation)orient;
-        if (orient == (uint32_t)EldenTypecOrientUnknown && (flags & 1u) == 0u) {
-            p->connected = false;
-            p->usb_data = false;
-            p->partner = EldenTypecPartnerNone;
-            p->status_valid = true;
-        } else if (flags & 1u) {
-            p->connected = true;
-            p->usb_data = true;
-            if (flags & 2u) {
-                p->partner = EldenTypecPartnerUfp;
-                p->power_source = true;
-            } else if (flags & 4u) {
-                p->partner = EldenTypecPartnerDfp;
-                p->power_source = false;
+        if (mux_ctrl == 0u || raw_orient >= 2u) {
+            /* NO_CONN or disconnected orientation */
+            p->orientation = EldenTypecOrientUnknown;
+            if (mux_ctrl == 0u) {
+                p->connected    = false;
+                p->usb_data     = false;
+                p->partner      = EldenTypecPartnerNone;
+                p->status_valid = true;
             }
-            p->status_valid = true;
+        } else {
+            p->orientation = (raw_orient == 0u) ? EldenTypecOrientNormal : EldenTypecOrientFlipped;
+            /* mux_ctrl 1 (USB3_ONLY), 3 (USB3_DP), 4 (TUNNELING) carry USB data;
+             * mux_ctrl 2 (DP4LN) keeps USB2 HS available only if UCSI reports a USB partner. */
+            if (mux_ctrl == 1u || mux_ctrl == 3u || mux_ctrl == 4u) {
+                p->connected = true;
+                p->usb_data  = true;
+                if (p->partner == EldenTypecPartnerNone) {
+                    /* Preserve existing UCSI DFP/UFP role if already known; default to UFP
+                     * only when no UCSI status has been received yet. */
+                    p->partner      = EldenTypecPartnerUfp;
+                    p->power_source = true;
+                }
+                p->status_valid = true;
+            }
         }
         ++coord->altmode_events_parsed;
         return EldenTypecParseAltmodeEvt;

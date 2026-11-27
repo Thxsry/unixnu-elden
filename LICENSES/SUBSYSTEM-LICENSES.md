@@ -19,18 +19,18 @@ This repository follows a **strict source-only distribution policy**. No proprie
 | `drivers/iris-vpu/` | `BSD-2-Clause-Patent` | Qualcomm Iris VPU35 H.264/HEVC hardware decode & encode (`EldenIrisEncHfi`, `EldenVideoToolboxPV`) + host ASan/UBSan tests. Excludes `vpu35_4v.mbn`. |
 | `drivers/sdcard/` | `BSD-2-Clause-Patent` | Qualcomm SDHC2 microSD controller & `EldenSdBlockDevice` (pairs with user's stock `com.apple.filesystems.lifs`). |
 | `drivers/sensors/` | `BSD-2-Clause-Patent` | Hexagon ADSP/SSC FastRPC transport, SMMU mapping, SSC pack reader, and 6 `IOHIDEventService` classes. Excludes `pack.bin`. |
-| `drivers/touch/` | `BSD-2-Clause-Patent` | Novatek NT36536 TDDI SPI4 + GSI/SE-DMA + sleep/wake PM driver. Excludes `novatek_ts_csot_3k_fw.bin`. |
+| `drivers/touch/` | `BSD-2-Clause-Patent` | Novatek NT36536 TDDI SPI4 + GSI/SE-DMA + async wake / sleep PM driver. Excludes `novatek_ts_csot_3k_fw.bin`. |
 | `drivers/usb/`, `drivers/usbc-host/`, `drivers/usbc-host-p2/` | `MIT` (`Dwc3*`, m1n1-derived) & `BSD-2-Clause-Patent` (`elden_usb_probe.c`, `usbc-host/`, `usbc-host-p2/`) | Polled DWC3 USB CDC console (`drivers/usb/LICENSE.m1n1`), Phase 1 USB-C Host OTG (`xHCI`, GPIO 29 mux, `PTN3222DUK`), and Phase 2 native `EldenUsbXhciDevice : AppleUSBXHCI` (323/323 PAC vtable + SMMU CB3 + XNU exports patch + `RELEASE` prelink report). |
 | `drivers/wifi/` | `BSD-2-Clause-Patent` (board/QMI/FAT) & `GPL-2.0-only` (PCIe/ath12k/pwrseq) & `MIT` (`EldenWifiSmmu4K*`) | WCN7861 PCIe + MHI + QRTR + 4K SMMU + `ath12k` component sources. Excludes `.o`/`.a`, `wpa_supplicant` tarballs, and binaries. |
-| `gpu-metal/adreno-metal/` | `MIT` (AdrenoMetal plugin/frontend) & `GPL-2.0-or-later OR LGPL-3.0-or-later` (`bridge/patches/0065..0096`) | Local deltas on UniXNU `AdrenoMetal` (`MIT`) and unified patches against `metal2vulkan` (`GPL-2.0-or-later OR LGPL-3.0-or-later`). Excludes pre-compiled `ScanoutScaleMetallib.h`. |
+| `gpu-metal/adreno-metal/` | `MIT` (AdrenoMetal plugin/frontend) & `GPL-2.0-or-later OR LGPL-3.0-or-later` (`bridge/patches/0065..0106`) | Local deltas on UniXNU `AdrenoMetal` (`MIT`) and unified patches against `metal2vulkan` (`GPL-2.0-or-later OR LGPL-3.0-or-later`). Excludes pre-compiled `ScanoutScaleMetallib.h`. |
 | `gpu-metal/mesa-patches/` | `MIT` | Unified patches against upstream Mesa Turnip / Freedreno (`MIT`). |
 | `uefi/drivers/` (`EldenPayloadDxe`, `EldenPayloadLoader`, `EldenRamDiskDxe`) | `BSD-2-Clause-Patent` | EDK2/UEFI payload & handoff drivers. |
 | `uefi/drivers/EldenUfsStage2/` | `GPL-3.0-only` | Stage-2 UFS UEFI storage module (`GPL-3.0-only`). |
 | `uefi/patches/` & `uefi/overlays/` | `BSD-2-Clause-Patent` & `BSD-2-Clause` (`UniXNURamDiskDxe.c`) | Text-only EDK2/UniXNU/PakalaPkg overlay patches (strictly excludes vendor `.efi` binaries). |
-| `apps/EldenBoot/`, `apps/EldenBootV2/`, `apps/EldenGpuSuiteV29/` | `BSD-2-Clause-Patent` | Native iPadOS UIKit one-tap fastboot, haptics lab, hardware status center, and v29 Iris HW encode / hardware verification tests (source-only). |
-| `apps/AppSync/` | `GPL-3.0-or-later` | `appinst_24b156.m`, `unixnu-appinstd.m`, loopback `/local/haptics` & `/local/hwstatus` patch, and overlay builder script (`GPL-3.0-or-later`). Contains zero Apple binaries or APSL copies. |
+| `apps/EldenBoot/`, `apps/EldenBootV2/`, `apps/EldenGpuSuiteV29/` | `BSD-2-Clause-Patent` | Native iPadOS UIKit one-tap fastboot, haptics lab, hardware status center, and v29–v32 Iris HW encode / hardware verification tests (source-only). |
+| `apps/AppSync/` | `GPL-3.0-or-later` | `appinst_24b156.m`, `unixnu-appinstd.m`, loopback `/local/haptics` & `/local/hwstatus` patch, and security-hardened overlay builder scripts (`GPL-3.0-or-later`). Contains zero Apple binaries or APSL copies. |
 | `soc/sm8750/` & `dts/` | `BSD-2-Clause-Patent`, `BSD-3-Clause` (`*.dts`/`*.dtsi`), & `MIT` (`LICENSE.Adreno830`) | SM8750P resource headers, RPMh/CmdDB/GPU-power helpers, and TB322FC device trees. |
-| `xnu-patches/` | `BSD-2-Clause-Patent` / `MIT` (m1n1) patch files — **`APSL-2.0` patch boundary** | Unified diffs only (108 active patches in `arm64e-console-series` + 2 stripped `release/` patches). Zero Apple XNU source files are redistributed. See [`LICENSES/APSL-2.0-BOUNDARY.md`](APSL-2.0-BOUNDARY.md). |
+| `xnu-patches/` | `BSD-2-Clause-Patent` / `MIT` (m1n1) patch files — **`APSL-2.0` patch boundary** | Unified diffs only (110 active patches in `arm64e-console-series` + 2 stripped `release/` patches). Zero Apple XNU source files are redistributed. See [`LICENSES/APSL-2.0-BOUNDARY.md`](APSL-2.0-BOUNDARY.md). |
 
 ## Source-Only Distribution Policy
 

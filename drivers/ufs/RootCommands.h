@@ -172,6 +172,10 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
   if (!hostInterruptMode ()) hostWrite (0x20, 1);  // Acknowledge completion only; preserve error evidence. With interrupts the handler does.
   clock_interval_to_deadline (timeoutUs, kMicrosecondScale, deadline);
   __atomic_or_fetch (&gOutstanding, slot.bit, __ATOMIC_RELEASE);
+#ifdef KERNEL
+  __atomic_store_n (&native_ufs_last_io_ticks, mach_absolute_time (), __ATOMIC_RELEASE);
+  __atomic_or_fetch (&native_ufs_active_io, slot.bit, __ATOMIC_RELEASE);
+#endif
   gSlotOpcode[slot.index] = slot.ucd[slot.ucd[0] == 1 ? 16 : 12];
   __atomic_store_n (&gSlotIssuedAt[slot.index], mach_absolute_time (), __ATOMIC_RELAXED);
   hostWrite (0x58, slot.bit);
@@ -191,6 +195,10 @@ static IOReturn hostAwait (const UfsSlot &slot, uint32_t dataBytes, uint64_t dea
   __atomic_store_n (&gSlotIssuedAt[slot.index], 0, __ATOMIC_RELAXED);
   if (end == UfsTransferEnd::Completed) {
     __atomic_and_fetch (&gOutstanding, ~slot.bit, __ATOMIC_RELEASE);
+#ifdef KERNEL
+    __atomic_store_n (&native_ufs_last_io_ticks, mach_absolute_time (), __ATOMIC_RELEASE);
+    __atomic_and_fetch (&native_ufs_active_io, ~slot.bit, __ATOMIC_RELEASE);
+#endif
     hostWaitDone (port.started);
   }
   gRootDiagnostic.polls = state.polls;

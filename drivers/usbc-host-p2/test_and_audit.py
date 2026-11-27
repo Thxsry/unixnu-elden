@@ -151,6 +151,7 @@ CPP_FLAGS = [
 
 c_units = [
     (P1_DIR / "EldenUsbHostHw.c",     OBJ_DIR / "EldenUsbHostHw.o"),
+    (P2_DIR / "EldenI2c5Dma.c",       OBJ_DIR / "EldenI2c5Dma.o"),
     (P2_DIR / "EldenUsbTypecRole.c",  OBJ_DIR / "EldenUsbTypecRole.o"),
     (P2_DIR / "EldenUsbXhciSmmu.c",   OBJ_DIR / "EldenUsbXhciSmmu.o"),
 ]
@@ -356,6 +357,7 @@ print(f"{'Object':28s} {'__text':>8s} {'__TEXT_ro':>10s} {'__DATA_C':>10s} {'__D
 print("-" * 86)
 core_probe_objs = [
     OBJ_DIR / "EldenUsbHostHw.o",
+    OBJ_DIR / "EldenI2c5Dma.o",
     OBJ_DIR / "EldenUsbTypecRole.o",
     OBJ_DIR / "EldenUsbXhciSmmu.o",
     probe_obj,

@@ -104,15 +104,18 @@ static void build_ucsi_notify_pkt(uint8_t pkt[24], uint32_t cci)
     put_le32(pkt + 12u, cci);
 }
 
-static void build_altmode_notify_pkt(uint8_t pkt[32], uint32_t port_idx, uint32_t orient, uint32_t flags)
+static void build_altmode_notify_pkt(uint8_t pkt[32], uint8_t port_idx, uint8_t wire_orient,
+                                     uint8_t mux_ctrl, uint16_t svid, uint8_t dp_ext0)
 {
     memset(pkt, 0, 32u);
-    put_le32(pkt + 0u, ELDEN_GLINK_OWNER_ALTMODE);
+    put_le32(pkt + 0u, ELDEN_GLINK_OWNER_USBC_PAN);
     put_le32(pkt + 4u, ELDEN_GLINK_TYPE_NOTIFY);
-    put_le32(pkt + 8u, ELDEN_GLINK_ALTMODE_OP_NOTIFY);
-    put_le32(pkt + 12u, port_idx);
-    put_le32(pkt + 16u, orient);
-    put_le32(pkt + 20u, flags);
+    put_le32(pkt + 8u, ((uint32_t)svid << 16) | ELDEN_GLINK_PAN_OP_NOTIFY_IND);
+    pkt[12] = port_idx;
+    pkt[13] = wire_orient; /* SM8750 wire: 0 = Normal (CC1), 1 = Flipped (CC2), >=2 = None */
+    pkt[14] = mux_ctrl;    /* 0=NO_CONN, 1=USB3_ONLY, 2=DP4LN, 3=USB3_DP, 4=TUNNELING */
+    put_le16(pkt + 18u, svid);
+    pkt[20] = dp_ext0;
 }
 
 static void test_ucsi_and_altmode_parsing(void)
@@ -172,7 +175,7 @@ static void test_ucsi_and_altmode_parsing(void)
     CHECK(elden_usb_typec_parse_glink_message(&c, pkt, pkt_len, 1u) == EldenTypecParseUcsiStatus);
 
     uint8_t alt[32];
-    build_altmode_notify_pkt(alt, 1u, (uint32_t)EldenTypecOrientNormal, 1u | 2u);
+    build_altmode_notify_pkt(alt, 1u, 0u /* CC1 normal */, 1u /* USB3_ONLY */, 0u, 0u);
     CHECK(elden_usb_typec_parse_glink_message(&c, alt, sizeof(alt), 0u) == EldenTypecParseAltmodeEvt);
 
     dec = elden_usb_typec_arbitrate(&c);

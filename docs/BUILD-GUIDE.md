@@ -51,22 +51,21 @@ python3 tools/gen-firmware-headers.py   --aw88461-acf "$ELDEN_FW_DIR/aw882xx_acf
 
 ## 4. Build Userspace GPU Stack (`gpu-metal/`)
 
-1. Apply `gpu-metal/mesa-patches/*.patch` onto Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d` (validated by `mesa_patch_identity.py`) and build `libvulkan_freedreno.dylib` via `build-turnip-darwin.py --target ios`.
+1. Apply all 39 `gpu-metal/mesa-patches/*.patch` patches onto Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d` (validated by `mesa_patch_identity.py`) and build `libvulkan_freedreno.dylib` via `build-turnip-darwin.py --target ios`.
 2. Compile `gpu-metal/adreno-metal/shaders/scanout_scale.metal` to `ScanoutScaleMetallib.h` using `xcrun -sdk iphoneos metal`.
-3. Apply `gpu-metal/adreno-metal/bridge/patches/0065..0099` on top of `metal2vulkan` (`46e7cc96` + upstream `0063`–`0064`) and build `NativeAdrenoMetal.bundle` via `build-adreno-metal-bridge.py` and `build-adreno-metal-plugin.py`.
+3. Apply `gpu-metal/adreno-metal/bridge/patches/0065..0106` on top of `metal2vulkan` (`46e7cc96` + upstream `0063`–`0064`) and build `NativeAdrenoMetal.bundle` via `build-adreno-metal-bridge.py` and `build-adreno-metal-plugin.py`.
 
 ## 5. Build UEFI Firmware (`uefi/`)
 
-1. Overlay `uefi/overlays/` and `uefi/drivers/` onto pinned `mu_wide_platforms` + `UniXNUPkg` and apply `uefi/patches/uefi/*.patch`.
+1. Overlay `uefi/overlays/` and `uefi/drivers/` onto pinned `mu_wide_platforms` + `UniXNUPkg` and apply `uefi/patches/uefi/*.patch` (including `0003-uefi-stuck-key-resilience.patch`).
 2. Place your own verified `uefi_pmic_dxe` blob (see `manifests/firmware-hashes.json`) into the local git-ignored `PatchedBinaries/` directory during EDK2 build.
-3. Build `SILICIUM_UEFI-release.fd` (includes `UniXNU` fastboot action, `DarwinBoot` AppOS loader, `EldenPayloadDxe`, and `ButtonsDxe`; excludes `EldenRamDiskDxe` and `UFSDxe`).
+3. Build `SILICIUM_UEFI-release-v2.fd` (includes `UniXNU` fastboot action + stuck-key resilience, `DarwinBoot` AppOS loader, `EldenPayloadDxe`, and `ButtonsDxe`; excludes `EldenRamDiskDxe` and `UFSDxe`).
 
 ## 6. Build Stripped RELEASE Kernel & Boot Image
 
-1. Stage XNU with `xnu-patches/arm64e-console-series` plus `xnu-patches/release/0001-release-xnu-compat.patch` and `0002-offline-reboot-and-keepalive.patch`.
-2. Compile `drivers/adreno830/` (`libEldenAdreno830Metal.a`), `drivers/wifi/` (`libEldenAth12kPeach-24b156.a`), and `drivers/build-elden-buttons-audio-24b156.py` (Buttons + Audio + Sensors + Haptics + Bluetooth + Display/Touch/Iris/SD).
-3. Run UniXNU `defconfig` → `build kernel` (`XNU_KERNEL_CONFIG=RELEASE`) → `prelink` (including `com.apple.filesystems.lifs` with 0 missing symbols) → pack `payload.img` → assemble Android boot v4 `ram.img` (`<= 100,663,296` bytes / 96 MiB).
-4. See [`tools/build-release.sh`](../tools/build-release.sh) for the parameterized driver script.
+1. Stage XNU with the 110-patch `xnu-patches/arm64e-console-series` plus `xnu-patches/release/0001-release-xnu-compat.patch` and `0002-offline-reboot-and-keepalive.patch`.
+2. Compile `drivers/adreno830/` (`libEldenAdreno830Metal.a`), `drivers/wifi/` (`libEldenAth12kPeach-24b156.a`), and `drivers/build-elden-buttons-audio-24b156.py` (Buttons + Audio + Sensors + Haptics + Bluetooth + USB-Host + Camera + DP + microSD).
+3. Run [`tools/build-release.sh`](../tools/build-release.sh) (test inputs first with `--dry-run`), which invokes UniXNU `defconfig` → `build kernel` (`XNU_KERNEL_CONFIG=RELEASE`) → `prelink` (54-kext USB-Host + `com.apple.filesystems.lifs`, `missing=0`) → `tools/pack_elden_system_gpu.py` (38 text-fixups + `/product` flags + `unixnu.toml` `timeout = 2`) → `build_phase2_image.py` and enforces the `<= 100,663,296` B (96 MiB) `boot_a` limit.
 
 ## 7. Build Optional Companion Apps (`apps/`)
 

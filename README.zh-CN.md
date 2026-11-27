@@ -11,6 +11,7 @@
 <p align="center">
   <a href="#项目简介">项目简介</a> ·
   <a href="#硬件点亮与实测状态矩阵">硬件矩阵</a> ·
+  <a href="#metal-gpu-家族与能力支持状态">Metal 家族</a> ·
   <a href="#系统架构与启动链">架构图</a> ·
   <a href="#核心技术亮点">技术亮点</a> ·
   <a href="#快速开始固件提取与构建">构建指南</a> ·
@@ -25,7 +26,7 @@
 **UniXNU-Elden** 是面向 **联想拯救者 Y700 四代（`TB322FC` / 代号 `elden` / 骁龙 8 至尊版 `SM8750P` / Pakala）** 原生引导并运行 **iPadOS 27.2.1（`24B156`，`arm64e` PAC，4 KiB 原生 XNU + 预链接 `MH_FILESET`）** 的**纯源码**开源仓库。
 
 - **目标硬件平台**：联想拯救者 Y700 四代（`TB322FC`），SM8750P（2× Prime + 6× Performance Oryon 核心），16 GiB LPDDR5X，8.8 英寸 CSOT `1904×3040` 120 Hz 10-bit 双 DSI LCD，Adreno 830 GPU（Gen8），UFS 4.0 + microSD（SDHC2），高通 WCN7861 Wi-Fi 7 与蓝牙，双艾为 AW88461 立体声功放 + WCD9395 双模拟麦克风，双艾为 AW86937 X 轴线性马达，高通 Iris VPU35，Hexagon ADSP/SSC 传感器中枢，联咏 Novatek NT36536 TDDI 触控芯片。
-- **当前里程碑（`DEV v32` 实机全面验收）**：已在 `24B156` 达成主机级日常可用与全栈优化，涵盖 **前后双摄 Phase 2 首次实机硬件 RDI DMA 出帧**（后置 `S5KJNS` 13MP 与前置 `GC08A8` 8MP 连续 3/3 次启动 `ok=1 frames=4 sof=4 eof=4 err=0 var>0`）、**冷启提速 ~30 s（`82.97–83.95 s`）+ 启动控温直降 -14 °C（峰值 `70.4–73.7 °C`，`0 tier=2`）**（6 线程并行 `cs_native4k_prepare` + 64 MiB `.vroot` 缓存 + 无人值守启动限频）、**RTC 永久自动校准跨重启闭环**（`Root-514` `auto-synced status=0` → `Root-515` `resumed advanced=1`，`launchd` 开机首行即命中真实日期，零回退）、**TDDI 触控异步唤醒（亮屏延迟 `-230 ms`）**、**Iris VPU35 解码退出提速 12×**（`HEVC 91.9 ms`、`H.264 383.9 ms`、1080p 硬编回环 `124.8 / 141.2 fps`、码率精度 `96.3%` `2,446 → 9,626 kbps`、`0` 慢退出）、**`v32-bundle` 全进程 `scanoutSeedBump`**（温缓存 14 场景 `notification-open` 瞬态旧帧 **`12 → 0`**，总瞬态帧 `13 → 1` **-92.3%**，运动丢帧 **-20.3%**）、**`EldenGpuSuiteV29` 137 PASS / 0 FAIL / 0 TIMEOUT**（`Root-516`：`1024 MB` 大缓冲与 `4,672 MiB` 峰值压测、`bili-video-blur-fbo` 4×4 暗块高斯模糊 `221 vs 19`、`glsl-corpus-bili` 链接覆盖扩大至 **`329/329`（100%）全部原生 GLIR、0 GLVM 回退**，`0096-v32-glir-same-type-cast-noop.patch`）、**0 内存水位告警**（`SpringBoard` `144–157 MB`，空闲内存 `7.5–8.7 GiB`）、**唤醒背光与 AW99706 COR 100% 根治**、**`locationd`/CoreMotion 零崩溃**、Wi-Fi 7、蓝牙 Phase 2、CoreAudio 立体声 + `24,000/24,000` 双麦录音、6 路传感器、双线性马达、54-kext USB-C Host OTG (`AppleUSBXHCI`)，以及小于 96 MiB `boot_a` 的精简 `RELEASE_ARM64_BCM2837` 镜像架构。
+- **当前里程碑（`DEV v32` + 待机功耗 Round 20–24A 实机验证）**：已在 `24B156` 达成日常可用与深度低功耗优化，涵盖 **息屏待机功耗由 `2.497 W` 降至 `0.525 W`（-79%）**（Round 20–23：A830 `GPU_CX` 完整断电 + Wi-Fi WMI STA PS + PCIe0 L1SS/MHI M2 + UFS 4.0 Auto-Hibern8 + 麦克风/蓝牙 IBS 休眠 + 显示 Level A 断电与 `mmcx.lvl` 共享仲裁）及 Round 24A SM8750 Oryon PSCI 1.1 分层休眠（`C4/CL5/SS3`）、**前后双摄 Phase 2 首次实机硬件 RDI DMA 出帧**（后置 `S5KJNS` 13MP 与前置 `GC08A8` 8MP 连续 3/3 次启动 `ok=1 frames=4 sof=4 eof=4 err=0 var>0`）、**冷启提速 ~30 s（`82.97–83.95 s`）+ 启动控温直降 -14 °C（峰值 `70.4–73.7 °C`，`0 tier=2`）**、**RTC 永久自动校准跨重启闭环**（`Root-514 → Root-515` 零回退）、**TDDI 触控异步唤醒（亮屏延迟 `-230 ms`）**、**Iris VPU35 解码退出提速 12×**（`HEVC 91.9 ms`、`H.264 383.9 ms`、1080p 硬编回环 `124.8 / 141.2 fps`、码率精度 `96.3%`）、**`v32-bundle` 全进程 `scanoutSeedBump`**（温缓存 14 场景 `notification-open` 瞬态旧帧 **`12 → 0`**，总瞬态帧 `13 → 1` **-92.3%**，运动丢帧 **-20.3%**）、**`EldenGpuSuiteV29` 137 PASS / 0 FAIL / 0 TIMEOUT**（`Root-516`：全局声明 `Apple1`–`Apple5` + `Common1`–`Common3` 家族并按项接入多项 Apple6–9/Metal3 特性，`1024 MB` 大缓冲与 `4,672 MiB` 峰值压测、`glsl-corpus-bili` **`329/329`（100%）全部原生 GLIR、0 GLVM 回退**）、**0 内存水位告警**（`SpringBoard` `144–157 MB`，空闲内存 `7.5–8.7 GiB`）、**唤醒背光与 AW99706 COR 100% 根治**、**`locationd`/CoreMotion 零崩溃**、Wi-Fi 7、蓝牙 Phase 2、CoreAudio 立体声 + `24,000/24,000` 双麦录音、6 路传感器、双线性马达、54-kext USB-C Host OTG (`AppleUSBXHCI`) + `lifs`、安全加固 `unixnu-appinstd`（串口掩码令牌 + RELEASE 默认仅回环监听），以及小于 96 MiB `boot_a` 的精简 `RELEASE_ARM64_BCM2837` 镜像架构。
 
 ## ⚠️ 合规声明与严格纯源码政策
 
@@ -43,19 +44,19 @@
 
 | 子系统 | 硬件 / 芯片 | 状态 | 实测成果与关键参数 |
 | --- | --- | --- | --- |
-| **显示与背光** | CSOT `1904×3040` 120 Hz LCD + AW99706 + 双 DSI | ✅ 已实测验证 | 原生 120 Hz 10-bit Display P3（`fb-half=2`、`elden-scanout-10bit=2`），GPU Direct-Flip 零拷贝直扫（`elden-direct-flip=2`），DPU12 硬件 VBlank 中断，AW99706 背光实时调节 + `CoreBrightness` `SyncDBV=false` 唤醒修复 + AW99706 20 ms COR 瞬态故障复检（3/3 轮息屏/亮屏亮度精确恢复、零 `-1003` 错误、75,279 项主机模型验证），双 DSI 真息屏/亮屏（`0x28`/`0x10` ↔ `0x11`/`0x29`，`elden-dsi-sleep=2`） |
-| **GPU 与图形栈** | 高通 Adreno 830（Gen8） | ✅ 已实测验证 | Metal Tier 1 & Tier 2（`Apple4`–`Apple9`/`Metal3`、BC 压缩、32-bit MSAA、动态库、可见函数表、`MTLRasterizationRateMap`、`web/webgpu-native` **PASS**）/ Vulkan（Turnip）/ OpenGL ES（GLIR）/ MPSGraph；`EldenGpuSuiteV29`（`Root-516`）：**137 PASS / 0 FAIL / 0 TIMEOUT**（`1024 MB` 大缓冲、`4,672 MiB` 峰值压测、`bili-video-blur-fbo` 4×4 暗块高斯模糊 `221 vs 19`、`glsl-corpus-bili` **`329/329` 链接 / `329` 原生 GLIR = `100%`、`0` GLVM 回退**，含补丁 `0096`），**0 内存水位告警**（`SpringBoard` `144–157 MB`），**`v32-bundle` 全进程 `scanoutSeedBump`**（`notification-open` 瞬态帧 `12 → 0`，14 场景总瞬态帧 `13 → 1` `-92.3%`，运动丢帧 `612 → 488` `-20.3%`，最高 **89.3%** 120 Hz 流畅度），1-TE `967 MHz / bus=7` DCVS，IFPC burst-OOB WPTR 修复（`30,823 → 12`），共享着色器缓存 `m2v-sys`；完整 Metal 3/3.2/4 差异审计见 [`docs/METAL-GAP-AUDIT-24B156.md`](docs/METAL-GAP-AUDIT-24B156.md) |
+| **显示与背光** | CSOT `1904×3040` 120 Hz LCD + AW99706 + 双 DSI | ✅ 已实测验证 | 原生 120 Hz 10-bit Display P3（`fb-half=2`、`elden-scanout-10bit=2`），GPU Direct-Flip 零拷贝直扫（`elden-direct-flip=2`），DPU12 硬件 VBlank 中断，AW99706 背光实时调节 + `CoreBrightness` `SyncDBV=false` 唤醒修复 + 20 ms COR 瞬态故障复检（3/3 轮息屏/亮屏亮度精确恢复、零 `-1003` 错误、75,279 项主机模型验证），双 DSI 真息屏/亮屏（`0x28`/`0x10` ↔ `0x11`/`0x29`，`elden-dsi-sleep=2`）+ Round 23 显示 Level A 断电与 `mmcx.lvl` 共享仲裁 |
+| **GPU 与图形栈** | 高通 Adreno 830（Gen8） | ✅ 已实测验证 | 全局 `supportsFamily:` 声明 **`Apple1`–`Apple5` 与 `Common1`–`Common3`**（同时按项接入 BC1–7 压缩、32-bit MSAA、动态库、可见函数表、`MTLRasterizationRateMap`、ArgumentBuffers Tier 2、`supportsSIMDGroup`、`web/webgpu-native` **PASS**）/ Vulkan（Turnip）/ OpenGL ES（GLIR）/ MPSGraph；`EldenGpuSuiteV29`（`Root-516`）：**137 PASS / 0 FAIL / 0 TIMEOUT**（`1024 MB` 大缓冲、`4,672 MiB` 峰值压测、`bili-video-blur-fbo` 4×4 暗块高斯模糊 `221 vs 19`、`glsl-corpus-bili` **`329/329` 链接 / `329` 原生 GLIR = `100%`、`0` GLVM 回退**），**0 内存水位告警**（`SpringBoard` `144–157 MB`），**`v32-bundle` 全进程 `scanoutSeedBump`**（`notification-open` 瞬态帧 `12 → 0`，14 场景总瞬态帧 `13 → 1` `-92.3%`，运动丢帧 `612 → 488` `-20.3%`，最高 **89.3%** 120 Hz 流畅度），1-TE `967 MHz / bus=7` DCVS，IFPC + Round 20 完整 `GPU_CX` 断电（`elden-a830-pwr=11`），共享着色器缓存 `m2v-sys`；完整 Metal 3/3.2/4 差异审计见 [`docs/METAL-GAP-AUDIT-24B156.md`](docs/METAL-GAP-AUDIT-24B156.md) |
 | **触控屏** | 联咏 Novatek NT36536 TDDI（SPI4 + GSI/SE-DMA） | ✅ 已实测验证 | 原生 `IOHIDEventService` 多点触控，固件 SHA-256 校验，**`thread_call` 异步 TDDI 唤醒（亮屏延迟 `-230 ms`）** + 无竞态休眠屏障已实机验收（`Root-513`：亮屏与背光先就绪，后台 SE-DMA 重传固件 `errors=0`、`storms=0`） |
-| **Wi-Fi 7** | 高通 WCN7861（`ath12k` / Peach PCIe） | ✅ 已实测验证 | SM8750P PCIe Gen3×2 + MHI + QRTR + 4K SMMU + `wpa_supplicant 2.12` + 原生 CoreWiFi 集成（`wifi=3`），自动连接与满格信号图标，直接只读加载 UFS LUN 4 `modem_a` 固件 |
-| **音频输出与录音** | 双艾为 AW88461 功放 + WCD9395 双模拟麦克风 | ✅ 已实测验证 | 原生 CoreAudio `IOAudio2Device`（197/197 PAC 虚表审计通过），AudioReach SPF + SoundWire2 v2.1，精确 `+4800` 帧 ZeroTimeStamp 节拍，日间校准音量曲线（`-36..0 dB`，`elden-audio=3`），AMIC1+AMIC4 双麦录音（`24,000/24,000` 帧实测 `rerr=0`，原厂 `gain=12` / `+18 dB` 对齐 TB322FC Android/Linux、TX Macro `4 Hz` HPF 与 `SEC7`/`SWR_AMIC` 补齐、开机马达/麦克风串行自检消除满幅 `peakL=162..206 / meanL=24..36`，`audiomxd` 零用户态补丁原生同时映射输出 `id=1` 与输入 `id=2`） |
+| **Wi-Fi 7** | 高通 WCN7861（`ath12k` / Peach PCIe） | ✅ 已实测验证 | SM8750P PCIe Gen3×2 + MHI + QRTR + 4K SMMU + `wpa_supplicant 2.12` + 原生 CoreWiFi 集成（`wifi=3`），自动连接与满格信号图标，直接只读加载 UFS LUN 4 `modem_a` 固件，Round 21–23 WMI STA 省电 + PCIe0 ASPM L1/L1SS + MHI M2 |
+| **音频输出与录音** | 双艾为 AW88461 功放 + WCD9395 双模拟麦克风 | ✅ 已实测验证 | 原生 CoreAudio `IOAudio2Device`（197/197 PAC 虚表审计通过），AudioReach SPF + SoundWire2 v2.1，精确 `+4800` 帧 ZeroTimeStamp 节拍，日间校准音量曲线（`-36..0 dB`，`elden-audio=3`），AMIC1+AMIC4 双麦录音（`24,000/24,000` 帧实测 `rerr=0`，原厂 `gain=12` / `+18 dB`，TX Macro `4 Hz` HPF 与 `SEC7`/`SWR_AMIC` 补齐、Round 22 空闲麦克风/SoundWire 休眠按需唤醒，`audiomxd` 零用户态补丁原生同时映射输出 `id=1` 与输入 `id=2`） |
 | **全套传感器** | Hexagon ADSP/SSC FastRPC（6 轴 IMU、光感、霍尔、指南针、距离） | ✅ 已实测验证 | 6 路原生 `IOHIDEventService`（100 Hz 加速度计/陀螺仪、环境光 ALS、皮套霍尔、50 Hz `QMC6308` 指南针、门控 `mn78xxx` 距离传感器，`elden-sns=2`），219/219 PAC 虚表审计通过，**`locationd` 与 CoreMotion 零崩溃**（动态 100/200 Hz 采样率切换正常） |
 | **双 X 轴线性马达** | 双艾为 AW86937 X 轴 LRA（左 `0x5A` / 右 `0x5B`） | ✅ P1 / 🟡 P2 | 双通道 GENI I2C6 触觉引擎已实机点亮（`+23.6~29.1 dB` SNR，7.0 V 上限，强制两步 STOP）；Phase 2 `kern.elden_haptics` sysctl + 12 种语义波形与 Apple `SystemSoundID` 映射（`drivers/haptics-p2/`）已完成 ASan/UBSan 与 `arm64e` 审计（`8 B __DATA_rw`） |
 | **硬件视频解码与编码** | 高通 Iris VPU35（`vpu35_4v.mbn`） | ✅ 已实测验证 | 零拷贝 H.264 & HEVC 硬件解码（`iris=2`，**退出提速 `-1,000 ms`**：`HEVC 91.9 ms`、`H.264 383.9 ms`、`0` 慢退出）与硬件编码（`EldenIrisEncHfi` + `EldenVideoToolboxPV` `'encs'..'einv'`、`VBR_CFR` + 按码率缩放 `QP_PACKED`）**全部实机通过**（`Root-515`）：1080p H.264 **124.8 fps** 回环（`243.6 ms`，PSNR Y=59.4 dB）、1080p HEVC **141.2 fps** 回环（`230.7 ms`，PSNR Y=68.3 dB）、4K HEVC **33.0 fps**，码率与强制 IDR 跟踪 **2,446 → 9,626 kbps（目标精度 `96.3%`，5/5 IDR，0 固件报错）** |
-| **存储与 microSD** | UFS 4.0 LUN 0 + SDHC2 microSD + `com.apple.filesystems.lifs` | ✅ UFS / 🟡 SD | UFS 4.0 校验只读 OS/SystemOS/AppOS + 持久化 APFS Data（`data-persist=2`、`data-fua=1`，**6 路 bounce 缓冲 + 64 MiB `.vroot` 缓存 + 6 线程并行 `cs_native4k_prepare`**，冷启缩短 ~30 s 至 **`82.97–83.95 s`**）；`EldenSdBlockDevice`（190/190 PAC，6/6 单测）+ 原生 `lifs` 已预链接（待实卡测试） |
-| **按键、电池与功耗** | PMIC PON / 音量键 / GLINK 电池 / RTC 自动校准 / CPU DVFS | ✅ 已实测验证 | 实体电源/音量±键（`elden-btns=2`，5 秒三键进 Fastboot），PMIC GLINK 双电芯遥测（`batt=3`，正负过零死区 `gate=0`），**RTC 永久自动重锚**（`_PESetUTCTimeOfDay` 弱钩子跨 `Root-514 → Root-515` 重启实证：`launchd` 首行即真实时间、零回退），分簇温控调频（`cpugov=3`：启动峰值 **`70.4–73.7 °C`**，`0 tier=2`，`0` SCMI 报错） |
-| **用户态与脱机启动** | AppSync + `EldenBootV2` + XNU VFS 根卷统一 + 精简 `RELEASE RC4` + UEFI v2 | ✅ DEV / 🟡 REL | 动态按 CDHash 信任侧载应用已实测（`bindfs` 精确收窄至 `SpringBoard.app`，完整恢复 56 个原厂 `.lproj` 目录）；**XNU `MNT_UNION` `/` 根卷 fsid/devid/UUID 统一补丁（`elden-24b156-v32-union-root-fsid.patch`）+ 持久 Metal 客户端着色器缓存（`ELDEN-SHADER-CACHE: dir=0 mount=0 client=0`、零 `0x6821`）**：彻底根治全系统 `LSApplicationRecord initWithURL:` `-9499` 报错与每次重启 `+8.3 KiB` 的 `CSStore` UTType 重建泄漏，在 **100% 原厂未改 `iconservicesagent`** 下实现冷启首次打开设置 **首帧 32/32 全彩图标瞬出（`Root-542..545`）**；3 标签页 `EldenBootV2`（启动/电源 + 线性马达实验室 + 硬件状态中心，经回环 `/local/haptics` 与 `/local/hwstatus`，36/36 单测通过）+ UEFI 防卡键自动启动补丁（`0003-uefi-stuck-key-resilience.patch`，9/9 场景）+ 精简 `RELEASE RC4`（`94.27 MiB < 96 MiB` `boot_a`，含 TrustCache 修复、Haptics P2、`v29b` 持久客户端缓存、`missing=0`）已完成离线构建与二进制审计 |
-| **蓝牙** | 高通 WCN7861（GENI UART14 8 Mbps + H4/TLV + `bluetoothd`） | ✅ 已实测验证 | Phase 1 `stage=16` Peach 2.0 已修复 + Phase 2 `com.apple.uart.sk.bluetooth` 内核桥接 + `elden-bluetool` XPC 垫片 + 20 条 24B156 `bluetoothd` text-fixups（`drivers/bluetooth-p2/`）**已实机通过**（`ELDEN-BT-P2: READY`、`kern.elden_bt_bootstrap` 通过、控制中心开关与设置蓝牙可真实发现/互联 Mac） |
-| **USB-C Host OTG (`xHCI`)** | SM8750P DWC3 + GPIO 29 多路复用 + `PTN3222DUK` + `AppleUSBXHCI` | 🟡 P1+P2 已审计 | Phase 1（`drivers/usbc-host/`，9,822 断言）+ Phase 2（`drivers/usbc-host-p2/`）：原生 `EldenUsbXhciDevice : AppleUSBXHCI`（**323/323** PAC 虚表槽位校验）、Type-C GLINK UCSI 角色/正反插仲裁、APPS SMMU CB3 1:1 DMA、`0001-usb-host-kernel-exports.patch`（`--fuzz=0`）、`RELEASE` 隔离预链干跑通过（`closure=54, missing=0, stubbed=5`，gzip 增量仅 `+15 KiB`），449/449 ASan/UBSan 断言 |
+| **存储与 microSD** | UFS 4.0 LUN 0 + SDHC2 microSD + `com.apple.filesystems.lifs` | ✅ UFS / 🟡 SD | UFS 4.0 校验只读 OS/SystemOS/AppOS + 持久化 APFS Data（`data-persist=2`、`data-fua=1`，**6 路 bounce 缓冲 + 64 MiB `.vroot` 缓存 + 6 线程并行 `cs_native4k_prepare`**，冷启缩短 ~30 s 至 **`82.97–83.95 s`**，含 Round 22 UFS 4.0 Auto-Hibern8）；`EldenSdBlockDevice`（190/190 PAC，6/6 单测）+ 原生 `lifs` 已预链接（待实卡测试） |
+| **按键、电池与功耗** | PMIC PON / 音量键 / GLINK 电池 / RTC 自动校准 / 待机低功耗 | ✅ 已实测验证 | 实体电源/音量±键（`elden-btns=2`，5 秒三键进 Fastboot），PMIC GLINK 双电芯遥测（`batt=3`，正负过零死区 `gate=0`），**RTC 永久自动重锚**（`_PESetUTCTimeOfDay` 弱钩子跨 `Root-514 → Root-515` 重启实证），分簇温控调频（`cpugov=3`：启动峰值 **`70.4–73.7 °C`**，`0 tier=2`，`0` SCMI 报错），Round 20–24A 待机功耗优化（`2.497 W` → **`0.525 W`** + Oryon PSCI 1.1 `C4/CL5/SS3` 分层休眠） |
+| **用户态与脱机启动** | AppSync + `EldenBootV2` + XNU VFS 根卷统一 + 精简 `RELEASE` + UEFI v2 | ✅ DEV / 🟡 REL | 动态按 CDHash 信任侧载应用（`bindfs` 精确收窄至 `SpringBoard.app`，完整恢复 56 个原厂 `.lproj`）；安全加固 `unixnu-appinstd`（串口隐藏令牌、本地回环 `GET /local/token`、RELEASE 默认仅回环）；**XNU `MNT_UNION` `/` 根卷 fsid/devid/UUID 统一补丁（`elden-24b156-v32-union-root-fsid.patch`）+ 持久 Metal 客户端着色器缓存**：在 **100% 原厂未改 `iconservicesagent`** 下冷启首帧 32/32 设置图标瞬出（`Root-542..545`）；3 标签页 `EldenBootV2` + UEFI v2 防卡键菜单（`timeout = 2`，`"Reboot to Fastboot"`，9/9 场景）+ 精简 `RELEASE`（`< 96 MiB` `boot_a`，`missing=0`） |
+| **蓝牙** | 高通 WCN7861（GENI UART14 8 Mbps + H4/TLV + `bluetoothd`） | ✅ 已实测验证 | Phase 1 `stage=16` Peach 2.0 已修复 + Phase 2 `com.apple.uart.sk.bluetooth` 内核桥接 + Round 22 IBS UART 休眠 + `elden-bluetool` XPC 垫片 + 20 条 24B156 `bluetoothd` text-fixups（`drivers/bluetooth-p2/`）**已实机通过**（`ELDEN-BT-P2: READY`、`kern.elden_bt_bootstrap` 通过、控制中心开关与设置蓝牙可真实发现/互联 Mac） |
+| **USB-C Host OTG (`xHCI`)** | SM8750P DWC3 + GPIO 29 多路复用 + `PTN3222DUK` + `AppleUSBXHCI` | 🟡 P1+P2 已审计 | Phase 1（`drivers/usbc-host/`，9,822 断言）+ Phase 2（`drivers/usbc-host-p2/`）：原生 `EldenUsbXhciDevice : AppleUSBXHCI`（**323/323** PAC 虚表槽位校验）、Type-C GLINK UCSI 角色/正反插仲裁、APPS SMMU CB3 1:1 DMA、`0001-usb-host-kernel-exports.patch`（`--fuzz=0`）、`RELEASE` 隔离预链（`closure=54, missing=0, stubbed=5`，gzip 增量仅 `+15 KiB`），449/449 ASan/UBSan 断言 |
 | **USB-C DP Alt-Mode** | SM8750P QMP v8 Combo PHY + MDSS DP0 + `FSA4480` | 🟡 Phase 1 已审计 | 纯 C11 QMP v8 Combo PHY + MDSS DP0 AUX/E-DDC EDID/CTA-861 解析 + DP 1.4 CR/EQ 链路训练 + 纯整数 MSA/TU（`drivers/dp-altmode/`，7,131 条 ASan/UBSan 断言，`16 B __DATA_rw`，0 ctors/FP）+ 免新增 kext 双 `IOMobileFramebufferLegacy` / DPU `INTF_0` Phase 2 架构蓝图（`DP-24B156-ARCHITECTURE.md`） |
 | **前后双摄** | `WL2868C` + `CCI0/1` + `CSIPHY` v2.4.0 + `CSID-980`/`IFE` RDI + `S5KJNS`/`GC08A8` | ✅ 实机 RDI 出帧 | **首次实机硬件 DMA 出帧验收（`Root-513/514/515`，连续 3/3 次启动）：** SM8750 `CSIPHY3/4` v2.4.0 + `CSID-980` RDI 中断位修复 + `VFE-gen4` RDI DMA + 常驻 APPS SMMU CB78 捕获前后双摄真实 RAW10 硬件帧——后置 `S5KJNS`（`4080×3072`，`ok=1 frames=4 sof=4 eof=4 err=0 var=93..140`）、前置 `GC08A8`（`3264×2448`，`ok=1 frames=4 sof=4 eof=4 err=0 var=154807..166675`），零 Panic/SError；配套零补丁 `CMIOExtension` 架构蓝图（`CAMERA-24B156-IOS-BRIDGE.md`） |
 
@@ -63,36 +64,51 @@
 
 ---
 
+## Metal GPU 家族与能力支持状态
+
+`NativeAdrenoMetal`（`gpu-metal/adreno-metal/bridge/NativeMetalObjects.rs` 中的 `TARGET_FAMILIES`）坚持如实声明全局支持的 GPU 家族，同时按项开放 Turnip 与 `metal2vulkan` 已实现的更高家族能力：
+
+| Metal 家族 / 能力层级 | `supportsFamily:` 状态 | 说明与实测证据 |
+| --- | --- | --- |
+| **`Apple1`、`Apple2`、`Apple3`** | ✅ 全局声明 | 完整 TBDR 可编程混合（`[[color(n)]]`）、ICB、Heap、`MTLEvent`/`MTLSharedEvent`、ASTC LDR、ETC2/EAC、YCbCr |
+| **`Apple4`、`Apple5`** | ✅ 全局声明 | 协同 Compute Imageblock（iPadOS 27 Liquid Glass 渲染 Pass 减少 53%）、Stitched Functions、Pull-Model 插值、Query Texture LOD；`supportsTileShaders` 默认 `NO`（需 `metal-tile=1` 开启）以避免昂贵的 Pass 拆分拷贝 |
+| **`Common1`、`Common2`、`Common3`** | ✅ 全局声明 | 跨家族限额与能力位已验证（`EldenGpuSuiteV29` `137/137`、`web/webgpu-native` **PASS**） |
+| **部分 `Apple6`–`Apple9` / `Metal3` 单项能力** | ✅ 按项接入 | `ArgumentBuffersTier2`（`maxArgumentBufferSamplerCount = 65535`）、`supportsBCTextureCompression`（BC1–7）、`supports32BitMSAA`、`supports32BitFloatFiltering`、`supportsDynamicLibraries`、`supportsFunctionPointers`、`MTLRasterizationRateMap`、`supportsSIMDGroup`、`maxFramebufferStorageBits = 512`、ASTC HDR |
+| **全局 `Apple6`–`Apple9`、`Metal3`、`Metal4`** | ❌ 暂未全局声明 | 受限于尚未实现的 `MTLResidencySet`、`MTLIOCommandQueue`、`MTLCounterSampleBuffer`、硬件光追 `MTLAccelerationStructure` 管线、通用片元 Raster Order Groups（`VK_EXT_fragment_shader_interlock`）与 `MTL4*` API（详见 [`docs/METAL-GAP-AUDIT-24B156.md`](docs/METAL-GAP-AUDIT-24B156.md)） |
+
+---
+
 ## 系统架构与启动链
 
 ```text
 原厂高通 ABL (boot_a / fastboot boot)
-  └─▶ BootShim + SILICIUM_UEFI (EDK2 / Project Mu / PakalaPkg)
+  └─▶ BootShim + SILICIUM_UEFI-release-v2 (EDK2 / Project Mu / PakalaPkg)
         ├─▶ EldenPayloadDxe（挂载内嵌 FAT32 载荷，无需 Android ramdisk）
-        ├─▶ UniXNU 启动菜单（5 秒倒计时，内置原生 "Reboot to Fastboot" 选项）
+        ├─▶ UniXNU 启动菜单（2 秒倒计时，防卡键保护，内置原生 "Reboot to Fastboot" 选项）
         └─▶ DarwinBoot（校验 Mach-O、ADT、TrustCache 并退出 BootServices）
-              └─▶ 4 KiB ARM64e XNU 内核 + 预链接 24B156 MH_FILESET（39 个原厂 kext）
-                    ├─▶ ShengUfs (UFS 4.0 LUN 0) -> 校验只读 OS / SystemOS / AppOS + 持久化 APFS Data
-                    ├─▶ Adreno 830 内核 + Metal2Vulkan (GLIR + Apple4) + Mesa Turnip（120 Hz P3 直扫）
-                    ├─▶ NT36536 TDDI 触控（SPI4 SE-DMA + 双 DSI 休眠唤醒）与 PMIC 实体按键（三键 Fastboot）
-                    ├─▶ WCN7861 Wi-Fi 7（PCIe/MHI/ath12k + CoreWiFi）与蓝牙（UART14，LUN 4 只读固件）
+              └─▶ 4 KiB ARM64e XNU 内核 + 预链接 24B156 MH_FILESET（54 个原厂 kext：USB-Host + lifs）
+                    ├─▶ ShengUfs (UFS 4.0 LUN 0, AH8 + 64 MiB .vroot) -> 校验只读 OS / SystemOS / AppOS + APFS Data
+                    ├─▶ Adreno 830 内核 + Metal2Vulkan (Apple1..5 + GLIR) + Mesa Turnip（120 Hz P3 直扫）
+                    ├─▶ NT36536 TDDI 触控（SPI4 SE-DMA + 异步唤醒 + 双 DSI 休眠唤醒）与 PMIC 实体按键（三键 Fastboot）
+                    ├─▶ WCN7861 Wi-Fi 7（PCIe/MHI/ath12k L1SS + CoreWiFi）与蓝牙（UART14 IBS，LUN 4 只读固件）
                     ├─▶ AudioReach + 双 AW88461 扬声器 + WCD9395 双麦（CoreAudio IOAudio2Device）
                     ├─▶ Hexagon ADSP/SSC FastRPC（6 路 IOHIDEventService 传感器）+ 双 AW86937 马达
-                    ├─▶ 高通 Iris VPU35 硬件视频（EldenVideoToolboxPV）+ SDHC2 microSD / LIFS
-                    └─▶ AppSync 动态 TrustCache + 本地回环 appinstd + EldenBoot.app
+                    ├─▶ 高通 Iris VPU35 硬编硬解 + 前后双摄 RDI + SDHC2 microSD / LIFS
+                    └─▶ AppSync 动态 TrustCache + 默认仅回环 appinstd + EldenBootV2.app
 ```
 
 ---
 
 ## 核心技术亮点
 
-1. **零白名单 Adreno 830 全栈图形加速**：按进程 4K Stage-1 SMMU TTBR0 隔离、硬件 I/O 一致性、快升频 DCVS、防共振低优先级 GPU 限流、Apple4 协同 Compute Imageblock（iPadOS 27 Liquid Glass 渲染 Pass 减少 53%）、GLIR OpenGL ES 转译以及 Adreno IFPC GX 断电折叠（实测省电 `-302 mW`）。
-2. **双 DSI 与 TDDI 触控同步电源管理**：`EldenLcd24B156` 与 `EldenTouchProbe` 在 `DSI 0x28/0x10` ↔ `0x11/0x29` 期间严格同步——息屏前屏蔽 GPIO 162 中断并安全停靠 SPI4 轮询线程，亮屏后经 SE-DMA 在 ~220 ms 内重传经 SHA-256 校验的 NT36536 固件并校验首帧，实现连续 `6/6` 次息屏/亮屏 `0` 错误、`0` 中断风暴。
-3. **原生 CoreAudio 全双工音频（扬声器 + 双麦克风）**：精确 `+4800` 帧 ZeroTimeStamp 节拍完全契合 `HALS_IORawClock::Update`，I2C9 双 AW88461 功放 + AudioReach 播放通路，配合 SoundWire2 v2.1 WCD9395 AMIC1+AMIC4 + AudioReach 录音通路，`audiomxd` 无需任何用户态补丁即可原生同时打开输出 `id=1` 与输入 `id=2`。
-4. **三重脱机返回 Fastboot 安全兜底**：
-   - **桌面一键 App（`apps/EldenBoot/`）**：纯 POSIX 本地回环 `127.0.0.1:8080`（飞行模式/断网可用）调用 `unixnu-appinstd` → root 专属 `kern.elden_reboot_action` sysctl → 先执行 APFS 同步卸载 `reboot_kernel()`，再经 PSCI `SYSTEM_RESET2` 写入 bootloader cookie 重启至 Fastboot。
+1. **零白名单 Adreno 830 全栈图形加速**：按进程 4K Stage-1 SMMU TTBR0 隔离、硬件 I/O 一致性、快升频 DCVS、防共振低优先级 GPU 限流、全局 `Apple1`–`Apple5` + 协同 Compute Imageblock（iPadOS 27 Liquid Glass 渲染 Pass 减少 53%）、`329/329`（100%）原生 GLIR OpenGL ES 转译，以及 Adreno IFPC + 完整 `GPU_CX` 断电折叠。
+2. **息屏待机深度省电工程（`2.497 W` → `0.525 W` + PSCI 1.1 分层休眠）**：覆盖 GPU `GPU_CX` 断电、Wi-Fi WMI STA PS + PCIe0 L1SS/MHI M2、UFS 4.0 Auto-Hibern8、音频空闲休眠 + 蓝牙 IBS、显示 Level A 断电与 `mmcx.lvl` 共享仲裁，以及 SM8750 Oryon PSCI 1.1 分层休眠（`C4/CL5/SS3`）。
+3. **双 DSI 与异步 TDDI 触控电源管理**：`EldenLcd24B156` 与 `EldenTouchProbe` 在 `DSI 0x28/0x10` ↔ `0x11/0x29` 期间严格同步——息屏前屏蔽 GPIO 162 中断并安全停靠，亮屏时先恢复显示与背光、后台经 SE-DMA 异步重传 SHA-256 校验固件（亮屏延迟 `-230 ms`，`errors=0`、`storms=0`）。
+4. **原生 CoreAudio 全双工音频（扬声器 + 双麦克风）**：精确 `+4800` 帧 ZeroTimeStamp 节拍完全契合 `HALS_IORawClock::Update`，I2C9 双 AW88461 功放 + AudioReach 播放通路，配合 SoundWire2 v2.1 WCD9395 AMIC1+AMIC4 + AudioReach 录音通路，`audiomxd` 无需任何用户态补丁即可原生同时打开输出 `id=1` 与输入 `id=2`。
+5. **三重脱机返回 Fastboot 安全兜底**：
+   - **桌面一键 App（`apps/EldenBootV2/`）**：纯 POSIX 本地回环 `127.0.0.1:8080`（飞行模式/断网可用）调用安全加固版 `unixnu-appinstd` → root 专属 `kern.elden_reboot_action` sysctl → 先执行 APFS 同步卸载 `reboot_kernel()`，再经 PSCI `SYSTEM_RESET2` 写入 bootloader cookie 重启至 Fastboot。
    - **硬件组合键兜底**：`EldenButtonsProbe` 支持连续长按 `电源 + 音量+ + 音量-` 5 秒直接触发 APFS 同步重启至 Fastboot。
-   - **UEFI 菜单兜底**：开机 5 秒 UniXNU 菜单内置 `"Reboot to Fastboot"` 原生动作（`uefi/patches/`）。
+   - **UEFI 菜单兜底**：开机 2 秒防卡键 UniXNU 菜单内置 `"Reboot to Fastboot"` 原生动作（`uefi/patches/`）。
 
 ---
 
@@ -100,15 +116,15 @@
 
 | 路径 | 内容说明 |
 | --- | --- |
-| [`xnu-patches/`](xnu-patches/) | 精简后的 108 个活跃 `arm64e-console-series` XNU 补丁 + 2 个脱机 `release/` 补丁（仅统一差异，不含任何苹果源码文件） |
-| [`drivers/`](drivers/) | 原生内核驱动：`adreno830`、`audio`、`backlight-lcd`、`battery`、`bluetooth`、`bluetooth-p2`、`buttons`、`camera`、`camera-p2`、`dp-altmode`、`haptics`、`haptics-p2`、`iris-vpu`、`sdcard`、`sensors`、`touch`、`usb`、`usbc-host`、`usbc-host-p2`、`wifi` |
-| [`gpu-metal/`](gpu-metal/) | `adreno-metal/` 本地增量源码 + `metal2vulkan` 补丁 `0065..0096`、`mesa-patches/`（37 个 Turnip Darwin 补丁）与 `patches/0001-metal-client-persistent-cache-and-threads.patch`（`v29b` 客户端着色器缓存与 32 线程高水位修复） |
+| [`xnu-patches/`](xnu-patches/) | 精简后的 110 个活跃 `arm64e-console-series` XNU 补丁 + 2 个脱机 `release/` 补丁（仅统一差异，不含任何苹果源码文件） |
+| [`drivers/`](drivers/) | 原生内核驱动：`adreno830`、`armcpu`、`audio`、`backlight-lcd`、`battery`、`bluetooth`、`bluetooth-p2`、`buttons`、`camera`、`camera-p2`、`dp-altmode`、`haptics`、`haptics-p2`、`iris-vpu`、`sdcard`、`sensors`、`touch`、`ufs`、`usb`、`usbc-host`、`usbc-host-p2`、`wifi` |
+| [`gpu-metal/`](gpu-metal/) | `adreno-metal/` 本地增量源码 + 40 个 `metal2vulkan` 补丁 `0065..0106`、`mesa-patches/`（39 个 Turnip Darwin 补丁）与 `patches/0001-metal-client-persistent-cache-and-threads.patch` |
 | [`uefi/`](uefi/) | `EldenPayloadDxe`、`EldenPayloadLoader`、`EldenRamDiskDxe`、`EldenUfsStage2`、UEFI `"Reboot to Fastboot"` 与防卡键补丁及纯文本覆盖层 |
-| [`apps/`](apps/) | `EldenBoot` / `EldenBootV2`（3 标签页原生 UIKit 启动/马达/硬件状态工具）、`EldenGpuSuiteV29`（Iris VPU35 硬编与 v29 硬件测试源码）与 `AppSync`（`unixnu-appinst`、`unixnu-appinstd` 及回环补丁） |
+| [`apps/`](apps/) | `EldenBoot` / `EldenBootV2`（3 标签页原生 UIKit 启动/马达/硬件状态工具）、`EldenGpuSuiteV29`（Iris VPU35 硬编与 v29–v32 硬件测试源码）与 `AppSync`（`unixnu-appinst`、`unixnu-appinstd` 与回环/安全构建脚本） |
 | [`soc/sm8750/`](soc/sm8750/) & [`dts/`](dts/) | SM8750P SoC 头文件、RPMh/CmdDB/SMMU/GPU 功耗辅助模块与 TB322FC 设备树 |
-| [`configs/`](configs/) | 脱敏后的 `elden-ufs_ipados27_display_defconfig` 与脱机 `unixnu.toml.release.example` |
+| [`configs/`](configs/) | 脱敏后的 `elden-ufs_ipados27_display_defconfig` 与脱机 `unixnu.toml.release.example`（`timeout = 2`） |
 | [`manifests/`](manifests/) | `firmware-hashes.json` — 全部必需 Apple IPSW 与 TB322FC 厂商固件的精确字节数与 SHA-256 清单 |
-| [`tools/`](tools/) | `extract-vendor-fw.py`、`gen-firmware-headers.py`、`ci-audit.py`、`build-release.sh` 与主机控制/抓图工具 |
+| [`tools/`](tools/) | `extract-vendor-fw.py`、`gen-firmware-headers.py`、`ci-audit.py`、`build-release.sh`、`pack_elden_system_gpu.py` 与主机控制/抓图工具 |
 | [`docs/`](docs/) | `HARDWARE-MATRIX.md`、`BUILD-GUIDE.md`、`ARCHITECTURE.md`、`METAL-GAP-AUDIT-24B156.md` 与 `ICONSERVICESAGENT-AUDIT-24B156.md` |
 | [`LICENSES/`](LICENSES/) | 完整 SPDX 许可证全文、`APSL-2.0-BOUNDARY.md` 与 `SUBSYSTEM-LICENSES.md` 分目录许可证溯源矩阵 |
 
@@ -134,10 +150,7 @@
 3. **在本地生成构建期固件头文件**（自动对照 `manifests/firmware-hashes.json` 校验 SHA-256）：
    ```bash
    export ELDEN_FW_DIR="$PWD/local-inputs/firmware"
-   python3 tools/gen-firmware-headers.py \
-     --fw-dir "$ELDEN_FW_DIR" \
-     --out drivers/adreno830/EldenAdreno830MetalFirmware.h \
-     --check-vendor
+   python3 tools/gen-firmware-headers.py      --fw-dir "$ELDEN_FW_DIR"      --out drivers/adreno830/EldenAdreno830MetalFirmware.h      --check-vendor
    ```
 
 4. **提交或发布前运行仓库脱敏与安全自检**：
@@ -145,7 +158,7 @@
    python3 tools/ci-audit.py
    ```
 
-5. **编译与无损内存启动测试**：详细构建与打包步骤请查阅 [`docs/BUILD-GUIDE.md`](docs/BUILD-GUIDE.md) 与 [`tools/build-release.sh`](tools/build-release.sh)，务必优先使用 `fastboot boot ram.img` 验证。
+5. **编译与无损内存启动测试**：详细构建与打包步骤请查阅 [`docs/BUILD-GUIDE.md`](docs/BUILD-GUIDE.md)，先执行 `tools/build-release.sh --dry-run` 预检，务必优先使用 `fastboot boot ram.img` 验证。
 
 ---
 

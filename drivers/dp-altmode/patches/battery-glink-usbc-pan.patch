@@ -1,0 +1,208 @@
+--- a/EldenBattery24B156.cpp	2026-11-27 17:27:50
++++ b/EldenBattery24B156.cpp	2026-11-27 17:27:50
+@@ -52,6 +52,10 @@
+ 
+ extern "C" __attribute__((weak, noinline)) uint32_t adreno830_screen_off(void) { return 0u; }
+ extern "C" __attribute__((weak, noinline)) void elden_bind_ncc0(unsigned) {}
++/* Weak demux hooks for USB-C Host (owner 32779/32780) & DisplayPort Alt-Mode (owner 32780). */
++extern "C" __attribute__((weak, noinline)) int elden_usb_xhci_ucsi_message(const uint8_t *, size_t, uint8_t) { return 0; }
++extern "C" __attribute__((weak, noinline)) int elden_dp_pan_notify(const uint8_t *, size_t) { return 0; }
++extern "C" __attribute__((weak, noinline)) int elden_usbc_pan_consumer_active(void) { return 0; }
+ 
+ class EldenBattery : public IOPMPowerSource {
+     OSDeclareDefaultStructors(EldenBattery)
+@@ -529,8 +533,42 @@
+     uint8_t bytes[SHENG_ADSP_MAX_MESSAGE];
+ };
+ 
++static constexpr unsigned kPmicInboxSlots = 16u;
++static constexpr uint32_t kPmicOwnerBattmgr = 32778u;
++static constexpr uint32_t kPmicOwnerUsbc    = 32779u;
++static constexpr uint32_t kPmicOwnerUsbcPan = 32780u;
++static constexpr uint32_t kPmicTypeReqResp  = 1u;
++static constexpr uint32_t kPmicTypeNotify   = 2u;
++static constexpr uint32_t kPmicPanOpWrite   = 0x15u;
++static constexpr uint32_t kPmicPanOpNotify  = 0x16u;
++static constexpr uint32_t kPmicPanCmdEn     = 0x10u;
++static constexpr uint32_t kPmicPanCmdAck    = 0x11u;
++
++static inline uint32_t pmicRdLe32(const uint8_t *p)
++{
++    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static inline void pmicWrLe32(uint8_t *p, uint32_t v)
++{
++    p[0] = (uint8_t)(v & 0xffu);
++    p[1] = (uint8_t)((v >> 8) & 0xffu);
++    p[2] = (uint8_t)((v >> 16) & 0xffu);
++    p[3] = (uint8_t)((v >> 24) & 0xffu);
++}
++
++static inline void pmicBuildPanWrite(uint8_t out[24], uint32_t cmd, uint32_t arg)
++{
++    pmicWrLe32(out + 0u,  kPmicOwnerUsbcPan);
++    pmicWrLe32(out + 4u,  kPmicTypeReqResp);
++    pmicWrLe32(out + 8u,  kPmicPanOpWrite);
++    pmicWrLe32(out + 12u, cmd);
++    pmicWrLe32(out + 16u, arg);
++    pmicWrLe32(out + 20u, 0u);
++}
++
+ IOLock *gPmicLock = nullptr;
+-PmicMsg gPmicInbox[8];
++PmicMsg gPmicInbox[kPmicInboxSlots];
+ unsigned gPmicHead = 0, gPmicUsed = 0;
+ volatile uint32_t gPmicUp = 0, gPmicEpoch = 0, gPmicOverflow = 0;
+ ShengAdspChannel *gPmicCh = nullptr;
+@@ -555,10 +593,10 @@
+ void pmicRecvCb(void *, const uint8_t *data, uint32_t size)
+ {
+     IOLockLock(gPmicLock);
+-    if (size > SHENG_ADSP_MAX_MESSAGE || gPmicUsed == 8u) {
++    if (size > SHENG_ADSP_MAX_MESSAGE || gPmicUsed == kPmicInboxSlots) {
+         __atomic_store_n(&gPmicOverflow, 1u, __ATOMIC_RELEASE);
+     } else {
+-        PmicMsg &m = gPmicInbox[(gPmicHead + gPmicUsed) % 8u];
++        PmicMsg &m = gPmicInbox[(gPmicHead + gPmicUsed) % kPmicInboxSlots];
+         m.epoch = __atomic_load_n(&gPmicEpoch, __ATOMIC_ACQUIRE);
+         m.size = size;
+         memcpy(m.bytes, data, size);
+@@ -605,9 +643,11 @@
+     elden_charge_notify_init(&notify);
+ 
+     uint32_t seenEpoch = 0;
+-    uint64_t queryDeadline = 0, notifyDeadline = 0, nextRefresh = 0, cycleStart = 0;
++    uint64_t queryDeadline = 0, notifyDeadline = 0, panDeadline = 0, nextRefresh = 0, cycleStart = 0;
+     bool notifyReported = false;
+     bool lastScrOff = false;
++    bool panEnableNeeded = false, panPending = false;
++    uint8_t panAckMask = 0u;
+ 
+     for (;;) {
+         IOLockLock(gPmicLock);
+@@ -622,8 +662,11 @@
+             elden_charge_notify_link(&notify, nowUp);
+             elden_battery_gate_reset(&gate);
+             seenEpoch = epoch;
+-            queryDeadline = notifyDeadline = nextRefresh = cycleStart = 0;
++            queryDeadline = notifyDeadline = panDeadline = nextRefresh = cycleStart = 0;
+             notifyReported = false;
++            panPending = false;
++            panAckMask = 0u;
++            panEnableNeeded = nowUp && (elden_usbc_pan_consumer_active() != 0);
+             if (!nowUp && gBattery) gBattery->markUnavailable(poll.epoch, EldenBatteryStale);
+             printf("ELDEN-BATT-FG: pmic link up=%u epoch=%u\n", (unsigned)nowUp, epoch);
+         }
+@@ -636,7 +679,7 @@
+             IOLockLock(gPmicLock);
+             if (gPmicUsed) {
+                 msg = gPmicInbox[gPmicHead];
+-                gPmicHead = (gPmicHead + 1u) % 8u;
++                gPmicHead = (gPmicHead + 1u) % kPmicInboxSlots;
+                 --gPmicUsed;
+                 have = true;
+             }
+@@ -644,6 +687,35 @@
+             if (!have) break;
+             if (msg.epoch != seenEpoch) continue;
+ 
++            /* Demux shared PMIC_RTR_ADSP_APPS channel by owner BEFORE BATTMGR state machines. */
++            if (msg.size >= 12u) {
++                const uint32_t owner = pmicRdLe32(msg.bytes + 0u);
++                const uint32_t mtype = pmicRdLe32(msg.bytes + 4u);
++                const uint32_t op    = pmicRdLe32(msg.bytes + 8u);
++                if (owner == kPmicOwnerUsbc) {
++                    (void)elden_usb_xhci_ucsi_message(msg.bytes, msg.size, 0u);
++                    continue;
++                }
++                if (owner == kPmicOwnerUsbcPan) {
++                    const uint32_t opLo = op & 0xffu;
++                    if (opLo == kPmicPanOpWrite && mtype == kPmicTypeReqResp) {
++                        panPending = false;
++                        panDeadline = 0;
++                    } else if (opLo == kPmicPanOpNotify && mtype == kPmicTypeNotify && msg.size >= 32u) {
++                        const uint8_t portIdx = msg.bytes[12];
++                        (void)elden_usb_xhci_ucsi_message(msg.bytes, msg.size, portIdx);
++                        (void)elden_dp_pan_notify(msg.bytes, msg.size);
++                        if (portIdx < 2u) {
++                            panAckMask |= (uint8_t)(1u << portIdx);
++                        }
++                    }
++                    continue;
++                }
++                if (owner != kPmicOwnerBattmgr) {
++                    continue;
++                }
++            }
++
+             if (notify.pending) {
+                 int nrc = elden_charge_notify_receive(&notify, msg.bytes, msg.size);
+                 if (nrc != 0) {
+@@ -736,6 +808,11 @@
+             notifyDeadline = 0;
+             printf("ELDEN-BATT-FG: notify timeout\n");
+         }
++        if (panPending && panDeadline && now >= panDeadline) {
++            panPending = false;
++            panDeadline = 0;
++            printf("ELDEN-BATT-FG: usbc_pan write timeout\n");
++        }
+         if (poll.pending && queryDeadline && now >= queryDeadline) {
+             elden_charge_poll_timeout(&poll);
+             queryDeadline = 0;
+@@ -747,8 +824,35 @@
+             nextRefresh = 0;
+         }
+ 
+-        /* Issue at most one outbound read-only request at a time. */
+-        if (nowUp && !notify.pending && !notify.registered && !notify.quarantined) {
++        /* Issue at most one outbound request at a time (USBC_PAN ACK/EN serialized with BATTMGR). */
++        if (nowUp && !notify.pending && !poll.pending && !panPending && (panAckMask != 0u || panEnableNeeded)) {
++            uint8_t panReq[24];
++            uint32_t panCmd = kPmicPanCmdEn;
++            uint32_t panArg = 0u;
++            bool isAck = false;
++            if (panAckMask & 1u) {
++                panAckMask &= (uint8_t)~1u;
++                panCmd = kPmicPanCmdAck;
++                panArg = 0u;
++                isAck = true;
++            } else if (panAckMask & 2u) {
++                panAckMask &= (uint8_t)~2u;
++                panCmd = kPmicPanCmdAck;
++                panArg = 1u;
++                isAck = true;
++            } else {
++                panEnableNeeded = false;
++            }
++            pmicBuildPanWrite(panReq, panCmd, panArg);
++            if (sheng_adsp_send_epoch(gPmicCh, seenEpoch, panReq, sizeof(panReq)) == 0) {
++                panPending = true;
++                clock_interval_to_deadline(2000u, kMillisecondScale, &panDeadline);
++            } else if (isAck) {
++                panAckMask |= (uint8_t)(1u << panArg);
++            } else {
++                panEnableNeeded = true;
++            }
++        } else if (nowUp && !panPending && !notify.pending && !notify.registered && !notify.quarantined) {
+             uint8_t req[28];
+             int len = elden_charge_notify_next(&notify, req);
+             if (len == 28) {
+@@ -757,7 +861,7 @@
+                 else
+                     elden_charge_notify_unsent(&notify);
+             }
+-        } else if (nowUp && poll.active && !poll.pending && !poll.quarantined) {
++        } else if (nowUp && !panPending && poll.active && !poll.pending && !poll.quarantined) {
+             uint8_t req[24];
+             int len = elden_charge_poll_next(&poll, req);
+             if (len == 24) {
+@@ -772,6 +876,7 @@
+         /* Wait for next message, link event, timeout, or refresh. */
+         uint32_t waitMs = 1000u;
+         uint64_t target = 0;
++        if (panDeadline && (!target || panDeadline < target)) target = panDeadline;
+         if (notifyDeadline && (!target || notifyDeadline < target)) target = notifyDeadline;
+         if (queryDeadline && (!target || queryDeadline < target)) target = queryDeadline;
+         if (nextRefresh && (!target || nextRefresh < target)) target = nextRefresh;

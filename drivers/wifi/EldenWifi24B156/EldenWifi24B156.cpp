@@ -1932,12 +1932,19 @@ void runPhase1(unsigned mode)
             p, smmuAdmitCb, nowUs, delayUs, nullptr,
             { p, 0x100000u, smmuDomRd32, smmuDomRd64, smmuDomWr32, smmuDomWr64, smmuBarrier }
         };
-        rc = elden_smmu_domain_start(&p->smmuDomain, &domOps, &p->smmuSel, p->dmaMem->tables());
-        printf("ELDEN-WIFI-P1: smmu domain rc=%d stage=%u mode=%u pages=%u\n",
-               rc, p->smmuDomain.stage, p->smmuDomain.translation_mode, p->smmuDomain.software_pages);
-        if (!rc) {
-            (void)elden_smmu_boot_route_seal();
-            p->smmuReady = true;
+        for (unsigned retry = 0; retry < 3u; ++retry) {
+            rc = elden_smmu_domain_start(&p->smmuDomain, &domOps, &p->smmuSel, p->dmaMem->tables());
+            printf("ELDEN-WIFI-P1: smmu domain try=%u rc=%d stage=%u mode=%u pages=%u slot=%u bank=%u\n",
+                   retry, rc, p->smmuDomain.stage, p->smmuDomain.translation_mode, p->smmuDomain.software_pages,
+                   p->smmuSel.route.slot, p->smmuSel.route.bank);
+            if (!rc) {
+                (void)elden_smmu_boot_route_seal();
+                p->smmuReady = true;
+                break;
+            }
+            /* Re-select SMR/CB if another driver (e.g. Audio) claimed our slot during DMA allocation. */
+            if (rc != -71 || retry + 1u >= 3u) break;
+            if (elden_smmu_select_boot_domain(&selIo, &p->smmuSel) != 0) break;
         }
     }
     if (!rc) {

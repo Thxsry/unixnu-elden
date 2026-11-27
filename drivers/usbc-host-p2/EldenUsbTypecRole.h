@@ -26,9 +26,11 @@ extern "C" {
 /* ---------------- PMIC GLINK Type-C / UCSI Wire Constants ---------------- */
 #define ELDEN_TYPEC_MAX_PORTS              2u
 
-/* Verified SM8750 ADSP PMIC GLINK "PMIC_RTR_ADSP_APPS" owners & opcodes */
+/* Verified SM8750 ADSP PMIC GLINK "PMIC_RTR_ADSP_APPS" owners & opcodes (include/linux/soc/qcom/pmic_glink.h) */
+#define ELDEN_GLINK_OWNER_BATTMGR          32778u  /* 0x800a: Qualcomm PMIC GLINK Battery Manager */
 #define ELDEN_GLINK_OWNER_UCSI             32779u  /* 0x800b: Qualcomm PMIC GLINK UCSI */
-#define ELDEN_GLINK_OWNER_ALTMODE          32778u  /* 0x800a: Qualcomm PMIC GLINK Type-C AltMode / Orientation */
+#define ELDEN_GLINK_OWNER_USBC_PAN         32780u  /* 0x800c: Qualcomm PMIC GLINK USBC Port-Attach Notify */
+#define ELDEN_GLINK_OWNER_ALTMODE          ELDEN_GLINK_OWNER_USBC_PAN
 #define ELDEN_GLINK_TYPE_REQ_RESP          1u
 #define ELDEN_GLINK_TYPE_NOTIFY            2u
 
@@ -56,9 +58,13 @@ extern "C" {
 #define ELDEN_UCSI_CCI_ERROR               (1u << 30)
 #define ELDEN_UCSI_CCI_CMD_COMPLETE        (1u << 31)
 
-/* AltMode / Type-C orientation PMIC GLINK notify opcodes */
-#define ELDEN_GLINK_ALTMODE_OP_NOTIFY      0x10u
-#define ELDEN_GLINK_ALTMODE_OP_PAN_ACK     0x11u
+/* USBC_PAN (owner 32780) opcodes & commands (drivers/soc/qcom/pmic_glink_altmode.c) */
+#define ELDEN_GLINK_PAN_OP_WRITE_REQ       0x15u
+#define ELDEN_GLINK_PAN_OP_NOTIFY_IND      0x16u
+#define ELDEN_GLINK_PAN_CMD_EN             0x10u
+#define ELDEN_GLINK_PAN_CMD_ACK            0x11u
+#define ELDEN_GLINK_ALTMODE_OP_NOTIFY      ELDEN_GLINK_PAN_OP_NOTIFY_IND
+#define ELDEN_GLINK_ALTMODE_OP_PAN_ACK     ELDEN_GLINK_PAN_CMD_ACK
 #define ELDEN_GLINK_ALTMODE_PKT_BYTES      32u
 
 /* ---------------- Enums ---------------- */
