@@ -263,19 +263,24 @@ struct IrisCtx {
     uint32_t mxcAddr = 0u;
     uint32_t mxcActiveHlvl = 0u;
     uint32_t mxcCurHlvl = 0u;
+    Sm8750RpmhArc mmcxArc = {};
     uint32_t mmcxAddr = 0u;
     uint32_t mmcxActiveHlvl = 0u;
     uint32_t mmcxIdleHlvl = 0u;
     uint32_t mmcxCurHlvl = 0u;
+    uint32_t mmcxDispVlvl = 0x100u; /* client bit 0: Display (NOM while screen on) */
+    uint32_t mmcxIrisVlvl = 0x100u; /* client bit 1: Iris VPU35 */
+    uint32_t mm0Addr = 0u;
+    uint32_t mm0ActiveCmd = 0u;
+    uint8_t  mm0CurOn = 1u;
     uint32_t mm1Addr = 0u;
     uint32_t mm1ActiveCmd = 0u;
     uint8_t  mm1CurOn = 0u;
     uint8_t  pmEnabled = 1u;
-    /* Default 0x17: HFI PC + SPI206 mask + PAS_SET_REMOTE_STATE(0,0) + VPU power_off + MM1=0 + mxc=0.
-     * Bit 0x08 (mmcx) MUST stay untouched while Display/MDSS is active (live usb-diag1/usb-diag2 proof:
-     * lowering shared mmcx.lvl to 0x40 under 120Hz MDSS stalls MMSS/CX 5x and trips core timeouts).
-     * mmcx -> 0 belongs in Display collapse (Round 23). */
-    uint32_t pmMask = 0x17u;
+    /* Default 0x1f: HFI PC + SPI206 mask + PAS_SET_REMOTE_STATE(0,0) + VPU power_off + MM1=0 +
+     * arbitrated mmcx (bit 0x08 computes max(mmcxDispVlvl, mmcxIrisVlvl), so Display NOM=0x100
+     * always protects active 120Hz MDSS) + mxc=0. */
+    uint32_t pmMask = 0x1fu;
     volatile uint32_t powered = 0u;
     volatile uint32_t isrActive = 0u;
     volatile uint32_t screenOff = 0u;
@@ -631,6 +636,32 @@ static int irisSendBuffer(IrisCtx *c, uint32_t sid, uint32_t port, uint32_t pktF
 }
 
 /* ---------- Hardware Bring-Up & Runtime PM Steps (Phase 1 + Dynamic CB8 Extension) ---------- */
+/* Shared DRV2 mmcx.lvl max-vote arbiter (caller MUST hold c->pwrLock). */
+static int irisApplyMmcxLocked(IrisCtx *c)
+{
+    if (!c || !c->mmcxAddr || !c->mmcxArc.present)
+        return -11;
+    const uint32_t effVlvl = (c->mmcxDispVlvl > c->mmcxIrisVlvl) ? c->mmcxDispVlvl : c->mmcxIrisVlvl;
+    uint32_t hlvl = 0u;
+    if (effVlvl > 0u) {
+        if (Sm8750RpmhArcLevel(&c->mmcxArc, effVlvl, &hlvl) != 0)
+            Sm8750RpmhArcTop(&c->mmcxArc, &hlvl);
+    }
+    if (hlvl == c->mmcxCurHlvl)
+        return 0;
+    Sm8750RpmhIo rscIo = { &c->rsc, rpmhRd, rpmhWr, rpmhDelay };
+    Sm8750RpmhResult res = {};
+    const Sm8750RpmhCmd cmd[1] = { { c->mmcxAddr, hlvl } };
+    int rc = Sm8750RpmhWriteActive(&rscIo, cmd, 1u, 0x1u, &res);
+    if (rc) {
+        printf("ELDEN-IRIS: RPMh mmcx(vlvl=0x%x hlvl=%u) fail rc=%d step=%u tcs=%u st=0x%x\n",
+               effVlvl, hlvl, rc, res.step, res.tcs, res.status);
+        return rc;
+    }
+    c->mmcxCurHlvl = hlvl;
+    return 0;
+}
+
 static int irisVoteRpmhPowerMask(IrisCtx *c, bool on, uint32_t mask)
 {
     Sm8750RpmhIo rscIo = { &c->rsc, rpmhRd, rpmhWr, rpmhDelay };
@@ -638,32 +669,20 @@ static int irisVoteRpmhPowerMask(IrisCtx *c, bool on, uint32_t mask)
     int rc = 0;
 
     if (on) {
-        if ((mask & 0x18u) == 0x18u) {
-            const Sm8750RpmhCmd railCmds[2] = {
-                { c->mxcAddr, c->mxcActiveHlvl },
-                { c->mmcxAddr, c->mmcxActiveHlvl },
-            };
-            rc = Sm8750RpmhWriteActive(&rscIo, railCmds, 2u, 0x3u, &res);
+        if (mask & 0x10u) {
+            const Sm8750RpmhCmd cmd[1] = { { c->mxcAddr, c->mxcActiveHlvl } };
+            rc = Sm8750RpmhWriteActive(&rscIo, cmd, 1u, 0x1u, &res);
             if (rc) {
-                printf("ELDEN-IRIS: RPMh rails ON fail rc=%d step=%u tcs=%u st=0x%x\n",
+                printf("ELDEN-IRIS: RPMh mxc ON fail rc=%d step=%u tcs=%u st=0x%x\n",
                        rc, res.step, res.tcs, res.status);
                 return rc;
             }
             c->mxcCurHlvl = c->mxcActiveHlvl;
-            c->mmcxCurHlvl = c->mmcxActiveHlvl;
-        } else {
-            if (mask & 0x10u) {
-                const Sm8750RpmhCmd cmd[1] = { { c->mxcAddr, c->mxcActiveHlvl } };
-                rc = Sm8750RpmhWriteActive(&rscIo, cmd, 1u, 0x1u, &res);
-                if (rc) return rc;
-                c->mxcCurHlvl = c->mxcActiveHlvl;
-            }
-            if (mask & 0x08u) {
-                const Sm8750RpmhCmd cmd[1] = { { c->mmcxAddr, c->mmcxActiveHlvl } };
-                rc = Sm8750RpmhWriteActive(&rscIo, cmd, 1u, 0x1u, &res);
-                if (rc) return rc;
-                c->mmcxCurHlvl = c->mmcxActiveHlvl;
-            }
+        }
+        if (mask & 0x08u) {
+            c->mmcxIrisVlvl = 0x100u;
+            rc = irisApplyMmcxLocked(c);
+            if (rc) return rc;
         }
         if (mask & 0x04u) {
             const Sm8750RpmhCmd bcmCmds[1] = { { c->mm1Addr, c->mm1ActiveCmd } };
@@ -678,7 +697,7 @@ static int irisVoteRpmhPowerMask(IrisCtx *c, bool on, uint32_t mask)
         return 0;
     }
 
-    /* Power-off order: commit MM1=0 (bit 0x04) first, then mmcx (bit 0x08), then mxc (bit 0x10). */
+    /* Power-off order: commit MM1=0 (bit 0x04) first, then arbitrated mmcx (bit 0x08), then mxc (bit 0x10). */
     if (mask & 0x04u) {
         const Sm8750RpmhCmd bcmOff[1] = { { c->mm1Addr, Sm8750BcmCommand(1, 0, 0u, 0u) } };
         rc = Sm8750RpmhWriteActive(&rscIo, bcmOff, 1u, 0x1u, &res);
@@ -689,32 +708,20 @@ static int irisVoteRpmhPowerMask(IrisCtx *c, bool on, uint32_t mask)
         }
         c->mm1CurOn = 0u;
     }
-    if ((mask & 0x18u) == 0x18u) {
-        const Sm8750RpmhCmd railOff[2] = {
-            { c->mmcxAddr, c->mmcxIdleHlvl },
-            { c->mxcAddr, 0u },
-        };
-        rc = Sm8750RpmhWriteActive(&rscIo, railOff, 2u, 0x3u, &res);
+    if (mask & 0x08u) {
+        c->mmcxIrisVlvl = 0u;
+        rc = irisApplyMmcxLocked(c);
+        if (rc) return rc;
+    }
+    if (mask & 0x10u) {
+        const Sm8750RpmhCmd cmd[1] = { { c->mxcAddr, 0u } };
+        rc = Sm8750RpmhWriteActive(&rscIo, cmd, 1u, 0x1u, &res);
         if (rc) {
-            printf("ELDEN-IRIS: RPMh rails OFF fail rc=%d step=%u tcs=%u st=0x%x\n",
+            printf("ELDEN-IRIS: RPMh mxc OFF fail rc=%d step=%u tcs=%u st=0x%x\n",
                    rc, res.step, res.tcs, res.status);
             return rc;
         }
-        c->mmcxCurHlvl = c->mmcxIdleHlvl;
         c->mxcCurHlvl = 0u;
-    } else {
-        if (mask & 0x08u) {
-            const Sm8750RpmhCmd cmd[1] = { { c->mmcxAddr, c->mmcxIdleHlvl } };
-            rc = Sm8750RpmhWriteActive(&rscIo, cmd, 1u, 0x1u, &res);
-            if (rc) return rc;
-            c->mmcxCurHlvl = c->mmcxIdleHlvl;
-        }
-        if (mask & 0x10u) {
-            const Sm8750RpmhCmd cmd[1] = { { c->mxcAddr, 0u } };
-            rc = Sm8750RpmhWriteActive(&rscIo, cmd, 1u, 0x1u, &res);
-            if (rc) return rc;
-            c->mxcCurHlvl = 0u;
-        }
     }
     return 0;
 }
@@ -755,6 +762,20 @@ static int irisVoteRpmh(IrisCtx *c)
         return rc ? rc : -71;
     }
 
+    uint32_t mm0Addr = 0u, mm0Unit = 0u;
+    uint16_t mm0Width = 0u;
+    uint8_t mm0Vcd = 0u;
+    if (Sm8750CmdDbBcm(&c->cmdDb, "MM0", &mm0Addr, &mm0Unit, &mm0Width, &mm0Vcd) == 0 &&
+        mm0Addr && mm0Unit && mm0Width) {
+        uint64_t peak0 = (10000000ULL * mm0Width) / 32ULL;
+        uint64_t vote0 = (peak0 * 1000ULL) / mm0Unit;
+        if (vote0 < 1ULL) vote0 = 1ULL;
+        if (vote0 > 0x3fffULL) vote0 = 0x3fffULL;
+        c->mm0Addr = mm0Addr;
+        c->mm0ActiveCmd = Sm8750BcmCommand(1, 1, (uint32_t)vote0, (uint32_t)vote0);
+        c->mm0CurOn = 1u;
+    }
+
     uint32_t mxcHlvl = 0u, mmcxHlvl = 0u, mmcxIdleHlvl = 0u;
     if (Sm8750RpmhArcLevel(&mxc, 0x100u, &mxcHlvl) != 0)
         Sm8750RpmhArcTop(&mxc, &mxcHlvl);
@@ -771,17 +792,21 @@ static int irisVoteRpmh(IrisCtx *c)
 
     c->mxcAddr = mxc.addr;
     c->mxcActiveHlvl = mxcHlvl;
+    c->mmcxArc = mmcx;
     c->mmcxAddr = mmcx.addr;
     c->mmcxActiveHlvl = mmcxHlvl;
     c->mmcxIdleHlvl = mmcxIdleHlvl;
+    c->mmcxCurHlvl = UINT32_MAX; /* force initial active vote commit */
+    c->mmcxDispVlvl = 0x100u;
+    c->mmcxIrisVlvl = 0x100u;
     c->mm1Addr = mm1Addr;
     c->mm1ActiveCmd = mm1Cmd;
 
     rc = irisVoteRpmhPower(c, true);
     if (rc) return rc;
 
-    printf("ELDEN-IRIS: RPMh OK mxc=0x%x(hlvl=%u) mmcx=0x%x(hlvl=%u/idle=%u) MM1=0x%x(cmd=0x%08x)\n",
-           mxc.addr, mxcHlvl, mmcx.addr, mmcxHlvl, mmcxIdleHlvl, mm1Addr, mm1Cmd);
+    printf("ELDEN-IRIS: RPMh OK mxc=0x%x(hlvl=%u) mmcx=0x%x(hlvl=%u/idle=%u) MM1=0x%x(cmd=0x%08x) MM0=0x%x(cmd=0x%08x)\n",
+           mxc.addr, mxcHlvl, mmcx.addr, mmcxHlvl, mmcxIdleHlvl, mm1Addr, mm1Cmd, c->mm0Addr, c->mm0ActiveCmd);
     return 0;
 }
 
@@ -2584,7 +2609,7 @@ static void irisThreadEntry(void *param, wait_result_t)
     /* Publish live IrisCtx for Phase 2 VideoToolbox hardware decode (+ optional encode)! */
     c->encEnabled = (readConfigU32("elden-iris-enc", 1u) != 0u) ? 1u : 0u;
     c->pmEnabled = (readConfigU32("elden-iris-pm", 1u) != 0u) ? 1u : 0u;
-    c->pmMask = readConfigU32("elden-iris-pm-mask", 0x17u);
+    c->pmMask = readConfigU32("elden-iris-pm-mask", 0x1fu);
     c->lastBusyUs = nowUs();
     __atomic_store_n(&c->ready, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gIrisCtx, c, __ATOMIC_RELEASE);
@@ -2719,6 +2744,41 @@ extern "C" bool elden_iris_decode_ready(void)
     return __atomic_load_n(&c->ready, __ATOMIC_ACQUIRE) != 0u;
 }
 
+extern "C" int elden_mmcx_set_vote(uint32_t client_bit, uint32_t vlvl)
+{
+    IrisCtx *c = __atomic_load_n(&gIrisCtx, __ATOMIC_ACQUIRE);
+    if (!c || reinterpret_cast<uintptr_t>(c) <= 1u || !c->pwrLock || !c->mmcxAddr)
+        return -11;
+    IOLockLock(c->pwrLock);
+    if (client_bit & 1u) c->mmcxDispVlvl = vlvl;
+    if (client_bit & 2u) c->mmcxIrisVlvl = vlvl;
+    int rc = irisApplyMmcxLocked(c);
+    IOLockUnlock(c->pwrLock);
+    return rc;
+}
+
+extern "C" int elden_disp_mm0_set(int active)
+{
+    IrisCtx *c = __atomic_load_n(&gIrisCtx, __ATOMIC_ACQUIRE);
+    if (!c || reinterpret_cast<uintptr_t>(c) <= 1u || !c->pwrLock || !c->mm0Addr)
+        return -11;
+    IOLockLock(c->pwrLock);
+    const uint8_t want = active ? 1u : 0u;
+    if (c->mm0CurOn == want) {
+        IOLockUnlock(c->pwrLock);
+        return 0;
+    }
+    Sm8750RpmhIo rscIo = { &c->rsc, rpmhRd, rpmhWr, rpmhDelay };
+    Sm8750RpmhResult res = {};
+    const Sm8750RpmhCmd cmd[1] = {
+        { c->mm0Addr, active ? c->mm0ActiveCmd : Sm8750BcmCommand(1, 0, 0u, 0u) },
+    };
+    int rc = Sm8750RpmhWriteActive(&rscIo, cmd, 1u, 0x1u, &res);
+    if (rc == 0) c->mm0CurOn = want;
+    IOLockUnlock(c->pwrLock);
+    return rc;
+}
+
 extern "C" void elden_iris_set_screen_off(int off)
 {
     IrisCtx *c = __atomic_load_n(&gIrisCtx, __ATOMIC_ACQUIRE);
@@ -2764,10 +2824,11 @@ extern "C" void elden_iris_pm_command(const char *args)
         (void)c->videocc.rd32(IRIS_VCC_MVS0C_CFG_GDSCR, &mvs0c);
         (void)c->videocc.rd32(IRIS_VCC_PLL0_OPMODE, &pllOp);
         const uint64_t spiCnt = armcpu_spi_count ? armcpu_spi_count(ELDEN_IRIS_GIC_INTID) : (uint64_t)c->irqCount;
-        printf("ELDEN-IRIS-PM: powered=%u pm=%u mask=0x%x susp=%u res=%u spi206=%llu mvs0_cfg=0x%x mvs0c_cfg=0x%x pll0=0x%x mm1=%u mxc=%u mmcx=%u\n",
+        printf("ELDEN-IRIS-PM: powered=%u pm=%u mask=0x%x susp=%u res=%u spi206=%llu mvs0_cfg=0x%x mvs0c_cfg=0x%x pll0=0x%x mm0=%u mm1=%u mxc=%u mmcx=%u(d=0x%x/i=0x%x)\n",
                __atomic_load_n(&c->powered, __ATOMIC_ACQUIRE), c->pmEnabled, c->pmMask,
                c->suspendCount, c->resumeCount, (unsigned long long)spiCnt,
-               mvs0, mvs0c, pllOp, c->mm1CurOn, c->mxcCurHlvl, c->mmcxCurHlvl);
+               mvs0, mvs0c, pllOp, c->mm0CurOn, c->mm1CurOn, c->mxcCurHlvl, c->mmcxCurHlvl,
+               c->mmcxDispVlvl, c->mmcxIrisVlvl);
         static const char *const bcms[] = { "MM1", "MM0", "SH0", "MC0", "CN0", "ACV", "SN4", "SH1" };
         for (unsigned i = 0; i < 8u; ++i) {
             uint32_t addr = 0, unit = 0; uint16_t w = 0; uint8_t vcd = 0;

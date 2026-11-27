@@ -219,6 +219,8 @@ struct WifiPlatform {
     uint32_t rtLogCount = 0;
     bool logVerbose = false;
     bool aspmEnabled = false;
+    bool l1ssEnabled = false;
+    bool l1ssManual = false;
     uint32_t wifiPmMask = 3u;
     IOLock *dmaLock = nullptr;
     IOLock *fwLock = nullptr;
@@ -1563,6 +1565,7 @@ int setPcieL1ss(WifiPlatform *p, unsigned level)
     printf("ELDEN-WIFI-L1SS: lvl=%u rc=%d dcap2=%08x/%08x dctl2=%04x/%04x rcL1=%08x/%02x epL1=%08x/%02x\n",
            level, rc, rcDevCap2, epDevCap2, rbRcD2 & 0xffffu, rbEpD2 & 0xffffu,
            rbRc1, rbRc2 & 0xffu, rbEp1, rbEp2 & 0xffu);
+    if (rc == 0) p->l1ssEnabled = (level != 0u);
     return rc;
 }
 
@@ -1649,7 +1652,8 @@ void runPhase2(WifiPlatform *p, unsigned mode)
                        st.channels, p->pcieMsi.irq_count);
                 logWifiDiag(p, "ready4", false);
                 if (p->wifiPmMask & 2u) (void)setPcieAspmL1(p, true, true);
-                if ((p->wifiPmMask & 6u) == 6u) (void)setPcieL1ss(p, 2u);
+                /* Defer PCIe0 L1SS (L1.1+L1.2+LTR -> MHI M2) until st==6 (associated + DHCP settled)
+                 * so initial scan/auth/4-way EAPOL never collides with M0<->M2 transitions. */
                 if (p->wifiPmMask & 1u) nw_wifi_set_power_save(1, 100);
                 if (mode >= 3u) {
                     netStart();
@@ -1693,6 +1697,19 @@ void runPhase2(WifiPlatform *p, unsigned mode)
             {
                 struct nw_wifi_status stNow = {};
                 nw_wifi_status_get(&stNow);
+                /* Manage deferred PCIe0 L1SS: engage 3s after association (st==6), drop during re-join. */
+                if (scanTriggered && ((p->wifiPmMask & 6u) == 6u) && !p->l1ssManual) {
+                    static uint64_t assocUpSince = 0;
+                    if (stNow.state == 6u) {
+                        if (!assocUpSince) assocUpSince = now;
+                        if (!p->l1ssEnabled && (now - assocUpSince) >= 3000ull)
+                            (void)setPcieL1ss(p, 2u);
+                    } else {
+                        assocUpSince = 0;
+                        if (p->l1ssEnabled)
+                            (void)setPcieL1ss(p, 0u);
+                    }
+                }
                 static uint32_t lastTickStage = 0xffffffffu, lastTickState = 0xffffffffu;
                 static int lastTickErr = 0;
                 const bool changed = (nw_wifi_stats.stage != lastTickStage ||
@@ -2124,6 +2141,7 @@ extern "C" void elden_wifi_pm_command(const char *args)
     }
     if (args && !strncmp(args, "l1ss ", 5)) {
         const unsigned lvl = (args[5] >= '0' && args[5] <= '2') ? (unsigned)(args[5] - '0') : 0u;
+        p->l1ssManual = true;
         (void)setPcieL1ss(p, lvl);
         return;
     }
