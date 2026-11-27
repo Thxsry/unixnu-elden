@@ -14,6 +14,7 @@ extern "C" uint32_t elden_a830_metal_soc_id(void);
 extern "C" int elden_a830_metal_metadata(void **, uint64_t *);
 extern "C" IOReturn armcpu_spi_mask(uint32_t, bool);
 extern "C" void elden_a830_pwr_report(void);
+extern "C" void native_adreno_report_clients(void);
 extern "C" volatile uint32_t elden_a830_pwr_mask = 0;
 
 extern "C" IOReturn armcpu_spi_disable(uint32_t irq)
@@ -377,6 +378,7 @@ extern "C" void elden_a830_perf_report(void)
         static_cast<unsigned long long>(native_adreno_prio_stats[8]),
         static_cast<unsigned long long>(native_adreno_prio_stats[5]),
         static_cast<unsigned long long>(native_adreno_prio_stats[6]));
+    native_adreno_report_clients();
     if (gBoard && gBoard->knobs.irq)
         printf("ELDEN-A830-IRQ: live irq_off=0x%08x irqs=%llu fence_irqs=%llu late_wakeups=%llu\n",
             __atomic_load_n(&status.irq_off, __ATOMIC_RELAXED),

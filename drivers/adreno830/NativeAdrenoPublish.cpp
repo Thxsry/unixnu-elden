@@ -327,9 +327,11 @@ class AGXDeviceUserClient : public IOUserClient {
     }
     IOReturn waitFence(const void *input,size_t input_size,void *output,size_t output_size);
     static bool isSystemUiProc(const char *procName) {
+        /* Only SpringBoard and backboardd bypass background pacing unconditionally; PosterBoard gets
+         * interactive priority automatically via isFocalUiRole(gpu_role) when actually visible, and
+         * properly yields to 120 Hz compositor animations when in PRIO_DARWIN_GPU_BACKGROUND (role=2). */
         return procName && (strcmp(procName,"SpringBoard")==0 ||
-                            strcmp(procName,"backboardd")==0 ||
-                            strcmp(procName,"PosterBoard")==0);
+                            strcmp(procName,"backboardd")==0);
     }
     bool isInteractiveClient(int32_t gpu_role,bool high_prio) const {
         return high_prio || NativeAdrenoUserClient::isFocalUiRole(gpu_role) || isSystemUiProc(name_);
@@ -677,6 +679,7 @@ IOReturn AGXDeviceUserClient::mount(bool kernel)
         if(g.live_pp_clients>native_adreno_slot_pressure[0])native_adreno_slot_pressure[0]=g.live_pp_clients;
         if(NativeAdrenoClientRecord *record=clientRecord(name_))record->slot=cid&0xFFu;
         IOLockUnlock(g.lock);
+        if(g.submit)g.submit->setClientName(cid,name_);
         return kIOReturnSuccess;
     }
 
@@ -1035,7 +1038,12 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
      * synchronized orientation transitions never blow animation fences; genuine background/utility tasks keep
      * full 250ms contention + 400-900ms heavy-pacing isolation. */
     const bool focal_ui=!high_prio && isInteractiveClient(gpu_role,false);
-    const uint64_t throttle_limit_us=focal_ui?16000u:950000u;
+    /* Super-heavy focal clients whose single GPU batch exceeds a full 120 Hz frame (>10 ms EMA)
+     * get a 110 ms anti-starvation ceiling during active compositor animations so two concurrent
+     * 16 ms live-wallpaper instances cannot bypass the gate every 16 ms and pin backboardd to 28 FPS;
+     * normal focal UI apps (<=10 ms EMA) keep the 16 ms ceiling with zero pacing. */
+    const bool super_heavy_focal=focal_ui && g.submit && g.submit->clientIsSuperHeavy(client_id_);
+    const uint64_t throttle_limit_us=!focal_ui?950000u:(super_heavy_focal?75000u:16000u);
     uint32_t retry_wait_us=0;
     const IOReturn status=NativeAdrenoSubmitWithRetry(
         [&](uint32_t *retry_fence)->IOReturn {
@@ -2318,6 +2326,10 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
 /* ---- Publication ------------------------------------------------------------------------------------------------------------- */
 /* Publishes the service once. Everything passed in must outlive the system (the orchestrator keeps them in statics) and the VM, submit
  * object and ring must already be attached to the live GPU context. */
+extern "C" void native_adreno_report_clients(void)
+{
+    if(g.submit)g.submit->reportClients();
+}
 extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit *submit,NativeAdrenoRing *ring,
     const NativeAdrenoRingClock *clock,const NativeAdrenoTimer *timer,const NativeAdrenoAbiDeviceInfo *info,
     uint32_t input_bits,uint32_t output_bits)

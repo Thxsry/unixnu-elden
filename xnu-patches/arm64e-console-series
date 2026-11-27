@@ -199,3 +199,4 @@ elden-24b156-platform-sleep.patch
 elden-24b156-r24g-usb-pm-diag.patch
 elden-24b156-r24h-apfs-reboot-and-deep-pmstats.patch
 elden-24b156-r25-fluidity-power.patch
+elden-24b156-r26-perfcontrol-cleanlog.patch

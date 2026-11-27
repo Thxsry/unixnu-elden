@@ -363,10 +363,10 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         // Render encoder calls are checked at the call and lowered on the device's lowering thread, so the program's thread does not
         // pay for them (the render server's main thread spent most of the plugin's CPU time lowering). A refusal only the lowering
         // finds fails the command buffer, naming the call. `metal-flow=` without bit 1 keeps the lowering at the call.
-        if flow_bits() & 1 != 0 {
+        if render_server && flow_bits() & 1 != 0 {
             options.policy.render_lowering = metal2vulkan::device::RenderLoweringPolicy::Worker;
         }
-        let records = (flow_bits() & 4 != 0).then(|| PipelineRecords::open(cache.to_string_lossy().as_ref())).flatten();
+        let records = (render_server && flow_bits() & 4 != 0).then(|| PipelineRecords::open(cache.to_string_lossy().as_ref())).flatten();
         if let Some(records) = records.clone() {
             options.pipeline_records = Some(std::sync::Arc::new(move |record| records.keep(&record)));
         }

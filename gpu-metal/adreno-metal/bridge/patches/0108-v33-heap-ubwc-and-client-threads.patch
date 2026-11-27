@@ -1,0 +1,75 @@
+diff --git a/crates/metal2vulkan-runtime/src/copied.rs b/crates/metal2vulkan-runtime/src/copied.rs
+index c250c0a..4dc5ee9 100644
+--- a/crates/metal2vulkan-runtime/src/copied.rs
++++ b/crates/metal2vulkan-runtime/src/copied.rs
+@@ -2231,7 +2231,8 @@ fn split_threads() -> usize {
+         0 => {}
+         threads => return host.min(threads),
+     }
+-    host.min(SPLIT_THREADS)
++    let cap = if crate::memory::is_render_server() { SPLIT_THREADS } else { 2 };
++    host.min(cap)
+ }
+ 
+ /// Run `work` over the blocks of a copy whose tags are `tags`, from its block `first`, split into
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/pool.rs b/crates/metal2vulkan-runtime/src/pipeline/pool.rs
+index 8ed53a2..1cce5ca 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline/pool.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/pool.rs
+@@ -197,7 +197,11 @@ impl PoolQueue {
+     /// piece handed meanwhile starts a thread of its own, which asks too, even where other
+     /// devices' makings hold the turns (`budget::tests::a_thread_asking_for_a_turn_is_busy`).
+     fn makers(&self) -> usize {
+-        self.budget.turns().max(FEWEST_MAKERS)
++        if crate::memory::is_render_server() {
++            self.budget.turns().max(FEWEST_MAKERS)
++        } else {
++            2
++        }
+     }
+ 
+     /// The piece a thread would take next (`budget.rs`): its rank (its urgency, then its ticket)
+diff --git a/crates/metal2vulkan-runtime/src/scheduler/steps.rs b/crates/metal2vulkan-runtime/src/scheduler/steps.rs
+index bd3c848..c40e4d3 100644
+--- a/crates/metal2vulkan-runtime/src/scheduler/steps.rs
++++ b/crates/metal2vulkan-runtime/src/scheduler/steps.rs
+@@ -72,7 +72,8 @@ pub(super) fn post(shared: &Arc<SchedulerShared>, work: Work) -> bool {
+     let (buffer, index) = &work;
+     buffer.begin_step(*index);
+     let mut state = lock(&shared.steps.state);
+-    if state.free <= state.work.len() && state.threads < THREADS {
++    let cap = if crate::memory::is_render_server() { THREADS } else { 2 };
++    if state.free <= state.work.len() && state.threads < cap {
+         let thread = Arc::clone(shared);
+         let first = state.threads == 0;
+         let started = exit_guard::spawn_user_interactive(
+diff --git a/crates/metal2vulkan-runtime/src/texture/host_copy.rs b/crates/metal2vulkan-runtime/src/texture/host_copy.rs
+index ac97134..a3c4993 100644
+--- a/crates/metal2vulkan-runtime/src/texture/host_copy.rs
++++ b/crates/metal2vulkan-runtime/src/texture/host_copy.rs
+@@ -354,8 +354,9 @@ impl Image {
+                 }
+             }
+         };
++        let cap = if crate::memory::is_render_server() { threads } else { threads.min(2) };
+         std::thread::scope(|scope| {
+-            for _ in 1..threads.min(copies.len()) {
++            for _ in 1..cap.min(copies.len()) {
+                 let builder = std::thread::Builder::new().name("metal2vulkan-twin-decode".into());
+                 if exit_guard::spawn_scoped(scope, builder, work).is_err() {
+                     break;
+diff --git a/crates/metal2vulkan-runtime/src/texture/twin_decode.rs b/crates/metal2vulkan-runtime/src/texture/twin_decode.rs
+index 0a6ebdc..c679559 100644
+--- a/crates/metal2vulkan-runtime/src/texture/twin_decode.rs
++++ b/crates/metal2vulkan-runtime/src/texture/twin_decode.rs
+@@ -227,8 +227,9 @@ pub(super) fn decode_band(
+     let bh = decode.block_extent()[1];
+     let row = size[0] as usize * decode.texel_bytes() as usize;
+     let host = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
++    let max_threads = if crate::memory::is_render_server() { THREADS } else { 2 };
+     let down = rows.div_ceil(bh) as usize;
+-    let threads = host.min(THREADS).min(down / ROWS_PER_THREAD).max(1);
++    let threads = host.min(max_threads).min(down / ROWS_PER_THREAD).max(1);
+     if threads == 1 {
+         decode.decode_rows(blocks, size, [first, rows], texels);
+         return;

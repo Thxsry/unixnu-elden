@@ -130,6 +130,7 @@ QcomSmem gSmem;
 QcomSmemPartition gPart;
 QcomSmp2p gP2p;
 int gStopEntry = -1;
+int gSleepStateEntry = -1;
 QcomQmp gQmp;
 QcomGlink *gGlink;
 bool gGlinkStarted;
@@ -645,6 +646,10 @@ bool startAdsp()
     if ((rc = allocItem(kItemOut, QCOM_SMP2P_ITEM_BYTES))) { fail(StSmp2p, rc); release(dtb); release(adsp); return false; }
     qcom_smp2p_init_out(&gP2p, reinterpret_cast<volatile uint32_t *>(item(kItemOut, nullptr)), 0, kRemotePid);
     gStopEntry = qcom_smp2p_add_entry(&gP2p, "master-kernel");
+    gSleepStateEntry = qcom_smp2p_add_entry(&gP2p, "sleepstate");
+    if (gSleepStateEntry >= 0) {
+        (void)qcom_smp2p_update(&gP2p, gSleepStateEntry, (1u << 12), (1u << 12));
+    }
     stage(StSmp2p);
     if (!attachIrqs()) { release(dtb); release(adsp); return false; }
     kickSmp2p();
@@ -838,6 +843,18 @@ extern "C" void elden_adsp_glink_snapshot(uint32_t *unknown_opens, char *names, 
         if (gGlink) strlcpy(names, gGlink->unknown_names, names_cap);
         else names[0] = 0;
     }
+}
+
+extern "C" int elden_adsp_system_sleep(uint32_t suspend)
+{
+    if (gSleepStateEntry < 0 || !gP2p.out) return 0;
+    const uint32_t want = suspend ? 0u : (1u << 12);
+    (void)qcom_smp2p_update(&gP2p, gSleepStateEntry, (1u << 12), want);
+    __asm__ volatile ("dsb sy" ::: "memory");
+    kickSmp2p();
+    if (suspend) IOSleep(10);
+    printf("ELDEN-ADSP-PM: sleep=%u sleepstate=0x%x entry=%d\n", suspend, want, gSleepStateEntry);
+    return 0;
 }
 
 extern "C" void elden_adsp_dump_sleep_stats(void)

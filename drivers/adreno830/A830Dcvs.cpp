@@ -79,14 +79,14 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
         if(config_.governor) {
             config_.windowMs=8u;
             config_.teWindowVsyncs=1u;
-            config_.touchBoostKhz=660000u;
+            config_.touchBoostKhz=814000u;
             config_.touchHoldMs=300u;
-            config_.wakeBoostKhz=660000u;
+            config_.wakeBoostKhz=814000u;
             config_.wakeBoostMs=350u;
             config_.sustainKhz=967000u;
             config_.sustainWindows=1u;
-            /* Round 25 balanced 120 Hz DCVS: 660 MHz (OPP 8, bus=6) touch/wake boost for smooth scroll &
-             * hands-off lockscreen rotation, 967 MHz sustain headroom, 55%/72% snappy 1-TE ramp, 80 ms idle. */
+            /* Round 26 Liquid Glass 120 Hz DCVS: 814 MHz (OPP 10) touch/wake boost + 5.5 ms proactive
+             * late-frame escalation to 967 MHz sustain headroom before missing the 8.33 ms VSync. */
             config_.targetBusyPermille=550u;
             config_.upBusyPermille=720u;
             config_.downMarginPermille=850u;
@@ -285,7 +285,7 @@ void A830Dcvs::noteLateFrame(uint32_t lateUs)
     __atomic_fetch_add(&late_,1u,__ATOMIC_RELAXED);
     uint32_t prev=__atomic_load_n(&lateMaxUs_,__ATOMIC_RELAXED);
     while(lateUs>prev && !__atomic_compare_exchange_n(&lateMaxUs_,&prev,lateUs,true,__ATOMIC_RELEASE,__ATOMIC_RELAXED)){}
-    if(lateUs>=8000u && initialized_ && config_.governor && env_.wake)env_.wake(env_.context);
+    if(lateUs>=5500u && initialized_ && config_.governor && env_.wake)env_.wake(env_.context);
 }
 
 void A830Dcvs::noteUnderruns(uint32_t total) {__atomic_store_n(&underrunTotal_,total,__ATOMIC_RELAXED);}
@@ -452,13 +452,13 @@ void A830Dcvs::window(uint64_t now)
         stats_.lateFrames+=late-seenLate_;
         seenLate_=late;
         const uint32_t lateUs=__atomic_exchange_n(&lateMaxUs_,0u,__ATOMIC_ACQ_REL);
-        if(busy>250u || lateUs>=8000u) {
+        if(busy>250u || lateUs>=5500u) {
             const uint8_t base=max8(policy_,level_);
-            const uint8_t step=(lateUs>=8000u || busy>config_.lateBusyPermille)?2u:1u;
+            const uint8_t step=(lateUs>=5500u || busy>config_.lateBusyPermille)?2u:1u;
             uint8_t target=min8(uint8_t(base+step),ceiling());
-            if(lateUs>=8000u)target=min8(max8(target,levelAtLeast(config_.sustainKhz?config_.sustainKhz:config_.touchBoostKhz)),ceiling());
+            if(lateUs>=5500u)target=min8(max8(target,levelAtLeast(config_.sustainKhz?config_.sustainKhz:config_.touchBoostKhz)),ceiling());
             lateLevel_=target;
-            const uint32_t holdMs=(lateUs>=8000u && config_.lateHoldMs<450u)?450u:config_.lateHoldMs;
+            const uint32_t holdMs=(lateUs>=5500u && config_.lateHoldMs<450u)?450u:config_.lateHoldMs;
             lateUntil_=now+ms(holdMs);
             ++stats_.lateBoosts;
         }

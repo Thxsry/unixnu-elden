@@ -2398,7 +2398,7 @@ void bindPower(Adreno830Device *d)
     /* Block A830SlumberFull (CX collapse) until SMMU TLB power guards & SPI 710/712 mask are implemented. */
     power.slumber=knobs.slumber==2?A830SlumberCxKeep:A830SlumberOff;
     power.ifpc=knobs.ifpc!=0;power.ahbTimeout=knobs.ahbto!=0;power.defaultLevel=d->level;power.defaultBus=d->bus;
-    power.ifpcBurstMs=power.ifpc?12u:0u;
+    power.ifpcBurstMs=power.ifpc?24u:0u;
     power.ifpcTouchBurstMs=power.ifpc?45u:0u;
     /* elden-a830-pwr bit 1: CxKeep slumber; bit 3 (8): Full CX collapse (with SMMU TLB power guards + SPI 710/712 mask). */
     power.screenSlumber=(knobs.screenoff&8u)?A830SlumberFull:((knobs.screenoff&2u)?A830SlumberCxKeep:A830SlumberOff);

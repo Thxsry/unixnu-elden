@@ -142,21 +142,45 @@ bool NativeAdrenoSubmit::hasUnfinishedJobLocked() const
     }
     return false;
 }
+__attribute__((noinline,minsize)) void NativeAdrenoSubmit::setClientName(uint32_t range,const char *name)
+{
+    NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
+    ClientPacing &cp=client_pacing_[range%NativeAdrenoSubmitRanges];
+    if(!cp.valid || cp.range!=range) {cp=ClientPacing{};cp.valid=true;cp.range=range;}
+    size_t i=0;
+    if(name)while(i+1<sizeof(cp.name) && name[i]){cp.name[i]=name[i];++i;}
+    cp.name[i]='\0';
+}
+__attribute__((noinline,minsize)) void NativeAdrenoSubmit::reportClients() const
+{
+#if defined(KERNEL)
+    printf("ELDEN-A830-CLIENTS:");
+    for(uint32_t i=0;i<NativeAdrenoSubmitRanges;++i) {
+        const ClientPacing &cp=client_pacing_[i];
+        if(!cp.valid || !cp.submits)continue;
+        printf(" %u:%s(%llu,%llu/%llu)",cp.range,cp.name[0]?cp.name:"?",
+               (unsigned long long)cp.submits,(unsigned long long)cp.ema_gpu_us,(unsigned long long)cp.max_gpu_us);
+    }
+    printf("\n");
+#endif
+}
 void NativeAdrenoSubmit::updateClientEmaLocked(uint32_t range,uint32_t context,uint64_t dur_us)
 {
     ClientPacing &cp=client_pacing_[range%NativeAdrenoSubmitRanges];
-    if(!cp.valid || cp.range!=range || (context && cp.context!=context)) {
-        cp=ClientPacing{};
-        cp.valid=true;
-        cp.range=range;
+    if(!cp.valid || cp.range!=range || (context && cp.context && cp.context!=context)) {
+        char saved[16]{};
+        if(cp.valid && cp.range==range)memcpy(saved,cp.name,sizeof(saved));
+        cp=ClientPacing{};cp.valid=true;cp.range=range;cp.context=context;
+        memcpy(cp.name,saved,sizeof(saved));
+    } else if(context && !cp.context) {
         cp.context=context;
     }
     const uint64_t sample=dur_us>SubmitEmaClampUs?SubmitEmaClampUs:dur_us;
+    if(sample>cp.max_gpu_us)cp.max_gpu_us=sample;
     if(!cp.has_ema) {
         cp.ema_gpu_us=sample;
         cp.has_ema=true;
     } else {
-        /* Pure integer EMA, alpha = 1/4: ema = (3 * ema + sample + 2) >> 2. */
         cp.ema_gpu_us=(cp.ema_gpu_us*3u+sample+2u)>>2;
     }
 }
@@ -370,10 +394,15 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     if(!table_mode_ && range>=NativeAdrenoSubmitRanges)return kIOReturnBadArgument;
     const uint64_t eff_now_us=nowUs(now_us);
     ClientPacing *pacing=&client_pacing_[range%NativeAdrenoSubmitRanges];
-    if(!pacing->valid || pacing->range!=range || (context && pacing->context!=context)) {
+    if(!pacing->valid || pacing->range!=range || (context && pacing->context && pacing->context!=context)) {
+        char saved[16]{};
+        if(pacing->valid && pacing->range==range)for(size_t i=0;i<sizeof(saved);++i)saved[i]=pacing->name[i];
         *pacing=ClientPacing{};
         pacing->valid=true;
         pacing->range=range;
+        pacing->context=context;
+        for(size_t i=0;i<sizeof(saved);++i)pacing->name[i]=saved[i];
+    } else if(context && !pacing->context) {
         pacing->context=context;
     }
     if(halted_) {
@@ -431,12 +460,42 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                     ++stats_.retries;
                     return NativeAdrenoSubmitRetry;
                 }
-                const uint32_t max_in_flight=allow_heavy_pace?1u:3u;
+                /* Round 30 physics-based single-ring isolation:
+                 * - Light focal UI (<=4 ms EMA): up to 2 in-flight for 120 Hz pipelining.
+                 * - Medium-heavy focal UI (4..10 ms EMA): 1 in-flight, yield while high-prio is active.
+                 * - Super-heavy focal UI (>10 ms EMA, larger than a full 8.33 ms 120 Hz frame!):
+                 *   during active >=30 Hz high-prio animation bursts, share a 95 ms (~10.5 Hz) global
+                 *   super-heavy slot across all non-high-prio clients so 16+ ms wallpaper/preview
+                 *   extensions cannot monopolize 100% of the unpreemptible ring; snaps back to full
+                 *   60 Hz immediately (~80 ms) once animation settles. */
+                const bool heavy_focal=!allow_heavy_pace && pacing && pacing->has_ema && pacing->ema_gpu_us>4000u;
+                const bool super_heavy_focal=heavy_focal && pacing->ema_gpu_us>10000u;
+                if(heavy_focal && hi_unfinished>0) {
+                    if(retry_fence)*retry_fence=hi_newest;
+                    __atomic_fetch_add(&native_adreno_prio_stats[3],1u,__ATOMIC_RELAXED);
+                    ++stats_.retries;
+                    return NativeAdrenoSubmitRetry;
+                }
+                const uint32_t max_in_flight=(allow_heavy_pace || heavy_focal)?1u:2u;
                 if(still_recent && own_unfinished>=max_in_flight) {
                     if(retry_fence)*retry_fence=own_oldest;
                     __atomic_fetch_add(&native_adreno_prio_stats[4],1u,__ATOMIC_RELAXED);
                     ++stats_.retries;
                     return NativeAdrenoSubmitRetry;
+                }
+                if(super_heavy_focal && still_recent) {
+                    const bool hi_animating=last_high_gap_us_>0 && last_high_gap_us_<35000u &&
+                        eff_now_us>=ref_after && (eff_now_us-ref_after)<60000u;
+                    const bool within_sh_pace=last_super_heavy_submit_us_ && eff_now_us>=last_super_heavy_submit_us_ &&
+                        (eff_now_us-last_super_heavy_submit_us_)<65000u;
+                    if(hi_animating && within_sh_pace) {
+                        const uint64_t rem=65000u-(eff_now_us-last_super_heavy_submit_us_);
+                        if(retry_fence)*retry_fence=0;
+                        if(retry_wait_us)*retry_wait_us=uint32_t(rem<16000u?(rem<500u?500u:rem):16000u);
+                        __atomic_fetch_add(&native_adreno_prio_stats[8],1u,__ATOMIC_RELAXED);
+                        ++stats_.retries;
+                        return NativeAdrenoSubmitRetry;
+                    }
                 }
                 if(allow_heavy_pace && still_recent && pacing && pacing->ema_gpu_us>NativeAdrenoSubmitHeavyEmaUs) {
                     const bool hi_in_flight=hi_unfinished>0;
@@ -573,7 +632,14 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     }
     job->vm=target_vm;job->fence=value;job->queue=queue;job->context=context;job->count=(uint32_t)handle_count;
     job->active=true;job->high_prio=high_prio;job->submit_us=eff_now_us;job->start_us=ring_busy?0:eff_now_us;
-    if(pacing && eff_now_us)pacing->last_submit_us=eff_now_us;
+    if(pacing) {
+        ++pacing->submits;
+        if(eff_now_us) {
+            pacing->last_submit_us=eff_now_us;
+            if(!high_prio && pacing->has_ema && pacing->ema_gpu_us>10000u)
+                last_super_heavy_submit_us_=eff_now_us;
+        }
+    }
     history_[value%NativeAdrenoSubmitHistory]={value,range,true};
     for(size_t i=0;i<handle_count;++i) {
         job->handles[i]=handles[i];

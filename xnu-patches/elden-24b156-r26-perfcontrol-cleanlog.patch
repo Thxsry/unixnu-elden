@@ -1,0 +1,304 @@
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -578,6 +578,7 @@
+ static volatile uint32_t gEldenPmSnapAc = 0;
+ extern "C" int elden_wifi_system_sleep(uint32_t suspend) __attribute__((weak_import));
+ extern "C" int elden_ufs_system_sleep(uint32_t suspend) __attribute__((weak_import));
++extern "C" int elden_adsp_system_sleep(uint32_t suspend) __attribute__((weak_import));
+ extern "C" void elden_buttons_s2idle_arm(uint32_t enable) __attribute__((weak_import));
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+@@ -3244,6 +3245,12 @@
+ 				IOLog("ELDEN-S2IDLE-PM: ufs suspend rc=%d\n", urc);
+ 			}
+ 		}
++		if (elden_adsp_system_sleep != NULL) {
++			int arc = elden_adsp_system_sleep(1u);
++			if (arc != 0) {
++				IOLog("ELDEN-S2IDLE-PM: adsp suspend rc=%d\n", arc);
++			}
++		}
+ 		if (elden_buttons_s2idle_arm != NULL) {
+ 			elden_buttons_s2idle_arm(1u);
+ 		}
+@@ -3254,6 +3261,12 @@
+ 		// Code will resume execution here upon wake.
+ 		if (elden_buttons_s2idle_arm != NULL) {
+ 			elden_buttons_s2idle_arm(0u);
++		}
++		if (elden_adsp_system_sleep != NULL) {
++			int arc = elden_adsp_system_sleep(0u);
++			if (arc != 0) {
++				IOLog("ELDEN-S2IDLE-PM: adsp resume rc=%d\n", arc);
++			}
+ 		}
+ 		if (elden_ufs_system_sleep != NULL) {
+ 			int urc = elden_ufs_system_sleep(0u);
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -1937,6 +1937,19 @@
+ 	}
+ #endif
+ 
++	if (!from_kernel && namestring && strncmp(namestring, "security.mac.image4.nonce.", 26) == 0) {
++		static int elden_sw_aes_checked = 0;
++		static uint32_t elden_sw_aes_val = 0;
++		if (!elden_sw_aes_checked) {
++			(void)PE_parse_boot_argn("elden-software-aes", &elden_sw_aes_val, sizeof(elden_sw_aes_val));
++			elden_sw_aes_checked = 1;
++		}
++		if (!elden_sw_aes_val) {
++			error = ENOTSUP;
++			goto dropref;
++		}
++	}
++
+ #if CONFIG_MACF
+ 	if (!from_kernel &&
+ 	    !(req->newptr == USER_ADDR_NULL &&
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -897,20 +897,22 @@
+  * new mapping to be "used for jit", so we reset the flag here.
+  */
+ static inline void
+-vm_map_entry_reinit_code_signing_after_copy(vm_map_t map, vm_map_entry_t entry)
++vm_map_entry_reinit_code_signing_after_copy_ext(vm_map_t map, vm_map_entry_t entry, bool quiet)
+ {
+ 	if (!VM_MAP_POLICY_ALLOW_JIT_COPY(map) && entry->used_for_jit) {
+ 		DTRACE_VM3(cs_wx,
+ 		    uint64_t, entry->vme_start,
+ 		    uint64_t, entry->vme_end,
+ 		    vm_prot_t, entry->protection);
+-		printf("CODE SIGNING: %d[%s] %s: curprot cannot be write+execute. %s\n",
+-		    proc_selfpid(),
+-		    (get_bsdtask_info(current_task())
+-		    ? proc_name_address(get_bsdtask_info(current_task()))
+-		    : "?"),
+-		    __FUNCTION__,
+-		    "removing execute access");
++		if (!quiet) {
++			printf("CODE SIGNING: %d[%s] %s: curprot cannot be write+execute. %s\n",
++			    proc_selfpid(),
++			    (get_bsdtask_info(current_task())
++			    ? proc_name_address(get_bsdtask_info(current_task()))
++			    : "?"),
++			    __FUNCTION__,
++			    "removing execute access");
++		}
+ 		entry->protection &= ~VM_PROT_EXECUTE;
+ 		entry->max_protection &= ~VM_PROT_EXECUTE;
+ 		entry->used_for_jit = false;
+@@ -918,13 +920,13 @@
+ }
+ 
+ static inline void
+-vm_map_entry_reinit_after_copy(vm_map_t map, vm_map_entry_t entry)
++vm_map_entry_reinit_after_copy_ext(vm_map_t map, vm_map_entry_t entry, bool quiet)
+ {
+ 	entry->is_shared = false;
+ 	entry->wired_count = 0;
+ 	entry->user_wired_count = 0;
+ 	entry->vme_permanent = false;
+-	vm_map_entry_reinit_code_signing_after_copy(map, entry);
++	vm_map_entry_reinit_code_signing_after_copy_ext(map, entry, quiet);
+ 	vm_map_entry_reinit_csm_assoc_after_copy(map, entry);
+ 	if (entry->iokit_acct) {
+ 		assert(!entry->use_pmap);
+@@ -935,6 +937,12 @@
+ 	entry->vme_resilient_media = false;
+ 	entry->vme_atomic = false;
+ 	entry->vme_no_copy_on_read = false;
++}
++
++static inline void
++vm_map_entry_reinit_after_copy(vm_map_t map, vm_map_entry_t entry)
++{
++	vm_map_entry_reinit_after_copy_ext(map, entry, false);
+ }
+ 
+ 
+@@ -15900,7 +15908,7 @@
+ #endif /* HAS_MTE */
+ 
+ 		vm_map_entry_t new_entry = vm_map_copy_entry_copy_no_ownership(map_copy, src_entry);
+-		vm_map_entry_reinit_after_copy(src_map, new_entry);
++		vm_map_entry_reinit_after_copy_ext(src_map, new_entry, !cur_do_copy && vmk_flags.vmkf_copy_same_map);
+ 		assert3p(object, ==, VME_OBJECT(new_entry)); /* sanity */
+ 		/* The entry points to the object but still this entry is not in the vm_map_copy_t so the
+ 		 * object ownership still belongs to this scope to be set tag:REMAP-OBJ-REF */
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -803,6 +803,7 @@
+ 	uint32_t mode, started, tier, cur[2], peak_mhz[2], sets, busy_retries, errs;
+ 	uint32_t tier0, tier1;
+ 	uint32_t t1_trips, t2_trips, t3_trips;
++	uint32_t wi_notifies, rec_mask, rec_parks;
+ 	int32_t cpu0_deci, cpu1_deci, gpu_deci;
+ 	int32_t max_cpu0_deci, max_cpu1_deci, max_gpu_deci;
+ } elden_cpugov;
+@@ -892,7 +893,7 @@
+ 	const uint32_t c0 = elden_cpugov.cur[0], c1 = elden_cpugov.cur[1];
+ 	const uint32_t m0 = (c0 < elden_scmi.count[0]) ? elden_scmi.khz[0][c0] / 1000u : 0;
+ 	const uint32_t m1 = (c1 < elden_scmi.count[1]) ? elden_scmi.khz[1][c1] / 1000u : 0;
+-	printf("ELDEN-CPUGOV: %s mode=%u cpu0=%d.%dC(max=%d.%d) cpu1=%d.%dC(max=%d.%d) gpu=%d.%dC(max=%d.%d) tier=%u(t1=%u,t2=%u,t3=%u) ncc0=%u(%uMHz/pk%u) ncc1=%u(%uMHz/pk%u) sets=%u busy=%u err=%u\n",
++	printf("ELDEN-CPUGOV: %s mode=%u cpu0=%d.%dC(max=%d.%d) cpu1=%d.%dC(max=%d.%d) gpu=%d.%dC(max=%d.%d) tier=%u(t1=%u,t2=%u,t3=%u) ncc0=%u(%uMHz/pk%u) ncc1=%u(%uMHz/pk%u) rec=0x%x(p=%u) wi=%u sets=%u busy=%u err=%u\n",
+ 	    tag, elden_cpugov.mode,
+ 	    elden_cpugov.cpu0_deci / 10, (elden_cpugov.cpu0_deci < 0 ? -elden_cpugov.cpu0_deci : elden_cpugov.cpu0_deci) % 10,
+ 	    elden_cpugov.max_cpu0_deci / 10, (elden_cpugov.max_cpu0_deci < 0 ? -elden_cpugov.max_cpu0_deci : elden_cpugov.max_cpu0_deci) % 10,
+@@ -902,6 +903,8 @@
+ 	    elden_cpugov.max_gpu_deci / 10, (elden_cpugov.max_gpu_deci < 0 ? -elden_cpugov.max_gpu_deci : elden_cpugov.max_gpu_deci) % 10,
+ 	    elden_cpugov.tier, elden_cpugov.t1_trips, elden_cpugov.t2_trips, elden_cpugov.t3_trips,
+ 	    c0, m0, elden_cpugov.peak_mhz[0], c1, m1, elden_cpugov.peak_mhz[1],
++	    elden_cpugov.rec_mask, elden_cpugov.rec_parks,
++	    __atomic_load_n(&elden_cpugov.wi_notifies, __ATOMIC_RELAXED),
+ 	    elden_cpugov.sets, elden_cpugov.busy_retries, elden_cpugov.errs);
+ }
+ 
+@@ -938,7 +941,37 @@
+ 
+ static volatile uint32_t elden_cpugov_wake_req;
+ volatile uint64_t elden_cpugov_interactive_until_abs = 0ULL;
++static volatile uint64_t elden_cpugov_wi_until_ms = 0ULL;
++static volatile uint64_t elden_cpugov_wi_last_wake_ms = 0ULL;
+ void elden_cpugov_wake_kick(void);
++static void
++elden_work_interval_notify(perfcontrol_state_t state __unused, perfcontrol_work_interval_t wi)
++{
++	if (!wi || adreno830_screen_off() != 0u) {
++		return;
++	}
++	__atomic_fetch_add(&elden_cpugov.wi_notifies, 1u, __ATOMIC_RELAXED);
++	const uint32_t wtype = (wi->create_flags & 0xF0000000u);
++	/* CoreAnimation render server (0x2), CA client (0x3), HID (0x4), Frame Compositor (0x7), or tight <=16ms deadline. */
++	const bool is_ui = (wtype == (0x2u << 28) || wtype == (0x3u << 28) ||
++	    wtype == (0x4u << 28) || wtype == (0x7u << 28) ||
++	    (wi->deadline > wi->start && (wi->deadline - wi->start) <= 19200ULL * 18ULL));
++	if (!is_ui) {
++		return;
++	}
++	const uint64_t now_abs = mach_absolute_time();
++	const uint64_t next_abs = now_abs + 19200ULL * 120ULL;
++	if (next_abs > __atomic_load_n(&elden_cpugov_interactive_until_abs, __ATOMIC_RELAXED)) {
++		__atomic_store_n(&elden_cpugov_interactive_until_abs, next_abs, __ATOMIC_RELEASE);
++	}
++	const uint64_t now_ms = elden_cpugov_now_ms();
++	__atomic_store_n(&elden_cpugov_wi_until_ms, now_ms + 120ull, __ATOMIC_RELEASE);
++	const uint64_t last_wake = __atomic_load_n(&elden_cpugov_wi_last_wake_ms, __ATOMIC_RELAXED);
++	if (now_ms >= last_wake + 20ull || elden_cpugov.rec_mask != 0xFFu) {
++		__atomic_store_n(&elden_cpugov_wi_last_wake_ms, now_ms, __ATOMIC_RELAXED);
++		thread_wakeup((event_t)(uintptr_t)&elden_cpugov);
++	}
++}
+ void
+ elden_cpugov_wake_kick(void)
+ {
+@@ -1021,12 +1054,27 @@
+ 	bool prev_scr_off = false;
+ 	bool verified_turbo = false;
+ 	bool have_tsens = false;
++	uint32_t cur_rec = 0xFFu;
++	uint64_t prime_idle_since = 0ull;
++	elden_cpugov.rec_mask = cur_rec;
++	if (turbo_mode) {
++		static struct sched_perfcontrol_callbacks elden_perfctl_cb = {
++			.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_2,
++			.work_interval_notify = elden_work_interval_notify,
++		};
++		sched_perfcontrol_register_callbacks(&elden_perfctl_cb, 0);
++	}
+ 	elden_cpugov.mode = mode;
+ 	elden_cpugov.started = 1;
+ 	elden_cpugov_log("started");
+ 
+ 	for (;;) {
+ 		if (in_reset || panic_once || sync_reboot_requested) {
++			if (cur_rec != 0xFFu) {
++				sched_perfcontrol_update_recommended_cores(0xFFu);
++				cur_rec = 0xFFu;
++				elden_cpugov.rec_mask = cur_rec;
++			}
+ 			if (elden_scmi_lock_take(100)) {
+ 				bool b = false;
+ 				if (elden_cpugov.cur[0] != orig0) { (void)elden_cpugov_set_one(0, orig0, &b); }
+@@ -1222,6 +1270,34 @@
+ 			else if (t >= 3) { cap0 = 4u; cap1 = 0u; }
+ 		}
+ 
++		const uint64_t wi_until = cur_scr_off ? 0ull : __atomic_load_n(&elden_cpugov_wi_until_ms, __ATOMIC_ACQUIRE);
++		if (turbo_mode) {
++			const bool need_prime = (now < boot_until) ||
++			    (!cur_scr_off && (now < touch_until || now < wi_until || now < high0_until ||
++			        now < load0_until || now < act1_until || now < high1_until || now < load1_until ||
++			        max_pct0 >= 40u || b0 >= 2u || b1 >= 1u)) ||
++			    (cur_scr_off && (b0_heavy >= 2u || b1 >= 1u));
++			uint32_t want_rec = cur_rec;
++			if (need_prime) {
++				prime_idle_since = 0ull;
++				want_rec = 0xFFu;
++			} else {
++				if (prime_idle_since == 0ull) {
++					prime_idle_since = now;
++				}
++				if (now >= prime_idle_since + 250ull) {
++					want_rec = 0x3Fu;
++				}
++			}
++			if (want_rec != cur_rec) {
++				sched_perfcontrol_update_recommended_cores(want_rec);
++				cur_rec = want_rec;
++				elden_cpugov.rec_mask = cur_rec;
++				if (want_rec == 0x3Fu) {
++					elden_cpugov.rec_parks++;
++				}
++			}
++		}
+ 		uint32_t want0 = idle0, want1 = idle1;
+ 		if (turbo_mode) {
+ 			if (cur_scr_off) {
+@@ -1243,8 +1319,8 @@
+ 				/* Round 25 proportional screen-on NCC0 ladder: low power on passive video/reading,
+ 				 * smooth ramp on UI/render bursts. */
+ 				if (max_pct0 >= 75u || b0_heavy >= 2u) { want0 = active0; }       /* 2746 MHz */
+-				else if (max_pct0 >= 55u || b0_heavy >= 1u) { want0 = 9u; }       /* 2227 MHz */
+-				else if (max_pct0 >= 35u || b0 >= 2u) { want0 = 7u; }             /* 1786 MHz */
++				else if (max_pct0 >= 55u || b0_heavy >= 1u || (now < wi_until && b0 >= 2u)) { want0 = 9u; } /* 2227 MHz */
++				else if (max_pct0 >= 35u || b0 >= 2u || (now < wi_until && (b0 >= 1u || now < flip_until))) { want0 = 7u; } /* 1786 MHz */
+ 				else if (max_pct0 >= 20u || now < act0_until) { want0 = 5u; }     /* 1382 MHz */
+ 				else { want0 = 3u; }                                              /*  960 MHz floor */
+ 			}
+@@ -1665,8 +1741,10 @@
+ static char elden_sleeptcs_args[64];
+ static char elden_s2idle_args[64];
+ static char elden_batt_args[32];
++static char elden_dpuqseed_args[32];
+ extern void elden_sleeptcs_command(const char *args) __attribute__((weak_import));
+ extern void elden_battery_command(const char *args) __attribute__((weak_import));
++extern void elden_dpu_qseed_cmd(const char *args) __attribute__((weak_import));
+ extern uint32_t elden_pm_sleep_get_disabled(void) __attribute__((weak_import));
+ extern void elden_pm_sleep_set_disabled(uint32_t disabled) __attribute__((weak_import));
+ extern int elden_pm_demand_sleep(uint32_t force) __attribute__((weak_import));
+@@ -2315,6 +2393,12 @@
+ 			elden_battery_command(elden_batt_args);
+ 		} else {
+ 			printf("ELDEN-BATT-FG: unavailable\n");
++		}
++	} else if ((uintptr_t)arg == 22) {
++		if (elden_dpu_qseed_cmd != NULL) {
++			elden_dpu_qseed_cmd(elden_dpuqseed_args);
++		} else {
++			printf("ELDEN-DPU-QSEED-CMD: unavailable\n");
+ 		}
+ 	} else if ((uintptr_t)arg == 8) {
+ 		char out[320];
+@@ -2453,6 +2537,10 @@
+ 		strlcpy(elden_batt_args, cmd[4] ? cmd + 5 : "", sizeof(elden_batt_args));
+ 		elden_display_report_request = 21;
+ 		(void)dwc3_queue(dev(), "\r\nELDEN BATT queued\r\n", 21);
++	} else if (!cmd_overflow && !strncmp(cmd, "dpuqseed", 8) && (cmd[8] == 0 || cmd[8] == ' ')) {
++		strlcpy(elden_dpuqseed_args, cmd[8] ? cmd + 9 : "", sizeof(elden_dpuqseed_args));
++		elden_display_report_request = 22;
++		(void)dwc3_queue(dev(), "\r\nELDEN DPUQSEED queued\r\n", 25);
+ 	} else if (!cmd_overflow && !strncmp(cmd, "exittrace ", 10)) {
+ 		int on = (cmd[10] == '1') ? 1 : 0;
+ 		__atomic_store_n(&elden_exit_trace_live, on, __ATOMIC_RELEASE);

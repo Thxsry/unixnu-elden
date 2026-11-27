@@ -68,7 +68,10 @@ class NativeAdrenoSubmit final {
         bool valid=false;
         bool has_ema=false;
         uint64_t ema_gpu_us=0;
+        uint64_t max_gpu_us=0;
+        uint64_t submits=0;
         uint64_t last_submit_us=0;
+        char name[16]{};
     };
     struct HistoryEntry {
         uint32_t fence=0;
@@ -92,6 +95,7 @@ class NativeAdrenoSubmit final {
     uint64_t last_high_gap_us_=0;
     uint64_t last_high_complete_us_=0;
     uint64_t last_job_complete_us_=0;
+    uint64_t last_super_heavy_submit_us_=0;
     ClientPacing client_pacing_[NativeAdrenoSubmitRanges]{};
     uint64_t scratch_handles_[NativeAdrenoSubmitMaxBuffers]{};
     uint32_t scratch_words_[NativeAdrenoSubmitMaxBuffers*4]{};
@@ -137,6 +141,12 @@ public:
     void enterHighPriority() {__atomic_fetch_add(&high_prio_waiters_,1u,__ATOMIC_ACQ_REL);}
     void leaveHighPriority() {__atomic_fetch_sub(&high_prio_waiters_,1u,__ATOMIC_ACQ_REL);}
     uint32_t highPrioWaiters() const {return __atomic_load_n(&high_prio_waiters_,__ATOMIC_ACQUIRE);}
+    void setClientName(uint32_t range,const char *name);
+    void reportClients() const;
+    bool clientIsSuperHeavy(uint32_t range) const {
+        const ClientPacing &cp=client_pacing_[range%NativeAdrenoSubmitRanges];
+        return cp.valid && cp.range==range && cp.has_ema && cp.ema_gpu_us>10000u;
+    }
 
     IOReturn submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitBuffer *,size_t,uint32_t queue,uint32_t *fence,
         uint32_t *retry_fence=nullptr,uint32_t context=0,uint32_t source=NativeAdrenoRingSourceExternal,

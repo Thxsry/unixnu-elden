@@ -1562,13 +1562,18 @@ static bool hostBringUp (const char **why)
         (void) PE_parse_boot_argn ("native-ufs-ah8", &ah8Arg, sizeof (ah8Arg));
         const uint32_t hcCap = read32 (gHost.hc, 0x00);
         if (ah8Arg != 0U && (hcCap & (1U << 23))) {
-          /* JEDEC UFSHCI AHIT (0x18): scale=3 (1 ms), timer=10 -> 10 ms Auto-Hibern8 (0x0C0A). */
+          /* JEDEC UFSHCI AHIT (0x18): scale=3 (1 ms), timer=10 -> 10 ms Auto-Hibern8 (0x0C0A).
+           * Qualcomm UFS_AH8_CFG (0xFC): enable hardware clk_req drop during Auto-Hibern8 (bits 2..5 = 0x3C,
+           * Linux commit 76417038c4d6) so axi/aggre/ice/unipro/aux drop GCC votes cleanly when idle. */
           const uint32_t wantAhit = (ah8Arg == 1U) ? 0x0C0AU : (ah8Arg & 0x1FFFU);
           hostWrite (0x18, wantAhit);
+          const uint32_t ah8CfgBefore = read32 (gHost.hc, 0xFC);
+          hostWrite (0xFC, ah8CfgBefore | 0x3CU);
           const uint32_t rbAhit = read32 (gHost.hc, 0x18);
+          const uint32_t rbAh8Cfg = read32 (gHost.hc, 0xFC);
           gRootDiagnostic.ahit = rbAhit;
-          IOLog ("NativeUfs: auto-hibern8 ahit=0x%x (boot=0x%x cap=0x%x)\n",
-                 rbAhit, gRootDiagnostic.linkAhit, hcCap);
+          IOLog ("NativeUfs: auto-hibern8 ahit=0x%x (boot=0x%x cap=0x%x) ah8_cfg=0x%x->0x%x\n",
+                 rbAhit, gRootDiagnostic.linkAhit, hcCap, ah8CfgBefore, rbAh8Cfg);
         } else {
           IOLog ("NativeUfs: auto-hibern8 disabled arg=%u cap=0x%x\n", ah8Arg, hcCap);
         }
@@ -3380,22 +3385,27 @@ extern "C" volatile uint32_t elden_ufs_s2idle_clk_gate = 1u;
 static OSSharedPtr<IOMemoryMap> gUfsPmGccMap;
 static uintptr_t gUfsPmGcc = 0;
 static uint32_t gUfsPmSavedMask = 0u;
+static uint32_t gUfsPmSavedVal[9] = {};
 
 extern "C" int elden_ufs_system_sleep (uint32_t suspend)
 {
   /* Root-to-leaf order matching SM8750 GCC_UFS_PHY_* CBCRs (GccUfs.h).
-   * Never touch GCC_UFS_PHY_GDSCR (0x77004) or GCC_UFS_MEM_PHY_GDSCR (0x9e000): keep full state retained. */
+   * Indices 0,1,2,3,7,8 are BRANCH_HALT_VOTED with hwcg_bit=1 (set BIT(1) when gating);
+   * Indices 4,5,6 (tx0/rx0/rx1) are BRANCH_HALT_DELAY (M-PHY symbol clocks; CLK_OFF freezes once AH8 stops PHY).
+   * Never collapse GCC_UFS_PHY_GDSCR (0x77004) or GCC_UFS_MEM_PHY_GDSCR (0x9e000): SM8750 QMP PHY has no retention. */
   static const uint32_t kCbcrOffs[9] = {
-    GCC_UFS_PHY_AHB_ENABLE - 0x77000,         /* 0: 0x28 (HWCG) */
-    GCC_AGGRE_UFS_PHY_AXI_ENABLE - 0x77000,   /* 1: 0xf0 (HWCG) */
-    GCC_UFS_PHY_AXI_ENABLE - 0x77000,         /* 2: 0x18 */
-    GCC_UFS_PHY_PHY_AUX_ENABLE - 0x77000,     /* 3: 0xbc */
-    GCC_UFS_PHY_RX_SYMBOL0_ENABLE - 0x77000,  /* 4: 0x30 */
-    GCC_UFS_PHY_RX_SYMBOL1_ENABLE - 0x77000,  /* 5: 0xd8 */
-    GCC_UFS_PHY_TX_SYMBOL0_ENABLE - 0x77000,  /* 6: 0x2c */
-    GCC_UFS_PHY_UNIPRO_CORE_ENABLE - 0x77000, /* 7: 0x6c */
-    GCC_UFS_PHY_ICE_CORE_ENABLE - 0x77000,    /* 8: 0x7c */
+    GCC_UFS_PHY_AHB_ENABLE - 0x77000,         /* 0: 0x28 (VOTED, HWCG) */
+    GCC_AGGRE_UFS_PHY_AXI_ENABLE - 0x77000,   /* 1: 0xf0 (VOTED, HWCG) */
+    GCC_UFS_PHY_AXI_ENABLE - 0x77000,         /* 2: 0x18 (VOTED, HWCG, FORCE_MEM_CORE_ON) */
+    GCC_UFS_PHY_PHY_AUX_ENABLE - 0x77000,     /* 3: 0xbc (VOTED, HWCG) */
+    GCC_UFS_PHY_RX_SYMBOL0_ENABLE - 0x77000,  /* 4: 0x30 (DELAY) */
+    GCC_UFS_PHY_RX_SYMBOL1_ENABLE - 0x77000,  /* 5: 0xd8 (DELAY) */
+    GCC_UFS_PHY_TX_SYMBOL0_ENABLE - 0x77000,  /* 6: 0x2c (DELAY) */
+    GCC_UFS_PHY_UNIPRO_CORE_ENABLE - 0x77000, /* 7: 0x6c (VOTED, HWCG) */
+    GCC_UFS_PHY_ICE_CORE_ENABLE - 0x77000,    /* 8: 0x7c (VOTED, HWCG) */
   };
+  static const uint32_t kHwcgMask = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 7) | (1u << 8);
+  static const uint32_t kDelayMask = (1u << 4) | (1u << 5) | (1u << 6);
   if (!gHost.ready || gHost.poisoned || !gHost.hc) return 0;
   if (suspend) {
     if (__atomic_load_n (&elden_ufs_s2idle_clk_gate, __ATOMIC_ACQUIRE) == 0u) return 0;
@@ -3403,6 +3413,12 @@ extern "C" int elden_ufs_system_sleep (uint32_t suspend)
     if (!gUfsPmGcc) {
       gUfsPmGcc = mapPhys (GCC_BASE + 0x77000, 0x1000, gUfsPmGccMap);
       if (!gUfsPmGcc) return -12;
+      /* Ensure AXI CBCR keeps FORCE_MEM_CORE_ON (BIT 14) per Linux gcc-sm8750.c commit da94a81ea6c6. */
+      const uint32_t axi = read32 (gUfsPmGcc, kCbcrOffs[2]);
+      if (!(axi & (1u << 14))) {
+        write32 (gUfsPmGcc, kCbcrOffs[2], axi | (1u << 14));
+        __asm__ volatile ("dsb sy" ::: "memory");
+      }
     }
     /* Wait up to 40 ms for zero in-flight UFS I/O + AHIT Hibern8 settle (>=15 ms idle). */
     for (unsigned i = 0; i < 40u; ++i) {
@@ -3419,46 +3435,36 @@ extern "C" int elden_ufs_system_sleep (uint32_t suspend)
       return -16;
     }
     const uint32_t ahit = read32 (gHost.hc, 0x18);
+    const uint32_t ah8Cfg = read32 (gHost.hc, 0xFC);
+    const uint32_t h8Cnt = read32 (gHost.hc, 0x2700);
     uint32_t saved = 0u, offMask = 0u;
-    /* Gate leaf -> root (indices 8..0); skip HWCG AHB/AGGRE unless explicitly bit0-enabled. */
+    /* Gate leaf -> root (indices 8..0): enable HWCG BIT(1) on voted core branches when clearing BIT(0). */
     for (int i = 8; i >= 0; --i) {
       const uint32_t v = read32 (gUfsPmGcc, kCbcrOffs[i]);
+      gUfsPmSavedVal[i] = v;
       if (v & GCC_UFS_BRANCH_ENABLE_BIT) {
         saved |= (1u << unsigned (i));
-        write32 (gUfsPmGcc, kCbcrOffs[i], v & ~GCC_UFS_BRANCH_ENABLE_BIT);
+        uint32_t nv = v & ~GCC_UFS_BRANCH_ENABLE_BIT;
+        if (kHwcgMask & (1u << unsigned (i))) nv |= 2u;
+        write32 (gUfsPmGcc, kCbcrOffs[i], nv);
         __asm__ volatile ("dsb sy" ::: "memory");
-        for (unsigned p = 0; p < 100u; ++p) {
-          if (read32 (gUfsPmGcc, kCbcrOffs[i]) & 0x80000000U) { offMask |= (1u << unsigned (i)); break; }
+        if (kDelayMask & (1u << unsigned (i))) {
           IODelay (10);
+          offMask |= (1u << unsigned (i));
+        } else {
+          for (unsigned p = 0; p < 100u; ++p) {
+            if (read32 (gUfsPmGcc, kCbcrOffs[i]) & 0x80000000U) { offMask |= (1u << unsigned (i)); break; }
+            IODelay (10);
+          }
         }
       }
     }
     gUfsPmSavedMask = saved;
-    printf ("ELDEN-UFS-PM: sleep=1 saved=0x%x off=0x%x ahit=0x%x post=(axi=%08x uni=%08x ice=%08x aux=%08x agg=%08x)\n",
-            saved, offMask, ahit,
+    printf ("ELDEN-UFS-PM: sleep=1 saved=0x%x off=0x%x ahit=0x%x ah8cfg=0x%x h8cnt=%u cfg1=0x%x post=(axi=%08x uni=%08x ice=%08x aux=%08x agg=%08x)\n",
+            saved, offMask, ahit, ah8Cfg, h8Cnt, read32 (gHost.hc, 0xDC),
             read32 (gUfsPmGcc, kCbcrOffs[2]), read32 (gUfsPmGcc, kCbcrOffs[7]),
             read32 (gUfsPmGcc, kCbcrOffs[8]), read32 (gUfsPmGcc, kCbcrOffs[3]),
             read32 (gUfsPmGcc, kCbcrOffs[1]));
-    static bool gUfsPmDumped = false;
-    if (!gUfsPmDumped && offMask != saved) {
-      gUfsPmDumped = true;
-      OSSharedPtr<IOMemoryMap> memGdscMap;
-      const uintptr_t memGdscVa = mapPhys (GCC_BASE + GCC_UFS_MEM_PHY_GDSCR, 0x1000, memGdscMap);
-      const uint32_t memGdsc = memGdscVa ? read32 (memGdscVa, 0) : 0xdeadbeefU;
-      printf ("ELDEN-UFS-PM: diag phy_gdscr=%08x mem_gdscr=%08x hc=(is=%08x hcs=%08x hce=%08x cfg1=%08x)\n",
-              read32 (gUfsPmGcc, GCC_UFS_PHY_GDSCR - 0x77000), memGdsc,
-              read32 (gHost.hc, 0x20), read32 (gHost.hc, 0x30),
-              read32 (gHost.hc, 0x34), read32 (gHost.hc, 0x104));
-      for (uint32_t off = 0; off < 0x100u; off += 16u) {
-        const uint32_t v0 = read32 (gUfsPmGcc, off + 0u);
-        const uint32_t v1 = read32 (gUfsPmGcc, off + 4u);
-        const uint32_t v2 = read32 (gUfsPmGcc, off + 8u);
-        const uint32_t v3 = read32 (gUfsPmGcc, off + 12u);
-        if (v0 || v1 || v2 || v3) {
-          printf ("ELDEN-UFS-PM: gcc+77%02x: %08x %08x %08x %08x\n", off, v0, v1, v2, v3);
-        }
-      }
-    }
     return 0;
   } else {
     const uint32_t saved = gUfsPmSavedMask;
@@ -3466,13 +3472,19 @@ extern "C" int elden_ufs_system_sleep (uint32_t suspend)
     uint32_t onMask = 0u;
     for (unsigned i = 0; i < 9u; ++i) {
       if (!(saved & (1u << i))) continue;
-      const uint32_t v = read32 (gUfsPmGcc, kCbcrOffs[i]);
-      write32 (gUfsPmGcc, kCbcrOffs[i], v | GCC_UFS_BRANCH_ENABLE_BIT);
+      const uint32_t cur = read32 (gUfsPmGcc, kCbcrOffs[i]);
+      uint32_t nv = (cur & ~3u) | (gUfsPmSavedVal[i] & 3u) | GCC_UFS_BRANCH_ENABLE_BIT;
+      write32 (gUfsPmGcc, kCbcrOffs[i], nv);
       __asm__ volatile ("dsb sy" ::: "memory");
-      for (unsigned p = 0; p < 200u; ++p) {
-        const uint32_t rb = read32 (gUfsPmGcc, kCbcrOffs[i]);
-        if (!(rb & 0x80000000U) || (rb & 2u)) { onMask |= (1u << i); break; }
+      if (kDelayMask & (1u << i)) {
         IODelay (10);
+        onMask |= (1u << i);
+      } else {
+        for (unsigned p = 0; p < 200u; ++p) {
+          const uint32_t rb = read32 (gUfsPmGcc, kCbcrOffs[i]);
+          if (!(rb & 0x80000000U) || (rb & 2u)) { onMask |= (1u << i); break; }
+          IODelay (10);
+        }
       }
     }
     gUfsPmSavedMask = 0u;

@@ -3225,7 +3225,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  std::vector<NBResolveRecord> _counterResolves;
  uint32_t _encoderOrdinalNext;
  uint32_t _totalWorkOps;
- __weak NBEncoder *_openEncoder;
+ NBEncoder *_openEncoder;
 }
 @property(nonatomic) NmbCommandBuffer *handle;
 @property(nonatomic,strong) NBQueue *queue;
@@ -3695,8 +3695,9 @@ static uint64_t encodeCommandOf(id object) {
  DetailSpan timing(16,(uintptr_t)_handle);
  if(NmbEncoder *h=_handle) {
   _handle=nullptr;
-  if(gEncodeThread)encodeLaterRaw([h]{nmb_encoder_discard(h);});
-  else nmb_encoder_discard(h);
+  const bool shouldEnd=!_ended && _commandBuffer && !_commandBuffer.committed;
+  if(gEncodeThread)encodeLaterRaw([h,shouldEnd]{if(shouldEnd)nmb_encoder_end(h);else nmb_encoder_discard(h);});
+  else {if(shouldEnd)nmb_encoder_end(h);else nmb_encoder_discard(h);}
  }
 }
 - (NBDrawTrace *)trace {
@@ -3724,11 +3725,19 @@ static uint64_t encodeCommandOf(id object) {
  return ok;
 }
 - (void)endEncoding {
- if(_ended) {
-  if(_autoEndedOnCommit)return;
+ NBCommandBuffer *cb=_commandBuffer;
+ if(cb) {
+  @synchronized(cb) {
+   if(_ended) {
+    if(_autoEndedOnCommit)return;
+   }
+   _ended=true;
+   if(cb->_openEncoder==self)cb->_openEncoder=nil;
+  }
+ } else {
+  if(_ended && _autoEndedOnCommit)return;
+  _ended=true;
  }
- _ended=true;
- if(_commandBuffer && _commandBuffer->_openEncoder==self)_commandBuffer->_openEncoder=nil;
  if(!_endSamples.empty() && _commandBuffer) {
   const uint32_t workNow=_commandBuffer->_totalWorkOps;
   for(const NBDeferredEndSample &s:_endSamples)
@@ -4154,6 +4163,7 @@ static void scanoutCoverRows(const std::function<void(const char *)> &emit) {
  memcpy(_scissor,box,sizeof _scissor);
 }
 - (void)endEncoding {
+ if(_ended && _autoEndedOnCommit)return;
  if(_targetW) {
   const uint64_t target=(uint64_t)_targetW*_targetH;
   const uint64_t drawn=_drawn[2]>_drawn[0] && _drawn[3]>_drawn[1]?(uint64_t)(_drawn[2]-_drawn[0])*(_drawn[3]-_drawn[1]):0;
@@ -5601,8 +5611,17 @@ static char kUserDictionaryKey;
 // nil it called address 0 (i568: WidgetRenderer_Default crashed eight launches running, then hit its open cap and lost the device).
 - (id)encoder:(NBEncoder *)encoder make:(NmbEncoder *(^)(void))make what:(NSString *)what {
  if(self.committed){[self refuse:[what stringByAppendingString:@" after commit"]];return nil;}
+ NBEncoder *prev=nil;
+ @synchronized(self) {
+  if(_openEncoder && !_openEncoder->_ended) {
+   prev=_openEncoder;
+   prev->_autoEndedOnCommit=true;
+   _openEncoder=nil;
+  }
+ }
+ if(prev)[prev endEncoding];
  encoder.commandBuffer=self;
- _openEncoder=encoder;
+ @synchronized(self){_openEncoder=encoder;}
  encoder->_encoderOrdinal=_encoderOrdinalNext++;
  encoder->_encoderStartWork=_totalWorkOps;
  make=[make copy];   // the caller's block literal is on its stack; the encoding thread calls it later
@@ -5937,6 +5956,7 @@ static char kUserDictionaryKey;
  // Actual GPU completion (or a local refusal that never submitted) is the
  // release point. A retained completed command must not pin every old frame.
  frontStage(traceNumber,self.commitIndex,10);
+ @synchronized(self){_openEncoder=nil;}
  [_surfaces removeAllObjects];[_writtenSurfaces removeAllObjects];[self disown];
  self.wallpaperOutput=nil;
  @synchronized(gInFlight){[gInFlight removeObject:self];}
@@ -6000,12 +6020,15 @@ static char kUserDictionaryKey;
  if(self.committed){NBLOG(@"native-metal: commit twice");return;}
  // Guard against GLES-on-Metal (AppleMetalGLRenderer) committing while an encoder is still open
  // (bili-universal sched-late cb=7508 Problem::EncoderOpen). Auto-end cleanly before submit.
- if(NBEncoder *open=_openEncoder) {
-  if(!open->_ended) {
+ NBEncoder *open=nil;
+ @synchronized(self) {
+  if(_openEncoder && !_openEncoder->_ended) {
+   open=_openEncoder;
    open->_autoEndedOnCommit=true;
-   [open endEncoding];
+   _openEncoder=nil;
   }
  }
+ if(open)[open endEncoding];
  self.committed=YES;
  self.committedUs=nowUs();
  commitCpu=threadCpuUs();commitTid=threadIdLow();

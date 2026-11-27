@@ -1,0 +1,250 @@
+diff --git a/crates/metal2vulkan-runtime/src/rotated.rs b/crates/metal2vulkan-runtime/src/rotated.rs
+index 20c5e8e..cd21843 100644
+--- a/crates/metal2vulkan-runtime/src/rotated.rs
++++ b/crates/metal2vulkan-runtime/src/rotated.rs
+@@ -207,6 +207,7 @@ pub(super) enum RotatedCopies {
+         view: vk::ImageView,
+         store_kernel: OwnedKernel,
+         store_vec4_kernel: Option<OwnedKernel>,
++        vec4_words: u32,
+         load_kernel: OwnedKernel,
+         store_map: [i32; 6],
+         load_map: [i32; 6],
+@@ -292,8 +293,14 @@ impl RotatedCopies {
+         if !store_kernel.pushed || !load_kernel.pushed {
+             return None;
+         }
+-        let vec4_groups = RotateImageModule::groups_vec4([sw, sh]);
+-        let store_vec4_kernel = (words.texel.words() == 1
++        let texel_words = words.texel.words();
++        let vec4_ok = texel_words == 1 || texel_words == 2;
++        let vec4_groups = if vec4_ok {
++            RotateImageModule::groups_vec4_for([sw, sh], texel_words)
++        } else {
++            [u32::MAX, u32::MAX]
++        };
++        let store_vec4_kernel = (vec4_ok
+             && bind_offset.is_multiple_of(16)
+             && first_word.is_multiple_of(4)
+             && row_words.is_multiple_of(4)
+@@ -319,6 +326,7 @@ impl RotatedCopies {
+             view: words.view,
+             store_kernel,
+             store_vec4_kernel,
++            vec4_words: if vec4_ok { texel_words } else { 1 },
+             load_kernel,
+             store_map: pass_map(rotation, extent, Turn::Store),
+             load_map: pass_map(rotation, extent, Turn::Load),
+@@ -539,6 +547,7 @@ impl RotatedCopies {
+                 view,
+                 store_kernel,
+                 store_vec4_kernel,
++                vec4_words,
+                 load_kernel,
+                 store_map,
+                 load_map,
+@@ -561,16 +570,17 @@ impl RotatedCopies {
+                 }
+                 let [sx0, sy0, sx1, sy1] = stored_rect(*rotation, *extent, rect, turn);
+                 let [rw, rh] = [sx1 - sx0, sy1 - sy0];
++                let vec4_align = 4 / *vec4_words;
+                 let use_vec4 = matches!(turn, Turn::Store)
+-                    && sx0.is_multiple_of(4)
+-                    && rw.is_multiple_of(4)
++                    && sx0.is_multiple_of(vec4_align)
++                    && rw.is_multiple_of(vec4_align)
+                     && store_vec4_kernel.is_some();
+                 let (kernel, map, image_ty, groups) = match turn {
+                     Turn::Store if use_vec4 => (
+                         store_vec4_kernel.as_ref().unwrap(),
+                         *store_map,
+                         vk::DescriptorType::SAMPLED_IMAGE,
+-                        RotateImageModule::groups_vec4([rw, rh]),
++                        RotateImageModule::groups_vec4_for([rw, rh], *vec4_words),
+                     ),
+                     Turn::Store => (
+                         store_kernel,
+diff --git a/crates/metal2vulkan/src/bind/rotate_texels.rs b/crates/metal2vulkan/src/bind/rotate_texels.rs
+index e363357..237c6a5 100644
+--- a/crates/metal2vulkan/src/bind/rotate_texels.rs
++++ b/crates/metal2vulkan/src/bind/rotate_texels.rs
+@@ -431,10 +431,18 @@ impl RotateImageModule {
+     }
+ 
+     /// The workgroup counts for a 4-texel-aligned stored-plane rectangle `[rect_w, rect_h]`
+-    /// dispatched with [`rotate_image_store_vec4_module`].
++    /// dispatched with [`rotate_image_store_vec4_module`] (1-word / 32-bit texels).
+     pub fn groups_vec4([rect_w, rect_h]: [u32; 2]) -> [u32; 2] {
++        Self::groups_vec4_for([rect_w, rect_h], 1)
++    }
++
++    /// The workgroup counts for a 16-byte-aligned stored-plane rectangle `[rect_w, rect_h]`
++    /// dispatched with [`rotate_image_store_vec4_module`] for `words` 32-bit words per texel
++    /// (`1` = 4 texels/thread, `2` = 2 texels/thread for 64-bit formats such as `RGBA16Float`).
++    pub fn groups_vec4_for([rect_w, rect_h]: [u32; 2], words: u32) -> [u32; 2] {
++        let texels_per_thread = 4 / words;
+         [
+-            rect_w.div_ceil(Self::VEC4_LOCAL_X * 4),
++            rect_w.div_ceil(Self::VEC4_LOCAL_X * texels_per_thread),
+             rect_h.div_ceil(Self::VEC4_LOCAL_Y),
+         ]
+     }
+@@ -740,13 +748,20 @@ fn build_rotate_image_module(
+     })
+ }
+ 
+-/// Direct rotated store module (128-bit `uvec4` vectorized): for 1-word (32-bit) texel views
+-/// when `sx0`, `rect_w`, `row_words`, and `first_word` are all multiples of 4 (and the buffer
+-/// binding offset is 16-byte aligned). Each thread fetches 4 horizontally contiguous stored-plane
+-/// texels (4x ILP, same 16x4 UBWC tile under 90° rotation) and emits one coalesced 128-bit
+-/// `uvec4` store (4x fewer SSBO store instructions, 128B cacheline burst writes).
++/// Direct rotated store module (128-bit `uvec4` vectorized): supports 1-word (32-bit, 4 texels/
++/// thread) and 2-word (64-bit e.g. `RGBA16Float`, 2 texels/thread) texel views when `sx0` and
++/// `rect_w` are multiples of `4 / words`, `row_words` and `first_word` are multiples of 4, and the
++/// buffer binding offset is 16-byte aligned. Each thread fetches horizontally contiguous stored-plane
++/// texels and emits one coalesced 128-bit `uvec4` store (4x fewer SSBO store instructions, 128B
++/// cacheline burst writes).
+ fn rotate_image_store_vec4_typed_module(view: ShadowTexelView) -> BResult<TypedModule> {
+-    debug_assert_eq!(view.words(), 1, "vec4 rotate store requires 1-word texels");
++    let words = view.words();
++    debug_assert!(
++        words == 1 || words == 2,
++        "vec4 rotate store requires 1-word or 2-word texels"
++    );
++    let texels_per_thread: usize = (4 / words) as usize;
++    let px_shift: u32 = if words == 1 { 2 } else { 1 };
+     let mut b = ModuleBuilder::new();
+     let u32_ = b.ty(Type::Int {
+         width: 32,
+@@ -774,7 +789,9 @@ fn rotate_image_store_vec4_typed_module(view: ShadowTexelView) -> BResult<TypedM
+     let void = b.ty(Type::Void)?;
+     let mut f = b.function(void)?;
+     let zero = u32_value(&mut f, 0)?;
++    let one = u32_value(&mut f, 1)?;
+     let two = u32_value(&mut f, 2)?;
++    let shift_val = if px_shift == 2 { two } else { one };
+     let invocation = f.module().global_value(invocation)?;
+     let invocation = f.load(invocation, MemAccess::default())?;
+     let lx = f.composite_extract(invocation, &[0])?;
+@@ -802,7 +819,7 @@ fn rotate_image_store_vec4_typed_module(view: ShadowTexelView) -> BResult<TypedM
+     let m10 = f.composite_extract(p_map, &[1])?;
+     let m11 = f.composite_extract(p_map, &[2])?;
+     let m12 = f.composite_extract(p_map, &[3])?;
+-    let lx_px = f.binary(BinOp::ShiftLeftLogical, lx, two)?;
++    let lx_px = f.binary(BinOp::ShiftLeftLogical, lx, shift_val)?;
+     let in_x = f.binary(BinOp::ULessThan, lx_px, rect_w)?;
+     let in_y = f.binary(BinOp::ULessThan, ly, rect_h)?;
+     let inside = f.binary(BinOp::LogicalAnd, in_x, in_y)?;
+@@ -818,31 +835,40 @@ fn rotate_image_store_vec4_typed_module(view: ShadowTexelView) -> BResult<TypedM
+         let py = f.binary(BinOp::IAdd, py0, py1)?;
+         let py = f.binary(BinOp::IAdd, py, m12)?;
+         let row = f.binary(BinOp::IMul, sy, row_words)?;
++        let col_words = if words == 2 {
++            f.binary(BinOp::ShiftLeftLogical, sx, one)?
++        } else {
++            sx
++        };
+         let at_word = f.binary(BinOp::IAdd, first_word, row)?;
+-        let at_word = f.binary(BinOp::IAdd, at_word, sx)?;
++        let at_word = f.binary(BinOp::IAdd, at_word, col_words)?;
+         let quad = f.binary(BinOp::ShiftRightLogical, at_word, two)?;
+         let img = f.load(image, MemAccess::default())?;
+         let ops = ImageOperands {
+             lod: Some(zero),
+             ..ImageOperands::default()
+         };
+-        let mut coords = Vec::with_capacity(4);
++        let mut coords = Vec::with_capacity(texels_per_thread);
+         let (mut cpx, mut cpy) = (px, py);
+-        for k in 0..4 {
++        for k in 0..texels_per_thread {
+             if k > 0 {
+                 cpx = f.binary(BinOp::IAdd, cpx, m00)?;
+                 cpy = f.binary(BinOp::IAdd, cpy, m10)?;
+             }
+             coords.push(f.composite_construct(uvec2, &[cpx, cpy])?);
+         }
+-        let mut fetched = Vec::with_capacity(4);
++        let mut fetched = Vec::with_capacity(texels_per_thread);
+         for &coord in &coords {
+             fetched.push(f.fetch(img, coord, &ops)?);
+         }
+         let mut packed = [zero; 4];
+-        for (dst, raw) in packed.iter_mut().zip(fetched) {
+-            let words = fetched_words(f, raw, view)?;
+-            *dst = words[0];
++        let mut out_idx = 0usize;
++        for raw in fetched {
++            let fw = fetched_words(f, raw, view)?;
++            for &w in &fw {
++                packed[out_idx] = w;
++                out_idx += 1;
++            }
+         }
+         let out = f.composite_construct(uvec4, &packed)?;
+         let to = f.access_chain(bytes, &[zero, quad])?;
+@@ -924,7 +950,11 @@ mod tests {
+     #[test]
+     fn the_direct_vec4_rotated_store_kernel_is_valid_and_exact_on_every_rotation() {
+         for (_, p) in committed_profiles().expect("profiles") {
+-            for view in [ShadowTexelView::R8G8B8A8Uint, ShadowTexelView::R32Uint] {
++            for view in [
++                ShadowTexelView::R8G8B8A8Uint,
++                ShadowTexelView::R32Uint,
++                ShadowTexelView::R32G32Uint,
++            ] {
+                 assert_valid(
+                     rotate_image_store_vec4_typed_module(view).expect("vec4 module"),
+                     &p,
+@@ -949,21 +979,29 @@ mod tests {
+                 _ => [x0, y0, x1, y1],
+             }
+         };
+-        for view in [ShadowTexelView::R8G8B8A8Uint, ShadowTexelView::R32Uint] {
++        for view in [
++            ShadowTexelView::R8G8B8A8Uint,
++            ShadowTexelView::R32Uint,
++            ShadowTexelView::R32G32Uint,
++        ] {
+             let scalar_mod = rotate_image_typed_module(view, true).expect("scalar");
+             let vec4_mod = rotate_image_store_vec4_typed_module(view).expect("vec4");
++            let wpt = view.words();
+             for r in 1..=4u32 {
+                 let (sw, sh) = if r == 2 { (w, h) } else { (h, w) };
+-                let row_words = (sw + 4).next_multiple_of(4);
++                let row_words = (sw * wpt + 4).next_multiple_of(4);
+                 let first_word = 8u32;
+                 let buf_words = first_word + sh * row_words + 8;
+                 let mut src_img = Image::new(ROT_IMAGE, [w, h, 1], 1, 1, 1);
+                 for y in 0..h {
+                     for x in 0..w {
+                         let v = 0xa000_0000 | ((y * 131 + x * 17 + r * 9 + 1) & 0x00ff_ffff);
++                        let v2 = 0x5b00_0000 | ((y * 73 + x * 29 + r * 5 + 3) & 0x00ff_ffff);
+                         src_img.texels[(y * w + x) as usize] =
+                             if view == ShadowTexelView::R8G8B8A8Uint {
+                                 [v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff]
++                            } else if view == ShadowTexelView::R32G32Uint {
++                                [v, v2, 0, 0]
+                             } else {
+                                 [v, 0, 0, 0]
+                             };
+@@ -972,8 +1010,8 @@ mod tests {
+                 for rect in [[0, 0, w, h], [4, 4, 20, 16]] {
+                     let [sx0, sy0, sx1, sy1] = stored_rect(r, rect);
+                     let [rw, rh] = [sx1 - sx0, sy1 - sy0];
+-                    assert_eq!(sx0 % 4, 0);
+-                    assert_eq!(rw % 4, 0);
++                    assert_eq!(sx0 % (4 / wpt), 0);
++                    assert_eq!(rw % (4 / wpt), 0);
+                     let shape = RotateImageModule::shape(
+                         [sx0, sy0],
+                         [rw, rh],
+@@ -1005,7 +1043,7 @@ mod tests {
+                     .0
+                     .buffers[0]
+                         .clone();
+-                    let vg = RotateImageModule::groups_vec4([rw, rh]);
++                    let vg = RotateImageModule::groups_vec4_for([rw, rh], wpt);
+                     for order in [Order::Forward, Order::Reverse] {
+                         let vec4_out = run_with_images(
+                             &vec4_mod,
