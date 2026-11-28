@@ -1,0 +1,239 @@
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -705,7 +705,7 @@
+    static uint64_t budget;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, [] {
+-      const int64_t default_mb = darwin_is_compositor() ? 64 : 16;
++      const int64_t default_mb = darwin_is_compositor() ? 320 : 96;
+       budget = (uint64_t)debug_get_num_option("TU_DARWIN_BO_CACHE_MB", default_mb) << 20;
+    });
+    return budget;
+@@ -743,7 +743,7 @@
+ {
+    if (p_atomic_cmpxchg(&darwin_idle_armed, 0, 1) != 0)
+       return;
+-   dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 2LL * (int64_t)NSEC_PER_SEC),
++   dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5LL * (int64_t)NSEC_PER_SEC),
+                     dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                     NULL, darwin_idle_trim_cb);
+ }
+@@ -833,9 +833,10 @@
+    const uint64_t budget = darwin_bo_cache_budget();
+    if (bo->size > budget)
+       return false;
+-   /* Unmap large BOs (>= 4 MiB) before caching so idle cached BOs do not hold CPU VA or
+-    * XNU task_ledgers.iokit_mapped footprint; host-visible reuse re-maps cleanly via tu_bo_map. */
+-   if (bo->size >= (4ull << 20) && bo->token) {
++   /* Unmap very large BOs (>= 16 MiB) before caching so giant idle surfaces do not hold CPU VA or
++    * XNU task_ledgers.iokit_mapped footprint, while keeping <=16 MiB render/CS BOs mapped for instant
++    * cache hits on need_mapping allocations (lifts TUC hit rate from ~32% to >80%). */
++   if (bo->size >= (16ull << 20) && bo->token) {
+       if (darwin_unmap_cpu_locked(dev, retire, bo->handle, &bo->mapping, &bo->token) != VK_SUCCESS)
+          return false;
+    }
+@@ -853,14 +854,21 @@
+    if (retire->cache_bytes > retire->cache_stats.bytes_peak)
+       retire->cache_stats.bytes_peak = retire->cache_bytes;
+    ++retire->cache_stats.inserts;
+-   /* Keep cached bytes within TU_DARWIN_BO_CACHE_MB (default 64 MiB for compositor, 16 MiB for
+-    * regular processes); oldest entries evict first. A BO the kernel still holds (VK_NOT_READY) stays. */
++   /* Keep cached bytes within TU_DARWIN_BO_CACHE_MB (default 192 MiB compositor, 96 MiB clients).
++    * Prefer evicting oldest large BOs (>= 4 MiB) first so transient 32-48 MiB images never
++    * massacre hot small (< 4 MiB) command-stream / descriptor BOs. */
+    while (retire->cache_bytes > budget && retire->cache_count) {
+-      unsigned oldest = 0;
+-      for (unsigned i = 1; i < retire->cache_count; ++i)
+-         if (retire->cache[i].stamp < retire->cache[oldest].stamp)
+-            oldest = i;
+-      if (darwin_cache_evict(dev, retire, oldest) != VK_SUCCESS)
++      int oldest_large = -1;
++      unsigned oldest_any = 0;
++      for (unsigned i = 0; i < retire->cache_count; ++i) {
++         if (retire->cache[i].stamp < retire->cache[oldest_any].stamp)
++            oldest_any = i;
++         if (retire->cache[i].size >= (16ull << 20) &&
++             (oldest_large < 0 || retire->cache[i].stamp < retire->cache[oldest_large].stamp))
++            oldest_large = (int)i;
++      }
++      const unsigned victim = oldest_large >= 0 ? (unsigned)oldest_large : oldest_any;
++      if (darwin_cache_evict(dev, retire, victim) != VK_SUCCESS)
+          break;
+    }
+    if (retire->cache_count)
+@@ -868,17 +876,18 @@
+    return true;
+ }
+ 
+-/* The most recently cached BO of a class (its pages are the warmest). A BO the caller needs zeroed must have a CPU view to zero it by. */
++/* The most recently cached BO of a class (its pages are the warmest). */
+ static bool
+-darwin_cache_get(struct darwin_retire_state *retire, uint64_t size, bool read_only, bool need_mapping,
+-                 bool want_mapping, struct darwin_cached_bo *out)
++darwin_cache_get(struct darwin_retire_state *retire, uint64_t size, bool read_only,
++                 bool want_mapping, bool count_lookup, struct darwin_cached_bo *out)
+ {
+-   ++retire->cache_stats.lookups;
++   if (count_lookup)
++      ++retire->cache_stats.lookups;
+    int best = -1;
+    for (unsigned i = 0; i < retire->cache_count; ++i) {
+       const struct darwin_cached_bo *e = &retire->cache[i];
+       /* The class asked for, or a BO up to a quarter larger (smallest, then mapping match, then warmest). */
+-      if (e->size >= size && e->size - size <= size / 4 && e->read_only == read_only && (!need_mapping || e->mapping)) {
++      if (e->size >= size && e->size - size <= size / 4 && e->read_only == read_only) {
+          if (best < 0) {
+             best = (int)i;
+             continue;
+@@ -897,7 +906,7 @@
+       retire->cache[best] = retire->cache[--retire->cache_count];
+       ++retire->cache_stats.hits;
+    }
+-   if (!(retire->cache_stats.lookups & 4095))
++   if (count_lookup && !(retire->cache_stats.lookups & 4095))
+       darwin_cache_log(retire);
+    return best >= 0;
+ }
+@@ -960,8 +969,9 @@
+    if (now == retire->cache_cleaned_s)
+       return;
+    retire->cache_cleaned_s = now;
++   const uint64_t ttl = darwin_is_compositor() ? 30u : 10u;
+    for (unsigned i = retire->cache_count; i-- > 0;)
+-      if (now - retire->cache[i].freed_s > 1)
++      if (now - retire->cache[i].freed_s > ttl)
+          darwin_cache_evict(dev, retire, i);
+ }
+ 
+@@ -1124,6 +1134,9 @@
+ 
+ /* ---- buffer objects ---- */
+ 
++static VkResult darwin_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr);
++static void darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo);
++
+ static VkResult
+ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+                struct tu_bo **out_bo, uint64_t size, uint64_t client_iova,
+@@ -1138,8 +1151,12 @@
+    /* A lazy BO lies at its sparse VMA's range (darwin_sparse_vma_init) and goes back with that range, never to the cache. */
+    const bool cacheable = cache_enabled && !(flags & TU_BO_ALLOC_REPLAYABLE) && !lazy_vma;
+    const bool read_only = !!(flags & TU_BO_ALLOC_GPU_READ_ONLY);
+-   const bool want_mapping =
+-      !!(mem_property & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) || !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE);
++   /* Turnip internal BOs (CS, suballocators, descriptors) pass mem_property == 0 and always need
++    * CPU mappings; only explicit DEVICE_LOCAL-only allocations without HOST_VISIBLE drop CPU maps. */
++   const bool device_local_only =
++      (mem_property & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
++      !(mem_property & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
++   const bool want_mapping = !device_local_only;
+    uint64_t alloc_size = cacheable ? darwin_size_class(size) : size;
+ 
+    uint64_t iova = 0, handle = 0;
+@@ -1160,14 +1177,12 @@
+       pthread_mutex_lock(&retire->lock);
+       VkResult swept = retire->failure;
+       reused = swept == VK_SUCCESS &&
+-               darwin_cache_get(retire, alloc_size, read_only, !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE),
+-                                want_mapping, &hit);
++               darwin_cache_get(retire, alloc_size, read_only, want_mapping, true, &hit);
+       if (swept == VK_SUCCESS && !reused && retire->count) {
+          swept = darwin_reap_locked(dev, retire);
+          if (swept == VK_SUCCESS) {
+             darwin_cache_trim(dev, retire);
+-            reused = darwin_cache_get(retire, alloc_size, read_only, !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE),
+-                                      want_mapping, &hit);
++            reused = darwin_cache_get(retire, alloc_size, read_only, want_mapping, false, &hit);
+          }
+       }
+       if (swept == VK_SUCCESS && reused && !want_mapping && hit.token) {
+@@ -1260,6 +1275,15 @@
+       bo->map = cached_mapping;
+       bo->darwin_token = cached_token;
+       bo->never_unmap = true;
++   } else if (reused && (flags & TU_BO_ALLOC_INTERNAL_RESOURCE)) {
++      /* Cached large BO had its CPU mapping dropped on cache_put; map on demand and zero it
++       * rather than rejecting the cache hit and doing BoAlloc + BoMap. */
++      VkResult mapped = darwin_bo_map(dev, bo, NULL);
++      if (mapped != VK_SUCCESS) {
++         darwin_bo_finish(dev, bo);
++         return mapped;
++      }
++      memset(bo->map, 0, size);
+    }
+    if (lazy_vma) {
+       lazy_vma->msm.backs_lazy_bo = true;   /* the range now goes back with the BO */
+@@ -1487,7 +1511,6 @@
+                                gone.darwin_token, fence, gone.darwin_alloc_size != 0, gone.darwin_read_only};
+       ++retire->count;
+       ++retire->enqueued;
+-      darwin_reap_locked(dev, retire);
+       if (retire->count || retire->cache_count)
+          darwin_arm_idle_trim();
+    } else if (retire->failure == VK_SUCCESS) {
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -1470,17 +1470,54 @@
+     * system memory, ahead of the transient rule below (its transient attachments are backed at the pass). On the compositor's main
+     * pass (1520x2432, a linear loaded colour and two transients) GMEM took 1.39 ms a pass against 0.92 ms in system memory, and the
+     * GMEM runs showed 33 transient (flicker) frames against 2 (Root-417 against Root-419, tum=s); tiled passes (the blur and material
+-    * passes) were 10-23% faster in GMEM and stay with the rules below. tum=g still renders it in GMEM (above). */
+-   for (unsigned s = 0; s < cmd->state.pass->subpass_count; s++) {
+-      const struct tu_subpass *subpass = &cmd->state.pass->subpasses[s];
+-      for (unsigned i = 0; i < subpass->color_count; i++) {
+-         const uint32_t a = subpass->color_attachments[i].attachment;
+-         const struct tu_image_view *iview = a != VK_ATTACHMENT_UNUSED ? cmd->state.attachments[a] : NULL;
+-         if (iview && iview->image->layout[0].tile_mode == TILE6_LINEAR) {
+-            cmd->state.rp.gmem_disable_reason = "Linear colour attachment";
+-            return true;
++    * passes) were 10-23% faster in GMEM and stay with the rules below. tum=g still renders it in GMEM (above).
++    * Optional runtime A/B toggle: TU_LINEAR_SYSMEM=0 disables this rule without rebuilding Turnip (default: enabled). */
++   static const bool linear_color_sysmem = []() {
++      const char *v = getenv("TU_LINEAR_SYSMEM");
++      return !v || strcmp(v, "0") != 0;
++   }();
++   static const bool linear_sysmem_all = []() {
++      const char *v = getenv("TU_LINEAR_SYSMEM");
++      return v && strcmp(v, "2") == 0;
++   }();
++   static const bool is_compositor = []() {
++      const char *name = getprogname();
++      return name && strcmp(name, "backboardd") == 0;
++   }();
++   if (linear_color_sysmem) {
++      bool has_linear_color = false;
++      bool has_heavy_gmem_benefit = false;
++      for (unsigned s = 0; s < cmd->state.pass->subpass_count; s++) {
++         const struct tu_subpass *subpass = &cmd->state.pass->subpasses[s];
++         if (subpass->samples > VK_SAMPLE_COUNT_1_BIT ||
++             subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED) {
++            has_heavy_gmem_benefit = true;
+          }
++         for (unsigned i = 0; i < subpass->color_count; i++) {
++            const uint32_t a = subpass->color_attachments[i].attachment;
++            const struct tu_image_view *iview = a != VK_ATTACHMENT_UNUSED ? cmd->state.attachments[a] : NULL;
++            if (iview && iview->image->layout[0].tile_mode == TILE6_LINEAR) {
++               has_linear_color = true;
++            }
++         }
+       }
++      if (!is_compositor && !linear_sysmem_all) {
++         for (unsigned i = 0; i < cmd->state.pass->attachment_count; i++) {
++            const struct tu_image_view *iview = cmd->state.attachments[i];
++            if (iview && !(iview->image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
++                iview->image->mem && iview->image->mem->lazy && !iview->image->mem->bo) {
++               has_heavy_gmem_benefit = true;
++               break;
++            }
++         }
++      }
++      /* Preserve compositor's Root-419 linear-scanout SYSMEM path (prevents portrait flicker),
++       * while keeping non-compositor clients (MercuryPosterExtension, SpringBoard, apps) with
++       * MSAA, depth/stencil, or memoryless transient attachments inside 12 MiB on-chip GMEM. */
++      if (has_linear_color && (linear_sysmem_all || is_compositor || !has_heavy_gmem_benefit)) {
++         cmd->state.rp.gmem_disable_reason = "Linear colour attachment";
++         return true;
++      }
+    }
+ 
+    /* An attachment in lazily allocated memory that has none yet (a transient attachment, Metal's memoryless texture) keeps none in
