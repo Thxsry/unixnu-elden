@@ -132,6 +132,26 @@ static void removeHalfImported(const char *root) {
 // marker 0xC000 | row starts a row, 0x8000 | a << 7 | b appends two characters. A row that reads as it did when last sent is not
 // sent again, and a row the table no longer has is cleared. The system log has every row, past the 48th too.
 // /chosen's u32 `name` as the boot loader packed it (pack_elden_system_gpu.py --chosen-u32: the boot arguments are full), else 0.
+static uint32_t accelPropU32(unsigned port, const char *name) {
+    if (!port) return 0;
+    void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW | RTLD_LOCAL);
+    auto property = iokit ? (CFTypeRef (*)(unsigned, CFStringRef, CFAllocatorRef, uint32_t))dlsym(iokit, "IORegistryEntryCreateCFProperty")
+                          : nullptr;
+    if (!property) return 0;
+    uint32_t result = 0;
+    if (CFStringRef key = CFStringCreateWithCString(nullptr, name, kCFStringEncodingUTF8)) {
+        if (CFTypeRef value = property(port, key, nullptr, 0)) {
+            if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+                CFNumberGetValue((CFNumberRef)value, kCFNumberSInt32Type, &result);
+            } else if (CFGetTypeID(value) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)value) >= 4) {
+                memcpy(&result, CFDataGetBytePtr((CFDataRef)value), sizeof result);
+            }
+            CFRelease(value);
+        }
+        CFRelease(key);
+    }
+    return result;
+}
 static uint32_t chosenU32(const char *name) {
     void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW | RTLD_LOCAL);
     auto fromPath = iokit ? (unsigned (*)(unsigned, const char *))dlsym(iokit, "IORegistryEntryFromPath") : nullptr;
@@ -588,7 +608,17 @@ static id deviceForPort(unsigned port) {
         // /chosen elden-tu-debug (pack_elden_system_gpu.py --chosen-u32; the boot arguments have no room for tu-debug=): TU_DEBUG for
         // every Metal process, for bisecting a GMEM fault without a rebuild. Bits 0 nobin, 1 unaligned_store, 2 3d_load, 3 forcebin,
         // 4 gmem, 5 sysmem; bit 16 turns concurrent binning off (as tu-cb=0). It replaces tu-debug= where both are set.
-        const uint32_t tuBits = chosenU32("elden-tu-debug");
+        uint32_t mFlags = accelPropU32(port, "EldenMetalFlags");
+        if (!mFlags) {
+            if (Gpu *probe = makeGpu(port)) {
+                unsigned c = 0;
+                const uint32_t kr = (uint32_t)(probe->openFn ? probe->openFn(port, mach_task_self(), 0x41476ffe, &c) : 0);
+                if ((kr & 0xffffc000u) == 0xe0004000u) mFlags = kr & 0x3fffu;
+                if (c && probe->closeFn) probe->closeFn(c);
+                delete probe;
+            }
+        }
+        const uint32_t tuBits = chosenU32("elden-tu-debug") | ((mFlags >> 16) & 0xffffu);
         if (tuBits & 0xffff) {
             static const char *const names[] = {"nobin", "unaligned_store", "3d_load", "forcebin", "gmem", "sysmem"};
             char value[96] = {};
@@ -627,15 +657,17 @@ static id deviceForPort(unsigned port) {
         else unsetenv("SHENG_DIAG");
         // /chosen elden-pass-trace=1: Turnip stamps every render pass with its GPU begin and end and keeps the last 512 in its ring
         // (patches/mesa/turnip-pass-trace-gate.patch), without diag=1's other diagnostics; the telemetry's PT rows sum them by shape.
-        if (chosenU32("elden-pass-trace")) setenv("TU_PASS_TRACE", "1", 1);
+        if (chosenU32("elden-pass-trace") || (mFlags & 2u)) setenv("TU_PASS_TRACE", "1", 1);
         else unsetenv("TU_PASS_TRACE");
+        if (chosenU32("elden-rot-diag") || (mFlags & 4u)) setenv("NATIVE_METAL_ROT_DIAG", "1", 1);
+        else unsetenv("NATIVE_METAL_ROT_DIAG");
         // /chosen elden-scanout-cover=1: the render server sums its writes into IOSurfaces per surface (render passes and
         // blit copies, the box each wrote) into the telemetry's SCV rows (NativeBridgeMetalFrontend.mm scanoutCoverOn).
-        if (chosenU32("elden-scanout-cover")) setenv("NATIVE_METAL_SCANOUT_COVER", "1", 1);
+        if (chosenU32("elden-scanout-cover") || (mFlags & 8u)) setenv("NATIVE_METAL_SCANOUT_COVER", "1", 1);
         else unsetenv("NATIVE_METAL_SCANOUT_COVER");
         // /chosen elden-scanout-seed-bump=1 (diagnostic arm): the render server moves each screen-size IOSurface's seed after the GPU wrote
         // it (NativeBridgeMetalFrontend.mm scanoutSeedBump), to test whether the compositor keys its damage history on the seed.
-        if (chosenU32("elden-scanout-seed-bump")) setenv("NATIVE_METAL_SCANOUT_SEED_BUMP", "1", 1);
+        if (chosenU32("elden-scanout-seed-bump") || (mFlags & 1u)) setenv("NATIVE_METAL_SCANOUT_SEED_BUMP", "1", 1);
         else unsetenv("NATIVE_METAL_SCANOUT_SEED_BUMP");
         if (getenv("SHENG_DIAG")) {
             char boot[64] = {};
@@ -850,6 +882,16 @@ static id deviceForPort(unsigned port) {
             return nil;
         }
         gpu->mark(0x6802);
+        if (getenv("NATIVE_METAL_ROT_DIAG") != nullptr) {
+            static Gpu *gRsLineGpu = nullptr;
+            gRsLineGpu = gpu;
+            native_bridge_metal_kernel_line_hook = [](const char *line) {
+                if (!gRsLineGpu || !line) return;
+                char text[64];
+                snprintf(text, sizeof text, "%.62s\n", line);
+                streamText(*gRsLineGpu, text);
+            };
+        }
         // The display hand-off client on its own thread: it only serves, not the discovery.
         pthread_t scanout;
         pthread_attr_t attributes;

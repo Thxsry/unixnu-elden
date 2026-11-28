@@ -1,0 +1,76 @@
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index cdc3061..dda2549 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2579,12 +2579,35 @@ impl RenderLowering {
+             let now = state.run_point();
+             let mut runs = state.pass_runs().active_rotated_reads(now);
+             if !runs.is_empty() {
++                let rebinds = &core.device().shared().rebinds;
++                let touches_run = |tex: &Texture, run: &crate::pass_runs::RotatedRunInfo| -> bool {
++                    let key = tex.use_key();
++                    if key == run.bytes
++                        || tex.shadow().is_some_and(|s| {
++                            s.truth().0 == run.bytes || s.shadow_key == run.shadow_key
++                        })
++                    {
++                        return true;
++                    }
++                    rebinds.host_range(key).is_some_and(|tb| {
++                        rebinds
++                            .host_range(run.bytes)
++                            .is_some_and(|rb| rb.start < tb.end && tb.start < rb.end)
++                    })
++                };
+                 runs.retain(|run| {
+                     let attached_here = layout.colors.iter().flatten().any(|c| {
+-                        c.target.texture.use_key() == run.bytes
+-                            || c.target.texture.shadow().is_some_and(|s| {
+-                                s.truth().0 == run.bytes || s.shadow_key == run.shadow_key
++                        touches_run(&c.target.texture, run)
++                            || c.resolve.as_ref().is_some_and(|res| {
++                                touches_run(&res.attachment.texture, run)
++                                    || res
++                                        .copy_to
++                                        .as_ref()
++                                        .is_some_and(|dst| touches_run(&dst.texture, run))
+                             })
++                            || c.copied_resolve
++                                .as_ref()
++                                .is_some_and(|dst| touches_run(&dst.texture, run))
+                     });
+                     !attached_here
+                 });
+@@ -7255,9 +7278,13 @@ impl RenderLowering {
+         }
+         let rec = texture.record();
+         if rec.texture_type != metal2vulkan::metal::TextureType::Type2D
++            || rec.base_level != 0
+             || rec.level_count != 1
++            || rec.base_layer != 0
+             || rec.layer_count != 1
+             || rec.samples != 1
++            || rec.swizzle != metal2vulkan::metal::TextureSwizzleChannels::DEFAULT
++            || rec.read_as.is_some()
+         {
+             return None;
+         }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index c972614..c6f735a 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4742,6 +4742,14 @@ impl Device {
+         ) {
+             return None;
+         }
++        // Also preserve UBWC + TILE6_3 on large sampled 2D textures (>=256K texels, e.g. 256x2048
++        // 64-bpp Fluidity maps.tif = 4 MiB): HOST_TRANSFER disables UBWC in Turnip (tu_image.cc:392)
++        // to save a one-time upload at startup while penalizing tens of millions of bilinear fetches/frame.
++        if texture_type == TextureType::Type2D
++            && (plan.extent[0] as u64).saturating_mul(plan.extent[1] as u64) >= 262_144
++        {
++            return None;
++        }
+         // An image whose texel block holds more than one texel takes no host copies on a driver
+         // that copies such an image out of its host-visible memory as the memory is bound, through
+         // a row pitch whose own check it fails (`texture/host_copy.rs`, `driver_defects.rs`).

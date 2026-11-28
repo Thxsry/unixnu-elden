@@ -16,6 +16,15 @@ extern "C" IOReturn armcpu_spi_mask(uint32_t, bool);
 extern "C" void elden_a830_pwr_report(void);
 extern "C" void elden_a830_preempt_report(void);
 extern "C" void native_adreno_report_clients(void);
+extern "C" void native_adreno_report_rot_trace(void);
+static volatile uint32_t gEldenRotDiag;
+static volatile uint32_t gEldenMetalFlags;
+extern "C" uint32_t elden_rot_diag_enabled(void) {
+    return __atomic_load_n(&gEldenRotDiag, __ATOMIC_RELAXED);
+}
+extern "C" uint32_t elden_metal_flags(void) {
+    return __atomic_load_n(&gEldenMetalFlags, __ATOMIC_RELAXED);
+}
 extern "C" volatile uint32_t elden_a830_pwr_mask = 0;
 
 extern "C" IOReturn armcpu_spi_disable(uint32_t irq)
@@ -190,6 +199,17 @@ void fillBoard(Adreno830Board &board, uint32_t soc)
      *   bit 2 (4) / a830x 0x1000 -> slumber=2 (always-on CxKeep slumber after idleMs)
      *   bit 3 (8)                -> screenoff|=8 (screenSlumber=Full CX collapse + SMMU TLB power guards + SPI 710/712 mask + host DDR floor 0) */
     uint32_t pwrMask = readChosenU32("elden-a830-pwr", 0u);
+    uint32_t rotDiag = readChosenU32("elden-rot-diag", 0u);
+    PE_parse_boot_argn("rot-diag", &rotDiag, sizeof(rotDiag));
+    __atomic_store_n(&gEldenRotDiag, rotDiag ? 1u : 0u, __ATOMIC_RELEASE);
+    const uint32_t metalFlags =
+        (readChosenU32("elden-scanout-seed-bump", 0u) ? 1u : 0u) |
+        (readChosenU32("elden-pass-trace", 0u) ? 2u : 0u) |
+        (rotDiag ? 4u : 0u) |
+        (readChosenU32("elden-scanout-cover", 0u) ? 8u : 0u) |
+        ((readChosenU32("elden-tu-debug", 0u) & 0xffffu) << 16);
+    __atomic_store_n(&gEldenMetalFlags, metalFlags, __ATOMIC_RELEASE);
+    if (rotDiag) printf("ELDEN-ROT-DIAG: enabled=1 metalFlags=0x%x\n", metalFlags);
     if (experiment & 0x400u) pwrMask |= 1u;
     if (experiment & 0x800u) pwrMask |= 2u;
     if (experiment & 0x1000u) pwrMask |= 4u;
@@ -381,6 +401,7 @@ extern "C" void elden_a830_perf_report(void)
         static_cast<unsigned long long>(native_adreno_prio_stats[5]),
         static_cast<unsigned long long>(native_adreno_prio_stats[6]));
     native_adreno_report_clients();
+    native_adreno_report_rot_trace();
     if (gBoard && gBoard->knobs.irq)
         printf("ELDEN-A830-IRQ: live irq_off=0x%08x irqs=%llu fence_irqs=%llu late_wakeups=%llu\n",
             __atomic_load_n(&status.irq_off, __ATOMIC_RELAXED),

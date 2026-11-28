@@ -108,7 +108,7 @@ with tempfile.TemporaryDirectory() as td:
     extra_dcvs = sorted(new_dcvs - ref_dcvs)
     print(f'  A830Dcvs.o vs v23c5a: missing={missing_dcvs} extra={extra_dcvs}')
     assert not missing_dcvs, f'A830Dcvs.o missing symbols: {missing_dcvs}'
-    assert set(extra_dcvs) <= {('T', '_adreno830_screen_off'), ('T', '_adreno830_dcvs_heavy_submit'), ('T', '__ZN8A830Dcvs15noteHeavySubmitEv'), ('U', '_adreno830_power_state'), ('U', '_bzero'), ('U', '_memcpy'), ('U', '_elden_a830_pwr_report')}, f'A830Dcvs.o unexpected extra symbols: {extra_dcvs}'
+    assert set(extra_dcvs) <= {('T', '_adreno830_screen_off'), ('T', '_adreno830_dcvs_heavy_submit'), ('T', '__ZN8A830Dcvs15noteHeavySubmitEv'), ('T', '_adreno830_dcvs_touch_active'), ('T', '__ZN8A830Dcvs14touchActiveNowEv'), ('T', '_adreno830_dcvs_orient_change'), ('T', '_adreno830_dcvs_orient_active'), ('T', '__ZN8A830Dcvs16noteOrientChangeEv'), ('T', '__ZNK8A830Dcvs15orientActiveNowEv'), ('U', '_adreno830_power_state'), ('U', '_bzero'), ('U', '_memcpy'), ('U', '_elden_a830_pwr_report')}, f'A830Dcvs.o unexpected extra symbols: {extra_dcvs}'
 
     dcvs_nm_m = subprocess.check_output(['xcrun', 'nm', '-m', str(obj_dir / 'A830Dcvs.o')], text=True)
     screen_lines = [l for l in dcvs_nm_m.splitlines() if '_pagani_screen_state' in l]

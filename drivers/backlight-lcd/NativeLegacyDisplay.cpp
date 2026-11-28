@@ -31,6 +31,7 @@ extern "C" bool native_legacy_gpu_offer_flip(void *, IOMemoryDescriptor *, uint6
 extern "C" int elden_mmcx_set_vote(uint32_t client_bit, uint32_t vlvl) __attribute__((weak_import));
 extern "C" int elden_disp_mm0_set(int active) __attribute__((weak_import));
 extern "C" void elden_cpugov_wake_kick(void) __attribute__((weak_import));
+extern "C" uint32_t elden_rot_diag_enabled(void) __attribute__((weak_import));
 extern "C" boolean_t ml_set_interrupts_enabled(boolean_t enable);
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
 #include <IOKit/IODeviceTreeSupport.h>
@@ -639,6 +640,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         __asm__ volatile("dsb sy" ::: "memory");
         if(to60 && !dpuAvrActive)++dpuAvrDrops;
         else if(!to60 && dpuAvrActive)++dpuAvrWakes;
+        if(dpuAvrActive!=to60 && &elden_rot_diag_enabled && elden_rot_diag_enabled()) {
+            IOLog("ELDEN-ROT-DISP: t=%llu avr=%u->%u slow=%u\n",
+                  (unsigned long long)nowUs(), dpuAvrActive?1u:0u, to60?1u:0u, dpuAvrSlowStreak);
+        }
         dpuAvrActive=to60;
     }
     __attribute__((noinline,minsize)) void dpuAvrNoteActivity() {
@@ -1570,6 +1575,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint32_t us=uint32_t(ns/1000);
         dfCount(10);dfCount(11,us);
         if(us>native_legacy_dflip[12])native_legacy_dflip[12]=us;
+        if(us>=10000u && &elden_rot_diag_enabled && elden_rot_diag_enabled()) {
+            IOLog("ELDEN-ROT-DISP: t=%llu slow_latch=%uus slot=%d direct=%u fmt=%#x avr=%u\n",
+                  (unsigned long long)nowUs(), us, dfPending.slot, dfPending.direct?1u:0u, dfPending.fmt, dpuAvrActive?1u:0u);
+        }
         const int left=shownSlot;
         shownSlot=dfPending.slot;pendingSlot=-1;
         if(left>=0 && left<int(kDirectSlots) && left!=shownSlot) {

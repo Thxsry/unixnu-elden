@@ -293,6 +293,7 @@ uintptr_t kIrqDisable() {return uintptr_t(ml_set_interrupts_enabled(FALSE));}
 void kIrqRestore(uintptr_t state) {ml_set_interrupts_enabled(boolean_t(state));}
 
 /* publishMetal (ARCHITECTURE 3.3, sheng GpuPowerProbe publishMetal): prepare stops before anything is attached. */
+extern "C" uint32_t elden_metal_flags(void);
 IOService *metalAccelerator;
 IOReturn kMetalPrepare(Adreno830MetalReport *report)
 {
@@ -324,6 +325,7 @@ IOReturn kMetalPrepare(Adreno830MetalReport *report)
     accelerator->setProperty("MetalPluginClassName","NativeAdrenoMetalDevice");
     accelerator->setProperty("IOGLESBundleName","AppleMetalGLRenderer");
     accelerator->setProperty("IOMatchCategory","IOAcceleratorES");
+    accelerator->setProperty("EldenMetalFlags",elden_metal_flags(),32);
     if(NativeAdrenoSandboxGrantAll)accelerator->setProperty("NativeSandboxGrantAll",kOSBooleanTrue);
     metalAccelerator=accelerator;
     report->step=4;

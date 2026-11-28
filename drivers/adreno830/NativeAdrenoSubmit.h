@@ -60,7 +60,22 @@ class NativeAdrenoSubmit final {
         bool high_prio=false;
         uint64_t submit_us=0;
         uint64_t start_us=0;
+        uint32_t rot_idx=UINT32_MAX;
         uint64_t handles[NativeAdrenoSubmitMaxBuffers]{};
+    };
+    struct RotTraceEntry {
+        uint64_t t_enter_us=0;
+        uint64_t t_enq_us=0;
+        uint64_t t_retire_us=0;
+        uint32_t fence=0;
+        uint32_t range=0;
+        uint32_t ema_us=0;
+        uint32_t wait_us=0;
+        uint16_t flags=0;
+        uint8_t reason_mask=0;
+        uint8_t retries=0;
+        uint8_t mhz_div10=0;
+        uint8_t bus_lvl=0;
     };
     struct ClientPacing {
         uint32_t range=0;
@@ -68,10 +83,13 @@ class NativeAdrenoSubmit final {
         bool valid=false;
         bool has_ema=false;
         uint8_t wake_grace=0;
+        uint8_t pending_mask=0;
+        uint8_t pending_retries=0;
         uint64_t ema_gpu_us=0;
         uint64_t max_gpu_us=0;
         uint64_t submits=0;
         uint64_t last_submit_us=0;
+        uint64_t pending_enter_us=0;
         char name[16]{};
     };
     struct HistoryEntry {
@@ -100,6 +118,9 @@ class NativeAdrenoSubmit final {
     uint64_t last_job_complete_us_=0;
     uint64_t last_super_heavy_submit_us_=0;
     ClientPacing client_pacing_[NativeAdrenoSubmitRanges]{};
+    RotTraceEntry *rot_ring_=nullptr;
+    uint32_t rot_head_=0;
+    mutable uint32_t rot_dumped_=0;
     uint64_t scratch_handles_[NativeAdrenoSubmitMaxBuffers]{};
     uint32_t scratch_words_[NativeAdrenoSubmitMaxBuffers*4]{};
     HistoryEntry history_[2][NativeAdrenoSubmitHistory]{};
@@ -152,6 +173,7 @@ public:
     uint32_t highPrioWaiters() const {return __atomic_load_n(&high_prio_waiters_,__ATOMIC_ACQUIRE);}
     void setClientName(uint32_t range,const char *name);
     void reportClients() const;
+    void reportRotTrace() const;
     bool clientIsSuperHeavy(uint32_t range) const {
         const ClientPacing &cp=client_pacing_[range%NativeAdrenoSubmitRanges];
         return cp.valid && cp.range==range && cp.has_ema && cp.ema_gpu_us>9000u;

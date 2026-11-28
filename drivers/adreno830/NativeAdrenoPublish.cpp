@@ -38,6 +38,10 @@
 
 extern "C" void proc_selfname(char *, int);
 extern "C" int proc_selfpid(void);
+extern "C" uint32_t elden_rot_diag_enabled(void);
+extern "C" uint32_t elden_metal_flags(void);
+extern "C" uint32_t adreno830_dcvs_touch_active(void);
+extern "C" uint32_t adreno830_dcvs_orient_active(void);
 extern "C" int snprintf(char *,size_t,const char *,...) __attribute__((format(printf,3,4)));
 /* The plugin's telemetry table (rows of text the Metal bridge keeps), sent as markers: 0xC000|row starts a row, 0x8000|(a<<7)|b appends two characters. */
 extern "C" {char native_adreno_metal_rows[64][96];volatile uint32_t native_adreno_metal_rows_seq;}
@@ -321,20 +325,15 @@ class AGXDeviceUserClient : public IOUserClient {
     /* Mirror of this connection's Metal GPU priority on AGXDeviceUserClient so submit() can check
      * high_prio safely before taking lock_ (box_ can be detached during clientClose). */
     volatile int32_t fg_prio_=-1,bg_prio_=-1;
+    volatile uint32_t ever_high_prio_=0;
     bool effectiveHighPriority(int32_t *out_role=nullptr) const {
         return NativeAdrenoUserClient::isHighPriorityFor(__atomic_load_n(&fg_prio_,__ATOMIC_ACQUIRE),
             __atomic_load_n(&bg_prio_,__ATOMIC_ACQUIRE),out_role);
     }
     IOReturn waitFence(const void *input,size_t input_size,void *output,size_t output_size);
-    static bool isSystemUiProc(const char *procName) {
-        /* Only SpringBoard and backboardd bypass background pacing unconditionally; PosterBoard gets
-         * interactive priority automatically via isFocalUiRole(gpu_role) when actually visible, and
-         * properly yields to 120 Hz compositor animations when in PRIO_DARWIN_GPU_BACKGROUND (role=2). */
-        return procName && (strcmp(procName,"SpringBoard")==0 ||
-                            strcmp(procName,"backboardd")==0);
-    }
     bool isInteractiveClient(int32_t gpu_role,bool high_prio) const {
-        return high_prio || NativeAdrenoUserClient::isFocalUiRole(gpu_role) || isSystemUiProc(name_);
+        return high_prio || NativeAdrenoUserClient::isFocalUiRole(gpu_role) ||
+               (__atomic_load_n(&ever_high_prio_,__ATOMIC_ACQUIRE)!=0u);
     }
     IOReturn submit(const void *input,size_t input_size,void *output,size_t output_size);
     IOReturn allocBo(const void *input,size_t input_size,void *output,size_t output_size);
@@ -1045,7 +1044,15 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
      * 16 ms live-wallpaper instances cannot bypass the gate every 16 ms and pin backboardd to 28 FPS;
      * normal focal UI apps (<=10 ms EMA) keep the 16 ms ceiling with zero pacing. */
     const bool super_heavy_focal=focal_ui && g.submit && g.submit->clientIsSuperHeavy(client_id_);
-    const uint64_t throttle_limit_us=!focal_ui?950000u:(super_heavy_focal?700000u:16000u);
+    const bool orient_active=adreno830_dcvs_orient_active()!=0u;
+    const bool touch_protect=!orient_active && (adreno830_dcvs_touch_active()!=0u);
+    /* Touch-tail + orientation-grace zero-whitelist anti-starvation ceiling:
+     * - Active touch drag + 1200 ms spring tail (non-rotating): keep 700 ms super-heavy isolation so
+     *   heavy >9 ms wallpaper extensions never stall 120 Hz CC/NC/Spotlight/App-Close animations.
+     * - Physical orientation transition (or non-touch wake): cap super-heavy focal wait at 48 ms
+     *   (and non-focal at 120 ms) so cross-process rotation CATransactions stay locked in step! */
+    const uint64_t throttle_limit_us=!focal_ui?(touch_protect?950000u:120000u)
+                                              :(super_heavy_focal?(touch_protect?700000u:48000u):16000u);
     uint32_t retry_wait_us=0;
     const IOReturn status=NativeAdrenoSubmitWithRetry(
         [&](uint32_t *retry_fence)->IOReturn {
@@ -1166,18 +1173,22 @@ IOReturn AGXDeviceUserClient::setPriority(const void *input,size_t input_size,vo
         if(status==kIOReturnSuccess) {
             __atomic_store_n(&fg_prio_,static_cast<int32_t>(req.foreground),__ATOMIC_RELEASE);
             __atomic_store_n(&bg_prio_,static_cast<int32_t>(req.background),__ATOMIC_RELEASE);
+            if(NativeAdrenoUserClient::isHighPriorityFor(static_cast<int32_t>(req.foreground),
+                static_cast<int32_t>(req.background)))
+                __atomic_store_n(&ever_high_prio_,1u,__ATOMIC_RELEASE);
         }
     }
     IOLockUnlock(lock_);
     NativeAdrenoUserClient::noteMethodStat(NativeAdrenoMethodSetPriority,status);
     if(status==kIOReturnSuccess && changed) {
         static volatile uint32_t prioLogs;
-        if(__atomic_load_n(&prioLogs,__ATOMIC_RELAXED)<32u && __atomic_fetch_add(&prioLogs,1u,__ATOMIC_RELAXED)<32u) {
+        const uint32_t lim=elden_rot_diag_enabled()?512u:32u;
+        if(__atomic_load_n(&prioLogs,__ATOMIC_RELAXED)<lim && __atomic_fetch_add(&prioLogs,1u,__ATOMIC_RELAXED)<lim) {
             const bool hi=NativeAdrenoUserClient::isHighPriorityFor(static_cast<int32_t>(req.foreground),
                 static_cast<int32_t>(req.background));
             const bool ui=isInteractiveClient(role,hi);
-            IOLog("ELDEN-A830-PRIO: set proc=%s pid=%d fg=%u bg=%u role=%d high=%u ui=%u\n",
-                name_,proc_selfpid(),req.foreground,req.background,role,hi?1u:0u,ui?1u:0u);
+            IOLog("ELDEN-A830-PRIO: set t=%llu proc=%s pid=%d fg=%u bg=%u role=%d high=%u ui=%u\n",
+                (unsigned long long)nowUs(),name_,proc_selfpid(),req.foreground,req.background,role,hi?1u:0u,ui?1u:0u);
         }
     }
     return status;
@@ -1902,6 +1913,10 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
  * sandbox that admits neither selectors nor mapping, or a crash, still leaves a trace of how far it got. Always kIOReturnUnsupported. */
 static IOReturn noteMarker(uint32_t value)
 {
+    /* Sandbox-proof Metal boot-flags query (0x41476ffe): returns packed EldenMetalFlags in low 14 bits
+     * without allocating a user client, so tightly sandboxed App Extensions that cannot read
+     * IODeviceTree:/chosen or custom IORegistry properties still receive seed-bump / pass-trace / rot-diag. */
+    if(value==0x6ffe) return static_cast<IOReturn>(0xe0004000u | (elden_metal_flags() & 0x3fffu));
     const uint32_t slot=native_adreno_metal_diag.marks_total&15;
     /* Text stream into the rows table, two characters per marker: 0xC000|row starts a row. Not counted as markers. */
     if(value>=0x8000) {
@@ -1942,16 +1957,24 @@ static IOReturn noteMarker(uint32_t value)
             static uint32_t printed;
             char who[20]={};
             proc_selfname(who,sizeof who);
-            const char *own=line;
+            const char *own=native_gop_is_compositor_task(current_task())?native_adreno_metal_diag.report2:line;
             if(!native_gop_is_compositor_task(current_task()))
                 for(auto &entry:native_adreno_client_text)if(!strncmp(entry.name,who,sizeof entry.name)){own=entry.text;break;}
-            if(printed<8192 && own[0]) {printed++;printf("ELDEN-GPU-CLIENT: %s: %s\n",who,own);}
+            const bool rd=elden_rot_diag_enabled()!=0u;
+            const uint32_t cap=rd?65536u:8192u;
+            if(printed<cap && own[0]) {
+                printed++;
+                if(rd)printf("ELDEN-GPU-CLIENT: t=%llu %s: %s\n",(unsigned long long)nowUs(),who,own);
+                else printf("ELDEN-GPU-CLIENT: %s: %s\n",who,own);
+            }
         }
         else if(value<0x7100) {
             /* A client process appends to its own row, found by its name, not through the one shared cursor: with the shared cursor a
              * line of one process could take characters of another's (two clients streaming at once, bili's GL IR hex dump). */
             char *dst=line;
-            if(!native_gop_is_compositor_task(current_task())) {
+            if(native_gop_is_compositor_task(current_task())) {
+                if(dst!=native_adreno_metal_diag.report) dst=native_adreno_metal_diag.report2;
+            } else {
                 char who[20]={};
                 proc_selfname(who,sizeof who);
                 for(auto &entry:native_adreno_client_text)if(!strncmp(entry.name,who,sizeof entry.name)){dst=entry.text;break;}
@@ -2333,6 +2356,10 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
 extern "C" void native_adreno_report_clients(void)
 {
     if(g.submit)g.submit->reportClients();
+}
+extern "C" void native_adreno_report_rot_trace(void)
+{
+    if(g.submit)g.submit->reportRotTrace();
 }
 extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit *submit,NativeAdrenoRing *ring,
     const NativeAdrenoRingClock *clock,const NativeAdrenoTimer *timer,const NativeAdrenoAbiDeviceInfo *info,

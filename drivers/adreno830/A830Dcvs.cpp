@@ -264,6 +264,7 @@ void A830Dcvs::noteHeavySubmit()
 void A830Dcvs::noteTouchWake()
 {
     __atomic_fetch_add(&touchHook_,1u,__ATOMIC_RELAXED);
+    if(env_.nowNs)__atomic_store_n(&touchActiveNs_,env_.nowNs(env_.context),__ATOMIC_RELEASE);
     if(!initialized_ || !config_.governor || !env_.wake)return;
     /* Rate-limit DCVS thread wakeups during 120 Hz continuous drag to <=20 Hz (50 ms) unless slumbering. */
     if(power_->phase()==A830PowerActive && env_.nowNs) {
@@ -415,8 +416,45 @@ void A830Dcvs::sampleTouch(uint64_t now)
         touchStart_=now;
     }
     lastTouchNs_=now;
+    __atomic_store_n(&touchActiveNs_,now,__ATOMIC_RELEASE);
     touchUntil_=now+ms(config_.touchHoldMs);   /* held until touchHoldMs after the last touch */
+    __atomic_store_n(&touchUntilAtomic_,touchUntil_,__ATOMIC_RELEASE);
     power_->noteTouch();
+}
+
+bool A830Dcvs::touchActiveNow()
+{
+    if(!initialized_ || !env_.nowNs)return false;
+    const uint64_t now=env_.nowNs(env_.context);
+    const uint32_t cur=pagani_input_touch_events;
+    const uint32_t prev=__atomic_load_n(&touchActiveSeen_,__ATOMIC_RELAXED);
+    if(cur!=prev) {
+        __atomic_store_n(&touchActiveSeen_,cur,__ATOMIC_RELAXED);
+        if(prev!=0u || touchPrimed_)__atomic_store_n(&touchActiveNs_,now,__ATOMIC_RELEASE);
+    }
+    const uint64_t ts=__atomic_load_n(&touchActiveNs_,__ATOMIC_ACQUIRE);
+    if(ts && now>=ts && (now-ts)<ms(350))return true;
+    const uint64_t until=__atomic_load_n(&touchUntilAtomic_,__ATOMIC_ACQUIRE);
+    return until && now<until;
+}
+
+void A830Dcvs::noteOrientChange()
+{
+    if(!initialized_ || !env_.nowNs)return;
+    const uint64_t now=env_.nowNs(env_.context);
+    __atomic_store_n(&orientUntilNs_,now+ms(1200),__ATOMIC_RELEASE);
+    /* Pre-boost GPU on physical rotation before Frame 1 submits so cold gyro wakes never run at 389 MHz. */
+    if(config_.governor && env_.wake) {
+        __atomic_store_n(&heavyFlag_,1u,__ATOMIC_RELEASE);
+        env_.wake(env_.context);
+    }
+}
+
+bool A830Dcvs::orientActiveNow() const
+{
+    if(!initialized_ || !env_.nowNs)return false;
+    const uint64_t until=__atomic_load_n(&orientUntilNs_,__ATOMIC_ACQUIRE);
+    return until && env_.nowNs(env_.context)<until;
 }
 
 bool A830Dcvs::readBusy(uint64_t *ticks)
@@ -485,7 +523,10 @@ void A830Dcvs::window(uint64_t now)
         const uint64_t ext=now+ms(140);
         const uint64_t cap=touchAnchor+ms(1200);
         const uint64_t nextTouch=ext<cap?ext:cap;
-        if(nextTouch>touchUntil_)touchUntil_=nextTouch;
+        if(nextTouch>touchUntil_) {
+            touchUntil_=nextTouch;
+            __atomic_store_n(&touchUntilAtomic_,touchUntil_,__ATOMIC_RELEASE);
+        }
     }
     policy_=decide(now,busy,submitted || power_->inFlight());
 }
@@ -845,6 +886,23 @@ extern "C" void adreno830_dcvs_heavy_submit(void)
 extern "C" void adreno830_dcvs_touch(void)
 {
     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteTouchWake();
+}
+
+extern "C" uint32_t adreno830_dcvs_touch_active(void)
+{
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))return dcvs->touchActiveNow()?1u:0u;
+    return 0u;
+}
+
+extern "C" void adreno830_dcvs_orient_change(void)
+{
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteOrientChange();
+}
+
+extern "C" uint32_t adreno830_dcvs_orient_active(void)
+{
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))return dcvs->orientActiveNow()?1u:0u;
+    return 0u;
 }
 
 extern "C" void adreno830_dcvs_park(void)

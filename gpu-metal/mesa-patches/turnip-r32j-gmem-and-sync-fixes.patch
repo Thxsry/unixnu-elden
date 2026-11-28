@@ -1,0 +1,490 @@
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 60ad3a8..53029fd 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -1,3 +1,4 @@
++#include "tu_frame_diagnostic.h"
+ /*
+  * Copyright © 2016 Red Hat.
+  * Copyright © 2016 Bas Nieuwenhuizen
+@@ -27,6 +28,8 @@
+ #include "tu_subsampled_image.h"
+ #include "tu_tile_config.h"
+ #include "tu_tracepoints.h"
++#include "util/os_time.h"
++#include "util/simple_mtx.h"
+ 
+ enum tu_cmd_buffer_status {
+    TU_CMD_BUFFER_STATUS_IDLE = 0,
+@@ -1380,15 +1383,26 @@ use_hw_binning(struct tu_cmd_buffer *cmd)
+    return vsc->binning_possible && vsc->binning_useful;
+ }
+ 
++/* The render mode of the calling thread's passes, for the GMEM colour order test (the plugin's NativeTurnipSwapTest.h): 's' system memory,
++ * 'g' GMEM where the pass can, 0 the process's mode (tu_sheng_render_mode). */
++static thread_local char tu_thread_render_mode;
++extern "C" __attribute__((visibility("default"))) void tu_sheng_set_thread_render_mode(char mode);
++extern "C" __attribute__((visibility("default"))) void
++tu_sheng_set_thread_render_mode(char mode)
++{
++   tu_thread_render_mode = mode;
++}
++
+ static bool
+ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+                      tu_autotune::rp_ctx_t *rp_ctx,
+                      tu_autotune::rp_key_opt rp_key)
+ {
+-   if (TU_DEBUG(SYSMEM)) {
+-      cmd->state.rp.gmem_disable_reason = "TU_DEBUG(SYSMEM)";
+-      return true;
+-   }
++   /* TU_DEBUG(SYSMEM) still lets a pass with a transient attachment (below) render in GMEM: in system memory such a pass wrote and
++    * read every transient attachment in DRAM (a 3048x2032 pass with RGBA16F and R32F transients took 9-12 ms of GPU time) and
++    * backed it for good. */
++   const char sheng_mode = tu_thread_render_mode ? tu_thread_render_mode : tu_sheng_render_mode();
++   const bool forced_sysmem = sheng_mode == 'g' ? false : sheng_mode == 's' ? true : TU_DEBUG(SYSMEM);
+ 
+    /* can't fit attachments into gmem */
+    if (!cmd->state.tiling->possible) {
+@@ -1441,7 +1455,7 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+       return true;
+    }
+ 
+-   if (TU_DEBUG(GMEM)) {
++   if ((TU_DEBUG(GMEM) || sheng_mode == 'g') && !forced_sysmem) {
+       cmd->state.rp.gmem_disable_reason = "TU_DEBUG(GMEM)";
+       return false;
+    }
+@@ -1452,6 +1466,82 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+       return true;
+    }
+ 
++   /* A pass that renders to a linear colour image (the render server's imported IOSurfaces, which the display scans out) renders in
++    * system memory, ahead of the transient rule below (its transient attachments are backed at the pass). On the compositor's main
++    * pass (1520x2432, a linear loaded colour and two transients) GMEM took 1.39 ms a pass against 0.92 ms in system memory, and the
++    * GMEM runs showed 33 transient (flicker) frames against 2 (Root-417 against Root-419, tum=s); tiled passes (the blur and material
++    * passes) were 10-23% faster in GMEM and stay with the rules below. tum=g still renders it in GMEM (above).
++    * Optional runtime A/B toggle: TU_LINEAR_SYSMEM=0 disables this rule without rebuilding Turnip (default: enabled). */
++   static const bool linear_color_sysmem = []() {
++      const char *v = getenv("TU_LINEAR_SYSMEM");
++      return !v || strcmp(v, "0") != 0;
++   }();
++   static const bool linear_sysmem_all = []() {
++      const char *v = getenv("TU_LINEAR_SYSMEM");
++      return v && strcmp(v, "2") == 0;
++   }();
++   static const bool is_compositor = []() {
++      const char *name = getprogname();
++      return name && strcmp(name, "backboardd") == 0;
++   }();
++   if (linear_color_sysmem) {
++      bool has_linear_color = false;
++      bool has_heavy_gmem_benefit = false;
++      for (unsigned s = 0; s < cmd->state.pass->subpass_count; s++) {
++         const struct tu_subpass *subpass = &cmd->state.pass->subpasses[s];
++         if (subpass->samples > VK_SAMPLE_COUNT_1_BIT ||
++             subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED ||
++             (!is_compositor && subpass->color_count >= 2)) {
++            has_heavy_gmem_benefit = true;
++         }
++         for (unsigned i = 0; i < subpass->color_count; i++) {
++            const uint32_t a = subpass->color_attachments[i].attachment;
++            const struct tu_image_view *iview = a != VK_ATTACHMENT_UNUSED ? cmd->state.attachments[a] : NULL;
++            if (iview && iview->image->layout[0].tile_mode == TILE6_LINEAR) {
++               has_linear_color = true;
++            }
++         }
++      }
++      if (!is_compositor && !linear_sysmem_all) {
++         for (unsigned i = 0; i < cmd->state.pass->attachment_count; i++) {
++            const struct tu_image_view *iview = cmd->state.attachments[i];
++            /* Keep memoryless/lazy attachments in 12 MiB GMEM permanently (even if an earlier
++             * snapshot/split once backed mem->bo) so 46+ MiB RG32Float SDF passes never latch SYSMEM. */
++            if (iview && !(iview->image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
++                iview->image->mem && iview->image->mem->lazy) {
++               has_heavy_gmem_benefit = true;
++               break;
++            }
++         }
++      }
++      /* Preserve compositor's Root-419 linear-scanout SYSMEM path (prevents portrait flicker),
++       * while keeping non-compositor clients (MercuryPosterExtension, SpringBoard, apps) with
++       * MSAA, depth/stencil, MRT, or memoryless transient attachments inside 12 MiB on-chip GMEM. */
++      if (has_linear_color && (linear_sysmem_all || is_compositor || !has_heavy_gmem_benefit)) {
++         cmd->state.rp.gmem_disable_reason = "Linear colour attachment";
++         return true;
++      }
++   }
++
++   /* An attachment in lazily allocated memory that has none yet (a transient attachment, Metal's memoryless texture) keeps none in
++    * GMEM rendering, where it lives in tile memory alone, while SYSMEM rendering makes its memory for good
++    * (tu_allocate_transient_attachments). The autotuner's choice, SYSMEM by default for passes of few draws, is a matter of bandwidth,
++    * which does not weigh the memory: a 3048x2032 RGBA16F attachment is 48 MiB. */
++   /* tum=s (tu_sheng_render_mode) renders even those passes in system memory, backing their transient attachments at the
++    * pass: the colour reference for the GMEM swap trace. */
++   const bool strict_sysmem = sheng_mode == 's';
++   for (unsigned i = 0; !(forced_sysmem && strict_sysmem) && i < cmd->state.pass->attachment_count; i++) {
++      const struct tu_image_view *iview = cmd->state.attachments[i];
++      if (iview && !(iview->image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) && iview->image->mem &&
++          iview->image->mem->lazy && (!is_compositor || !iview->image->mem->bo))
++         return false;
++   }
++
++   if (forced_sysmem) {
++      cmd->state.rp.gmem_disable_reason = "TU_DEBUG(SYSMEM)";
++      return true;
++   }
++
+    tu_autotune::render_mode optimal_mode =
+       cmd->device->autotune->get_optimal_mode(cmd, rp_ctx, rp_key);
+    bool use_sysmem = optimal_mode == tu_autotune::render_mode::SYSMEM;
+@@ -2888,6 +2978,8 @@ tu_emit_input_attachments(struct tu_cmd_buffer *cmd,
+ 
+       if (!iview->view.is_mutable)
+          tu_desc_set_swap<CHIP>(dst, WZYX);
++      tu_note_gmem_side(cmd, iview, 3, iview->image->layout[0].tile_mode == TILE6_LINEAR, false,
++                        iview->view.is_mutable ? iview->view.color_swap : WZYX);
+ 
+       /* If FDM offset is used, the last row and column extend beyond the
+        * framebuffer but are shifted over when storing. Expand the width and
+@@ -4039,6 +4131,254 @@ tu_cmd_render_sysmem(struct tu_cmd_buffer *cmd,
+    tu_trace_end_render_pass<CHIP>(cmd, false);
+ }
+ 
++/* How render passes were rendered, for the process's telemetry (tu_render_mode_stats): [0] GMEM passes, [1] their thousands of
++ * pixels, [2] SYSMEM passes the autotuner chose, [3] their thousands of pixels, [4] SYSMEM passes for any other reason, [5] their
++ * thousands of pixels, [6] GMEM passes with an attachment loaded or stored over its texels alone (tu_attachment_unpadded).
++ */
++static uint64_t tu_render_mode_counts[8];
++
++#ifdef __APPLE__
++/* The clock every trace of the stack uses (CLOCK_UPTIME_RAW: the kernel's mach_absolute_time and the frontend's nowUs()), so rows join by time. */
++static inline uint64_t tu_trace_clock_ns(void) {return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);}
++#else
++static inline uint64_t tu_trace_clock_ns(void) {return os_time_get_nano();}
++#endif
++
++/* The last 512 render passes (tu_pass_ring_read), for the process's telemetry: when, how it was rendered and what its first colour
++ * attachment is, so the passes of one frame and the byte order they write can be read back. gpu_begin/gpu_end: when the GPU began and
++ * ended the pass's commands (ns of the GPU's always-on counter; 0 until it ran it), from timestamps the pass writes around itself into
++ * a slot of the first device's pass timestamp buffer (u_trace's RB_DONE_TS write, as tu_trace_record_ts emits it).
++ */
++struct tu_pass_rec {
++   uint64_t ns;           /* os_time_get_nano() when the pass was recorded */
++   uint32_t seq;
++   uint16_t width, height;
++   uint8_t mode;          /* 0 GMEM, 1 SYSMEM chosen by the autotuner, 2 SYSMEM for another reason */
++   uint8_t colors;        /* colour attachments of the first subpass */
++   uint8_t flags;         /* 1 mutable view, 2 linear image, 4 unpadded (loaded and stored over its texels), 8 loaded, 16 stored, 32 FDM */
++   uint8_t swap;          /* the colour swap of the first colour attachment's view */
++   uint16_t draws;
++   uint16_t format;       /* VkFormat of the first colour attachment */
++   uint32_t kpx;
++   uint64_t gpu_begin, gpu_end;
++   uint16_t fs_instrs, fs_tex, fs_systall, fs_sstall;   /* the heaviest fragment shader of the pass: ir3 instructions, texture fetches (cat 5), estimated stall cycles on (sy) and (ss) */
++   int8_t fs_waves, fs_regs;                            /* its max waves per core and highest GPR */
++   uint8_t samples;                                     /* sample count of the first colour attachment */
++   uint8_t ds;                                          /* 1 depth/stencil attachment, 2 the pass has a resolve */
++   uint32_t bandwidth;                                  /* the draws' estimated bandwidth per sample (bytes), the autotuner's figure */
++   uint32_t verts;                                      /* vertices of the pass's non-indirect draws */
++   uint32_t fs_hash;                                    /* tu_hash32 of that fragment shader (the tail padding of the 72 bytes) */
++};
++static_assert(sizeof(struct tu_pass_rec) == 72, "pass record");
++static struct tu_pass_rec tu_pass_ring[512];
++
++/* The host's diagnostics switch (SHENG_DIAG, set by the plugin from diag=1), or TU_PASS_TRACE alone (the plugin sets it from /chosen
++ * elden-pass-trace, without diag=1's other diagnostics): without either no pass is stamped or kept in the ring. */
++static bool
++tu_pass_trace_on(void)
++{
++   static int on = -1;
++   if (on < 0)
++      on = getenv("SHENG_DIAG") != NULL || getenv("TU_PASS_TRACE") != NULL;
++   return on;
++}
++static uint32_t tu_pass_seq;
++static struct tu_device *tu_pass_ts_dev;
++static struct tu_bo *tu_pass_ts_bo;
++static simple_mtx_t tu_pass_ts_lock = SIMPLE_MTX_INITIALIZER;
++
++/* The GPU address of the pass timestamp slot of seq (two 64-bit words), its words cleared; 0 when cmd's device has no buffer (only
++ * the first device that records a pass gets one).
++ */
++static uint64_t
++tu_pass_ts_slot(struct tu_cmd_buffer *cmd, uint32_t seq)
++{
++   struct tu_device *dev = cmd->device;
++   if (!p_atomic_read(&tu_pass_ts_bo)) {
++      simple_mtx_lock(&tu_pass_ts_lock);
++      if (!tu_pass_ts_bo && !tu_pass_ts_dev) {
++         tu_pass_ts_dev = dev;
++         struct tu_bo *bo = NULL;
++         if (tu_bo_init_new(dev, NULL, &bo, 512 * 16, TU_BO_ALLOC_INTERNAL_RESOURCE, "pass timestamps") == VK_SUCCESS) {
++            if (tu_bo_map(dev, bo, NULL) == VK_SUCCESS) {
++               memset(bo->map, 0, 512 * 16);
++               p_atomic_set(&tu_pass_ts_bo, bo);
++            } else {
++               tu_bo_finish(dev, bo);
++            }
++         }
++      }
++      simple_mtx_unlock(&tu_pass_ts_lock);
++   }
++   struct tu_bo *bo = p_atomic_read(&tu_pass_ts_bo);
++   if (!bo || tu_pass_ts_dev != dev)
++      return 0;
++   uint64_t *words = (uint64_t *) bo->map + (seq % 512) * 2;
++   words[0] = words[1] = 0;
++   return bo->iova + (seq % 512) * 16;
++}
++
++template <chip CHIP>
++static void
++tu_pass_stamp(struct tu_cs *cs, uint64_t iova)
++{
++   if (CHIP == A6XX) {
++      tu_cs_emit_pkt7(cs, CP_EVENT_WRITE, 4);
++      tu_cs_emit(cs, CP_EVENT_WRITE_0_EVENT(RB_DONE_TS) | CP_EVENT_WRITE_0_TIMESTAMP);
++      tu_cs_emit_qw(cs, iova);
++      tu_cs_emit(cs, 0x00000000);
++   } else {
++      tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 3);
++      tu_cs_emit(cs, CP_EVENT_WRITE7_0(.event = RB_DONE_TS, .write_src = EV_WRITE_ALWAYSON, .write_dst = EV_DST_RAM,
++                                       .write_enabled = true).value);
++      tu_cs_emit_qw(cs, iova);
++   }
++}
++
++static uint32_t
++tu_note_pass(struct tu_cmd_buffer *cmd, bool sysmem, unsigned slot, uint64_t kpx)
++{
++   struct tu_pass_rec rec = {};
++   const VkExtent2D extent = cmd->state.render_areas[0].extent;
++   rec.ns = tu_trace_clock_ns();
++   rec.width = extent.width;
++   rec.height = extent.height;
++   rec.mode = !sysmem ? 0 : slot == 2 ? 1 : 2;
++   rec.draws = MIN2(cmd->state.rp.drawcall_count, 0xffff);
++   rec.kpx = kpx;
++   rec.flags = cmd->state.pass->has_fdm ? 32 : 0;
++   const struct tu_subpass *subpass = &cmd->state.pass->subpasses[0];
++   rec.colors = subpass->color_count;
++   for (uint32_t i = 0; i < subpass->color_count; i++) {
++      const uint32_t a = subpass->color_attachments[i].attachment;
++      if (a == VK_ATTACHMENT_UNUSED || !cmd->state.attachments[a])
++         continue;
++      const struct tu_image_view *iview = cmd->state.attachments[a];
++      const struct tu_render_pass_attachment *att = &cmd->state.pass->attachments[a];
++      rec.format = (uint16_t) iview->vk.format;
++      rec.swap = iview->view.color_swap;
++      rec.flags |= (iview->view.is_mutable ? 1 : 0) | (iview->image->layout[0].tile_mode == TILE6_LINEAR ? 2 : 0) |
++                   (tu_attachment_unpadded(cmd, iview) ? 4 : 0) | (att->load ? 8 : 0) | (att->store ? 16 : 0);
++      break;
++   }
++   rec.fs_instrs = cmd->state.rp.fs_instrs;
++   rec.fs_tex = cmd->state.rp.fs_tex;
++   rec.fs_systall = cmd->state.rp.fs_systall;
++   rec.fs_sstall = cmd->state.rp.fs_sstall;
++   rec.fs_waves = cmd->state.rp.fs_waves;
++   rec.fs_regs = cmd->state.rp.fs_regs;
++   rec.verts = cmd->state.rp.verts;
++   rec.fs_hash = cmd->state.rp.fs_hash;
++   rec.bandwidth = cmd->state.rp.drawcall_bandwidth_per_sample_sum / MAX2(cmd->state.rp.drawcall_count, 1);
++   rec.ds = subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED ? 1 : 0;
++   for (uint32_t i = 0; i < subpass->color_count; i++) {
++      const uint32_t a = subpass->color_attachments[i].attachment;
++      if (a != VK_ATTACHMENT_UNUSED) {
++         rec.samples = (uint8_t) cmd->state.pass->attachments[a].samples;
++         break;
++      }
++   }
++   const uint32_t seq = p_atomic_inc_return(&tu_pass_seq);
++   rec.seq = seq;
++   tu_pass_ring[seq % 512] = rec;
++   /* The GMEM swap trace (tu_swap_trace_on): the first 3000 passes and the first 1000 passes of 3000 px or wider, in order, each with
++    * its attachments (event 44: index, mode, image, format, swap, mutability, tile mode, load | store << 1 | unpadded << 2, samples,
++    * RB_MRT_BUF_INFO), so frames of both render modes line up with the screenshots. */
++   static uint32_t traced_passes, traced_wide;
++   if (tu_swap_trace_on()) {
++      const bool wide = rec.width >= 3000;
++      const bool due = p_atomic_inc_return(&traced_passes) <= 3000 || (wide && p_atomic_inc_return(&traced_wide) <= 1000);
++      if (due) {
++         tu_frame_event(36,(uintptr_t)cmd,seq,rec.mode,rec.width,rec.height,rec.colors,rec.samples,rec.flags,rec.format,rec.swap,rec.draws,rec.ns);
++         for (uint32_t a = 0; a < cmd->state.pass->attachment_count; ++a) if (cmd->state.attachments[a]) {
++            const auto *iv = cmd->state.attachments[a];
++            const auto *att = &cmd->state.pass->attachments[a];
++            tu_frame_event(44,seq,a,rec.mode,(uintptr_t)iv->image,iv->vk.format,iv->view.color_swap,iv->view.is_mutable,
++                           iv->image->layout[0].tile_mode,
++                           (att->load ? 1 : 0) | (att->store ? 2 : 0) | (tu_attachment_unpadded(cmd, iv) ? 4 : 0),
++                           att->samples,iv->view.RB_MRT_BUF_INFO,0);
++         }
++      }
++   }
++   return seq;
++}
++
++/* Copies up to max records with a sequence number of from or more (oldest first) and returns how many; *newest is the newest
++ * sequence number handed out.
++ */
++extern "C" __attribute__((visibility("default"))) uint32_t tu_pass_ring_read(uint32_t from, struct tu_pass_rec *out, uint32_t max,
++                                                                            uint32_t *newest);
++extern "C" __attribute__((visibility("default"))) uint32_t
++tu_pass_ring_read(uint32_t from, struct tu_pass_rec *out, uint32_t max, uint32_t *newest)
++{
++   const uint32_t last = p_atomic_read(&tu_pass_seq);
++   *newest = last;
++   uint32_t first = from ? from : 1;
++   if (first > last)
++      return 0;
++   if (last - first >= 512)
++      first = last - 511;
++   uint32_t n = 0;
++   for (uint32_t s = first; s <= last && n < max; s++) {
++      struct tu_pass_rec rec = tu_pass_ring[s % 512];
++      if (rec.seq != s)
++         continue;
++      struct tu_bo *bo = p_atomic_read(&tu_pass_ts_bo);
++      if (bo) {
++         const volatile uint64_t *words = (const volatile uint64_t *) bo->map + (s % 512) * 2;
++         const uint64_t begin = words[0], end = words[1];
++         if (begin && end) {
++            rec.gpu_begin = tu_device_ticks_to_ns(tu_pass_ts_dev, begin);
++            rec.gpu_end = tu_device_ticks_to_ns(tu_pass_ts_dev, end);
++         }
++      }
++      out[n++] = rec;
++   }
++   return n;
++}
++
++/* The render mode counts (tu_render_mode_stats) of a pass, kept whether or not passes are traced: two atomic adds a pass, so the
++ * telemetry's RM row says how passes rendered on every boot. Returns the counts' slot; *kpx_out the pass's thousands of pixels. */
++static unsigned
++tu_count_render_mode(struct tu_cmd_buffer *cmd, bool sysmem, uint64_t *kpx_out)
++{
++   const VkExtent2D extent = cmd->state.render_areas[0].extent;
++   const uint64_t kpx = (uint64_t) extent.width * extent.height / 1000;
++   const char *reason = cmd->state.rp.gmem_disable_reason;
++   const unsigned slot =
++      !sysmem ? 0 : reason && !strcmp(reason, "Autotune selected sysmem") ? 2 : 4;
++   p_atomic_inc(&tu_render_mode_counts[slot]);
++   p_atomic_add(&tu_render_mode_counts[slot + 1], kpx);
++   *kpx_out = kpx;
++   return slot;
++}
++
++static uint32_t
++tu_note_render_mode(struct tu_cmd_buffer *cmd, bool sysmem)
++{
++   uint64_t kpx;
++   const unsigned slot = tu_count_render_mode(cmd, sysmem, &kpx);
++   const uint32_t seq = tu_note_pass(cmd, sysmem, slot, kpx);
++   if (sysmem)
++      return seq;
++   for (unsigned i = 0; i < cmd->state.pass->attachment_count; i++) {
++      const struct tu_image_view *iview = cmd->state.attachments[i];
++      if (iview && tu_attachment_unpadded(cmd, iview)) {
++         p_atomic_inc(&tu_render_mode_counts[6]);
++         break;
++      }
++   }
++   return seq;
++}
++
++extern "C" __attribute__((visibility("default"))) void tu_render_mode_stats(uint64_t out[8]);
++extern "C" __attribute__((visibility("default"))) void
++tu_render_mode_stats(uint64_t out[8])
++{
++   for (unsigned i = 0; i < 8; i++)
++      out[i] = p_atomic_read(&tu_render_mode_counts[i]);
++}
++
+ template <chip CHIP>
+ void
+ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
+@@ -4050,10 +4390,23 @@ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
+    tu_autotune::rp_key_opt rp_key = cmd_buffer->device->autotune->emit_preempt_latency_tracking_rp_hash(cmd_buffer);
+ 
+    tu_autotune::rp_ctx_t rp_ctx = NULL;
+-   if (use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key))
++   const bool sysmem = use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key);
++   uint32_t seq = 0;
++   if (tu_pass_trace_on()) {
++      seq = tu_note_render_mode(cmd_buffer, sysmem);
++   } else {
++      uint64_t kpx;
++      tu_count_render_mode(cmd_buffer, sysmem, &kpx);
++   }
++   const uint64_t stamps = seq ? tu_pass_ts_slot(cmd_buffer, seq) : 0;
++   if (stamps)
++      tu_pass_stamp<CHIP>(&cmd_buffer->cs, stamps);
++   if (sysmem)
+       tu_cmd_render_sysmem<CHIP>(cmd_buffer, rp_ctx);
+    else
+       tu_cmd_render_tiles<CHIP>(cmd_buffer, rp_ctx, fdm_offsets);
++   if (stamps)
++      tu_pass_stamp<CHIP>(&cmd_buffer->cs, stamps + 8);
+ }
+ 
+ static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
+@@ -4342,6 +4695,7 @@ VkResult
+ tu_cmd_buffer_begin(struct tu_cmd_buffer *cmd_buffer,
+                     const VkCommandBufferBeginInfo *pBeginInfo)
+ {
++   tu_frame_event(50,(uintptr_t)cmd_buffer);
+    vk_command_buffer_begin(&cmd_buffer->vk, pBeginInfo);
+ 
+    memset(&cmd_buffer->state, 0, sizeof(cmd_buffer->state));
+@@ -5350,6 +5704,12 @@ tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
+    tu_cs_end(&cmd_buffer->draw_cs);
+    tu_cs_end(&cmd_buffer->draw_epilogue_cs);
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++   /* Finish write-combined command stream stores on the recording core. */
++   if (CHIP >= A8XX)
++      __asm__ volatile("dsb sy" ::: "memory");
++#endif
++
+    return vk_command_buffer_end(&cmd_buffer->vk);
+ }
+ TU_GENX(tu_EndCommandBuffer);
+@@ -6171,6 +6531,16 @@ tu_render_pass_state_merge(struct tu_render_pass_state *dst,
+    }
+ 
+    dst->drawcall_count += src->drawcall_count;
++   if (src->fs_instrs >= dst->fs_instrs) {
++      dst->fs_instrs = src->fs_instrs;
++      dst->fs_tex = src->fs_tex;
++      dst->fs_systall = src->fs_systall;
++      dst->fs_sstall = src->fs_sstall;
++      dst->fs_waves = src->fs_waves;
++      dst->fs_regs = src->fs_regs;
++      dst->fs_hash = src->fs_hash;
++   }
++   dst->verts += src->verts;
+ }
+ 
+ void
+@@ -8339,6 +8709,21 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+    /* Fill draw stats for autotuner */
+    rp->drawcall_count++;
+ 
++   if (tu_pass_trace_on()) {
++      const struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
++      if (fs && fs->variant && fs->variant->info.instrs_count >= rp->fs_instrs) {
++         const struct ir3_info *info = &fs->variant->info;
++         rp->fs_instrs = info->instrs_count;
++         rp->fs_tex = info->instrs_per_cat[5];
++         rp->fs_systall = info->systall;
++         rp->fs_sstall = info->sstall;
++         rp->fs_waves = info->max_waves;
++         rp->fs_regs = info->max_reg;
++         rp->fs_hash = tu_hash32(fs->variant->blake3_str);
++      }
++      rp->verts += draw_count;
++   }
++
+    rp->drawcall_bandwidth_per_sample_sum +=
+       cmd->state.bandwidth.color_bandwidth_per_sample;
+ 

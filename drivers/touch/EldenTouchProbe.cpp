@@ -40,6 +40,7 @@ extern const uint32_t elden_touch_firmware_size;
 extern int (*elden_usb_input_hook)(const char *);
 extern int elden_buttons_inject_usage(uint32_t usage, uint32_t pressed);
 extern void elden_als_set_override(int32_t lux) __attribute__((weak_import));
+extern void elden_accel_set_override(int enable, int32_t x_mg, int32_t y_mg, int32_t z_mg) __attribute__((weak_import));
 extern void elden_bind_ncc0(unsigned core);
 extern IOReturn armcpu_spi_share(uint32_t intid, void (*handler)(void *), void *context) __attribute__((weak_import));
 }
@@ -557,6 +558,39 @@ int queueInput(const char *line) {
             return 1;
         }
         return 0;
+    }
+    if (!strncmp(line, "orient ", 7)) {
+        const char *p = line + 7;
+        if (!&elden_accel_set_override) return 0;
+        if (!strcmp(p, "off")) { elden_accel_set_override(0, 0, 0, 0); return 1; }
+        if (!strcmp(p, "0"))   { elden_accel_set_override(1, 0, -1000, 0); return 1; }
+        if (!strcmp(p, "1"))   { elden_accel_set_override(1, -1000, 0, 0); return 1; }
+        if (!strcmp(p, "2"))   { elden_accel_set_override(1, 0, 1000, 0); return 1; }
+        if (!strcmp(p, "3"))   { elden_accel_set_override(1, 1000, 0, 0); return 1; }
+        return 0;
+    }
+    if (!strncmp(line, "accel ", 6)) {
+        const char *p = line + 6;
+        if (!&elden_accel_set_override) return 0;
+        if (!strcmp(p, "off")) { elden_accel_set_override(0, 0, 0, 0); return 1; }
+        int32_t vals[3] = {0, 0, 0};
+        for (int k = 0; k < 3; ++k) {
+            while (*p == ' ') ++p;
+            bool neg = (*p == '-');
+            if (neg) ++p;
+            if (*p < '0' || *p > '9') return 0;
+            int32_t v = 0;
+            while (*p >= '0' && *p <= '9') {
+                if (v < 10000) v = v * 10 + (*p - '0');
+                ++p;
+            }
+            if (v > 4000) v = 4000;
+            vals[k] = neg ? -v : v;
+            if (k < 2 && *p != ' ') return 0;
+        }
+        if (*p != '\0') return 0;
+        elden_accel_set_override(1, vals[0], vals[1], vals[2]);
+        return 1;
     }
     EldenInputRequest request{};
     if (!eldenInputParse(line, request)) return 0;

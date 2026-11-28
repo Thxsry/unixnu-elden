@@ -127,7 +127,7 @@ class EldenAccelService : public IOHIDEventService {
     OSArray          *usagePairs = nullptr;
     EldenSensorRateCb rateCb = nullptr;
     void             *rateCtx = nullptr;
-    volatile uint32_t reportIntervalUs = ELDEN_SNS_DEFAULT_INTERVAL_US;
+    volatile uint32_t reportIntervalUs = 40000u; /* matches Round 25 boot 25 Hz SSC accel */
     uint32_t          seq = 0;
     volatile uint32_t okEvents = 0;
     volatile uint32_t failedEvents = 0;
@@ -257,7 +257,7 @@ class EldenGyroService : public IOHIDEventService {
     OSArray          *usagePairs = nullptr;
     EldenSensorRateCb rateCb = nullptr;
     void             *rateCtx = nullptr;
-    volatile uint32_t reportIntervalUs = ELDEN_SNS_DEFAULT_INTERVAL_US;
+    volatile uint32_t reportIntervalUs = 0u; /* matches Round 25 paused-at-boot SSC gyro */
     uint32_t          seq = 0;
     volatile uint32_t okEvents = 0;
     volatile uint32_t failedEvents = 0;
@@ -708,7 +708,7 @@ class EldenMagService : public IOHIDEventService {
     OSArray          *usagePairs = nullptr;
     EldenSensorRateCb rateCb = nullptr;
     void             *rateCtx = nullptr;
-    volatile uint32_t reportIntervalUs = ELDEN_MAG_DEFAULT_INTERVAL_US;
+    volatile uint32_t reportIntervalUs = 0u; /* matches Round 25 paused-at-boot SSC mag */
     uint32_t          seq = 0;
     volatile uint32_t okEvents = 0;
     volatile uint32_t failedEvents = 0;

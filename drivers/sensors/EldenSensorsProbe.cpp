@@ -43,6 +43,7 @@ extern "C" {
 #include "QcomQrtr.h"
 #include "SensorsSsc.h"
 #include "ShengAdsp.h"
+void adreno830_dcvs_orient_change(void);
 
 extern const char *elden_gpu_system_root_get(void);
 extern void elden_bind_ncc0(unsigned core);
@@ -131,6 +132,7 @@ struct SensorsState {
     uint32_t magAxisMask;
     bool     gyroDeg;
     bool     verboseLog;
+    bool     rotDiag;
     bool     alsEnabled;
     bool     magEnabled;
     unsigned hallMode; /* 0 = log-only, 1 = normal (0=open,1=closed), 2 = inverted (1=open,0=closed) */
@@ -250,6 +252,28 @@ struct SensorsState {
 static volatile uint32_t gStarted;
 static volatile uint32_t gScreenOff;
 static SensorsState *volatile gSensorsState;
+static volatile uint32_t gAccelOvOn;
+static volatile int32_t  gAccelOvX;
+static volatile int32_t  gAccelOvY;
+static volatile int32_t  gAccelOvZ;
+
+static uint64_t snsNowUs(void)
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000ull;
+}
+
+static unsigned snsClassifyOrient(int32_t fx, int32_t fy)
+{
+    /* Hysteresis-friendly dominant gravity quadrant (> 0.55 G = 36044 in Q16.16). */
+    const int32_t thr = 36044;
+    int32_t ax = fx < 0 ? -fx : fx;
+    int32_t ay = fy < 0 ? -fy : fy;
+    if (ax < thr && ay < thr) return 0u; /* flat */
+    if (ay >= ax) return fy < 0 ? 1u : 2u; /* 1=PortraitUp(y<0), 2=PortraitDown(y>0) */
+    return fx < 0 ? 3u : 4u;               /* 3=LandscapeLeft(x<0), 4=LandscapeRight(x>0) */
+}
 
 /* ---------------- config & cache helpers ---------------- */
 
@@ -1521,6 +1545,9 @@ static void sensorsMainThread(void *arg, wait_result_t)
     bool alsHasDispatched = false;
     uint32_t alsLastLux = 0u, alsSuppressed = 0u;
     uint64_t alsLastDispAbs = 0u;
+    uint64_t accelOvLastAbs = 0u;
+    unsigned rotLastOrient = 99u;
+    uint32_t rotLastOv = 0u;
     for (;;) {
         uint32_t wakeBefore = __atomic_load_n(&st->sampleWake, __ATOMIC_ACQUIRE);
 
@@ -1565,8 +1592,8 @@ static void sensorsMainThread(void *arg, wait_result_t)
             st->accelPaused = (us == 0u);
             if (!st->screenOffPaused) {
                 int rc = sendSscRateConfig(st, sscNode, sscPort, &st->accelSuid, us);
-                if (++loggedAccelRate <= 12u) {
-                    printf("ELDEN-SNS-P2: accel rate #%u us=%u rc=%d\n", loggedAccelRate, us, rc);
+                if (++loggedAccelRate <= 12u || st->rotDiag) {
+                    printf("ELDEN-SNS-P2: accel rate #%u us=%u rc=%d t=%llu\n", loggedAccelRate, us, rc, (unsigned long long)snsNowUs());
                 }
             }
         }
@@ -1575,8 +1602,8 @@ static void sensorsMainThread(void *arg, wait_result_t)
             st->gyroPaused = (us == 0u);
             if (!st->screenOffPaused) {
                 int rc = sendSscRateConfig(st, sscNode, sscPort, &st->gyroSuid, us);
-                if (++loggedGyroRate <= 12u) {
-                    printf("ELDEN-SNS-P2: gyro rate #%u us=%u rc=%d\n", loggedGyroRate, us, rc);
+                if (++loggedGyroRate <= 12u || st->rotDiag) {
+                    printf("ELDEN-SNS-P2: gyro rate #%u us=%u rc=%d t=%llu\n", loggedGyroRate, us, rc, (unsigned long long)snsNowUs());
                 }
             }
         }
@@ -1652,9 +1679,31 @@ static void sensorsMainThread(void *arg, wait_result_t)
 
             int32_t fixed[3] = { 0, 0, 0 };
             if (!item.isGyro) {
+                const uint32_t accelOv = __atomic_load_n(&gAccelOvOn, __ATOMIC_ACQUIRE);
+                if (accelOv) {
+                    /* Drop physical accel while synthetic hid accel/orient override is active. */
+                    continue;
+                }
                 elden_sns_convert_accel(item.rawBits, st->axisMask, fixed);
                 if (st->accelSvc) {
                     (void)elden_accel_service_dispatch(st->accelSvc, fixed[0], fixed[1], fixed[2], item.hostTs);
+                }
+                {
+                    const unsigned ori = snsClassifyOrient(fixed[0], fixed[1]);
+                    if (ori != rotLastOrient || accelOv != rotLastOv) {
+                        if (ori != 0u && rotLastOrient != 99u && ori != rotLastOrient) {
+                            adreno830_dcvs_orient_change();
+                        }
+                        if (st->rotDiag) {
+                            printf("ELDEN-ROT-SNS: t=%llu orient=%u->%u q16=(%d,%d,%d) ov=0 a_us=%u g_us=%u\n",
+                                   (unsigned long long)snsNowUs(), rotLastOrient, ori,
+                                   fixed[0], fixed[1], fixed[2],
+                                   __atomic_load_n(&st->accelIntervalUs, __ATOMIC_RELAXED),
+                                   __atomic_load_n(&st->gyroIntervalUs, __ATOMIC_RELAXED));
+                        }
+                        rotLastOrient = ori;
+                        rotLastOv = accelOv;
+                    }
                 }
                 if (loggedAccel < 5u || (st->verboseLog && (loggedAccel % 500u) == 0u)) {
                     printf("ELDEN-SNS-P2: accel#%u raw=(%08x,%08x,%08x) q16=(%d,%d,%d)\n",
@@ -1674,6 +1723,47 @@ static void sensorsMainThread(void *arg, wait_result_t)
                 }
                 ++loggedGyro;
             }
+        }
+
+        /* Synthetic hid accel/orient override emitter (25..100 Hz steady gravity stream for repeatable rotation tests). */
+        const uint32_t accelOvNow = __atomic_load_n(&gAccelOvOn, __ATOMIC_ACQUIRE);
+        if (accelOvNow && !st->screenOffPaused) {
+            uint64_t nowAbs = mach_absolute_time();
+            uint64_t dtNs = 0u;
+            if (accelOvLastAbs && nowAbs > accelOvLastAbs) {
+                absolutetime_to_nanoseconds(nowAbs - accelOvLastAbs, &dtNs);
+            }
+            uint32_t periodUs = __atomic_load_n(&st->accelIntervalUs, __ATOMIC_RELAXED);
+            if (periodUs < 10000u || periodUs > 40000u) periodUs = 20000u;
+            if (accelOvLastAbs == 0u || dtNs >= (uint64_t)periodUs * 1000ull || rotLastOv != accelOvNow) {
+                accelOvLastAbs = nowAbs;
+                int32_t ox = __atomic_load_n(&gAccelOvX, __ATOMIC_RELAXED);
+                int32_t oy = __atomic_load_n(&gAccelOvY, __ATOMIC_RELAXED);
+                int32_t oz = __atomic_load_n(&gAccelOvZ, __ATOMIC_RELAXED);
+                int32_t fx = (int32_t)(((int64_t)ox * 65536LL) / 1000LL);
+                int32_t fy = (int32_t)(((int64_t)oy * 65536LL) / 1000LL);
+                int32_t fz = (int32_t)(((int64_t)oz * 65536LL) / 1000LL);
+                if (st->accelSvc) {
+                    (void)elden_accel_service_dispatch(st->accelSvc, fx, fy, fz, nowAbs);
+                }
+                const unsigned ori = snsClassifyOrient(fx, fy);
+                if (ori != rotLastOrient || rotLastOv != accelOvNow) {
+                    if (ori != 0u && rotLastOrient != 99u && ori != rotLastOrient) {
+                        adreno830_dcvs_orient_change();
+                    }
+                    if (st->rotDiag) {
+                        printf("ELDEN-ROT-SNS: t=%llu orient=%u->%u q16=(%d,%d,%d) ov=1 mg=(%d,%d,%d) a_us=%u g_us=%u\n",
+                               (unsigned long long)snsNowUs(), rotLastOrient, ori,
+                               fx, fy, fz, ox, oy, oz,
+                               __atomic_load_n(&st->accelIntervalUs, __ATOMIC_RELAXED),
+                               __atomic_load_n(&st->gyroIntervalUs, __ATOMIC_RELAXED));
+                    }
+                    rotLastOrient = ori;
+                    rotLastOv = accelOvNow;
+                }
+            }
+        } else {
+            accelOvLastAbs = 0u;
         }
 
         /* Drain latest Ambient Light sample (or root-only kern.elden_als_override test lux). */
@@ -1841,9 +1931,11 @@ static void sensorsMainThread(void *arg, wait_result_t)
         }
 
         if (!drained) {
-            const uint32_t waitMs = (st->screenOffPaused &&
-                                     __atomic_load_n(&gAlsOverrideLux, __ATOMIC_ACQUIRE) < 0)
-                                        ? 2000u : 250u;
+            const bool accelOvActive = (__atomic_load_n(&gAccelOvOn, __ATOMIC_ACQUIRE) != 0u) && !st->screenOffPaused;
+            const uint32_t waitMs = accelOvActive ? 15u :
+                                    ((st->screenOffPaused &&
+                                      __atomic_load_n(&gAlsOverrideLux, __ATOMIC_ACQUIRE) < 0)
+                                         ? 2000u : 250u);
             assert_wait_timeout((event_t)&st->sampleWake, THREAD_UNINT, waitMs, kMillisecondScale);
             if (__atomic_load_n(&st->sampleWake, __ATOMIC_ACQUIRE) == wakeBefore &&
                 (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u) == st->screenOffPaused) {
@@ -1860,6 +1952,22 @@ static void sensorsMainThread(void *arg, wait_result_t)
 extern "C" void elden_als_set_override(int32_t lux)
 {
     __atomic_store_n(&gAlsOverrideLux, lux, __ATOMIC_RELEASE);
+}
+
+extern "C" void elden_accel_set_override(int enable, int32_t x_mg, int32_t y_mg, int32_t z_mg)
+{
+    if (enable) {
+        __atomic_store_n(&gAccelOvX, x_mg, __ATOMIC_RELAXED);
+        __atomic_store_n(&gAccelOvY, y_mg, __ATOMIC_RELAXED);
+        __atomic_store_n(&gAccelOvZ, z_mg, __ATOMIC_RELAXED);
+        __atomic_store_n(&gAccelOvOn, 1u, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&gAccelOvOn, 0u, __ATOMIC_RELEASE);
+    }
+    if (SensorsState *st = __atomic_load_n(&gSensorsState, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_add(&st->sampleWake, 1u, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&st->sampleWake);
+    }
 }
 
 extern "C" void elden_sensors_set_screen_off(int off)
@@ -1887,6 +1995,7 @@ extern "C" void elden_sensors_probe(void)
     st->magAxisMask    = readConfigU32("sns-mag-axis", "sns-mag-axis", nullptr, 0u);
     st->gyroDeg        = readConfigU32("sns-gyro-deg", "sns-gyro-deg", nullptr, 1u) != 0u;
     st->verboseLog     = readConfigU32("sns-log", "sns-log", nullptr, 0u) != 0u;
+    st->rotDiag        = readConfigU32("elden-rot-diag", "elden-rot-diag", "rot-diag", 0u) != 0u;
     st->alsEnabled     = readConfigU32("sns-als", "sns-als", nullptr, 1u) != 0u;
     st->magEnabled     = readConfigU32("sns-mag", "sns-mag", nullptr, 1u) != 0u;
     st->hallMode       = readConfigU32("sns-hall", "sns-hall", nullptr, 1u);

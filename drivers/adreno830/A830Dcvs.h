@@ -172,6 +172,9 @@ public:
     void noteSubmit();                  /* every submission (wake boost, idle clock) */
     void noteHeavySubmit();             /* heavy (>2ms EMA) or high-prio submit: avoid 160 MHz cliff */
     void noteTouchWake();               /* touch down/move: wake DCVS thread immediately */
+    bool touchActiveNow();              /* true during touch + active 1200 ms spring tail (lock-free) */
+    void noteOrientChange();            /* accelerometer gravity quadrant transition: open 1200 ms rotation grace + pre-boost */
+    bool orientActiveNow() const;       /* true within 1200 ms of orientation transition (lock-free) */
     void noteVsync();                   /* a display TE */
     void noteLateFrame(uint32_t lateUs);/* a swap after its target TE */
     void noteUnderruns(uint32_t total); /* MDP INTF1 underrun count (cumulative) */
@@ -252,6 +255,8 @@ private:
     uint64_t lastSubmitNs_=0,lastVsyncNs_=0,lastWindow_=0;
     uint32_t seenSeqno_=0,hookedSubmits_=0;   /* ring seqno seen, hook count at that time (submissions without the hook) */
     uint32_t touchSeen_=0,touchHook_=0,touchHookSeen_=0,parked_=0;
+    uint32_t touchActiveSeen_=0;
+    uint64_t touchActiveNs_=0,touchUntilAtomic_=0,orientUntilNs_=0;
     bool touchPrimed_=false;
     /* periodic */
     uint64_t nextStatus_=0,nextWatchdog_=0,residencyStart_=0,statusStart_=0,statusBusyNs_=0,statusNs_=0,lastAccount_=0;
@@ -271,6 +276,9 @@ void adreno830_dcvs_underruns(uint32_t total);     /* cumulative MDP INTF1 under
 /* The submit path (NativeAdrenoUserClient/Submit): one call per submission, lock-free. */
 void adreno830_dcvs_submit(void);
 void adreno830_dcvs_touch(void);
+uint32_t adreno830_dcvs_touch_active(void);
+void adreno830_dcvs_orient_change(void);
+uint32_t adreno830_dcvs_orient_active(void);
 /* BootProgress RamoopsLog, some seconds before a timed reset (pagani-reset-after): the GPU drops to its lowest level and bus
  * so the SoC and the DRAM stacked on it cool down before the reset (a hot DRAM loses more of the log across it). Interrupt
  * safe; BootProgress carries a weak empty default. */

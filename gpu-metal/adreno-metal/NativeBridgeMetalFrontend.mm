@@ -276,10 +276,12 @@ static_assert(sizeof(PassTraceRec)==72,"turnip pass record");
 struct PassShapeKey {uint16_t width,height,format;uint8_t mode,colors,samples,flags;
  bool operator<(const PassShapeKey &o) const {
   return std::tie(width,height,format,mode,colors,samples,flags)<std::tie(o.width,o.height,o.format,o.mode,o.colors,o.samples,o.flags);}};
-struct PassShapeCost {uint64_t passes=0,gpuNs=0,maxNs=0,draws=0;};
+struct PassShapeCost {uint64_t passes=0,gpuNs=0,maxNs=0,draws=0;uint16_t fsInstrs=0,fsTex=0,fsSy=0,fsSs=0;int8_t fsWaves=0,fsRegs=0;uint32_t bandwidth=0;};
 static std::mutex gPassTraceLock;
 static std::map<PassShapeKey,PassShapeCost> gPassShapes;
 static uint64_t gPassModeCount[3],gPassModeNs[3],gPassLost,gPassUnrun;
+static bool rotDiagOn() {static const bool on=getenv("NATIVE_METAL_ROT_DIAG")!=nullptr;return on;}
+static void kernelLine(const char *format,...) __attribute__((format(printf,1,2)));
 static void startPassTrace() {
  static std::atomic<bool> started{false};
  if(!getenv("TU_PASS_TRACE") || started.exchange(true))return;
@@ -289,6 +291,7 @@ static void startPassTrace() {
   uint32_t from=0;
   static PassTraceRec recs[256];
   bool drained=false;
+  uint64_t lastEmitUs=0,lastTotal=0;
   for(;;usleep(drained?5000:15000)) {
    drained=false;
    if(!passRead) {
@@ -318,9 +321,41 @@ static void startPassTrace() {
      const unsigned mode=p.mode<3?p.mode:2;
      gPassModeCount[mode]++;gPassModeNs[mode]+=ns;
      PassShapeCost &c=gPassShapes[PassShapeKey{p.width,p.height,p.format,p.mode,p.colors,p.samples,(uint8_t)(p.flags&31)}];
-     c.passes++;c.gpuNs+=ns;c.draws+=p.draws;if(ns>c.maxNs)c.maxNs=ns;
+     c.passes++;c.gpuNs+=ns;c.draws+=p.draws;
+     if(ns>=c.maxNs){c.maxNs=ns;c.fsInstrs=p.fsInstrs;c.fsTex=p.fsTex;c.fsSy=p.fsSy;c.fsSs=p.fsSs;c.fsWaves=p.fsWaves;c.fsRegs=p.fsRegs;c.bandwidth=p.bandwidth;}
     }
     if(taken<n || n<256)break;
+   }
+   if(rotDiagOn() && !nativeIsRenderServer()) {
+    const uint64_t now=nowUs();
+    if(now>=lastEmitUs+4000000ull) {
+     uint64_t m0=0,m1=0,m2=0,ns0=0,ns1=0,ns2=0;
+     std::vector<std::pair<PassShapeKey,PassShapeCost>> top;
+     {
+      std::lock_guard<std::mutex> lock(gPassTraceLock);
+      m0=gPassModeCount[0];m1=gPassModeCount[1];m2=gPassModeCount[2];
+      ns0=gPassModeNs[0];ns1=gPassModeNs[1];ns2=gPassModeNs[2];
+      if(m0+m1+m2>lastTotal) {
+       lastTotal=m0+m1+m2;
+       top.assign(gPassShapes.begin(),gPassShapes.end());
+      }
+     }
+     if(!top.empty()) {
+      lastEmitUs=now;
+      std::sort(top.begin(),top.end(),[](const auto &x,const auto &y){return x.second.gpuNs>y.second.gpuNs;});
+      kernelLine("rpt sum g%llu/%llums s%llu/%llums o%llu/%llums",(unsigned long long)m0,(unsigned long long)(ns0/1000000),
+                 (unsigned long long)m1,(unsigned long long)(ns1/1000000),(unsigned long long)m2,(unsigned long long)(ns2/1000000));
+      for(size_t i=0;i<top.size() && i<3;i++) {
+       const PassShapeKey &k=top[i].first;const PassShapeCost &c=top[i].second;
+       kernelLine("rpt%zu m%u %ux%u f%u c%u fl%x n%llu a%llu x%llu",i,(unsigned)k.mode,(unsigned)k.width,(unsigned)k.height,
+                  (unsigned)k.format,(unsigned)k.colors,(unsigned)k.flags,(unsigned long long)c.passes,
+                  (unsigned long long)(c.passes?c.gpuNs/c.passes/1000:0),(unsigned long long)(c.maxNs/1000));
+       if(i==0)
+        kernelLine("rsh0 i%u t%u sy%u ss%u w%d r%d bw%u",(unsigned)c.fsInstrs,(unsigned)c.fsTex,(unsigned)c.fsSy,
+                   (unsigned)c.fsSs,(int)c.fsWaves,(int)c.fsRegs,(unsigned)c.bandwidth);
+      }
+     }
+    }
    }
   }
  }).detach();
@@ -3222,6 +3257,8 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  BOOL earlyEligible;   // made by the render server's thread: its completed handlers may run at submission (see fireEarly)
  BOOL scheduleStuckReported;   // the scheduling watchdog reported this command buffer (watchdogAt:)
  BOOL _seedBumped;     // written IOSurfaces already received scanoutSeedBump (in didSchedule or finish)
+ uint32_t rotKGatePubUs,rotKGatePendUs;
+ BOOL rotKGateDeclined;
  std::vector<WatchedSource> watched;
  std::mutex _tier2Lock;
  NSMutableSet<NBResidencySet *> *_residencySets;
@@ -4045,7 +4082,7 @@ static void nbVerifyStanding(NBTexture *texture) {
  }
 }
 static void scanoutSeedBump(NSSet *surfaces) {
- const uint64_t minPixels=isRenderServer()?2000000ull:16384ull;
+ const uint64_t minPixels=isRenderServer()?2000000ull:1ull;
  for(NBTexture *texture in surfaces) {
   IOSurfaceRef surface=texture.surface;
   if(!surface || (uint64_t)IOSurfaceGetWidth(surface)*IOSurfaceGetHeight(surface)<minPixels)continue;
@@ -5914,6 +5951,7 @@ static char kUserDictionaryKey;
  seen=gGatePendingMax.load();while(pend>seen && !gGatePendingMax.compare_exchange_weak(seen,pend)){}
  gTimeKernelGate.add(began);
  if(!installed)gKernelGateDeclined++;
+ rotKGatePubUs=(uint32_t)pub;rotKGatePendUs=(uint32_t)pend;rotKGateDeclined=!installed;
 }
 // After completion (or a refusal): invalidate the CPU's view of imported surfaces, then completed handlers, once.
 - (void)finish {
@@ -5922,7 +5960,36 @@ static char kUserDictionaryKey;
  frontStage(traceNumber,self.commitIndex,8);
  const uint64_t flushed=flushSurfaces(_surfaces);
  frontStage(traceNumber,self.commitIndex,9,flushed,(uint32_t)_surfaces.count);
+ struct RotSurfSnap {IOSurfaceRef s;uint32_t id,w,h,fmt,sdPre;};
+ RotSurfSnap rotSnaps[2]={};
+ unsigned rotSnapN=0;
+ const bool doRotDiag=rotDiagOn() && !self.failedLocally;
+ if(doRotDiag) {
+  if(getenv("TU_PASS_TRACE"))startPassTrace();
+  if(!isRenderServer() && _writtenSurfaces.count) {
+   for(NBTexture *t in _writtenSurfaces) {
+    IOSurfaceRef s=t.surface;
+    if(!s || rotSnapN>=2)continue;
+    rotSnaps[rotSnapN++]={s,IOSurfaceGetID(s),(uint32_t)IOSurfaceGetWidth(s),(uint32_t)IOSurfaceGetHeight(s),
+                          (uint32_t)IOSurfaceGetPixelFormat(s),IOSurfaceGetSeed(s)};
+   }
+  }
+ }
  if(scanoutSeedBumpOn() && !self.failedLocally && _writtenSurfaces.count && !_seedBumped){_seedBumped=YES;scanoutSeedBump(_writtenSurfaces);}
+ if(doRotDiag && !isRenderServer()) {
+  const uint64_t tDone=nowUs();
+  const uint64_t c2d=tDone>=self.committedUs?(tDone-self.committedUs):0;
+  const uint64_t enc=self.committedUs>=createdUs?(self.committedUs-createdUs):0;
+  if(rotSnapN>0 || c2d>=8000) {
+   kernelLine("rcb#%u p%u d%u e%u c2d%u kg%u/%u/%d",self.commitIndex,encodedWork.passes,encodedWork.draws,
+              (unsigned)enc,(unsigned)c2d,rotKGatePubUs,rotKGatePendUs,rotKGateDeclined?1:0);
+   for(unsigned i=0;i<rotSnapN;i++) {
+    const uint32_t sdPost=IOSurfaceGetSeed(rotSnaps[i].s);
+    kernelLine("rsf#%u id=%u %ux%u f=%08x sd=%u>%u",self.commitIndex,rotSnaps[i].id,rotSnaps[i].w,rotSnaps[i].h,
+               rotSnaps[i].fmt,rotSnaps[i].sdPre,sdPost);
+   }
+  }
+ }
  if(diagOn() && !isRenderServer() && !self.failedLocally && _surfaces.count) {   // bili black video: what the GL draw wrote, after completion
   bool video=false;
   for(NBTexture *texture in _surfaces)if(texture.surface && nbVideoFormat(IOSurfaceGetPixelFormat(texture.surface)))video=true;
@@ -6080,6 +6147,35 @@ static char kUserDictionaryKey;
   const uint64_t flushed=flushSurfaces(_surfaces);
   frontStage(traceNumber,self.commitIndex,5,flushed,(uint32_t)_surfaces.count);
   for(NBTexture *texture in _surfaces)nbVerifyStanding(texture);
+  if(rotDiagOn() && isRenderServer()) {
+   struct CmpSeen {uint32_t id,w,h,sd;};
+   static std::mutex cmpLock;
+   static CmpSeen cmpSeen[12]={};
+   static unsigned cmpNext=0;
+   static uint32_t lastWrW=0,lastWrH=0;
+   std::lock_guard<std::mutex> guard(cmpLock);
+   for(NBTexture *texture in _surfaces) {
+    IOSurfaceRef s=texture.surface;
+    if(!s)continue;
+    const uint32_t w=(uint32_t)IOSurfaceGetWidth(s),h=(uint32_t)IOSurfaceGetHeight(s);
+    if((uint64_t)w*h<500000ull)continue;
+    const uint32_t sid=IOSurfaceGetID(s),sd=IOSurfaceGetSeed(s);
+    if([_writtenSurfaces containsObject:texture]) {
+     if(w!=lastWrW || h!=lastWrH) {
+      lastWrW=w;lastWrH=h;
+      kernelLine("rdim#%u id=%u %ux%u sd=%u",self.commitIndex,sid,w,h,sd);
+     }
+     continue;
+    }
+    int found=-1;
+    for(int i=0;i<12;i++)if(cmpSeen[i].id==sid){found=i;break;}
+    if(found<0 || cmpSeen[found].w!=w || cmpSeen[found].h!=h || cmpSeen[found].sd!=sd) {
+     const int idx=found>=0?found:(int)(cmpNext++%12);
+     cmpSeen[idx]={sid,w,h,sd};
+     kernelLine("rcmp#%u id=%u %ux%u sd=%u",self.commitIndex,sid,w,h,sd);
+    }
+   }
+  }
   if(gLogTextures)dumpSurfacesOnce(_surfaces,_resourceOwners);
   for(WatchedSource &source:watched){source.hash=hashSource(source.bytes,source.length);gSourcesWatched[source.surface]++;}
   // Completion owns this reference; the runtime orders the non-owning scheduled callback before it.
@@ -6147,6 +6243,11 @@ static NativeScanoutPending nativeScanoutPending() {
   rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
  }
  noteWaitCaller((uint64_t)caller&0xfffffffffull,(uint64_t)caller,nowUs()-began);
+ if(rotDiagOn() && !isRenderServer()) {
+  const uint64_t waited=nowUs()-began;
+  if(_writtenSurfaces.count || waited>=5000)
+   kernelLine("rwuc#%u w%u wsf%u",self.commitIndex,(unsigned)waited,(unsigned)_writtenSurfaces.count);
+ }
  gTimeWaitCompleted.add(began);
 }
 // The scheduling watchdog (startScheduleWatchdog): a committed command buffer whose scheduled handlers have not run 2 s after its commit
@@ -6170,6 +6271,30 @@ static NativeScanoutPending nativeScanoutPending() {
  if(!self.committed)return;
  encodeDrain();
  const uint64_t began=nowUs();
+ /* Cross-ring RB1->RB0 synchronization for CAMetalLayer.presentsWithTransaction=YES clients:
+  * Under 2-ring HW preemption, RB0 (backboardd) can preempt RB1 (wallpaper/UI clients) immediately
+  * after [cb waitUntilScheduled] -> [drawable present] commits CATransaction. Waiting for GPU
+  * completion + -finish (which runs flushSurfaces + scanoutSeedBump) whenever a non-render-server
+  * command buffer wrote IOSurfaces guarantees backboardd never composites unwritten pixels or a stale seed. */
+ const bool syncWrittenSurface=!isRenderServer() && !self.failedLocally && _writtenSurfaces.count>0;
+ if(syncWrittenSurface) {
+  if(nmb_command_buffer_wait(_handle,0)!=0) {
+   gWaitTimeouts++;
+   NBLOG(@"native-metal: waitUntilScheduled(surface) wait failed (status %llu)",(unsigned long long)nmb_command_buffer_status(_handle));
+  }
+  const uint32_t cpuStart=threadCpuUs();
+  dispatch_group_wait(_handlers,DISPATCH_TIME_FOREVER);
+  {
+   TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
+   rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
+  }
+  gTimeWaitScheduled.add(began);
+  if(rotDiagOn()) {
+   const uint64_t waited=nowUs()-began;
+   kernelLine("rwus#%u w%u sync=1 wsf%u",self.commitIndex,(unsigned)waited,(unsigned)_writtenSurfaces.count);
+  }
+  return;
+ }
  if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
   NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
  }
@@ -6180,6 +6305,11 @@ static NativeScanoutPending nativeScanoutPending() {
   rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
  }
  gTimeWaitScheduled.add(began);
+ if(rotDiagOn() && !isRenderServer()) {
+  const uint64_t waited=nowUs()-began;
+  if(_writtenSurfaces.count || waited>=5000)
+   kernelLine("rwus#%u w%u kg%d dec%d wsf%u",self.commitIndex,(unsigned)waited,kernelGate?1:0,rotKGateDeclined?1:0,(unsigned)_writtenSurfaces.count);
+ }
 }
 @end
 extern "C" bool NBScanoutTrackSubmission(id<MTLCommandBuffer> commands) {
