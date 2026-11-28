@@ -1,0 +1,2224 @@
+diff --git a/crates/metal2vulkan-runtime/src/binding.rs b/crates/metal2vulkan-runtime/src/binding.rs
+index 1269e9d..9bbe787 100644
+--- a/crates/metal2vulkan-runtime/src/binding.rs
++++ b/crates/metal2vulkan-runtime/src/binding.rs
+@@ -162,6 +162,32 @@ pub(super) struct Tables<'a> {
+     /// The texture and buffer slots the command reads through read twins, in place of what they
+     /// bind (`read_twin.rs`, [`TwinSlots`]).
+     twins: Option<&'a TwinSlots>,
++    /// Sampled 2D texture slots redirected directly to an active rotated scanout pass texture
++    /// (`VariantKey::rotated_textures`, `pass_runs.rs`).
++    rotated_reads: Option<&'a RotatedReadSlots>,
++}
++
++/// Sampled 2D texture slots redirected directly to an active rotated UBWC `pass_texture`.
++#[derive(Default)]
++pub(super) struct RotatedReadSlots {
++    slots: Vec<(SlotRef, Texture)>,
++}
++
++impl RotatedReadSlots {
++    pub(super) fn push(&mut self, slot: SlotRef, pass_texture: Texture) {
++        self.slots.push((slot, pass_texture));
++    }
++
++    pub(super) fn is_empty(&self) -> bool {
++        self.slots.is_empty()
++    }
++
++    pub(super) fn texture(&self, slot: SlotRef) -> Option<&Texture> {
++        self.slots
++            .iter()
++            .find(|(at, _)| *at == slot)
++            .map(|(_, tex)| tex)
++    }
+ }
+ 
+ /// The slots a command reads through read twins (`read_twin.rs`), each bound in place of what
+@@ -590,6 +616,7 @@ impl<'a> Tables<'a> {
+             merged_header: None,
+             narrowed: None,
+             twins: None,
++            rotated_reads: None,
+         }
+     }
+ 
+@@ -602,6 +629,19 @@ impl<'a> Tables<'a> {
+         }
+     }
+ 
++    /// The tables, with sampled texture slots redirected to active rotated pass textures.
++    pub(super) fn with_rotated_reads(self, rotated_reads: &'a RotatedReadSlots) -> Tables<'a> {
++        Tables {
++            rotated_reads: Some(rotated_reads),
++            ..self
++        }
++    }
++
++    /// The redirected rotated `pass_texture` bound at `slot`, if any.
++    fn rotated_read(&self, slot: SlotRef) -> Option<&'a Texture> {
++        self.rotated_reads.and_then(|r| r.texture(slot))
++    }
++
+     /// The tables, with a draw's slots read through snapshots and their snapshots' views
+     /// (`render/snapshot.rs`).
+     pub(super) fn with_snapshots(self, snapshots: &'a SnapshotViews) -> Tables<'a> {
+@@ -2502,6 +2542,27 @@ fn image_descriptor(
+     // A texture whose image and usage lack the binding's usage binds its shadow
+     // (`texture/usage_shadow.rs`).
+     let mut texture_view = |slot: SlotRef, view: &ImageViewDesc, storage: bool| {
++        if !storage {
++            if let Some(pass_tex) = tables.rotated_read(slot) {
++                let Some(kept_views) = kept_views.as_deref_mut() else {
++                    device.shared().counts.thread().bind_view_worked_out();
++                    return pass_tex.slot_view(call, view, false, false);
++                };
++                let key = (pass_tex.address(), *view, false, SlotRead::Own, pass_tex.face());
++                if let Some(kept) = kept_views.get(&key) {
++                    debug_assert_eq!(kept.texture.as_ptr() as usize, key.0);
++                    return Ok(kept.raw);
++                }
++                device.shared().counts.thread().bind_view_worked_out();
++                let raw = pass_tex.slot_view(call, view, false, false)?;
++                if kept_views.len() == KEPT_VIEWS {
++                    kept_views.clear();
++                }
++                let texture = pass_tex.downgrade();
++                kept_views.insert(key, KeptView { texture, raw });
++                return Ok::<_, Error>(raw);
++            }
++        }
+         let texture = slot_texture(tables, slot)
+             .ok_or_else(|| internal("the plan binds an unbound texture slot"))?;
+         let read = tables.slot_read(texture, slot, storage);
+@@ -3604,12 +3665,22 @@ fn other_use(
+                     let write = access(write, resource.access.write);
+                     return texture.rows_use(read, write).map(Some);
+                 }
++                // A rotated scanout texture read redirected directly to its active UBWC
++                // `pass_texture`: track the shadow image key (not the linear plane bytes) so the
++                // tracker orders against the pass run without ending it mid-frame.
++                let storage = resource.class == AccessClass::StorageImage;
++                if !storage && !resource.access.write {
++                    if let Some(pass_tex) = tables.rotated_read(slot) {
++                        let (read, _) = image_access(resource.class)?;
++                        let read = access(read, resource.access.read);
++                        return Ok(Some(pass_tex.bound_use(read, Access::NONE)));
++                    }
++                }
+                 // Any other slot binds the texture's image: a shadow left unmade is made here,
+                 // before the command's copies are planned from its uses
+                 // (`texture/lazy_shadow.rs`).
+                 texture.made_for_use()?;
+                 let (read, write) = image_access(resource.class)?;
+-                let storage = resource.class == AccessClass::StorageImage;
+                 let accesses = (
+                     access(read, resource.access.read),
+                     access(write, resource.access.write),
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 5ed913d..5be03af 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -515,6 +515,10 @@ pub(super) struct EncoderCore {
+     /// The buffers the encoder made resident since its last command (`made_resident`), which its
+     /// next command holds.
+     resident_unheld: Vec<ResourceKey>,
++    /// Keys inserted into `keys` ONLY via `hold_resident` (not via an actual command `Use`),
++    /// so read-only `useResource` on a redirected rotated scanout texture does not spuriously
++    /// flush the open rotated pass run.
++    resident_only_keys: Vec<ResourceKey>,
+     /// The shadowed textures its pass took as attachments (`render/shadows.rs`): `end` notes them
+     /// in the command buffer (`WorkCounts::shadow_attachment_passes`).
+     attachment_shadows: Vec<ResourceKey>,
+@@ -954,6 +958,7 @@ impl EncoderCore {
+             keys: BTreeSet::new(),
+             touched: Vec::new(),
+             resident_unheld: Vec::new(),
++            resident_only_keys: Vec::new(),
+             attachment_shadows: Vec::new(),
+             first_copies: Vec::new(),
+             kept_leases: Vec::new(),
+@@ -1144,6 +1149,7 @@ impl EncoderCore {
+             keys: BTreeSet::new(),
+             touched: Vec::new(),
+             resident_unheld: Vec::new(),
++            resident_only_keys: Vec::new(),
+             attachment_shadows: Vec::new(),
+             first_copies: Vec::new(),
+             kept_leases: Vec::new(),
+@@ -2269,6 +2275,9 @@ impl EncoderCore {
+             // A key the use before named just now is kept, held and named already (a run of one
+             // resource's uses: a host RAM copy's chunks).
+             if last != Some((key, named)) {
++                if !self.resident_only_keys.is_empty() {
++                    self.resident_only_keys.retain(|&k| k != key);
++                }
+                 let before = self.touched.get(at).copied();
+                 if before.map(|(touched, _)| touched) != Some(key)
+                     && self.keys.insert(key)
+@@ -2346,6 +2355,7 @@ impl EncoderCore {
+     pub(super) fn touch_keys(&mut self, keys: impl IntoIterator<Item = ResourceKey>) {
+         let rebinds = self.device().shared().rebinds.any();
+         for key in keys {
++            self.resident_only_keys.retain(|&k| k != key);
+             if self.keys.insert(key) && rebinds {
+                 self.hold(key);
+             }
+@@ -2372,11 +2382,20 @@ impl EncoderCore {
+     fn hold_resident(&mut self) {
+         while let Some(key) = self.resident_unheld.pop() {
+             if self.keys.insert(key) {
++                if !self.resident_only_keys.contains(&key) {
++                    self.resident_only_keys.push(key);
++                }
+                 self.hold(key);
+             }
+         }
+     }
+ 
++    /// Whether `key` is in `self.keys` solely because `hold_resident` inserted it (and no
++    /// command in this encoder directly touched `key`).
++    pub(super) fn only_resident_held(&self, key: ResourceKey) -> bool {
++        self.resident_only_keys.contains(&key)
++    }
++
+     /// Hold each buffer over host pages among `keys` from now on, as a command that names it
+     /// does (`touch_keys`), without keeping the keys: the bytes a render pass's attachments lie
+     /// in, which it holds from its open (`render.rs`). Free while the device has no buffer over
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index b7196f1..793925e 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -259,13 +259,14 @@ pub(super) fn allow_prealloc() -> bool {
+     }
+ }
+ 
+-/// Per-process cap on kept empty block bytes: 64 MiB for the Apple render server, 32 MiB for
+-/// regular Apple processes (holds one 32 MiB pooled block across drawables/rotations).
++/// Per-process cap on kept empty block bytes: 160 MiB for the Apple render server (covers native
++/// 1904x3040 FP16 triple-buffer + blur working set without pool churn), 32 MiB for regular Apple
++/// processes (holds one 32 MiB pooled block across drawables/rotations).
+ pub(super) fn kept_empty_bytes_limit() -> u64 {
+     #[cfg(target_vendor = "apple")]
+     {
+         if is_render_server() {
+-            64 << 20
++            160 << 20
+         } else {
+             32 << 20
+         }
+@@ -369,12 +370,11 @@ pub(super) fn kept_budget(sizes: &[u64], heap: usize, unified: bool) -> u64 {
+ #[cfg(not(target_vendor = "apple"))]
+ pub(super) const KEPT_EMPTY_FOR: Duration = Duration::from_secs(10);
+ 
+-/// On Apple targets: 2 s, still past a frame's dip and a clip started 1 s after the last one
+-/// ended. Ten seconds held a test's blocks across the next several tests (each a second or two
+-/// long), and the process's cap with them: freed blocks came back only after five seconds of
+-/// display tests.
++/// On Apple targets: 10 s keeps render-server / transient pools warm across idle pauses between
++/// interactions without refilling blocks every 2 s (memory-pressure notifications still trim
++/// promptly).
+ #[cfg(target_vendor = "apple")]
+-pub(super) const KEPT_EMPTY_FOR: Duration = Duration::from_secs(2);
++pub(super) const KEPT_EMPTY_FOR: Duration = Duration::from_secs(10);
+ 
+ /// How often the device's creation calls look for kept empty blocks past [`KEPT_EMPTY_FOR`] in
+ /// every pool ([`Memory::sweep_stale`]), beside each release's look in its own pool and the
+diff --git a/crates/metal2vulkan-runtime/src/owned_kernel.rs b/crates/metal2vulkan-runtime/src/owned_kernel.rs
+index 2d4bc7c..d568e5f 100644
+--- a/crates/metal2vulkan-runtime/src/owned_kernel.rs
++++ b/crates/metal2vulkan-runtime/src/owned_kernel.rs
+@@ -172,8 +172,11 @@ pub(super) enum OwnedModule {
+     /// unsigned-integer view and stored directly into the plane's linear bytes (`rotated.rs`).
+     RotateImageStore(ShadowTexelView),
+     /// `bind::rotate_image_store_vec4_module`: 128-bit `uvec4` vectorized direct rotated store
+-    /// for 1-word texel views on 4-texel-aligned stored-plane rectangles (`rotated.rs`).
++    /// for 1-word and 2-word texel views on 16-byte-aligned stored-plane rectangles (`rotated.rs`).
+     RotateImageStoreVec4(ShadowTexelView),
++    /// `bind::rotate_image_store_vec4_transpose_module`: LDS `16x17` padded transpose + 128-bit
++    /// `uvec4` direct rotated store for quarter turns (`rot=1|3`) on 1-word and 2-word views.
++    RotateImageStoreVec4Transpose(ShadowTexelView),
+     /// `bind::rotate_image_load_module`: a rotated texture's plane's linear bytes loaded directly
+     /// into its pass image through its unsigned-integer storage view (`rotated.rs`).
+     RotateImageLoad(ShadowTexelView),
+@@ -244,7 +247,8 @@ impl OwnedModule {
+             OwnedModule::ShadowCopyBack(_)
+             | OwnedModule::ShadowMergeImage(..)
+             | OwnedModule::RotateImageStore(_)
+-            | OwnedModule::RotateImageStoreVec4(_) => 1,
++            | OwnedModule::RotateImageStoreVec4(_)
++            | OwnedModule::RotateImageStoreVec4Transpose(_) => 1,
+             OwnedModule::ShadowMergeKeptImage(..) => 2,
+             // The combined image sampler of the planes' (or pairs') image.
+             OwnedModule::YCbCrSample(..) | OwnedModule::ChromaSample(_) => 1,
+@@ -272,6 +276,7 @@ impl OwnedModule {
+                 | OwnedModule::ShadowMergeKeptImage(..)
+                 | OwnedModule::RotateImageStore(_)
+                 | OwnedModule::RotateImageStoreVec4(_)
++                | OwnedModule::RotateImageStoreVec4Transpose(_)
+                 | OwnedModule::RotateImageLoad(_)
+         ) && device.shared().vk().push_descriptor().is_some()
+             && crate::pipeline::objects::pushed_sets_hold_lengths(device)
+@@ -555,6 +560,18 @@ impl OwnedModule {
+                     metal2vulkan::bind::RotateImageModule::PUSH_BYTES,
+                 ))
+             }
++            OwnedModule::RotateImageStoreVec4Transpose(view) => {
++                let module = metal2vulkan::bind::rotate_image_store_vec4_transpose_module(
++                    device.compile_device(),
++                    view,
++                )
++                .map_err(Error::Compile)?;
++                Ok((
++                    module.spirv.to_vec(),
++                    1,
++                    metal2vulkan::bind::RotateImageModule::PUSH_BYTES,
++                ))
++            }
+             OwnedModule::RotateImageLoad(view) => {
+                 let module =
+                     metal2vulkan::bind::rotate_image_load_module(device.compile_device(), view)
+@@ -701,6 +718,7 @@ pub(super) struct OwnedKernels {
+     rotate_texels: Option<OwnedKernel>,
+     rotate_image_stores: HashMap<ShadowTexelView, OwnedKernel>,
+     rotate_image_stores_vec4: HashMap<ShadowTexelView, OwnedKernel>,
++    rotate_image_stores_vec4_transpose: HashMap<ShadowTexelView, OwnedKernel>,
+     rotate_image_loads: HashMap<ShadowTexelView, OwnedKernel>,
+     rows_copy: Option<OwnedKernel>,
+     icb_reset: Option<OwnedKernel>,
+@@ -803,6 +821,7 @@ impl OwnedKernels {
+         .chain(self.tessellation_scans.values().copied())
+         .chain(self.rotate_image_stores.values().copied())
+         .chain(self.rotate_image_stores_vec4.values().copied())
++        .chain(self.rotate_image_stores_vec4_transpose.values().copied())
+         .chain(self.rotate_image_loads.values().copied())
+         {
+             kernel.destroy(raw);
+@@ -862,6 +881,9 @@ impl OwnedKernels {
+             OwnedModule::RotateImageStoreVec4(view) => {
+                 self.rotate_image_stores_vec4.get(&view).copied()
+             }
++            OwnedModule::RotateImageStoreVec4Transpose(view) => {
++                self.rotate_image_stores_vec4_transpose.get(&view).copied()
++            }
+             OwnedModule::RotateImageLoad(view) => self.rotate_image_loads.get(&view).copied(),
+             _ => self.slot(which).and_then(|slot| *slot),
+         }
+@@ -918,6 +940,9 @@ impl OwnedKernels {
+             OwnedModule::RotateImageStoreVec4(view) => {
+                 self.rotate_image_stores_vec4.insert(view, kernel);
+             }
++            OwnedModule::RotateImageStoreVec4Transpose(view) => {
++                self.rotate_image_stores_vec4_transpose.insert(view, kernel);
++            }
+             OwnedModule::RotateImageLoad(view) => {
+                 self.rotate_image_loads.insert(view, kernel);
+             }
+@@ -969,6 +994,7 @@ impl OwnedKernels {
+             | OwnedModule::TessellationScan(_)
+             | OwnedModule::RotateImageStore(_)
+             | OwnedModule::RotateImageStoreVec4(_)
++            | OwnedModule::RotateImageStoreVec4Transpose(_)
+             | OwnedModule::RotateImageLoad(_) => return None,
+             OwnedModule::MeshScan => &mut self.mesh_scan,
+             OwnedModule::MeshObjectArguments => &mut self.mesh_object_arguments,
+diff --git a/crates/metal2vulkan-runtime/src/pass_runs.rs b/crates/metal2vulkan-runtime/src/pass_runs.rs
+index e66a734..0c07839 100644
+--- a/crates/metal2vulkan-runtime/src/pass_runs.rs
++++ b/crates/metal2vulkan-runtime/src/pass_runs.rs
+@@ -149,6 +149,7 @@ static ROTATED_TOUCH_MASK: AtomicU64 = AtomicU64::new(0);
+ static ROTATED_STRIP_FILLS: AtomicU64 = AtomicU64::new(0);
+ static ROTATED_UNTOUCHED_PASSED: AtomicU64 = AtomicU64::new(0);
+ static ROTATED_INTO_COPIES: AtomicU64 = AtomicU64::new(0);
++static ROTATED_READ_REDIRECTED: AtomicU64 = AtomicU64::new(0);
+ 
+ pub(crate) fn note_rotated_seen() {
+     ROTATED_SEEN.fetch_add(1, Ordering::Relaxed);
+@@ -180,6 +181,12 @@ pub(crate) fn note_rotated_strip_fill(strips: u64) {
+ pub(crate) fn note_rotated_into(n: u64) {
+     ROTATED_INTO_COPIES.fetch_add(n, Ordering::Relaxed);
+ }
++pub(crate) fn note_rotated_read_redirected() {
++    ROTATED_READ_REDIRECTED.fetch_add(1, Ordering::Relaxed);
++}
++pub fn rotated_read_redirected_count() -> u64 {
++    ROTATED_READ_REDIRECTED.load(Ordering::Relaxed)
++}
+ 
+ /// Process-wide diagnostics for rotated pass runs and host-image placement checks.
+ pub fn pass_run_diagnostics() -> [u64; 16] {
+@@ -217,6 +224,9 @@ pub(super) struct RunMerge {
+     taken: AtomicBool,
+     /// The pass that took it over was encoded again, and left the run ([`leave`](Self::leave)).
+     given_back: AtomicBool,
++    /// Closed at command-buffer commit (`PassRuns::close`): no later GPU command in this command
++    /// buffer reads the flushed rotated linear plane, so `after_rotated_back_host` suffices.
++    commit_end: AtomicBool,
+     /// The merge of the run's pass before it, which this one took over.
+     took: Option<Arc<RunMerge>>,
+ }
+@@ -228,10 +238,16 @@ impl RunMerge {
+             work,
+             taken: AtomicBool::new(false),
+             given_back: AtomicBool::new(false),
++            commit_end: AtomicBool::new(false),
+             took,
+         })
+     }
+ 
++    /// Mark that this run ended at command-buffer commit rather than mid-frame.
++    pub(super) fn mark_commit_end(&self) {
++        self.commit_end.store(true, Ordering::Release);
++    }
++
+     /// Whether a later pass of its run took it over, and still holds it: its segment records
+     /// nothing.
+     pub(super) fn taken(&self) -> bool {
+@@ -306,7 +322,11 @@ impl RunMerge {
+                 RunWork::Shadow(copy) if copy.is_direct_rotated_back() => {
+                     Barrier::before_rotated_back().record(device, command_buffer);
+                     copy.record(device, command_buffer, None);
+-                    Barrier::after_rotated_back().record(device, command_buffer);
++                    if self.commit_end.load(Ordering::Acquire) {
++                        Barrier::after_rotated_back_host().record(device, command_buffer);
++                    } else {
++                        Barrier::after_rotated_back().record(device, command_buffer);
++                    }
+                 }
+                 RunWork::Shadow(copy) => {
+                     Barrier::everything().record(device, command_buffer);
+@@ -373,6 +393,20 @@ impl Joining {
+     }
+ }
+ 
++/// State held by an open rotated pass run so subsequent read-only passes in the same command
++/// buffer can sample its live UBWC `pass_texture` directly without flushing `Step::Back` mid-frame.
++#[derive(Clone)]
++pub(super) struct RotatedRunInfo {
++    pub(super) area: Option<[u32; 4]>,
++    pub(super) bytes: ResourceKey,
++    pub(super) shadow_key: ResourceKey,
++    pub(super) pass_texture: Option<crate::Texture>,
++    pub(super) rotation: u8,
++    pub(super) stored_extent: [u32; 2],
++    pub(super) pixel_format: metal2vulkan::metal::PixelFormat,
++    pub(super) whole_held: bool,
++}
++
+ /// What an open run holds for its next pass: a linear attachment's merge, its scratch lent on as
+ /// the run ends; or the merge of a shadowed texture's run, whose keep it compares, with the hold
+ /// on its scratch or kept image, which no other merge takes until the run ends.
+@@ -382,8 +416,8 @@ pub(super) enum RunHeld {
+         merge: Arc<ShadowMerge>,
+         lease: Option<MergeLease>,
+     },
+-    /// A rotated shadowed texture's deferred `Step::Back` dirty rectangle (`None` = whole image).
+-    Rotated(Option<[u32; 4]>),
++    /// A rotated shadowed texture's deferred `Step::Back` state and live UBWC pass texture.
++    Rotated(RotatedRunInfo),
+ }
+ 
+ impl RunHeld {
+@@ -541,6 +575,23 @@ impl PassRuns {
+         self.open.is_empty()
+     }
+ 
++    /// Snapshot open rotated pass runs whose UBWC `pass_texture` holds valid texels over the full
++    /// frame and can be sampled directly by an encoder opening at `now`.
++    pub(super) fn active_rotated_reads(&self, now: RunPoint) -> Vec<RotatedRunInfo> {
++        let mut out = Vec::new();
++        for run in &self.open {
++            if !run.follows(now) {
++                continue;
++            }
++            if let Some((RunHeld::Rotated(info), _)) = &run.left {
++                if info.whole_held && matches!(info.rotation, 1..=3) && info.pass_texture.is_some() {
++                    out.push(info.clone());
++                }
++            }
++        }
++        out
++    }
++
+     /// For a compute encoder ending at `now` (before its `Recorded` entry is pushed): keep open
+     /// any shadowed-texture run (`RunKey::Shadow`) that follows `now` and is untouched by the
+     /// compute encoder (`run.passed += 1`), and end every other run. Linear runs stay ended
+@@ -600,8 +651,9 @@ impl PassRuns {
+         self.open
+             .drain(..)
+             .filter_map(|run| {
+-                let (held, _) = run.left?;
++                let (held, last) = run.left?;
+                 if matches!(held, RunHeld::Rotated(_)) {
++                    last.mark_commit_end();
+                     ROTATED_END_COMMIT.fetch_add(1, Ordering::Relaxed);
+                 }
+                 Some(held)
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index ee2a886..3979873 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -1330,6 +1330,11 @@ struct ShadowRunColor {
+     copies: Arc<ShadowCopies>,
+     joining: Joining,
+     rotated: bool,
++    pass_texture: Texture,
++    rotation: u8,
++    stored_extent: [u32; 2],
++    pixel_format: metal2vulkan::metal::PixelFormat,
++    whole_held: bool,
+     on: Option<(Arc<ShadowMerge>, Option<MergeLease>, Arc<RunMerge>)>,
+     on_rotated: Option<Arc<RunMerge>>,
+     /// It follows a pass that merged in place ([`Joined::Placed`]), or opens a rotated run: it
+@@ -1995,6 +2000,9 @@ pub(crate) struct RenderLowering {
+     /// What its draws named, for the pass log's line at its end, while that log is on
+     /// (`pass_log.rs`).
+     pass_notes: Option<Box<pass_log::PassNotes>>,
++    /// Open rotated pass runs snapshotted at encoder open (`pass_runs.rs`): read-only sampled
++    /// slots matching an entry read its UBWC `pass_texture` directly without flushing mid-frame.
++    open_rotated: Vec<crate::pass_runs::RotatedRunInfo>,
+ }
+ 
+ /// What a render encoder's draws retained of their own (their pipeline states, their variants'
+@@ -2564,6 +2572,25 @@ impl RenderLowering {
+         let area = rate_map
+             .as_ref()
+             .map_or(layout.extent, RateMappedPass::area);
++        let open_rotated = if core.encodes_again() || crate::replay::is_replaying() {
++            Vec::new()
++        } else {
++            let mut state = core.command_buffer().state();
++            let now = state.run_point();
++            let mut runs = state.pass_runs().active_rotated_reads(now);
++            if !runs.is_empty() {
++                runs.retain(|run| {
++                    let attached_here = layout.colors.iter().flatten().any(|c| {
++                        c.target.texture.use_key() == run.bytes
++                            || c.target.texture.shadow().is_some_and(|s| {
++                                s.truth().0 == run.bytes || s.shadow_key == run.shadow_key
++                            })
++                    });
++                    !attached_here
++                });
++            }
++            runs
++        };
+         let lowering = Box::write(
+             Box::new_uninit(),
+             RenderLowering {
+@@ -2706,6 +2733,7 @@ impl RenderLowering {
+                 pinned_through: 0,
+                 pins_frozen: false,
+                 pass_notes: pass_log::enabled().then(Box::default),
++                open_rotated,
+             },
+         );
+         Lowering::starting_from(lowering, start)
+@@ -5475,13 +5503,20 @@ impl RenderLowering {
+             let quiet = quiet_non_heap && !reached_heaps;
+             let named = core.named_keys();
+             let rebinds = &device.shared().rebinds;
+-            // Overlapping host ranges name the same bytes.
++            // Overlapping host ranges name the same bytes. Keys that landed in `named` solely via
++            // `useResource` (`only_resident_held`) without any direct command `Use` (when the pass
++            // reaches no unnamed/bindless resources) do not actually read or write the linear bytes
++            // when every slot binding was redirected to `pass_texture`.
++            let directly_named = |k: ResourceKey| {
++                named.contains(&k) && (reaches_unnamed_pass || !core.only_resident_held(k))
++            };
+             let host_overlap = |key: ResourceKey| {
+                 rebinds.host_range(key).is_some_and(|bytes| {
+                     named.iter().any(|&other| {
+-                        rebinds
+-                            .host_range(other)
+-                            .is_some_and(|o| o.start < bytes.end && bytes.start < o.end)
++                        (reaches_unnamed_pass || !core.only_resident_held(other))
++                            && rebinds
++                                .host_range(other)
++                                .is_some_and(|o| o.start < bytes.end && bytes.start < o.end)
+                     })
+                 })
+             };
+@@ -5671,6 +5706,13 @@ impl RenderLowering {
+                     }
+                 }
+                 if joins_merged || joins_rotated {
++                    let (rotation, stored_extent) = match copies.target() {
++                        Some(ShadowTarget::Rotated { turn, .. }) => {
++                            let r = turn.rotation();
++                            (r, crate::rotated::stored_extent(r, turn.extent()))
++                        }
++                        _ => (0, [0, 0]),
++                    };
+                     let joined = Joining {
+                         key: RunKey::Shadow(key),
+                         bytes,
+@@ -5680,6 +5722,11 @@ impl RenderLowering {
+                         copies: Arc::clone(copies),
+                         joining: joined,
+                         rotated: joins_rotated,
++                        pass_texture: c.target.texture.clone(),
++                        rotation,
++                        stored_extent,
++                        pixel_format: c.target.texture.pixel_format(),
++                        whole_held: c.load == LoadAction::Clear,
+                         on: None,
+                         on_rotated: None,
+                         opens: false,
+@@ -5704,7 +5751,7 @@ impl RenderLowering {
+                     RunKey::Shadow(_) if !bytes_in_heap => quiet_non_heap_pass,
+                     RunKey::Shadow(_) => quiet_non_heap_pass && !reached_heaps,
+                 };
+-                let hits_named = named.contains(&bytes) || host_overlap(bytes);
++                let hits_named = directly_named(bytes) || host_overlap(bytes);
+                 let hits_attached = attached.iter().any(attached_over)
+                     || resolve_attached.iter().any(attached_over);
+                 let hits_attached_shadow = attached_shadows.iter().any(|copies| shadow_over(&copies))
+@@ -5772,12 +5819,15 @@ impl RenderLowering {
+                         }
+                     }
+                     Joined::On {
+-                        held: RunHeld::Rotated(prev_area),
++                        held: RunHeld::Rotated(prev_info),
+                         last,
+                         ..
+                     } if run.rotated => {
+-                        if core.go_on_rotated(&run.copies, prev_area) {
++                        if core.go_on_rotated(&run.copies, prev_info.area) {
+                             run.on_rotated = Some(last);
++                            if prev_info.whole_held {
++                                run.whole_held = true;
++                            }
+                         } else {
+                             // Carry was lost (e.g. fence wait); still open a fresh rotated run.
+                             crate::pass_runs::note_rotated_go_on_lost();
+@@ -7035,6 +7085,11 @@ impl RenderLowering {
+             copies,
+             joining,
+             rotated,
++            pass_texture,
++            rotation,
++            stored_extent,
++            pixel_format,
++            whole_held,
+             on,
+             on_rotated,
+             opens,
+@@ -7064,9 +7119,21 @@ impl RenderLowering {
+                     last.take_over();
+                     crate::pass_runs::note_rotated_continued();
+                 }
++                let full_held = whole_held
++                    || area.is_none()
++                    || area == Some([0, 0, layout.extent[0], layout.extent[1]]);
+                 (core.command_buffer().state().pass_runs()).open(
+                     joining,
+-                    RunHeld::Rotated(area),
++                    RunHeld::Rotated(crate::pass_runs::RotatedRunInfo {
++                        area,
++                        bytes: joining.bytes,
++                        shadow_key: copies.shadow_key,
++                        pass_texture: Some(pass_texture),
++                        rotation,
++                        stored_extent,
++                        pixel_format,
++                        whole_held: full_held,
++                    }),
+                     left,
+                     now,
+                 );
+@@ -7175,6 +7242,82 @@ impl RenderLowering {
+     /// (`argument_table::AtBindViews`). The depth/stencil state and the fields the draw's settings
+     /// state are the caller's to bring ([`settle_draw`](Self::settle_draw)); the values a draw sets
+     /// past its settle, which no shape reads, are Metal's defaults until it sets them.
++    /// Find an open rotated pass run whose live UBWC `pass_texture` can satisfy a read-only
++    /// sampled binding of `texture` in `table` without flushing `Step::Back` mid-frame.
++    fn find_rotated_read<'a>(
++        &'a self,
++        texture: &Texture,
++        table: &ArgumentTable,
++    ) -> Option<&'a crate::pass_runs::RotatedRunInfo> {
++        if self.open_rotated.is_empty() {
++            return None;
++        }
++        let rec = texture.record();
++        if rec.texture_type != metal2vulkan::metal::TextureType::Type2D
++            || rec.level_count != 1
++            || rec.layer_count != 1
++            || rec.samples != 1
++        {
++            return None;
++        }
++        let key = texture.use_key();
++        let [w, h, _] = rec.extent();
++        let stored_ext = if rec.presented.rotation != 0 {
++            crate::rotated::stored_extent(rec.presented.rotation, [w, h])
++        } else {
++            [w, h]
++        };
++        let run = self.open_rotated.iter().find(|r| {
++            r.bytes == key
++                && r.pixel_format == rec.pixel_format
++                && r.stored_extent == stored_ext
++        })?;
++        // For quarter-turns, require any bound runtime sampler in this stage to have symmetric
++        // S/T address modes (constexpr samplers swap S/T inside the shader variant).
++        if matches!(run.rotation, 1 | 3) {
++            let asym = table.samplers.values().any(|(state, _)| {
++                let d = state.descriptor();
++                d.s_address_mode != d.t_address_mode
++            });
++            if asym {
++                return None;
++            }
++        }
++        Some(run)
++    }
++
++    /// Build the redirected `pass_texture` table for every slot in `variant.rotated_textures`.
++    pub(super) fn rotated_read_slots(
++        &self,
++        rotated_textures: &BTreeMap<metal2vulkan::pipeline::SlotRef, u8>,
++        stages: &[(Stage, &ArgumentTable)],
++    ) -> binding::RotatedReadSlots {
++        let mut out = binding::RotatedReadSlots::default();
++        if rotated_textures.is_empty() || self.open_rotated.is_empty() {
++            return out;
++        }
++        for (&slot, &rot) in rotated_textures {
++            if slot.class != metal2vulkan::pipeline::SlotClass::Texture {
++                continue;
++            }
++            let Some(&(_, table)) = stages.iter().find(|(s, _)| *s == slot.stage) else {
++                continue;
++            };
++            let Some(tex) = table.textures.get(&slot.index) else {
++                continue;
++            };
++            if let Some(run) = self.find_rotated_read(tex, table) {
++                if run.rotation == rot {
++                    if let Some(pass_tex) = &run.pass_texture {
++                        out.push(slot, pass_tex.clone());
++                        crate::pass_runs::note_rotated_read_redirected();
++                    }
++                }
++            }
++        }
++        out
++    }
++
+     fn refresh_bind_state(
+         &self,
+         live: &mut LiveBind,
+@@ -7234,6 +7377,29 @@ impl RenderLowering {
+         let stamps = tables.map(|(_, table)| table.stamp());
+         live.read_from
+             .read(stamps, (interface, || pipeline.held()), maps, moved);
++        // Apply active rotated-pass read redirection (`TextureFacts::rotated_read`) for matching
++        // read-only 2D textures bound in this pass; also reset any stale `rotated_read` left in a
++        // recycled `LiveBind` when no rotated run is open.
++        for (stage, table) in tables {
++            let Some(kept) = state.stages.get_mut(&stage) else {
++                continue;
++            };
++            for (&index, bound) in &mut kept.textures {
++                let metal2vulkan::bind::BoundTexture::Texture { facts, .. } = bound else {
++                    continue;
++                };
++                let desired = if self.open_rotated.is_empty() {
++                    0
++                } else {
++                    table
++                        .textures
++                        .get(&index)
++                        .and_then(|tex| self.find_rotated_read(tex, table))
++                        .map_or(0, |run| run.rotation)
++                };
++                reshape.field(&mut facts.rotated_read, desired);
++            }
++        }
+         // The object function's threadgroup memory lengths, which its draws specialize.
+         let object = state.stages.entry(Stage::Object).or_default();
+         reshape.field_from(
+@@ -10213,6 +10379,10 @@ impl RenderLowering {
+             Some(twins) => untwinned.with_twins(twins),
+             None => untwinned,
+         };
++        let rotated_reads = self.rotated_read_slots(&plan.variant.rotated_textures, &stages);
++        if !rotated_reads.is_empty() {
++            tables = tables.with_rotated_reads(&rotated_reads);
++        }
+         if let Some(heap) = &heap {
+             // Taken as the draw settled: its variant has set-1 arrays.
+             let states = argument_samplers
+diff --git a/crates/metal2vulkan-runtime/src/render/draw_again/rebound.rs b/crates/metal2vulkan-runtime/src/render/draw_again/rebound.rs
+index ff2e60c..12da9ef 100644
+--- a/crates/metal2vulkan-runtime/src/render/draw_again/rebound.rs
++++ b/crates/metal2vulkan-runtime/src/render/draw_again/rebound.rs
+@@ -1159,6 +1159,10 @@ impl RenderLowering {
+                 Some(twins) => untwinned.with_twins(twins),
+                 None => untwinned,
+             };
++            let rotated_reads = self.rotated_read_slots(&plan.variant.rotated_textures, &stages);
++            if !rotated_reads.is_empty() {
++                tables = tables.with_rotated_reads(&rotated_reads);
++            }
+             // Its runtime samplers' address modes: the kept draw's, as `bring_in` found them.
+             if images {
+                 tables = tables.with_sampler_maps(live.read_from.maps().clone());
+diff --git a/crates/metal2vulkan-runtime/src/render/executions.rs b/crates/metal2vulkan-runtime/src/render/executions.rs
+index fe87c74..a4442c1 100644
+--- a/crates/metal2vulkan-runtime/src/render/executions.rs
++++ b/crates/metal2vulkan-runtime/src/render/executions.rs
+@@ -3373,6 +3373,7 @@ impl RenderExecution {
+             unreadable: Default::default(),
+             inline: super::inline_first::Inline::Never,
+             held_bound: Default::default(),
++            open_rotated: Vec::new(),
+             continuing: None,
+             again: Default::default(),
+             // No pass of several color groups executes render commands
+diff --git a/crates/metal2vulkan-runtime/src/rotated.rs b/crates/metal2vulkan-runtime/src/rotated.rs
+index cd21843..5e98d37 100644
+--- a/crates/metal2vulkan-runtime/src/rotated.rs
++++ b/crates/metal2vulkan-runtime/src/rotated.rs
+@@ -207,6 +207,7 @@ pub(super) enum RotatedCopies {
+         view: vk::ImageView,
+         store_kernel: OwnedKernel,
+         store_vec4_kernel: Option<OwnedKernel>,
++        store_vec4_transpose_kernel: Option<OwnedKernel>,
+         vec4_words: u32,
+         load_kernel: OwnedKernel,
+         store_map: [i32; 6],
+@@ -313,6 +314,21 @@ impl RotatedCopies {
+                     .filter(|kernel| kernel.pushed)
+             })
+             .flatten();
++        let transpose_groups = RotateImageModule::groups_transpose([sw, sh]);
++        let store_vec4_transpose_kernel = (quarter(rotation)
++            && vec4_ok
++            && bind_offset.is_multiple_of(16)
++            && first_word.is_multiple_of(4)
++            && row_words.is_multiple_of(4)
++            && transpose_groups[0] <= limits.max_compute_work_group_count[0]
++            && transpose_groups[1] <= limits.max_compute_work_group_count[1])
++            .then(|| {
++                device
++                    .owned_kernel(OwnedModule::RotateImageStoreVec4Transpose(words.texel))
++                    .ok()
++                    .filter(|kernel| kernel.pushed)
++            })
++            .flatten();
+         let extent = [width, height];
+         Some(RotatedCopies::Direct {
+             rotation,
+@@ -326,6 +342,7 @@ impl RotatedCopies {
+             view: words.view,
+             store_kernel,
+             store_vec4_kernel,
++            store_vec4_transpose_kernel,
+             vec4_words: if vec4_ok { texel_words } else { 1 },
+             load_kernel,
+             store_map: pass_map(rotation, extent, Turn::Store),
+@@ -502,6 +519,14 @@ impl RotatedCopies {
+         }
+     }
+ 
++    /// The rotation code (`1..=4`; `0` none).
++    pub(super) fn rotation(&self) -> u8 {
++        match self {
++            RotatedCopies::Direct { rotation, .. } => *rotation,
++            RotatedCopies::Staged { .. } => 0,
++        }
++    }
++
+     /// The pass-frame extent `[width, height]`.
+     pub(super) fn extent(&self) -> [u32; 2] {
+         match self {
+@@ -547,6 +572,7 @@ impl RotatedCopies {
+                 view,
+                 store_kernel,
+                 store_vec4_kernel,
++                store_vec4_transpose_kernel,
+                 vec4_words,
+                 load_kernel,
+                 store_map,
+@@ -571,11 +597,20 @@ impl RotatedCopies {
+                 let [sx0, sy0, sx1, sy1] = stored_rect(*rotation, *extent, rect, turn);
+                 let [rw, rh] = [sx1 - sx0, sy1 - sy0];
+                 let vec4_align = 4 / *vec4_words;
+-                let use_vec4 = matches!(turn, Turn::Store)
++                let vec4_aligned = matches!(turn, Turn::Store)
+                     && sx0.is_multiple_of(vec4_align)
+-                    && rw.is_multiple_of(vec4_align)
+-                    && store_vec4_kernel.is_some();
++                    && rw.is_multiple_of(vec4_align);
++                let use_transpose = vec4_aligned
++                    && quarter(*rotation)
++                    && store_vec4_transpose_kernel.is_some();
++                let use_vec4 = vec4_aligned && store_vec4_kernel.is_some();
+                 let (kernel, map, image_ty, groups) = match turn {
++                    Turn::Store if use_transpose => (
++                        store_vec4_transpose_kernel.as_ref().unwrap(),
++                        *store_map,
++                        vk::DescriptorType::SAMPLED_IMAGE,
++                        RotateImageModule::groups_transpose([rw, rh]),
++                    ),
+                     Turn::Store if use_vec4 => (
+                         store_vec4_kernel.as_ref().unwrap(),
+                         *store_map,
+diff --git a/crates/metal2vulkan-runtime/src/tests/shadow.rs b/crates/metal2vulkan-runtime/src/tests/shadow.rs
+index b895059..13bdee1 100644
+--- a/crates/metal2vulkan-runtime/src/tests/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/tests/shadow.rs
+@@ -2005,10 +2005,20 @@ fn pass_runs_preserved_across_disjoint_compute_encoders() {
+         bytes: plane,
+         area: [0; 4],
+     };
++    let rot_info = || crate::pass_runs::RotatedRunInfo {
++        area: Some([0, 0, 100, 100]),
++        bytes: plane,
++        shadow_key: copies.shadow_key,
++        pass_texture: None,
++        rotation: 1,
++        stored_extent: [100, 100],
++        pixel_format: metal2vulkan::metal::PixelFormat::RGBA16Float,
++        whole_held: false,
++    };
+     let merge = RunMerge::new(RunWork::Shadow(copy), None);
+     runs.open(
+         joining,
+-        RunHeld::Rotated(Some([0, 0, 100, 100])),
++        RunHeld::Rotated(rot_info()),
+         Arc::clone(&merge),
+         RunPoint {
+             ended: 0,
+@@ -2043,7 +2053,10 @@ fn pass_runs_preserved_across_disjoint_compute_encoders() {
+         matches!(
+             joined.as_slice(),
+             [Joined::On {
+-                held: RunHeld::Rotated(Some([0, 0, 100, 100])),
++                held: RunHeld::Rotated(crate::pass_runs::RotatedRunInfo {
++                    area: Some([0, 0, 100, 100]),
++                    ..
++                }),
+                 ..
+             }]
+         ),
+@@ -2052,7 +2065,7 @@ fn pass_runs_preserved_across_disjoint_compute_encoders() {
+     // Re-open at ended=3, then a compute encoder touching the plane at ended=4 ends the run.
+     runs.open(
+         joining,
+-        RunHeld::Rotated(Some([0, 0, 100, 100])),
++        RunHeld::Rotated(rot_info()),
+         merge,
+         RunPoint {
+             ended: 3,
+@@ -2162,7 +2175,16 @@ fn pass_runs_preserved_across_untouched_render_pass() {
+     let merge = RunMerge::new(RunWork::Shadow(copy), None);
+     runs.open(
+         joining,
+-        RunHeld::Rotated(Some([0, 0, 100, 100])),
++        RunHeld::Rotated(crate::pass_runs::RotatedRunInfo {
++            area: Some([0, 0, 100, 100]),
++            bytes: plane,
++            shadow_key: copies.shadow_key,
++            pass_texture: None,
++            rotation: 1,
++            stored_extent: [100, 100],
++            pixel_format: metal2vulkan::metal::PixelFormat::RGBA16Float,
++            whole_held: false,
++        }),
+         merge,
+         RunPoint { ended: 0, batches: 1, signals: false },
+     );
+@@ -2176,7 +2198,13 @@ fn pass_runs_preserved_across_untouched_render_pass() {
+     assert!(ended.is_empty());
+     assert!(matches!(
+         joined.as_slice(),
+-        [Joined::On { held: RunHeld::Rotated(Some([0, 0, 100, 100])), .. }]
++        [Joined::On {
++            held: RunHeld::Rotated(crate::pass_runs::RotatedRunInfo {
++                area: Some([0, 0, 100, 100]),
++                ..
++            }),
++            ..
++        }]
+     ));
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tracker.rs b/crates/metal2vulkan-runtime/src/tracker.rs
+index 6e57258..66f881b 100644
+--- a/crates/metal2vulkan-runtime/src/tracker.rs
++++ b/crates/metal2vulkan-runtime/src/tracker.rs
+@@ -573,8 +573,9 @@ impl Barrier {
+         }
+     }
+ 
+-    /// After a deferred direct rotated `Step::Back` compute dispatch: publish its compute storage
+-    /// writes to every later command without triggering redundant color/depth CCU flushes.
++    /// After a mid-frame deferred direct rotated `Step::Back` compute dispatch: publish its
++    /// compute storage writes to subsequent shader and transfer reads/writes without forcing
++    /// `ALL_COMMANDS` (`CP_WAIT_FOR_ME` / full CCU color+depth flush).
+     pub(super) fn after_rotated_back() -> Barrier {
+         Barrier {
+             src: Access::new(
+@@ -582,8 +583,30 @@ impl Barrier {
+                 vk::AccessFlags2::SHADER_WRITE,
+             ),
+             dst: Access::new(
+-                vk::PipelineStageFlags2::ALL_COMMANDS,
+-                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
++                vk::PipelineStageFlags2::VERTEX_SHADER
++                    | vk::PipelineStageFlags2::FRAGMENT_SHADER
++                    | vk::PipelineStageFlags2::COMPUTE_SHADER
++                    | vk::PipelineStageFlags2::ALL_TRANSFER,
++                vk::AccessFlags2::SHADER_READ
++                    | vk::AccessFlags2::SHADER_WRITE
++                    | vk::AccessFlags2::TRANSFER_READ
++                    | vk::AccessFlags2::TRANSFER_WRITE,
++            ),
++        }
++    }
++
++    /// After a commit-end deferred direct rotated `Step::Back` compute dispatch: only host /
++    /// display scanout reads the linear IOSurface plane after command-buffer completion, so
++    /// `dst = HOST / HOST_READ` (`TU_STAGE_BOTTOM`) avoids every mid-stream GPU stall.
++    pub(super) fn after_rotated_back_host() -> Barrier {
++        Barrier {
++            src: Access::new(
++                vk::PipelineStageFlags2::COMPUTE_SHADER,
++                vk::AccessFlags2::SHADER_WRITE,
++            ),
++            dst: Access::new(
++                vk::PipelineStageFlags2::HOST,
++                vk::AccessFlags2::HOST_READ,
+             ),
+         }
+     }
+diff --git a/crates/metal2vulkan/src/bind/graphics.rs b/crates/metal2vulkan/src/bind/graphics.rs
+index 3c0f3a5..cdecc88 100644
+--- a/crates/metal2vulkan/src/bind/graphics.rs
++++ b/crates/metal2vulkan/src/bind/graphics.rs
+@@ -2587,6 +2587,8 @@ fn plan(p: &RenderPipeline, device: &Device, shape: &BindShape) -> Result<Bindin
+         ycbcr_planes_sampled_variant(&p.dependencies, shape, &variant.ycbcr_in_place);
+     variant.texel_buffer_parts = texel_buffer_parts_variant(&p.dependencies, shape);
+     variant.address_maps = address_map_variant(&p.dependencies, shape);
++    variant.rotated_textures =
++        crate::bind::plan::slots::rotated_textures_variant(&p.dependencies, shape);
+     variant.cubic_samplers = cubic_variant(&p.dependencies, shape)?;
+     variant.anisotropic_samplers = anisotropic_variant(&p.dependencies, shape);
+     // A layout the variant newly pulls is read through a `Whole` storage slot, which declares
+diff --git a/crates/metal2vulkan/src/bind/heap/tests.rs b/crates/metal2vulkan/src/bind/heap/tests.rs
+index d732bf6..c4692c4 100644
+--- a/crates/metal2vulkan/src/bind/heap/tests.rs
++++ b/crates/metal2vulkan/src/bind/heap/tests.rs
+@@ -36,6 +36,7 @@ fn shape(ty: TextureType, pf: PixelFormat, samples: u32, usage: TextureUsage) ->
+         ycbcr_in_place: false,
+         ycbcr_planes_sampler: None,
+         texel_rows: false,
++        rotated_read: 0,
+         texture_type: ty,
+         pixel_format: pf,
+         sample_count: samples,
+diff --git a/crates/metal2vulkan/src/bind/mod.rs b/crates/metal2vulkan/src/bind/mod.rs
+index fbefb89..812dfb1 100644
+--- a/crates/metal2vulkan/src/bind/mod.rs
++++ b/crates/metal2vulkan/src/bind/mod.rs
+@@ -325,7 +325,8 @@ pub use plane_words::{plane_words_module, PlaneWordsModule};
+ pub use pvrtc_decode::{pvrtc_decode_module, PvrtcDecode};
+ pub use rotate_texels::{
+     rotate_image_load_module, rotate_image_store_module, rotate_image_store_vec4_module,
+-    rotate_texels_module, RotateImageModule, RotateTexelsModule,
++    rotate_image_store_vec4_transpose_module, rotate_texels_module, RotateImageModule,
++    RotateTexelsModule,
+ };
+ pub use rows_copy::{rows_copy_module, RowsCopyModule};
+ pub use sample_interleave::{
+diff --git a/crates/metal2vulkan/src/bind/plan/compute.rs b/crates/metal2vulkan/src/bind/plan/compute.rs
+index cbe40c9..add79fb 100644
+--- a/crates/metal2vulkan/src/bind/plan/compute.rs
++++ b/crates/metal2vulkan/src/bind/plan/compute.rs
+@@ -876,6 +876,8 @@ fn plan(p: &ComputePipeline, device: &Device, shape: &BindShape) -> Result<Bindi
+         ycbcr_planes_sampled_variant(&p.dependencies, shape, &variant.ycbcr_in_place);
+     variant.texel_buffer_parts = texel_buffer_parts_variant(&p.dependencies, shape);
+     variant.address_maps = address_map_variant(&p.dependencies, shape);
++    variant.rotated_textures =
++        crate::bind::plan::slots::rotated_textures_variant(&p.dependencies, shape);
+     variant.cubic_samplers = cubic_variant(&p.dependencies, shape)?;
+     variant.anisotropic_samplers = anisotropic_variant(&p.dependencies, shape);
+     variant.open_cl_lines = open_cl_line_variant(&p.dependencies, &p.interface.slots, shape);
+diff --git a/crates/metal2vulkan/src/bind/plan/resources/tests.rs b/crates/metal2vulkan/src/bind/plan/resources/tests.rs
+index 24c61e8..feae1e7 100644
+--- a/crates/metal2vulkan/src/bind/plan/resources/tests.rs
++++ b/crates/metal2vulkan/src/bind/plan/resources/tests.rs
+@@ -95,6 +95,7 @@ fn compatibility_is_type_samples_numeric_type_and_depth() {
+         ycbcr_in_place: false,
+         ycbcr_planes_sampler: None,
+         texel_rows: false,
++        rotated_read: 0,
+         texture_type,
+         pixel_format,
+         sample_count,
+@@ -168,6 +169,7 @@ fn a_ulong_slot_binds_only_rg32uint_textures() {
+         ycbcr_in_place: false,
+         ycbcr_planes_sampler: None,
+         texel_rows: false,
++        rotated_read: 0,
+         texture_type: TextureType::Type2D,
+         pixel_format,
+         sample_count: 1,
+@@ -264,6 +266,7 @@ fn a_numeric_slot_binds_either_integer_type() {
+                 ycbcr_in_place: false,
+                 ycbcr_planes_sampler: None,
+                 texel_rows: false,
++        rotated_read: 0,
+                 texture_type: TextureType::Type2D,
+                 pixel_format,
+                 sample_count: 1,
+@@ -338,6 +341,7 @@ fn a_texture_held_for_copies_alone_is_refused_at_a_float_slot() {
+                 ycbcr_in_place: false,
+                 ycbcr_planes_sampler: None,
+                 texel_rows: false,
++        rotated_read: 0,
+                 texture_type: TextureType::Type2D,
+                 pixel_format,
+                 sample_count: 1,
+@@ -742,6 +746,7 @@ fn an_immutable_linear_sampler_needs_a_filterable_view() {
+                     ycbcr_in_place: false,
+                     ycbcr_planes_sampler: None,
+                     texel_rows: false,
++        rotated_read: 0,
+                     texture_type: TextureType::Type2D,
+                     pixel_format: pf,
+                     sample_count: 1,
+@@ -844,6 +849,7 @@ fn a_linear_compare_sampler_needs_no_filterable_view() {
+                         ycbcr_in_place: false,
+                         ycbcr_planes_sampler: None,
+                         texel_rows: false,
++        rotated_read: 0,
+                         texture_type: TextureType::Type2D,
+                         pixel_format: pf,
+                         sample_count: 1,
+@@ -940,6 +946,7 @@ fn bicubic_texels_follow_the_bound_format() {
+                     ycbcr_in_place: false,
+                     ycbcr_planes_sampler: None,
+                     texel_rows: false,
++        rotated_read: 0,
+                     texture_type: TextureType::Type2D,
+                     pixel_format: pf,
+                     sample_count: 1,
+@@ -1102,6 +1109,7 @@ fn texel_format_follows_the_bound_format() {
+             ycbcr_in_place: false,
+             ycbcr_planes_sampler: None,
+             texel_rows: false,
++        rotated_read: 0,
+             texture_type: TextureType::Type2D,
+             pixel_format,
+             sample_count: 1,
+@@ -1288,6 +1296,7 @@ fn a_separate_pair_takes_the_combined_pairs_checks() {
+                         ycbcr_in_place: false,
+                         ycbcr_planes_sampler: None,
+                         texel_rows: false,
++        rotated_read: 0,
+                         texture_type: TextureType::Type2D,
+                         pixel_format: pf,
+                         sample_count: 1,
+diff --git a/crates/metal2vulkan/src/bind/plan/slots.rs b/crates/metal2vulkan/src/bind/plan/slots.rs
+index 2fab817..85fafd1 100644
+--- a/crates/metal2vulkan/src/bind/plan/slots.rs
++++ b/crates/metal2vulkan/src/bind/plan/slots.rs
+@@ -759,6 +759,27 @@ pub(crate) fn address_map_variant(
+     out
+ }
+ 
++/// The texture slots (`RuntimeFact::RotatedTextureRead`) bound with an active rotated-pass read
++/// redirection (`TextureShape::Texture::rotated_read` in `1..=3`): `VariantKey::rotated_textures`.
++pub(crate) fn rotated_textures_variant(
++    dependencies: &[RuntimeDependency],
++    shape: &BindShape,
++) -> BTreeMap<SlotRef, u8> {
++    let mut out = BTreeMap::new();
++    for d in dependencies {
++        let RuntimeFact::RotatedTextureRead { slot } = d.fact else {
++            continue;
++        };
++        let Some(&TextureShape::Texture { rotated_read, .. }) = bound_texture(shape, slot) else {
++            continue;
++        };
++        if matches!(rotated_read, 1..=3) {
++            out.insert(slot, rotated_read);
++        }
++    }
++    out
++}
++
+ /// The runtime sampler slots whose function samples through them (`RuntimeFact::CubicSampler`)
+ /// at which `shape` binds a sampler whose min or mag filter is `Cubic`, each with the bound word
+ /// masked by `SamplerWord::CUBIC_STATE`: the plan's `VariantKey::cubic_samplers`. Metal samples
+diff --git a/crates/metal2vulkan/src/bind/rotate_texels.rs b/crates/metal2vulkan/src/bind/rotate_texels.rs
+index 237c6a5..a262707 100644
+--- a/crates/metal2vulkan/src/bind/rotate_texels.rs
++++ b/crates/metal2vulkan/src/bind/rotate_texels.rs
+@@ -53,8 +53,9 @@ use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
+ use crate::spirv::error::BResult;
+ use crate::spirv::ids::{GlobalId, TypeId, Value};
+ use crate::spirv::ir::{
+-    natural_layout, BinOp, Dim, ExecMode, ExecModel, ImageOperands, ImageType, ImageUsage, IoDir,
+-    LayoutRule, MemAccess, StorageClass, TexelMemory, Type, TypedModule,
++    natural_layout, BinOp, ConstBits, Constant, Dim, ExecMode, ExecModel, ImageOperands, ImageType,
++    ImageUsage, IoDir, LayoutRule, MemAccess, MemoryOrder, Scope, Semantics, StorageClass,
++    TexelMemory, Type, TypedModule,
+ };
+ 
+ /// The crate-owned texel rotation module of one device, validated like any output.
+@@ -387,6 +388,13 @@ impl RotateImageModule {
+     /// Vectorized store workgroup height in rows: 8x16 = 128 threads/workgroup (wave128) covering
+     /// a 32x16 linear tile (= 16x32 rotated UBWC = 1x8 exact 16x4 UBWC macrotiles).
+     pub const VEC4_LOCAL_Y: u32 = 16;
++    /// LDS-transposed quarter-turn store tile side in texels (`16x16` tile padded to `16x17` in
++    /// workgroup memory for zero bank conflicts).
++    pub const TRANSPOSE_TILE: u32 = 16;
++    /// LDS-transposed store workgroup width (threads along pass-frame horizontal axis).
++    pub const TRANSPOSE_LOCAL_X: u32 = 16;
++    /// LDS-transposed store workgroup height (`16x8 = 128` threads/workgroup, 2 rows/thread).
++    pub const TRANSPOSE_LOCAL_Y: u32 = 8;
+     /// Bytes of the `COMPUTE` push-constant range at offset 0: three `uvec4`s.
+     pub const PUSH_BYTES: u32 = 48;
+ 
+@@ -446,6 +454,15 @@ impl RotateImageModule {
+             rect_h.div_ceil(Self::VEC4_LOCAL_Y),
+         ]
+     }
++
++    /// The workgroup counts for a 16-byte-aligned quarter-turn stored-plane rectangle
++    /// `[rect_w, rect_h]` dispatched with [`rotate_image_store_vec4_transpose_module`].
++    pub fn groups_transpose([rect_w, rect_h]: [u32; 2]) -> [u32; 2] {
++        [
++            rect_w.div_ceil(Self::TRANSPOSE_TILE),
++            rect_h.div_ceil(Self::TRANSPOSE_TILE),
++        ]
++    }
+ }
+ 
+ /// The image view binding symbol in [`RotateImageModule`].
+@@ -890,6 +907,227 @@ fn rotate_image_store_vec4_typed_module(view: ShadowTexelView) -> BResult<TypedM
+     b.finalize()
+ }
+ 
++/// LDS-transposed 128-bit `uvec4` direct rotated store module for quarter turns (`rot=1|3`,
++/// where `m00 == 0 && m11 == 0`) on 1-word (32-bit) and 2-word (64-bit e.g. `RGBA16Float`) texel
++/// views. Phase 1 fetches contiguously along the pass-frame horizontal axis (100% UBWC block
++/// utilization, 2 rows/thread) into a bank-conflict-free `16x17` padded `Workgroup` tile; after a
++/// uniform workgroup barrier, Phase 2 packs adjacent stored-plane texels into coalesced 128-bit
++/// `uvec4` linear buffer stores.
++fn rotate_image_store_vec4_transpose_typed_module(view: ShadowTexelView) -> BResult<TypedModule> {
++    let words = view.words();
++    debug_assert!(
++        words == 1 || words == 2,
++        "vec4 transpose rotate store requires 1-word or 2-word texels"
++    );
++    let mut b = ModuleBuilder::new();
++    let u32_ = b.ty(Type::Int {
++        width: 32,
++        signed: false,
++    })?;
++    let uvec2 = b.ty(Type::Vector { elem: u32_, len: 2 })?;
++    let uvec3 = b.ty(Type::Vector { elem: u32_, len: 3 })?;
++    let uvec4 = b.ty(Type::Vector { elem: u32_, len: 4 })?;
++    let tile_len = b.constant(Constant::Scalar {
++        ty: u32_,
++        bits: ConstBits(16 * 17),
++    })?;
++    let tile_elem = if words == 2 { uvec2 } else { u32_ };
++    let tile_ty = b.ty(Type::Array {
++        elem: tile_elem,
++        len: tile_len,
++        stride: None,
++    })?;
++    let tile = b.plain_global(StorageClass::Workgroup, tile_ty, None)?;
++    let m_rect = b.push_member(ROT_SHAPE, uvec4, 0)?;
++    let m_buf = b.push_member(ROT_SHAPE, uvec4, 16)?;
++    let m_map = b.push_member(ROT_SHAPE, uvec4, 32)?;
++    let push = b.push_global()?;
++    let image_type = b.ty(Type::Image(ImageType {
++        sampled_type: u32_,
++        dim: Dim::D2,
++        depth: false,
++        arrayed: false,
++        multisampled: false,
++        usage: ImageUsage::Sampled,
++        format: crate::spv::ImageFormat::Unknown,
++    }))?;
++    let image = b.resource(ROT_IMAGE, StorageClass::UniformConstant, image_type)?;
++    let bytes = uvec4_buffer(&mut b, ROT_BYTES, uvec4)?;
++    let wg_id = b.builtin(crate::spv::BuiltIn::WorkgroupId, IoDir::Input, uvec3)?;
++    let local_id = b.builtin(crate::spv::BuiltIn::LocalInvocationId, IoDir::Input, uvec3)?;
++    let void = b.ty(Type::Void)?;
++    let mut f = b.function(void)?;
++    let zero = u32_value(&mut f, 0)?;
++    let one = u32_value(&mut f, 1)?;
++    let two = u32_value(&mut f, 2)?;
++    let three = u32_value(&mut f, 3)?;
++    let four = u32_value(&mut f, 4)?;
++    let seven = u32_value(&mut f, 7)?;
++    let eight = u32_value(&mut f, 8)?;
++    let sixteen = u32_value(&mut f, 16)?;
++    let seventeen = u32_value(&mut f, 17)?;
++    let wg_id = f.module().global_value(wg_id)?;
++    let wg_id = f.load(wg_id, MemAccess::default())?;
++    let wg_x = f.composite_extract(wg_id, &[0])?;
++    let wg_y = f.composite_extract(wg_id, &[1])?;
++    let local_id = f.module().global_value(local_id)?;
++    let local_id = f.load(local_id, MemAccess::default())?;
++    let tx = f.composite_extract(local_id, &[0])?;
++    let ty = f.composite_extract(local_id, &[1])?;
++    let tile = f.module().global_value(tile)?;
++    let image = f.module().global_value(image)?;
++    let bytes = f.module().global_value(bytes)?;
++    let push = f.module().global_value(push)?;
++    let load_push = |f: &mut FunctionBuilder<'_>, index: u32| -> BResult<Value> {
++        let idx = u32_value(f, index)?;
++        let ptr = f.access_chain(push, &[idx])?;
++        f.load(ptr, MemAccess::default())
++    };
++    let p_rect = load_push(&mut f, m_rect.index)?;
++    let p_buf = load_push(&mut f, m_buf.index)?;
++    let p_map = load_push(&mut f, m_map.index)?;
++    let sx0 = f.composite_extract(p_rect, &[0])?;
++    let sy0 = f.composite_extract(p_rect, &[1])?;
++    let rect_w = f.composite_extract(p_rect, &[2])?;
++    let rect_h = f.composite_extract(p_rect, &[3])?;
++    let row_words = f.composite_extract(p_buf, &[0])?;
++    let first_word = f.composite_extract(p_buf, &[1])?;
++    let m01 = f.composite_extract(p_buf, &[3])?;
++    let m02 = f.composite_extract(p_map, &[0])?;
++    let m10 = f.composite_extract(p_map, &[1])?;
++    let m12 = f.composite_extract(p_map, &[3])?;
++    let base_lx = f.binary(BinOp::ShiftLeftLogical, wg_x, four)?;
++    let base_ly = f.binary(BinOp::ShiftLeftLogical, wg_y, four)?;
++
++    // Phase 1: thread (tx, ty) loads pass-frame horizontal texels at lsy = tx, lsx = ty and ty + 8.
++    let gy_load = f.binary(BinOp::IAdd, base_ly, tx)?;
++    let in_y_load = f.binary(BinOp::ULessThan, gy_load, rect_h)?;
++    let phase1: ArmFn<'_, ()> = Box::new(move |f, _| {
++        let sy = f.binary(BinOp::IAdd, sy0, gy_load)?;
++        let px0 = f.binary(BinOp::IMul, m01, sy)?;
++        let px = f.binary(BinOp::IAdd, px0, m02)?;
++        let img = f.load(image, MemAccess::default())?;
++        let ops = ImageOperands {
++            lod: Some(zero),
++            ..ImageOperands::default()
++        };
++        let row_base = f.binary(BinOp::IMul, tx, seventeen)?;
++        let lsx_list = [ty, f.binary(BinOp::IAdd, ty, eight)?];
++        for lsx in lsx_list {
++            let gx = f.binary(BinOp::IAdd, base_lx, lsx)?;
++            let in_x = f.binary(BinOp::ULessThan, gx, rect_w)?;
++            let fetch_arm: ArmFn<'_, ()> = Box::new(move |f, _| {
++                let sx = f.binary(BinOp::IAdd, sx0, gx)?;
++                let py0 = f.binary(BinOp::IMul, m10, sx)?;
++                let py = f.binary(BinOp::IAdd, py0, m12)?;
++                let coord = f.composite_construct(uvec2, &[px, py])?;
++                let raw = f.fetch(img, coord, &ops)?;
++                let fw = fetched_words(f, raw, view)?;
++                let stored = if words == 2 {
++                    f.composite_construct(uvec2, &[fw[0], fw[1]])?
++                } else {
++                    fw[0]
++                };
++                let slot = f.binary(BinOp::IAdd, row_base, lsx)?;
++                let ptr = f.access_chain(tile, &[slot])?;
++                f.store(ptr, stored, MemAccess::default())?;
++                Ok(ArmEnd::FallThrough(Vec::new()))
++            });
++            f.if_(&mut (), in_x, fetch_arm, None)?;
++        }
++        Ok(ArmEnd::FallThrough(Vec::new()))
++    });
++    f.if_(&mut (), in_y_load, phase1, None)?;
++
++    // Uniform workgroup barrier between LDS writes and coalesced uvec4 linear stores.
++    let sem = Semantics {
++        order: MemoryOrder::AcquireRelease,
++        workgroup_memory: true,
++        ..Semantics::RELAXED
++    };
++    f.control_barrier(Scope::Workgroup, Scope::Workgroup, sem)?;
++
++    // Phase 2: coalesced 128-bit uvec4 stores along stored-plane rows.
++    let ty16 = f.binary(BinOp::ShiftLeftLogical, ty, four)?;
++    let tid = f.binary(BinOp::IAdd, ty16, tx)?;
++    let (lsx, out_y, in_tile) = if words == 2 {
++        let out_q = f.binary(BinOp::BitwiseAnd, tid, seven)?;
++        let lsx = f.binary(BinOp::ShiftLeftLogical, out_q, one)?;
++        let out_y = f.binary(BinOp::ShiftRightLogical, tid, three)?;
++        (lsx, out_y, None)
++    } else {
++        let out_q = f.binary(BinOp::BitwiseAnd, tid, three)?;
++        let lsx = f.binary(BinOp::ShiftLeftLogical, out_q, two)?;
++        let out_y = f.binary(BinOp::ShiftRightLogical, tid, two)?;
++        let ok = f.binary(BinOp::ULessThan, out_y, sixteen)?;
++        (lsx, out_y, Some(ok))
++    };
++    let gx = f.binary(BinOp::IAdd, base_lx, lsx)?;
++    let gy = f.binary(BinOp::IAdd, base_ly, out_y)?;
++    let in_x = f.binary(BinOp::ULessThan, gx, rect_w)?;
++    let in_y = f.binary(BinOp::ULessThan, gy, rect_h)?;
++    let mut inside = f.binary(BinOp::LogicalAnd, in_x, in_y)?;
++    if let Some(ok) = in_tile {
++        inside = f.binary(BinOp::LogicalAnd, inside, ok)?;
++    }
++    let phase2: ArmFn<'_, ()> = Box::new(move |f, _| {
++        let row_base = f.binary(BinOp::IMul, out_y, seventeen)?;
++        let idx0 = f.binary(BinOp::IAdd, row_base, lsx)?;
++        let out = if words == 2 {
++            let p0 = f.access_chain(tile, &[idx0])?;
++            let a = f.load(p0, MemAccess::default())?;
++            let idx1 = f.binary(BinOp::IAdd, idx0, one)?;
++            let p1 = f.access_chain(tile, &[idx1])?;
++            let b = f.load(p1, MemAccess::default())?;
++            let w0 = f.composite_extract(a, &[0])?;
++            let w1 = f.composite_extract(a, &[1])?;
++            let w2 = f.composite_extract(b, &[0])?;
++            let w3 = f.composite_extract(b, &[1])?;
++            f.composite_construct(uvec4, &[w0, w1, w2, w3])?
++        } else {
++            let p0 = f.access_chain(tile, &[idx0])?;
++            let w0 = f.load(p0, MemAccess::default())?;
++            let idx1 = f.binary(BinOp::IAdd, idx0, one)?;
++            let p1 = f.access_chain(tile, &[idx1])?;
++            let w1 = f.load(p1, MemAccess::default())?;
++            let idx2 = f.binary(BinOp::IAdd, idx0, two)?;
++            let p2 = f.access_chain(tile, &[idx2])?;
++            let w2 = f.load(p2, MemAccess::default())?;
++            let idx3 = f.binary(BinOp::IAdd, idx0, three)?;
++            let p3 = f.access_chain(tile, &[idx3])?;
++            let w3 = f.load(p3, MemAccess::default())?;
++            f.composite_construct(uvec4, &[w0, w1, w2, w3])?
++        };
++        let sx = f.binary(BinOp::IAdd, sx0, gx)?;
++        let sy = f.binary(BinOp::IAdd, sy0, gy)?;
++        let row = f.binary(BinOp::IMul, sy, row_words)?;
++        let col_words = if words == 2 {
++            f.binary(BinOp::ShiftLeftLogical, sx, one)?
++        } else {
++            sx
++        };
++        let at_word = f.binary(BinOp::IAdd, first_word, row)?;
++        let at_word = f.binary(BinOp::IAdd, at_word, col_words)?;
++        let quad = f.binary(BinOp::ShiftRightLogical, at_word, two)?;
++        let to = f.access_chain(bytes, &[zero, quad])?;
++        f.store(to, out, MemAccess::default())?;
++        Ok(ArmEnd::FallThrough(Vec::new()))
++    });
++    f.if_(&mut (), inside, phase2, None)?;
++    f.ret(None)?;
++    let id = f.finish()?;
++    b.entry(
++        ExecModel::GLCompute,
++        id,
++        vec![ExecMode::LocalSize {
++            x: RotateImageModule::TRANSPOSE_LOCAL_X,
++            y: RotateImageModule::TRANSPOSE_LOCAL_Y,
++            z: 1,
++        }],
++    )?;
++    b.finalize()
++}
++
+ /// Direct rotated store module: fetches rotated texels from the pass image's sampled `view`
+ /// and writes coalesced linear rows directly into the plane's storage buffer.
+ pub fn rotate_image_store_module(
+@@ -926,6 +1164,33 @@ pub fn rotate_image_store_vec4_module(
+     })
+ }
+ 
++/// LDS-transposed 128-bit `uvec4` direct rotated store module for quarter turns (`rot=1|3`) on
++/// 1-word (32-bit) and 2-word (64-bit) texel views.
++pub fn rotate_image_store_vec4_transpose_module(
++    device: &Device,
++    view: ShadowTexelView,
++) -> Result<RotateImageModule, Error> {
++    let profile = device.profile();
++    let m = rotate_image_store_vec4_transpose_typed_module(view)?;
++    profile
++        .check(m.requirements())
++        .map_err(|c| Error::Unsupported(Unsupported::needs(Feature::Format, c)))?;
++    let mut meter = Meter::new(&Budget::default());
++    crate::spirv::verify::verify(&m, profile, &mut meter)?;
++    let r = crate::spirv::serialize::serialize(m)?;
++    profile.check(&r.requirements).map_err(|c| {
++        Error::Internal(InternalError::new(
++            InternalKind::RequirementsExceedProfile,
++            format!("the direct vec4 transpose rotated image module needs {c:?}"),
++        ))
++    })?;
++    let words = crate::spirv::serialize::relocate(&r, &rotate_image_binding_of)?;
++    Ok(RotateImageModule {
++        spirv: words.into(),
++        requirements: r.requirements,
++    })
++}
++
+ /// Direct rotated load module: reads coalesced linear rows from the plane's storage buffer and
+ /// writes rotated texels directly into the pass image's storage `view`.
+ pub fn rotate_image_load_module(
+@@ -938,9 +1203,9 @@ pub fn rotate_image_load_module(
+ #[cfg(test)]
+ mod tests {
+     use super::{
+-        rotate_image_store_vec4_typed_module, rotate_image_typed_module, typed_module,
+-        RotateImageModule, RotateTexelsModule, ShadowTexelView, DESTINATION, ROT_BYTES, ROT_IMAGE,
+-        SHAPE, SOURCE,
++        rotate_image_store_vec4_transpose_typed_module, rotate_image_store_vec4_typed_module,
++        rotate_image_typed_module, typed_module, RotateImageModule, RotateTexelsModule,
++        ShadowTexelView, DESTINATION, ROT_BYTES, ROT_IMAGE, SHAPE, SOURCE,
+     };
+     use crate::spirv::interp::{
+         run, run_with_images, Buffer, Config, Image, Order, Resources,
+@@ -959,6 +1224,10 @@ mod tests {
+                     rotate_image_store_vec4_typed_module(view).expect("vec4 module"),
+                     &p,
+                 );
++                assert_valid(
++                    rotate_image_store_vec4_transpose_typed_module(view).expect("transpose module"),
++                    &p,
++                );
+             }
+         }
+         let (w, h) = (24u32, 20u32);
+@@ -1064,6 +1333,31 @@ mod tests {
+                             "vec4 mismatch r={r} view={view:?} rect={rect:?} order={order:?}"
+                         );
+                     }
++                    if r != 2 {
++                        let tr_mod = rotate_image_store_vec4_transpose_typed_module(view)
++                            .expect("transpose");
++                        let tg = RotateImageModule::groups_transpose([rw, rh]);
++                        for order in [Order::Forward, Order::Reverse] {
++                            let tr_out = run_with_images(
++                                &tr_mod,
++                                &Config {
++                                    order,
++                                    workgroups: [tg[0], tg[1], 1],
++                                    ..Config::default()
++                                },
++                                make_res(),
++                                vec![src_img.clone()],
++                            )
++                            .expect("transpose run")
++                            .0
++                            .buffers[0]
++                                .clone();
++                            assert_eq!(
++                                tr_out, scalar_out,
++                                "transpose mismatch r={r} view={view:?} rect={rect:?} order={order:?}"
++                            );
++                        }
++                    }
+                 }
+             }
+         }
+diff --git a/crates/metal2vulkan/src/bind/state.rs b/crates/metal2vulkan/src/bind/state.rs
+index 1aea63e..0c98bcc 100644
+--- a/crates/metal2vulkan/src/bind/state.rs
++++ b/crates/metal2vulkan/src/bind/state.rs
+@@ -1415,6 +1415,7 @@ impl TextureFacts {
+             ycbcr_in_place: self.ycbcr_in_place.is_some(),
+             ycbcr_planes_sampler: self.ycbcr_in_place.and_then(|p| p.planes_sampler()),
+             texel_rows: self.texel_rows.is_some(),
++            rotated_read: self.rotated_read,
+         }
+     }
+ }
+@@ -1660,6 +1661,11 @@ pub struct TextureFacts {
+     /// every other texture.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub texel_rows: Option<crate::bind::TexelRows>,
++    /// Active rotated-pass read redirection (`1..=3` = 90/180/270 deg; `0` = normal texture).
++    /// When nonzero on a slot declaring `RuntimeFact::RotatedTextureRead`, the binder selects
++    /// `VariantKey::rotated_textures` and binds the active rotated UBWC `pass_texture` directly.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub rotated_read: u8,
+ }
+ 
+ impl TextureFacts {
+@@ -1679,6 +1685,7 @@ impl TextureFacts {
+             parent_base_size: [0; 3],
+             ycbcr_in_place: None,
+             texel_rows: None,
++            rotated_read: 0,
+         }
+     }
+ 
+@@ -2503,6 +2510,9 @@ pub enum TextureShape {
+         /// rows variant (`VariantKey::texel_rows`).
+         #[cfg_attr(feature = "serde", serde(default))]
+         texel_rows: bool,
++        /// Active rotated-pass read redirection (`1..=3`, `0` normal).
++        #[cfg_attr(feature = "serde", serde(default))]
++        rotated_read: u8,
+     },
+     Buffer {
+         pixel_format: metal::PixelFormat,
+diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
+index 9e19570..9735ad4 100644
+--- a/crates/metal2vulkan/src/cache/codec.rs
++++ b/crates/metal2vulkan/src/cache/codec.rs
+@@ -1327,6 +1327,7 @@ codec_enum! {
+         TexelRows { slot },
+         UnitAxes { axes, relief },
+         TexelBufferParts { slot },
++        RotatedTextureRead { slot },
+     }
+     UniformViewChoice { Viewed, Spare, Kept }
+     Mechanism {
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index a8cb6b5..95b7303 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -271,6 +271,13 @@ pub struct VariantKey {
+         serde(default, with = "crate::pipeline::serde_pairs")
+     )]
+     pub address_maps: BTreeMap<SlotRef, crate::metal::sampler::AddressModeMap>,
++    /// Sampled 2D texture slots redirected directly to an active rotated scanout pass texture,
++    /// keyed by rotation (`1..=3`: 90/180/270 deg; empty on the common path).
++    #[cfg_attr(
++        feature = "serde",
++        serde(default, with = "crate::pipeline::serde_pairs")
++    )]
++    pub rotated_textures: BTreeMap<SlotRef, u8>,
+     /// The kernel runs its grid flat (`LoweringInputs::flat_grid`): one variant runs every grid
+     /// and threadgroup size of a kernel that does not observe its threadgroup partition
+     /// (`KernelFacts::partition_oblivious`), reading the grid from the region record at its
+@@ -614,6 +621,7 @@ impl VariantKey {
+             && self.texel_rows.is_empty()
+             && self.texel_buffer_parts.is_empty()
+             && self.address_maps.is_empty()
++            && self.rotated_textures.is_empty()
+             && !self.flat_grid
+             && !self.call_threadgroups
+             && !self.replay_bindings
+@@ -768,6 +776,12 @@ impl VariantKey {
+             .filter(|(s, _)| s.stage == stage)
+             .map(|(s, m)| (*s, *m))
+             .collect();
++        out.rotated_textures = self
++            .rotated_textures
++            .iter()
++            .filter(|(s, _)| s.stage == stage)
++            .map(|(s, &r)| (*s, r))
++            .collect();
+         out.cubic_samplers = self
+             .cubic_samplers
+             .iter()
+diff --git a/crates/metal2vulkan/src/device/mechanism.rs b/crates/metal2vulkan/src/device/mechanism.rs
+index 1ed68f5..9bbca02 100644
+--- a/crates/metal2vulkan/src/device/mechanism.rs
++++ b/crates/metal2vulkan/src/device/mechanism.rs
+@@ -240,6 +240,8 @@ pub fn mechanism(fact: &RuntimeFact, profile: &DeviceProfile) -> Mechanism {
+         // Keyed by the slots a constexpr sampler samples whose bound texture's address-mode map
+         // is not the identity.
+         RuntimeFact::ConstexprSampled { .. } => Mechanism::Variant,
++        // Keyed by the sampled 2D texture slots redirected to an active rotated UBWC pass texture.
++        RuntimeFact::RotatedTextureRead { .. } => Mechanism::Variant,
+         // Keyed by the slots bound to a cubic sampler, with its state.
+         RuntimeFact::CubicSampler { .. } => Mechanism::Variant,
+         // The planner admits a listed cubic sampler beside the stage's sampler table; the
+diff --git a/crates/metal2vulkan/src/device/tests/mechanism.rs b/crates/metal2vulkan/src/device/tests/mechanism.rs
+index 26615f3..b45f864 100644
+--- a/crates/metal2vulkan/src/device/tests/mechanism.rs
++++ b/crates/metal2vulkan/src/device/tests/mechanism.rs
+@@ -194,6 +194,7 @@ fn every_fact() -> Vec<RuntimeFact> {
+             slot,
+             modes: [crate::metal::SamplerAddressMode::Repeat; 3],
+         },
++        RuntimeFact::RotatedTextureRead { slot },
+         RuntimeFact::CubicSampler { slot },
+         RuntimeFact::CubicArgumentSampler {
+             stage: Stage::Kernel,
+@@ -409,6 +410,7 @@ fn variant(f: &RuntimeFact) -> usize {
+         RuntimeFact::UnitAxes { .. } => 101,
+         RuntimeFact::TexelBufferParts { .. } => 102,
+         RuntimeFact::OpenClLineTexture { .. } => 103,
++        RuntimeFact::RotatedTextureRead { .. } => 104,
+     }
+ }
+ 
+@@ -416,7 +418,7 @@ fn variant(f: &RuntimeFact) -> usize {
+ fn mechanism_is_total_over_every_fact_and_profile() {
+     let facts = every_fact();
+     let covered: std::collections::BTreeSet<usize> = facts.iter().map(variant).collect();
+-    assert_eq!(covered, (0..104).collect(), "every_fact misses a variant");
++    assert_eq!(covered, (0..105).collect(), "every_fact misses a variant");
+     for (stem, _) in super::committed_profiles() {
+         let dev = device(&stem);
+         let p = dev.profile();
+@@ -510,6 +512,7 @@ fn mechanism_is_total_over_every_fact_and_profile() {
+                 | RuntimeFact::TestedStorageWrites { .. }
+                 | RuntimeFact::MovableStorageWrites { .. }
+                 | RuntimeFact::ConstexprSampled { .. }
++                | RuntimeFact::RotatedTextureRead { .. }
+                 | RuntimeFact::CubicSampler { .. }
+                 | RuntimeFact::AnisotropicSampler { .. } => Mechanism::Variant,
+                 RuntimeFact::ImageViewShape { .. }
+diff --git a/crates/metal2vulkan/src/lower/access/tile.rs b/crates/metal2vulkan/src/lower/access/tile.rs
+index a6e5476..86e8498 100644
+--- a/crates/metal2vulkan/src/lower/access/tile.rs
++++ b/crates/metal2vulkan/src/lower/access/tile.rs
+@@ -1050,6 +1050,7 @@ fn image_decl(s: &TileSlot) -> ImageDecl {
+         planes_sampler: None,
+         rows: false,
+         parts: None,
++        rotated: 0,
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan/src/lower/sampler/constexpr.rs b/crates/metal2vulkan/src/lower/sampler/constexpr.rs
+index 79d0630..2c89865 100644
+--- a/crates/metal2vulkan/src/lower/sampler/constexpr.rs
++++ b/crates/metal2vulkan/src/lower/sampler/constexpr.rs
+@@ -186,6 +186,17 @@ pub fn mapped_words(
+     }))
+ }
+ 
++/// Swap the `s` and `t` address modes of constexpr sampler `words`, for a quarter-turn rotated
++/// texture whose `u` and `v` axes swap when sampling its pass-frame image directly.
++pub fn swapped_st_words(words: [u64; 2]) -> Result<[u64; 2], Error> {
++    let s = state_of(words)?;
++    Ok(state_words(&SamplerState {
++        address_s: s.address_t,
++        address_t: s.address_s,
++        ..s
++    }))
++}
++
+ /// The address modes on the `s`, `t` and `r` coordinates that constexpr sampler words `words`
+ /// state, as Metal names them (`address::clamp_to_zero` is `ClampToZero`, a border color's code 0
+ /// `ClampToBorderColor`); `None` for words that state no sampler.
+diff --git a/crates/metal2vulkan/src/lower/sampler/emit.rs b/crates/metal2vulkan/src/lower/sampler/emit.rs
+index 4c0a45d..769e50d 100644
+--- a/crates/metal2vulkan/src/lower/sampler/emit.rs
++++ b/crates/metal2vulkan/src/lower/sampler/emit.rs
+@@ -1057,6 +1057,16 @@ pub(super) fn sampled_value(
+         let x = live_or_zero(fb, live, x)?;
+         return with_word(cx, fb, &s.result, x, None);
+     }
++    let rot = match s.source {
++        Source::Combined(key) if s.lanes == 2 => cx
++            .plan
++            .families
++            .texture
++            .slots
++            .get(&key.texture)
++            .map_or(0, |slot| slot.rotated),
++        _ => 0,
++    };
+     let (mut coord, mut grad) = plane_and_gradients(cx, fb, s, grads)?;
+     // Pixel coordinates: the plane coordinate (or its texel's centre) moved by its offset to the
+     // device's unnormalized sampler; or the plane coordinate (or its texel's centre) and any
+@@ -1064,13 +1074,31 @@ pub(super) fn sampled_value(
+     if s.position == PixelPosition::UnnormalizedTexel {
+         let centre = placed(fb, coord, s.lanes, Centre::Texel)?;
+         coord = offset_texels(cx, fb, s, centre)?;
++        if matches!(rot, 1..=3) {
++            let img = fb.image(si)?;
++            coord = rotate_unnorm_uv(fb, coord, img, rot)?;
++        }
+     } else if s.position == PixelPosition::Unnormalized {
+         coord = offset_texels(cx, fb, s, coord)?;
++        if matches!(rot, 1..=3) {
++            let img = fb.image(si)?;
++            coord = rotate_unnorm_uv(fb, coord, img, rot)?;
++        }
+     } else if let Some(spec) = pixel_coordinates(cx, fb, s)? {
+         let img = fb.image(si)?;
+         let zero = fb.u32_const(0)?;
+         let zero = fb.module().const_value(zero)?;
+-        let size = fb.query(ImageQuery::SizeLod(zero), img)?;
++        let mut size = fb.query(ImageQuery::SizeLod(zero), img)?;
++        if matches!(rot, 1 | 3) {
++            let w = fb.composite_extract(size, &[0])?;
++            let h = fb.composite_extract(size, &[1])?;
++            let u32_ = fb.module().ty(SType::Int {
++                width: 32,
++                signed: false,
++            })?;
++            let u2 = fb.module().ty(SType::Vector { elem: u32_, len: 2 })?;
++            size = fb.composite_construct(u2, &[h, w])?;
++        }
+         let size_lanes = image.plane + u8::from(image.arrayed);
+         let position = centre(cx, fb, s, image)?;
+         (coord, grad) = scaled(
+@@ -1081,6 +1109,17 @@ pub(super) fn sampled_value(
+             position,
+             (coord, grad),
+         )?;
++        if matches!(rot, 1..=3) {
++            coord = rotate_norm_uv(fb, coord, rot)?;
++            if let Some((dx, dy)) = grad {
++                grad = Some((rotate_grad(fb, dx, rot)?, rotate_grad(fb, dy, rot)?));
++            }
++        }
++    } else if matches!(rot, 1..=3) {
++        coord = rotate_norm_uv(fb, coord, rot)?;
++        if let Some((dx, dy)) = grad {
++            grad = Some((rotate_grad(fb, dx, rot)?, rotate_grad(fb, dy, rot)?));
++        }
+     }
+     // The plane coordinate as the sample reads it (pixel coordinates scaled), whose derivatives a
+     // bias past the device's limit scales, and from which Metal's footprint of an observed access
+@@ -1114,9 +1153,29 @@ pub(super) fn sampled_value(
+             offset,
+         } => {
+             // The device's unnormalized sampler takes no offset operand: the coordinate holds it.
+-            let offset = match s.position.unnormalized() {
+-                true => &None,
+-                false => offset,
++            let rotated_const_offset = if matches!(rot, 1..=3) && !s.position.unnormalized() {
++                match offset {
++                    Some(Offset::Const(k)) if k.len() == 2 => {
++                        let [ox, oy] = [k[0], k[1]];
++                        let turned = match rot {
++                            1 => vec![oy, -ox],
++                            2 => vec![-ox, -oy],
++                            3 => vec![-oy, ox],
++                            _ => vec![ox, oy],
++                        };
++                        Some(Offset::Const(turned))
++                    }
++                    other => other.clone(),
++                }
++            } else {
++                None
++            };
++            let offset = if s.position.unnormalized() {
++                &None
++            } else if matches!(rot, 1..=3) {
++                &rotated_const_offset
++            } else {
++                offset
+             };
+             let (ops, dref, beyond) = sample_operands(
+                 cx,
+@@ -1415,6 +1474,71 @@ pub(super) fn centre(
+     })
+ }
+ 
++/// Transform normalized stored-plane UV `(u, v)` into pass-frame UV for a rotated scanout read
++/// (`rot` in `1..=3`: `1 -> (v, 1-u)`, `2 -> (1-u, 1-v)`, `3 -> (1-v, u)`).
++fn rotate_norm_uv(fb: &mut FunctionBuilder<'_>, coord: SValue, rot: u8) -> BResult<SValue> {
++    let f = f32_ty(fb)?;
++    let f2 = vec(fb, f, 2)?;
++    let one = f32_splat(fb, 1.0f32.to_bits(), 1)?;
++    let u = fb.composite_extract(coord, &[0])?;
++    let v = fb.composite_extract(coord, &[1])?;
++    let (pu, pv) = match rot {
++        1 => (v, fb.binary(BinOp::FSub, one, u)?),
++        2 => (
++            fb.binary(BinOp::FSub, one, u)?,
++            fb.binary(BinOp::FSub, one, v)?,
++        ),
++        3 => (fb.binary(BinOp::FSub, one, v)?, u),
++        _ => (u, v),
++    };
++    fb.composite_construct(f2, &[pu, pv])
++}
++
++/// Transform unnormalized stored-plane pixel coordinates `(sx, sy)` into pass-frame pixel
++/// coordinates using the pass-frame image's `(W, H)` dimensions.
++fn rotate_unnorm_uv(
++    fb: &mut FunctionBuilder<'_>,
++    coord: SValue,
++    img: SValue,
++    rot: u8,
++) -> BResult<SValue> {
++    let zero = fb.u32_const(0)?;
++    let zero = fb.module().const_value(zero)?;
++    let size = fb.query(ImageQuery::SizeLod(zero), img)?;
++    let f = f32_ty(fb)?;
++    let f2 = vec(fb, f, 2)?;
++    let size_f = fb.convert(ConvOp::ConvertUToF, size, f2)?;
++    let w = fb.composite_extract(size_f, &[0])?;
++    let h = fb.composite_extract(size_f, &[1])?;
++    let sx = fb.composite_extract(coord, &[0])?;
++    let sy = fb.composite_extract(coord, &[1])?;
++    let (px, py) = match rot {
++        1 => (sy, fb.binary(BinOp::FSub, h, sx)?),
++        2 => (
++            fb.binary(BinOp::FSub, w, sx)?,
++            fb.binary(BinOp::FSub, h, sy)?,
++        ),
++        3 => (fb.binary(BinOp::FSub, w, sy)?, sx),
++        _ => (sx, sy),
++    };
++    fb.composite_construct(f2, &[px, py])
++}
++
++/// Rotate an explicit 2D sampling gradient `(du, dv)` from stored-plane space into pass-frame space.
++fn rotate_grad(fb: &mut FunctionBuilder<'_>, grad: SValue, rot: u8) -> BResult<SValue> {
++    let f = f32_ty(fb)?;
++    let f2 = vec(fb, f, 2)?;
++    let du = fb.composite_extract(grad, &[0])?;
++    let dv = fb.composite_extract(grad, &[1])?;
++    let (dpu, dpv) = match rot {
++        1 => (dv, fb.unary(UnOp::FNegate, du)?),
++        2 => (fb.unary(UnOp::FNegate, du)?, fb.unary(UnOp::FNegate, dv)?),
++        3 => (fb.unary(UnOp::FNegate, dv)?, du),
++        _ => (du, dv),
++    };
++    fb.composite_construct(f2, &[dpu, dpv])
++}
++
+ /// The `lanes`-float splat of the `f32` of bits `bits`.
+ fn f32_splat(fb: &mut FunctionBuilder<'_>, bits: u32, lanes: u8) -> BResult<SValue> {
+     let f = f32_ty(fb)?;
+diff --git a/crates/metal2vulkan/src/lower/sampler/mod.rs b/crates/metal2vulkan/src/lower/sampler/mod.rs
+index d36dee0..48390d9 100644
+--- a/crates/metal2vulkan/src/lower/sampler/mod.rs
++++ b/crates/metal2vulkan/src/lower/sampler/mod.rs
+@@ -1376,6 +1376,7 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+             planes_sampler: None,
+             rows: false,
+             parts: None,
++            rotated: 0,
+         };
+         let symbol = ResourceSlot {
+             stage: cx.stage,
+diff --git a/crates/metal2vulkan/src/lower/sampler/select.rs b/crates/metal2vulkan/src/lower/sampler/select.rs
+index ea95c99..aa93593 100644
+--- a/crates/metal2vulkan/src/lower/sampler/select.rs
++++ b/crates/metal2vulkan/src/lower/sampler/select.rs
+@@ -1277,16 +1277,26 @@ fn select_slot(
+ ) -> Result<TextureStrategy, Error> {
+     // A constexpr sampler samples the slot with its address modes as the bound texture's map
+     // sends them (`LoweringInputs::address_maps`): its binding's immutable sampler and every
+-    // emulation that reads its modes take the mapped state.
++    // emulation that reads its modes take the mapped state. Under a quarter-turn rotated pass
++    // texture read (`LoweringInputs::rotated_textures` in `1 | 3`), swap its `s` and `t` address
++    // modes to match the swapped `u`/`v` axes in pass-frame space.
++    let rotated_slot = cx
++        .families
++        .texture
++        .slots
++        .get(&index)
++        .and_then(|s| cx.inputs.rotated_textures.get(&s.slot).copied())
++        .unwrap_or(0);
+     let sampler = match sampler {
+         SamplerArg::Static(SamplerRef::Constexpr(words), coordinates) => {
+-            match crate::lower::texture::constexpr_address_map(cx, index, words)? {
+-                Some(map) => SamplerArg::Static(
+-                    SamplerRef::Constexpr(super::constexpr::mapped_words(words, &map)?),
+-                    coordinates,
+-                ),
+-                None => sampler,
++            let mut words = match crate::lower::texture::constexpr_address_map(cx, index, words)? {
++                Some(map) => super::constexpr::mapped_words(words, &map)?,
++                None => words,
++            };
++            if matches!(rotated_slot, 1 | 3) {
++                words = super::constexpr::swapped_st_words(words)?;
+             }
++            SamplerArg::Static(SamplerRef::Constexpr(words), coordinates)
+         }
+         _ => sampler,
+     };
+@@ -2599,6 +2609,24 @@ fn select_one(
+             }
+         }
+     }
++    if let ImageRef::Slot(index) = image {
++        let plain_sample = matches!(
++            &op,
++            SampleOp::Sample {
++                dref: None,
++                offset: None | Some(Offset::Const(_)),
++                ..
++            }
++        );
++        if !plain_sample
++            || observed
++            || matches!(sampler, SamplerArg::Heap(_))
++        {
++            if let Some(s) = cx.families.texture.slots.get_mut(&index) {
++                s.not_rotated = true;
++            }
++        }
++    }
+     let source = match (image, sampler) {
+         (ImageRef::Slot(texture), SamplerArg::Static(sampler, _)) => {
+             let key = BindingKey {
+diff --git a/crates/metal2vulkan/src/lower/texture/emit.rs b/crates/metal2vulkan/src/lower/texture/emit.rs
+index 38bd767..70ffdb6 100644
+--- a/crates/metal2vulkan/src/lower/texture/emit.rs
++++ b/crates/metal2vulkan/src/lower/texture/emit.rs
+@@ -2576,7 +2576,7 @@ fn read_texel(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BR
+         coord = index;
+         in_range = Some(inside);
+     } else if (r.checked() || spec.is_some()) && !volume {
+-        let size = match (&through, level) {
++        let size_raw = match (&through, level) {
+             // The size at the level the read through a sampler accesses, which is the image's.
+             (Some((_, a)), _) => a.size,
+             (None, Some(l)) if sampled => {
+@@ -2592,6 +2592,18 @@ fn read_texel(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BR
+             }
+             (None, _) => texel_width(fb, &decl, img)?,
+         };
++        let size = if matches!(decl.rotated, 1 | 3) && coord_len(&decl) == 2 {
++            let w = fb.composite_extract(size_raw, &[0])?;
++            let h = fb.composite_extract(size_raw, &[1])?;
++            let u32_ = fb.module().ty(SType::Int {
++                width: 32,
++                signed: false,
++            })?;
++            let u2 = fb.module().ty(SType::Vector { elem: u32_, len: 2 })?;
++            fb.composite_construct(u2, &[h, w])?
++        } else {
++            size_raw
++        };
+         let n = coord_len(&decl);
+         let lt = fb.binary(BinOp::ULessThan, coord, size)?;
+         let ok = if n == 1 { lt } else { fb.unary(UnOp::All, lt)? };
+@@ -2608,6 +2620,42 @@ fn read_texel(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BR
+             }
+         }
+     }
++    // Transform stored-plane integer coordinates `(sx, sy)` into pass-frame `(px, py)` when
++    // reading a rotated scanout texture directly through its UBWC `pass_texture`.
++    if matches!(decl.rotated, 1..=3) && coord_len(&decl) == 2 {
++        let q_lod = level.unwrap_or(u32s(fb, 1, 0)?);
++        let pass_size = fb.query(ImageQuery::SizeLod(q_lod), img)?;
++        let pass_w = fb.composite_extract(pass_size, &[0])?;
++        let pass_h = fb.composite_extract(pass_size, &[1])?;
++        let one = u32s(fb, 1, 1)?;
++        let sx = fb.composite_extract(coord, &[0])?;
++        let sy = fb.composite_extract(coord, &[1])?;
++        let (px, py) = match decl.rotated {
++            1 => {
++                let h_m1 = fb.binary(BinOp::ISub, pass_h, one)?;
++                (sy, fb.binary(BinOp::ISub, h_m1, sx)?)
++            }
++            2 => {
++                let w_m1 = fb.binary(BinOp::ISub, pass_w, one)?;
++                let h_m1 = fb.binary(BinOp::ISub, pass_h, one)?;
++                (
++                    fb.binary(BinOp::ISub, w_m1, sx)?,
++                    fb.binary(BinOp::ISub, h_m1, sy)?,
++                )
++            }
++            3 => {
++                let w_m1 = fb.binary(BinOp::ISub, pass_w, one)?;
++                (fb.binary(BinOp::ISub, w_m1, sy)?, sx)
++            }
++            _ => (sx, sy),
++        };
++        let u32_ = fb.module().ty(SType::Int {
++            width: 32,
++            signed: false,
++        })?;
++        let u2 = fb.module().ty(SType::Vector { elem: u32_, len: 2 })?;
++        coord = fb.composite_construct(u2, &[px, py])?;
++    }
+     // A level the bound texture lacks is out of bounds whatever the device's robustness: the
+     // element read is another level's view, or a neutral.
+     let within = if r.level_views {
+@@ -3674,6 +3722,11 @@ fn query_value(
+             }
+         }
+         QueryKind::Size { component: c } => {
++            let c = if matches!(decl.rotated, 1 | 3) && c < 2 {
++                1 - c
++            } else {
++                c
++            };
+             let s = size(fb)?;
+             let e = component(fb, s, c)?;
+             match level {
+diff --git a/crates/metal2vulkan/src/lower/texture/slot.rs b/crates/metal2vulkan/src/lower/texture/slot.rs
+index 3413f96..2df987a 100644
+--- a/crates/metal2vulkan/src/lower/texture/slot.rs
++++ b/crates/metal2vulkan/src/lower/texture/slot.rs
+@@ -151,6 +151,8 @@ pub struct ImageDecl {
+     /// A texture-buffer slot under its parts variant (`LoweringInputs::texel_buffer_parts`,
+     /// `bind::texel_parts`), declared as an array of its parts' texel buffers.
+     pub parts: Option<Parts>,
++    /// Active rotated-pass read redirection (`1..=3` = 90/180/270 deg; `0` = normal texture).
++    pub rotated: u8,
+ }
+ 
+ /// The parts of a texture-buffer slot under its parts variant (`bind::texel_parts`): `count`
+@@ -277,6 +279,11 @@ pub struct SlotPlan {
+     /// read of a texel by its index (not through a sampler), a write, an atomic, a width query, a
+     /// presence test and a fence. The uses rule out the rest ([`parts_reads`]).
+     pub not_parts: bool,
++    /// An access a rotated-pass read redirection cannot transform cleanly (gather, bicubic,
++    /// pixel-fetch, LOD query, dynamic offset, through-sampler, heap, or extended-range).
++    pub not_rotated: bool,
++    /// Active rotated-pass read redirection (`1..=3`; `0` normal), set by [`finish`].
++    pub rotated: u8,
+     /// The declaration, set by [`finish`] for a slot that is read, written, or queried, or
+     /// whose faces are fetched.
+     pub decl: Option<ImageDecl>,
+@@ -307,6 +314,8 @@ impl SlotPlan {
+             in_place: InPlaceReads::default(),
+             not_rows: false,
+             not_parts: false,
++            not_rotated: false,
++            rotated: 0,
+             decl: None,
+         }
+     }
+@@ -646,6 +655,7 @@ fn declare_heap(
+         planes_sampler: None,
+         rows: false,
+         parts: None,
++        rotated: 0,
+     };
+     Ok((class, decl))
+ }
+@@ -1125,6 +1135,7 @@ fn declare_slot(
+             planes_sampler: Some(sampler),
+             rows: false,
+             parts: None,
++            rotated: 0,
+         });
+     }
+     // A slot under its in-place variant is the uniform texel buffer of its texture's planes, of
+@@ -1149,6 +1160,7 @@ fn declare_slot(
+             planes_sampler: None,
+             rows: false,
+             parts: None,
++            rotated: 0,
+         });
+     }
+     // A slot under its rows variant is the texel buffer of its texture's rows, with the field of
+@@ -1197,6 +1209,7 @@ fn declare_slot(
+             planes_sampler: None,
+             rows: true,
+             parts: None,
++            rotated: 0,
+         });
+     }
+     // A slot bound in an extended-range format holds its raw texels in an unsigned integer
+@@ -1340,6 +1353,13 @@ fn declare_slot(
+         planes_sampler: None,
+         rows: false,
+         parts,
++        rotated: cx
++            .inputs
++            .rotated_textures
++            .get(&s.slot)
++            .copied()
++            .filter(|r| matches!(r, 1..=3))
++            .unwrap_or(0),
+     })
+ }
+ 
+@@ -1395,6 +1415,21 @@ fn parts_reads(cx: &SelectCx<'_>, s: &SlotPlan) -> bool {
+         && indexed
+ }
+ 
++/// Whether every access of sampled 2D texture slot `s` can be redirected directly to an active
++/// rotated UBWC `pass_texture` (`VariantKey::rotated_textures`).
++fn rotated_reads(cx: &SelectCx<'_>, s: &SlotPlan) -> bool {
++    let u = &s.uses;
++    !s.storage()
++        && !s.not_rotated
++        && !cx.inputs.extended_range.contains_key(&s.slot)
++        && !cx.inputs.ycbcr_in_place.contains(&s.slot)
++        && !cx.inputs.texel_rows.contains(&s.slot)
++        && (u.read || u.sample || u.query)
++        && !(u.write || u.compare || u.atomic || u.level_views || u.residency || u.faces)
++        && s.shape
++            .is_some_and(|x| x.dim == ImageDim::D2 && !x.array && !x.ms && !x.depth)
++}
++
+ /// Whether a slot of `shape` can have a tile map: a single-sample 2D, 2D array, or 3D color texture
+ /// (`bind::SparseTileMap`), the sparse types the case model measures.
+ fn tiled_shape(shape: ImageShape) -> bool {
+@@ -1498,6 +1533,31 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+             facts.push(RuntimeFact::TexelBufferParts { slot: s.slot });
+         }
+     }
++    // The sampled 2D texture slots that support direct UBWC rotated-pass read redirection.
++    let rotated_slots: Vec<(u32, u8)> = cx
++        .families
++        .texture
++        .slots
++        .iter()
++        .filter_map(|(&index, s)| {
++            if rotated_reads(cx, s) {
++                facts.push(RuntimeFact::RotatedTextureRead { slot: s.slot });
++                cx.inputs
++                    .rotated_textures
++                    .get(&s.slot)
++                    .copied()
++                    .filter(|r| matches!(r, 1..=3))
++                    .map(|r| (index, r))
++            } else {
++                None
++            }
++        })
++        .collect();
++    for (index, rot) in rotated_slots {
++        if let Some(s) = cx.families.texture.slots.get_mut(&index) {
++            s.rotated = rot;
++        }
++    }
+     let mut heap = Vec::new();
+     for (group, h) in &cx.families.texture.heap {
+         let used = h.uses.read || h.uses.write || h.uses.query || h.uses.sample;
+diff --git a/crates/metal2vulkan/src/pipeline/compile/key.rs b/crates/metal2vulkan/src/pipeline/compile/key.rs
+index 5c30531..ceaa345 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/key.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/key.rs
+@@ -487,6 +487,11 @@ pub fn function_key(
+         h.bytes(b"address-maps")
+             .bytes(format!("{:?}", inputs.address_maps).as_bytes());
+     }
++    // Appended only when set: unrotated draws keep every existing cache key.
++    if !inputs.rotated_textures.is_empty() {
++        h.bytes(b"rotated-textures")
++            .bytes(format!("{:?}", inputs.rotated_textures).as_bytes());
++    }
+     // Appended only when set, as `storage_view_slots`.
+     if !inputs.cubic_samplers.is_empty() {
+         h.bytes(b"cubic-samplers")
+diff --git a/crates/metal2vulkan/src/pipeline/facts.rs b/crates/metal2vulkan/src/pipeline/facts.rs
+index 40afaaf..38517c0 100644
+--- a/crates/metal2vulkan/src/pipeline/facts.rs
++++ b/crates/metal2vulkan/src/pipeline/facts.rs
+@@ -582,6 +582,12 @@ pub enum RuntimeFact {
+         slot: SlotRef,
+         modes: [crate::metal::SamplerAddressMode; 3],
+     },
++    /// The function only reads, samples (2D plain color, no gather/bicubic/pixel-fetch/lod), or
++    /// queries the size of the sampled 2D texture slot: when the runtime redirects a read of a
++    /// rotated scanout texture to its active UBWC `pass_texture` (`TextureFacts::rotated_read`
++    /// in `1..=3`), the slot joins `VariantKey::rotated_textures` and the shader transforms its
++    /// coordinates and size queries from stored-plane space into pass-frame space in place.
++    RotatedTextureRead { slot: SlotRef },
+     /// The function samples, gathers, or queries a level of a texture through the runtime sampler
+     /// bound to the slot, whose min or mag filter may be Metal's `Cubic` (raw value 2): Metal then
+     /// samples through the sampler as through a constexpr bicubic sampler of the same state,
+diff --git a/crates/metal2vulkan/src/pipeline/lower_inputs.rs b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
+index d5a166b..d5b96a9 100644
+--- a/crates/metal2vulkan/src/pipeline/lower_inputs.rs
++++ b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
+@@ -743,6 +743,14 @@ pub struct LoweringInputs {
+         serde(default, with = "crate::pipeline::serde_pairs")
+     )]
+     pub address_maps: BTreeMap<SlotRef, metal::sampler::AddressModeMap>,
++    /// Sampled 2D texture slots redirected to an active rotated scanout pass texture (`1..=3`),
++    /// whose coordinates, gradients, offsets, and size queries are transformed from stored-plane
++    /// space into pass-frame space in the shader (`VariantKey::rotated_textures`).
++    #[cfg_attr(
++        feature = "serde",
++        serde(default, with = "crate::pipeline::serde_pairs")
++    )]
++    pub rotated_textures: BTreeMap<SlotRef, u8>,
+     /// The runtime sampler slots bound to a sampler whose min or mag filter is Metal's `Cubic`
+     /// (`VariantKey::cubic_samplers`, `RuntimeFact::CubicSampler`), each with the bound word's
+     /// `SamplerWord::CUBIC_STATE` bits. A sample through such a slot is Metal's bicubic filter

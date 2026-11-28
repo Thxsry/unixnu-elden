@@ -81,11 +81,14 @@ class A830Fence final {
     uint32_t irq_seq_=0;         /* fence interrupts seen (the top half's fence_irq_seq) */
     static uint32_t pokes_;      /* poke() count: waitFor's lock-free "something changed" check. Static on purpose: adding an
                                   * instance member would change the class layout seen by objects built against the older header. */
-    uint32_t submitted_=0;       /* newest seqno handed to the CP */
-    uint32_t retired_=0;         /* newest seqno the retire hook was given */
-    bool started_=false,lost_=false,watchdog_armed_=false,watchdog_stopped_=false,any_submitted_=false;
+    uint32_t submitted_=0;       /* newest RB0 seq31 handed to the CP */
+    uint32_t retired_=0;         /* newest RB0 seq31 the retire hook was given */
+    volatile uint32_t *memptrs1_=nullptr; /* secondary ring (RB1) memptrs page */
+    uint32_t submitted1_=0;      /* newest RB1 seq31 handed to the CP */
+    uint32_t retired1_=0;        /* newest RB1 seq31 the retire hook was given */
+    bool started_=false,lost_=false,watchdog_armed_=false,watchdog_stopped_=false,any_submitted_=false,any1_submitted_=false;
     /* watchdog progress signature */
-    uint32_t wd_fence_=0,wd_rptr_shadow_=0,wd_rptr_=0,wd_ib1_rem_=0;
+    uint32_t wd_fence_=0,wd_rptr_shadow_=0,wd_fence1_=0,wd_rptr1_shadow_=0,wd_rptr_=0,wd_ib1_rem_=0;
     uint64_t wd_ib1_base_=0;
     uint32_t wd_stalled_ms_=0;
     A830WatchdogStats wd_stats_{};
@@ -130,6 +133,7 @@ public:
     A830Fence &operator=(const A830Fence &)=delete;
     /* Stores the memptrs view and allocates the watchdog thread call; registers this as instance(). Once. */
     IOReturn start(const A830FenceConfig &config);
+    void setSecondaryMemptrs(volatile uint32_t *memptrs1) {__atomic_store_n(&memptrs1_,memptrs1,__ATOMIC_RELEASE);}
     /* ARCHITECTURE 4.13.3. deadline_abs is mach absolute time (0 or a past deadline: check once). closing (optional) is the
      * caller's connection state: non-zero makes the wait return kIOReturnAborted (wakeAll() wakes the sleepers to see it). */
     IOReturn wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats=nullptr,const volatile uint32_t *closing=nullptr);
@@ -143,6 +147,7 @@ public:
     void poke() {__atomic_fetch_add(&pokes_,1u,__ATOMIC_RELEASE);a830Wakeup(&event_);}
     /* NativeAdrenoRingWaiter::wait (NativeAdrenoRing.h): cookie = the fence; observed = the completed fence. */
     static IOReturn ringWaiter(void *cookie,uint32_t seq,uint32_t timeout_us,uint32_t *observed);
+    static IOReturn ring1Waiter(void *cookie,uint32_t seq,uint32_t timeout_us,uint32_t *observed);
     /* Primary interrupt context (A830Irq on bit20): fence_irq_seq += 1, the queue meter's completions, thread_wakeup. */
     void signal();
     /* Wake every sleeper (connection closing, recovery). Any context. */
@@ -159,14 +164,38 @@ public:
      * work done; the jobs were failed separately) and the BR RPTR shadow = 0, then every waiter is woken. The queue meter
      * skips those seqnos first (queueSkip). */
     void forceComplete(uint32_t seq);
-    uint32_t completed() const {return config_.memptrs?__atomic_load_n(&config_.memptrs[1],__ATOMIC_ACQUIRE):0;}
-    bool passed(uint32_t seq) const {return static_cast<int32_t>(completed()-seq)>=0;}
+    uint32_t completed() const {return config_.memptrs?(__atomic_load_n(&config_.memptrs[1],__ATOMIC_ACQUIRE)&0x7FFFFFFFu):0u;}
+    uint32_t completedRing(uint32_t ring_id) const {
+        if(ring_id==0)return completed();
+        volatile uint32_t *m1=__atomic_load_n(&memptrs1_,__ATOMIC_ACQUIRE);
+        return m1?(__atomic_load_n(&m1[1],__ATOMIC_ACQUIRE)&0x7FFFFFFFu):0u;
+    }
+    uint64_t completedPair() const {return (uint64_t(completedRing(1))<<32)|uint64_t(completedRing(0));}
+    bool passed(uint32_t seq) const {
+        const uint32_t ring=(seq>>31)&1u;
+        const uint32_t s=seq&0x7FFFFFFFu;
+        return static_cast<int32_t>((completedRing(ring)-s)<<1)>=0;
+    }
     uint32_t lastSubmitted() const {return __atomic_load_n(&submitted_,__ATOMIC_ACQUIRE);}
-    bool inFlight() const {return any() && !passed(lastSubmitted());}
+    uint32_t lastSubmitted1() const {return __atomic_load_n(&submitted1_,__ATOMIC_ACQUIRE);}
+    bool inFlight() const {
+        const bool f0=any() && static_cast<int32_t>((completedRing(0)-lastSubmitted())<<1)<0;
+        const bool f1=any1() && static_cast<int32_t>((completedRing(1)-lastSubmitted1())<<1)<0;
+        return f0 || f1;
+    }
     bool any() const {return __atomic_load_n(&any_submitted_,__ATOMIC_ACQUIRE);}
+    bool any1() const {return __atomic_load_n(&any1_submitted_,__ATOMIC_ACQUIRE);}
     /* Retirement bookkeeping of retireWork: a completion not yet handed to the retire hook (no submitted() needed). */
-    bool retirePending() const {return config_.memptrs && __atomic_load_n(&retired_,__ATOMIC_ACQUIRE)!=completed();}
-    void noteRetired(uint32_t seq) {__atomic_store_n(&retired_,seq,__ATOMIC_RELEASE);}
+    bool retirePending() const {
+        if(config_.memptrs && __atomic_load_n(&retired_,__ATOMIC_ACQUIRE)!=completedRing(0))return true;
+        volatile uint32_t *m1=__atomic_load_n(&memptrs1_,__ATOMIC_ACQUIRE);
+        return m1 && __atomic_load_n(&retired1_,__ATOMIC_ACQUIRE)!=completedRing(1);
+    }
+    void noteRetired(uint32_t seq) {__atomic_store_n(&retired_,seq&0x7FFFFFFFu,__ATOMIC_RELEASE);}
+    void noteRetiredPair(uint32_t c0,uint32_t c1) {
+        __atomic_store_n(&retired_,c0&0x7FFFFFFFu,__ATOMIC_RELEASE);
+        __atomic_store_n(&retired1_,c1&0x7FFFFFFFu,__ATOMIC_RELEASE);
+    }
     uint32_t irqSeq() const {return __atomic_load_n(&irq_seq_,__ATOMIC_RELAXED);}
     /* One watchdog look (the thread call body; host tests call it directly). */
     void watchdogTick();

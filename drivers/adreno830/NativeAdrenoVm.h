@@ -70,6 +70,7 @@ class NativeAdrenoVm final {
     struct Window {uint64_t iova,bytes;unsigned upper;} windows_[NativeAdrenoVmMaxWindows]{};
     size_t window_count_=0;
     const volatile uint32_t *fence_=nullptr;
+    const volatile uint32_t *fence1_=nullptr;
     void *lock_=nullptr;
     /* Per-transaction scratch for the single BO being mapped or unmapped (no flat full-VM array). */
     ArmSmmu4KRange *changes_=nullptr;
@@ -145,6 +146,8 @@ public:
     IOReturn retireJobAfterCompletion(uint64_t handle);
     void setFenceSource(const volatile uint32_t *completed);
     const volatile uint32_t *fenceSource() const {return fence_;}
+    void setSecondaryFenceSource(const volatile uint32_t *completed1);
+    const volatile uint32_t *secondaryFenceSource() const {return fence1_;}
     IOReturn noteUse(uint64_t handle,uint64_t fence);
     uint64_t lastUse(uint64_t handle) const;
     bool idle(uint64_t handle) const;

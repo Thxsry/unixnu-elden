@@ -79,19 +79,19 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
         if(config_.governor) {
             config_.windowMs=8u;
             config_.teWindowVsyncs=1u;
-            config_.touchBoostKhz=814000u;
-            config_.touchHoldMs=300u;
-            config_.wakeBoostKhz=814000u;
-            config_.wakeBoostMs=350u;
-            config_.sustainKhz=967000u;
+            config_.touchBoostKhz=1050000u;
+            config_.touchHoldMs=260u;
+            /* Round 31: decouple passive non-touch wake boost (389 MHz / 100 ms for 1 Hz ticks & video)
+             * from touch boost (1050 MHz / bus=7 full 74.4 GB/s DDR) & heavy-client boost (1050 MHz). */
+            config_.wakeBoostKhz=389000u;
+            config_.wakeBoostMs=100u;
+            config_.sustainKhz=1050000u;
             config_.sustainWindows=1u;
-            /* Round 26 Liquid Glass 120 Hz DCVS: 814 MHz (OPP 10) touch/wake boost + 5.5 ms proactive
-             * late-frame escalation to 967 MHz sustain headroom before missing the 8.33 ms VSync. */
             config_.targetBusyPermille=550u;
             config_.upBusyPermille=720u;
             config_.downMarginPermille=850u;
-            config_.downWindows=4u;
-            config_.downWindowsAfterUp=6u;
+            config_.downWindows=10u;
+            config_.downWindowsAfterUp=14u;
             config_.idleMs=80u;
             config_.lateBusyPermille=400u;
             config_.lateHoldMs=250u;
@@ -125,7 +125,7 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     __atomic_store_n(&published_,0u,__ATOMIC_RELEASE);
     policy_=level_;
     haveSample_=false;down_=saturated_=0;raisedLast_=false;idle_=false;
-    wakeUntil_=touchUntil_=lateUntil_=retryAt_=0;lateLevel_=0;lastBusyPermille_=0;
+    wakeUntil_=touchUntil_=touchStart_=lastTouchNs_=lateUntil_=retryAt_=0;lateLevel_=0;lastBusyPermille_=0;
     submits_=seenSubmits_=vsyncs_=windowVsyncs_=late_=seenLate_=underrunTotal_=seenUnderruns_=0;
     lastSubmitNs_=lastVsyncNs_=lastWindow_=0;touchPrimed_=false;touchHook_=touchHookSeen_=0;
     seenSeqno_=power->submittedSeqno();hookedSubmits_=0;
@@ -253,6 +253,14 @@ void A830Dcvs::noteSubmit()
     if(__atomic_load_n(&idle_,__ATOMIC_ACQUIRE))env_.wake(env_.context);
 }
 
+void A830Dcvs::noteHeavySubmit()
+{
+    if(!initialized_ || !config_.governor || !env_.wake)return;
+    __atomic_store_n(&heavyFlag_,1u,__ATOMIC_RELEASE);
+    const uint32_t floorKhz=thermalPressure()?734000u:1050000u;
+    if(level_<levelAtLeast(floorKhz))env_.wake(env_.context);
+}
+
 void A830Dcvs::noteTouchWake()
 {
     __atomic_fetch_add(&touchHook_,1u,__ATOMIC_RELAXED);
@@ -274,7 +282,11 @@ void A830Dcvs::noteVsync()
     const uint32_t count=__atomic_add_fetch(&vsyncs_,1u,__ATOMIC_ACQ_REL);
     /* A window every teWindowVsyncs TEs (1 TE = 8.33 ms in kernel governor, 2 TEs default), while the GPU is up. */
     const bool wakeDue=(config_.teWindowVsyncs<=1u) || !(count&1u);
-    if(wakeDue && power_->phase()==A830PowerActive)env_.wake(env_.context);
+    if(wakeDue && power_->phase()==A830PowerActive) {
+        /* Round 31: avoid waking DCVS at 120 Hz on completely static idle screen when already at floor. */
+        if(!(__atomic_load_n(&idle_,__ATOMIC_ACQUIRE) && !power_->inFlight() && level_<=floor_))
+            env_.wake(env_.context);
+    }
     /* Refresh ticks again while the GPU sleeps through a dark display (the display ticks only while it is on): the thread looks
      * at the screen at once and wakes the GPU before the first frame (A830PowerState screen rule). */
     else if(power_->screenSlept() && power_->phase()==A830PowerSlumber)env_.wake(env_.context);
@@ -285,7 +297,7 @@ void A830Dcvs::noteLateFrame(uint32_t lateUs)
     __atomic_fetch_add(&late_,1u,__ATOMIC_RELAXED);
     uint32_t prev=__atomic_load_n(&lateMaxUs_,__ATOMIC_RELAXED);
     while(lateUs>prev && !__atomic_compare_exchange_n(&lateMaxUs_,&prev,lateUs,true,__ATOMIC_RELEASE,__ATOMIC_RELAXED)){}
-    if(lateUs>=5500u && initialized_ && config_.governor && env_.wake)env_.wake(env_.context);
+    if(lateUs>=5200u && initialized_ && config_.governor && env_.wake)env_.wake(env_.context);
 }
 
 void A830Dcvs::noteUnderruns(uint32_t total) {__atomic_store_n(&underrunTotal_,total,__ATOMIC_RELAXED);}
@@ -402,6 +414,7 @@ void A830Dcvs::sampleTouch(uint64_t now)
         ++stats_.touchBoosts;
         touchStart_=now;
     }
+    lastTouchNs_=now;
     touchUntil_=now+ms(config_.touchHoldMs);   /* held until touchHoldMs after the last touch */
     power_->noteTouch();
 }
@@ -452,23 +465,25 @@ void A830Dcvs::window(uint64_t now)
         stats_.lateFrames+=late-seenLate_;
         seenLate_=late;
         const uint32_t lateUs=__atomic_exchange_n(&lateMaxUs_,0u,__ATOMIC_ACQ_REL);
-        if(busy>250u || lateUs>=5500u) {
+        if(busy>250u || lateUs>=5200u) {
             const uint8_t base=max8(policy_,level_);
-            const uint8_t step=(lateUs>=5500u || busy>config_.lateBusyPermille)?2u:1u;
+            const uint8_t step=(lateUs>=5200u || busy>config_.lateBusyPermille)?2u:1u;
             uint8_t target=min8(uint8_t(base+step),ceiling());
-            if(lateUs>=5500u)target=min8(max8(target,levelAtLeast(config_.sustainKhz?config_.sustainKhz:config_.touchBoostKhz)),ceiling());
+            if(lateUs>=5200u)target=min8(max8(target,levelAtLeast(config_.sustainKhz?config_.sustainKhz:config_.touchBoostKhz)),ceiling());
             lateLevel_=target;
-            const uint32_t holdMs=(lateUs>=5500u && config_.lateHoldMs<450u)?450u:config_.lateHoldMs;
-            lateUntil_=now+ms(holdMs);
+            lateUntil_=now+ms(config_.lateHoldMs);
             ++stats_.lateBoosts;
         }
     }
     const bool submitted=__atomic_load_n(&submits_,__ATOMIC_RELAXED)!=windowSubmits_;
     windowSubmits_=__atomic_load_n(&submits_,__ATOMIC_RELAXED);
-    /* Keep interactive animation tails boosted while actively submitting, capped at 1.0s from touch. */
-    if((submitted || power_->inFlight()) && now<touchUntil_ && touchStart_ && now<touchStart_+ms(1000)) {
-        const uint64_t ext=now+ms(160);
-        const uint64_t cap=touchStart_+ms(1000);
+    /* Keep interactive animation tails boosted while actively submitting, anchored to lastTouchNs_
+     * (so a 350-400 ms drag gets a full 1200 ms of spring deceleration protection after finger-lift,
+     * while stopping within 140 ms / idleMs=80 ms as soon as GPU submissions settle). */
+    const uint64_t touchAnchor=lastTouchNs_?lastTouchNs_:touchStart_;
+    if((submitted || power_->inFlight()) && now<touchUntil_ && touchAnchor && now<touchAnchor+ms(1200)) {
+        const uint64_t ext=now+ms(140);
+        const uint64_t cap=touchAnchor+ms(1200);
         const uint64_t nextTouch=ext<cap?ext:cap;
         if(nextTouch>touchUntil_)touchUntil_=nextTouch;
     }
@@ -501,7 +516,7 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
     } else if(policy<level_ && now>=touchUntil_ && now>=wakeUntil_ && now>=lateUntil_ && demand>khz(policy)) {
         /* Only track demand upward once temporary boosts expire (prevents boost-clock ratcheting). */
         policy=levelAtLeast(uint32_t(demand));down_=0;
-    } else if(policy>floor_ && demand*1000<=uint64_t(khz(uint8_t(policy-1)))*(policy>sustainLevel_?1000u:config_.downMarginPermille)) {
+    } else if(policy>floor_ && demand*1000<=uint64_t(khz(uint8_t(policy-1)))*((policy>sustainLevel_ && now>=touchUntil_ && now>=heavyUntil_)?1000u:config_.downMarginPermille)) {
         /* Past the sustain level no margin: a level the load no longer needs goes as soon as the next one holds it at the target, or
          * 470 MHz of work, which 734 MHz holds at 64 %, would stay at 832 MHz after every burst (demand 627 > 0.85 x 734). */
         if(++down_>=(raisedLast_?config_.downWindowsAfterUp:config_.downWindows)) {
@@ -541,6 +556,9 @@ void A830Dcvs::steer(uint64_t now)
             ++stats_.wakeBoosts;
         }
     }
+    if(__atomic_exchange_n(&heavyFlag_,0u,__ATOMIC_ACQ_REL)) {
+        if(now+ms(120)>heavyUntil_)heavyUntil_=now+ms(120);
+    }
     const uint8_t level=wanted(now);
     vote(now,level,busOf(level),lastBusyPermille_);
 }
@@ -550,6 +568,7 @@ uint8_t A830Dcvs::wanted(uint64_t now) const
     if(!config_.governor)return fixedLevel();
     uint8_t level=policy_;
     if(now<wakeUntil_)level=max8(level,levelAtLeast(config_.wakeBoostKhz));
+    if(now<heavyUntil_)level=max8(level,levelAtLeast(thermalPressure()?734000u:1050000u));
     if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));
     if(now<lateUntil_)level=max8(level,lateLevel_);
     level=max8(level,floor_);
@@ -562,8 +581,6 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
     if(!level || level>table_.count)return;
     if(stopped_)return;              /* annibale: an unacknowledged vote ended the changes (the target stays level_) */
     power_->setTarget(level,bus);    /* sent as HFI M9 if the GMU starts before this vote goes out */
-    if(level==level_ && bus==bus_)return;
-    if(now<retryAt_)return;
     /* bw: the bus level under KGSL's no-AB mark 0xFFFF0000 (design), or alone (annibale, section 14 row 24); the AB vote
      * replaces the mark when the GMU takes one. */
     uint32_t bw=annibale_?uint32_t(bus):bus|A830_HFI_BW_NO_AB;
@@ -571,12 +588,14 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
         const uint32_t ddr=bus<table_.ddrLevels?table_.ddrKbps[bus]:0;
         bw=abQuantize(uint32_t(uint64_t(ddr)*A830_DDR_CHANNELS*busyPermille/1000),table_.ddrKbps[table_.ddrLevels-1])|bus;
     }
+    if(level==level_ && bus==bus_ && (!config_.abVote || bw==lastBw_))return;
+    if(now<retryAt_)return;
     power_->lock();
     IOReturn result=A830ReturnNotResponding;
     /* Under the mutex no power transition runs; only an Active GMU takes a vote (asleep: target recorded above). */
     const bool active=power_->phase()==A830PowerActive;
     if(active)result=ops_.perfVote(ops_.context,level,bw);
-    if(active && result==kIOReturnSuccess)power_->noteVoted(level,bus);
+    if(active && result==kIOReturnSuccess){power_->noteVoted(level,bus);lastBw_=bw;}
     power_->unlock();
     if(!active)return;
     if(result!=kIOReturnSuccess) {
@@ -590,6 +609,9 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
     account(now);
     level_=level;bus_=bus;
     ++stats_.votes;
+    __atomic_store_n(&adreno830_status.mhz,khz(level_)/1000,__ATOMIC_RELAXED);
+    __atomic_store_n(&adreno830_status.gmu_level,level_,__ATOMIC_RELAXED);
+    __atomic_store_n(&adreno830_status.bus_level,bus_,__ATOMIC_RELAXED);
     adreno830_status_add32(&adreno830_status.votes,1);
 }
 
@@ -813,6 +835,11 @@ extern "C" void adreno830_dcvs_underruns(uint32_t total)
 extern "C" void adreno830_dcvs_submit(void)
 {
     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteSubmit();
+}
+
+extern "C" void adreno830_dcvs_heavy_submit(void)
+{
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteHeavySubmit();
 }
 
 extern "C" void adreno830_dcvs_touch(void)

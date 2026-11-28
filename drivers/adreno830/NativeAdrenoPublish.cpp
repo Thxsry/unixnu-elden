@@ -621,6 +621,8 @@ IOReturn AGXDeviceUserClient::mount(bool kernel)
         }
         if(g.ring && g.ring->memptrs() && !space->vm()->fenceSource())
             space->vm()->setFenceSource(g.ring->memptrs()+1);
+        if(g.submit && g.submit->secondaryRing() && g.submit->secondaryRing()->memptrs() && !space->vm()->secondaryFenceSource())
+            space->vm()->setSecondaryFenceSource(g.submit->secondaryRing()->memptrs()+1);
         status=box->core.open(NativeAdrenoAbiVersion,space->vm(),g.submit,g.ring,g.input_bits,g.output_bits,
             NativeAdrenoClientMaxObjects);
         if(status) {
@@ -1003,7 +1005,7 @@ IOReturn AGXDeviceUserClient::waitFence(const void *input,size_t input_size,void
         const uint64_t left=limit_us-waited;
         uint32_t observed=0;
         native_adreno_wait_outer[2]=native_adreno_wait_outer[2]+1;
-        const NativeAdrenoRingFence slept=g.ring->observeFence((uint32_t)request.fence,&g.clock,left>UINT32_MAX?UINT32_MAX:(uint32_t)left,
+        const NativeAdrenoRingFence slept=g.submit->observeFence((uint32_t)request.fence,&g.clock,left>UINT32_MAX?UINT32_MAX:(uint32_t)left,
             &observed);
         status=locked(NativeAdrenoMethodWaitFence,&poll,sizeof(poll),nullptr,0);
         if(status==kIOReturnNotReady && closing_) {status=NativeAdrenoReturnAborted;break;}   /* closed while asleep */
@@ -1043,7 +1045,7 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
      * 16 ms live-wallpaper instances cannot bypass the gate every 16 ms and pin backboardd to 28 FPS;
      * normal focal UI apps (<=10 ms EMA) keep the 16 ms ceiling with zero pacing. */
     const bool super_heavy_focal=focal_ui && g.submit && g.submit->clientIsSuperHeavy(client_id_);
-    const uint64_t throttle_limit_us=!focal_ui?950000u:(super_heavy_focal?75000u:16000u);
+    const uint64_t throttle_limit_us=!focal_ui?950000u:(super_heavy_focal?700000u:16000u);
     uint32_t retry_wait_us=0;
     const IOReturn status=NativeAdrenoSubmitWithRetry(
         [&](uint32_t *retry_fence)->IOReturn {
@@ -1060,6 +1062,7 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
                 return NativeAdrenoSubmitRetry;
             }
             IOReturn result=kIOReturnNotReady;
+            uint32_t submitted_fence=0;
             {
                 struct HighGuard {
                     NativeAdrenoSubmit *s;
@@ -1078,7 +1081,8 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
                 if(result==kIOReturnSuccess && output && output_size==sizeof(NativeAdrenoAbiSubmitReply)) {
                     NativeAdrenoAbiSubmitReply rep{};
                     memcpy(&rep,output,sizeof(rep));
-                    box_->last_submit_fence=static_cast<uint32_t>(rep.fence);
+                    submitted_fence=static_cast<uint32_t>(rep.fence);
+                    box_->last_submit_fence=submitted_fence;
                     box_->has_submit_fence=true;
                 }
                 if(result==NativeAdrenoSubmitRetry) {
@@ -1089,9 +1093,9 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
             }
             if(power)power->release();
             if(result==kIOReturnSuccess) {
-                /* The fence watchdog learns of the work in flight even when nobody waits on it (ARCHITECTURE 4.13.3). */
-                if(A830Fence *fence=A830Fence::instance())fence->submitted(g.ring->lastSubmitted());
-            } else if(g.ring->poisoned() && !recovering() && !lost()) {
+                /* The fence watchdog learns of the work in flight on the exact ring submitted (ARCHITECTURE 4.13.3). */
+                if(A830Fence *fence=A830Fence::instance())fence->submitted(submitted_fence?submitted_fence:g.ring->lastSubmitted());
+            } else if((g.ring->poisoned() || (g.submit->secondaryRing() && g.submit->secondaryRing()->poisoned())) && !recovering() && !lost()) {
                 /* The fenced WPTR write was dropped 200 times (ARCHITECTURE 4.13.2): the ring stays poisoned until the
                  * recovery restarts the CP (ARCHITECTURE 4.13.4); repeated reports coalesce. */
                 adreno830_recovery_report(A830FaultWptrFence,g.ring->wptrStats().failures);
@@ -1122,7 +1126,7 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
             /* Cap non-high-prio fence wait slices at 50 ms so we re-check promptly if high-prio becomes idle. */
             uint64_t slice=left;
             if(!high_prio && slice>50000u)slice=50000u;
-            if(g.ring->observeFence(fence,&g.clock,(uint32_t)slice,&observed)==NativeAdrenoRingFenceArgument)
+            if(g.submit->observeFence(fence,&g.clock,(uint32_t)slice,&observed)==NativeAdrenoRingFenceArgument)
                 delay_for_interval(left<350u?uint32_t(left):350u,1000);
         },
         []{return nowUs();});
@@ -1558,7 +1562,7 @@ IOReturn AGXDeviceUserClient::syncWait(const void *input,size_t input_size,void 
         const NativeAdrenoAbiSyncWait *req;
         NativeAdrenoAbiSyncWaitReply rep;
         bool eval() {
-            const uint32_t comp=fence->completed();
+            const uint64_t comp=fence->completedPair();
             const bool any=(req->flags & NativeAdrenoSyncWaitAny)!=0;
             const bool avail=(req->flags & NativeAdrenoSyncWaitAvailable)!=0;
             bool allMet=true;
@@ -1617,7 +1621,7 @@ IOReturn AGXDeviceUserClient::syncSignal(const void *input,size_t input_size,voi
         IOLockUnlock(lock_);
     }
     if(!obj)return kIOReturnNotFound;
-    const IOReturn status=obj->signalHost(req.value,fence->completed());
+    const IOReturn status=obj->signalHost(req.value,fence->completedPair());
     obj->release();
     if(status==kIOReturnSuccess)fence->poke();
     return status;
@@ -1656,7 +1660,7 @@ IOReturn AGXDeviceUserClient::submitSync(const void *input,size_t input_size,voi
         for(uint32_t i=0;i<req->signal_count;++i)if(objs[i])objs[i]->release();
         return lookupStatus;
     }
-    const uint32_t compPre=fence->completed();
+    const uint64_t compPre=fence->completedPair();
     for(uint32_t i=0;i<req->signal_count;++i) {
         const IOReturn chk=objs[i]->canAttach(req->signals[i].value,compPre);
         if(chk!=kIOReturnSuccess) {
@@ -1667,7 +1671,7 @@ IOReturn AGXDeviceUserClient::submitSync(const void *input,size_t input_size,voi
     NativeAdrenoAbiSubmitReply subReply{};
     IOReturn status=kIOReturnSuccess;
     if(req->flags & NativeAdrenoSubmitSyncNoWork) {
-        const uint32_t compNow=fence->completed();
+        const uint64_t compNow=fence->completedPair();
         subReply.fence=hasLastFence?lastFence:0u;
         for(uint32_t i=0;i<req->signal_count;++i) {
             if(hasLastFence)
@@ -1678,7 +1682,7 @@ IOReturn AGXDeviceUserClient::submitSync(const void *input,size_t input_size,voi
     } else {
         status=submit(&req->submit,sizeof(req->submit),&subReply,sizeof(subReply));
         if(status==kIOReturnSuccess) {
-            const uint32_t compNow=fence->completed();
+            const uint64_t compNow=fence->completedPair();
             const uint32_t seq=static_cast<uint32_t>(subReply.fence);
             for(uint32_t i=0;i<req->signal_count;++i)
                 (void)objs[i]->attachPoint(req->signals[i].value,seq,compNow);
@@ -2347,8 +2351,10 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     const NativeAdrenoSubmitLocks locks={nullptr,lockHook,unlockHook};
     const IOReturn attached=submit->attachLocks(&locks);
     if(attached)return attached;
-    /* An unmap waits only for the buffer's own last use (NativeAdrenoVm::noteUse): the VM reads the CP's completed fence. */
+    /* An unmap waits only for the buffer's own last use (NativeAdrenoVm::noteUse): the VM reads both rings' completed fences. */
     if(ring->memptrs())vm->setFenceSource(ring->memptrs()+1);
+    if(submit->secondaryRing() && submit->secondaryRing()->memptrs())
+        vm->setSecondaryFenceSource(submit->secondaryRing()->memptrs()+1);
     NativeAdrenoGpuPublished *service=new NativeAdrenoGpuPublished;
     if(!service || !service->init() || !service->attach(IOService::getPlatform())) {
         if(service)service->release();

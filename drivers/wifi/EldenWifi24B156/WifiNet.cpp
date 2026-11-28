@@ -739,7 +739,7 @@ int apple80211(bool set, apple80211req &rq) {
       gPowerSave = eff;
       static unsigned psLogged;
       if (psLogged++ < 16) log(6, "wifi-net: power save set req=%u eff=%u (screenOff=%u)", reqMode, eff, screenOff ? 1u : 0u);
-      nw_wifi_set_power_save(eff ? 1 : 0, 100);
+      nw_wifi_set_power_save(eff ? 1 : 0, screenOff ? 100 : 80);
       sheng_wifi_wake();
       return 0;
     }

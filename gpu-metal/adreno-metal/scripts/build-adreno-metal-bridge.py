@@ -72,7 +72,10 @@ PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / name for name in [
     '0106-v32-rotated-barriers-and-aligned-vec4.patch',
     '0107-v33-fluidity-ubwc-waitany-pool-sweep.patch',
     '0108-v33-heap-ubwc-and-client-threads.patch',
-    '0109-v33-fp16-vec4-rotate.patch']]
+    '0109-v33-fp16-vec4-rotate.patch',
+    '0110-v33-r31-fluidity-waitany-heap.patch',
+    '0111-v33-r32-m60-rotated-passrun.patch',
+    '0112-v33-r32g-m60-rebound-and-standing-fix.patch']]
 
 
 def git_tree(*steps):

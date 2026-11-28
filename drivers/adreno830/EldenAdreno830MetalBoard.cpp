@@ -14,6 +14,7 @@ extern "C" uint32_t elden_a830_metal_soc_id(void);
 extern "C" int elden_a830_metal_metadata(void **, uint64_t *);
 extern "C" IOReturn armcpu_spi_mask(uint32_t, bool);
 extern "C" void elden_a830_pwr_report(void);
+extern "C" void elden_a830_preempt_report(void);
 extern "C" void native_adreno_report_clients(void);
 extern "C" volatile uint32_t elden_a830_pwr_mask = 0;
 
@@ -326,6 +327,7 @@ extern "C" void elden_a830_metal_start(void)
             printf("ELDEN-A830-IRQ: selftest attach=%08x readback=%04x irq_count=%llu fence_irqs=%llu wake_us=%u\n",
                 test.attach_result, test.readback, static_cast<unsigned long long>(test.irq_count),
                 static_cast<unsigned long long>(test.fence_irqs), test.wake_us);
+        elden_a830_preempt_report();
     }
 }
 
@@ -385,5 +387,6 @@ extern "C" void elden_a830_perf_report(void)
             static_cast<unsigned long long>(__atomic_load_n(&status.irqs, __ATOMIC_RELAXED)),
             static_cast<unsigned long long>(__atomic_load_n(&status.fence_irqs, __ATOMIC_RELAXED)),
             static_cast<unsigned long long>(__atomic_load_n(&status.late_wakeups, __ATOMIC_RELAXED)));
+    elden_a830_preempt_report();
     elden_a830_pwr_report();
 }

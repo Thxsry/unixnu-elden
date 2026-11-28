@@ -1,0 +1,189 @@
+diff --git a/crates/metal2vulkan-runtime/src/argument_table.rs b/crates/metal2vulkan-runtime/src/argument_table.rs
+--- a/crates/metal2vulkan-runtime/src/argument_table.rs
++++ b/crates/metal2vulkan-runtime/src/argument_table.rs
+@@ -2193,7 +2193,7 @@
+     }
+     let bound = || bound_in(buffers, textures, samplers);
+     let fresh = |object: &Bound<'_>| !object.held_by().is(id);
+-    core.touch_keys(bound().filter(fresh).filter_map(Bound::key));
++    core.touch_bound_keys(bound().filter(fresh).filter_map(Bound::key));
+     let mut taken = 0;
+     for object in bound().rev().filter(fresh) {
+         // One its command buffer holds lately is held already: no other reference is taken.
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -2309,6 +2309,9 @@
+     ) {
+         for (at, used) in uses.iter().enumerate().skip(past) {
+             let key = used.key;
++            if !self.resident_only_keys.is_empty() {
++                self.resident_only_keys.retain(|&k| k != key);
++            }
+             let named = rebinds && !resident.contains(&key);
+             let before = self.touched.get(at).copied();
+             if before.map(|(touched, _)| touched) != Some(key) && self.keys.insert(key) && rebinds {
+@@ -2362,6 +2365,25 @@
+         }
+     }
+ 
++    /// Keep `keys` bound in an argument table (for lifetime and rebind holds) while marking newly
++    /// inserted keys as `resident_only_keys` until an actual command `Use` (`touch_reaching`,
++    /// `touch_draw`, or `touch_keys`) accesses them directly. Passes whose sampled texture binding
++    /// is redirected to an open rotated `pass_texture` (and that reach no unnamed/bindless
++    /// resources) then preserve the open rotated pass run instead of flushing `Step::Back`.
++    pub(super) fn touch_bound_keys(&mut self, keys: impl IntoIterator<Item = ResourceKey>) {
++        let rebinds = self.device().shared().rebinds.any();
++        for key in keys {
++            if self.keys.insert(key) {
++                if !self.resident_only_keys.contains(&key) {
++                    self.resident_only_keys.push(key);
++                }
++                if rebinds {
++                    self.hold(key);
++                }
++            }
++        }
++    }
++
+     /// `used`, a resource the encoder first made resident (`use_resource`, `use_heap`), which its
+     /// residency holds until the command buffer completes (`Residency::use_resource`): where it is
+     /// a buffer over host pages or a heap whose bytes are, hold it from the encoder's next command
+@@ -3620,8 +3642,9 @@
+     }
+ 
+     /// The unmerged `Step::Back` of what the encoder's commands wrote through the rotated shadowed
+-    /// texture of `copies`, deferred to its batch's submission (`pass_runs.rs`).
+-    pub(super) fn leave_rotated_back(&mut self, copies: &ShadowCopies) -> Option<ShadowCopy> {
++    /// texture of `copies`, deferred to its batch's submission (`pass_runs.rs`), plus whether the
++    /// shadow image currently holds all texels valid.
++    pub(super) fn leave_rotated_back(&mut self, copies: &ShadowCopies) -> Option<(ShadowCopy, bool)> {
+         self.shadows.leave_rotated_back(copies)
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/pass_runs.rs b/crates/metal2vulkan-runtime/src/pass_runs.rs
+--- a/crates/metal2vulkan-runtime/src/pass_runs.rs
++++ b/crates/metal2vulkan-runtime/src/pass_runs.rs
+@@ -189,7 +189,7 @@
+ }
+ 
+ /// Process-wide diagnostics for rotated pass runs and host-image placement checks.
+-pub fn pass_run_diagnostics() -> [u64; 16] {
++pub fn pass_run_diagnostics() -> [u64; 17] {
+     [
+         ROTATED_SEEN.load(Ordering::Relaxed),
+         ROTATED_JOINED.load(Ordering::Relaxed),
+@@ -207,6 +207,7 @@
+         ROTATED_STRIP_FILLS.load(Ordering::Relaxed),
+         ROTATED_UNTOUCHED_PASSED.load(Ordering::Relaxed),
+         ROTATED_INTO_COPIES.load(Ordering::Relaxed),
++        ROTATED_READ_REDIRECTED.load(Ordering::Relaxed),
+     ]
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -7100,7 +7100,7 @@
+                 if on_rotated.is_none() && !opens {
+                     continue;
+                 }
+-                let Some(copy) = core.leave_rotated_back(&copies) else {
++                let Some((copy, whole_valid)) = core.leave_rotated_back(&copies) else {
+                     continue;
+                 };
+                 if !matches!(copy.step, Step::Back) {
+@@ -7120,6 +7120,7 @@
+                     crate::pass_runs::note_rotated_continued();
+                 }
+                 let full_held = whole_held
++                    || whole_valid
+                     || area.is_none()
+                     || area == Some([0, 0, layout.extent[0], layout.extent[1]]);
+                 (core.command_buffer().state().pass_runs()).open(
+@@ -7267,10 +7268,16 @@
+         } else {
+             [w, h]
+         };
++        let rebinds = &self.core.device().shared().rebinds;
++        let tex_range = rebinds.host_range(key);
+         let run = self.open_rotated.iter().find(|r| {
+-            r.bytes == key
+-                && r.pixel_format == rec.pixel_format
+-                && r.stored_extent == stored_ext
++            let same_bytes = r.bytes == key
++                || tex_range.as_ref().is_some_and(|tb| {
++                    rebinds
++                        .host_range(r.bytes)
++                        .is_some_and(|rb| rb.start < tb.end && tb.start < rb.end)
++                });
++            same_bytes && r.pixel_format == rec.pixel_format && r.stored_extent == stored_ext
+         })?;
+         // For quarter-turns, require any bound runtime sampler in this stage to have symmetric
+         // S/T address modes (constexpr samplers swap S/T inside the shader variant).
+diff --git a/crates/metal2vulkan-runtime/src/render/draw_again/rebound.rs b/crates/metal2vulkan-runtime/src/render/draw_again/rebound.rs
+--- a/crates/metal2vulkan-runtime/src/render/draw_again/rebound.rs
++++ b/crates/metal2vulkan-runtime/src/render/draw_again/rebound.rs
+@@ -887,6 +887,31 @@
+             }
+             read += 1;
+         }
++        // Sync active rotated-pass read redirection (`TextureFacts::rotated_read`) across every
++        // stage, matching `refresh_bind_state()`: `refresh_changed` builds `TextureFacts` with
++        // `rotated_read: 0`, and unchanged tables can also enter/exit an open rotated run across
++        // passes. Updating `facts.rotated_read` here triggers `Reshaped` (to settle the rotated
++        // shader variant) or keeps the fast rebind path when already settled for this rotation.
++        for (stage, table) in stages.into_iter().zip(tables) {
++            let Some(state) = live.state.stages.get_mut(&stage) else {
++                continue;
++            };
++            for (&index, bound) in &mut state.textures {
++                let metal2vulkan::bind::BoundTexture::Texture { facts, .. } = bound else {
++                    continue;
++                };
++                let desired = if self.open_rotated.is_empty() {
++                    0
++                } else {
++                    table
++                        .textures
++                        .get(&index)
++                        .and_then(|tex| self.find_rotated_read(tex, table))
++                        .map_or(0, |run| run.rotation)
++                };
++                reshape.field(&mut facts.rotated_read, desired);
++            }
++        }
+         live.read_from
+             .read_again(stamps, (interface, || pipeline.held()), moved);
+         // Read now, whatever the draw does next: a draw that takes every step from here finds
+diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
+--- a/crates/metal2vulkan-runtime/src/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/shadow.rs
+@@ -4448,8 +4448,11 @@
+ 
+     /// The unmerged `Step::Back` copy back of what the encoder's commands wrote through the rotated
+     /// shadowed texture of `copies`, left to its batch's submission (`pass_runs.rs`), after which
+-    /// the shadow image stays carried for any following pass of the run.
+-    pub(super) fn leave_rotated_back(&mut self, copies: &ShadowCopies) -> Option<ShadowCopy<M>> {
++    /// the shadow image stays carried for any following pass of the run. Also returns whether the
++    /// entire shadow image holds valid up-to-date texels (`Standing::Current`, `held == None`,
++    /// `stale == None`) so partial-scissor `LoadAction::Load` passes still expose `pass_texture`
++    /// for mid-frame rotated-read redirection.
++    pub(super) fn leave_rotated_back(&mut self, copies: &ShadowCopies) -> Option<(ShadowCopy<M>, bool)> {
+         let key = copies.shadow_key;
+         let i = self
+             .entries
+@@ -4459,9 +4462,12 @@
+         if !entry.dirty || entry.merge.is_some() || entry.two_ways {
+             return None;
+         }
++        let whole_valid = entry.standing == Standing::Current
++            && entry.held.is_none()
++            && entry.stale.is_none();
+         let mut copies = Vec::new();
+         self.copy_back(i, &mut copies);
+-        copies.pop()
++        copies.pop().map(|copy| (copy, whole_valid))
+     }
+ 
+     /// The copies to record, in order, before a command that uses the shadowed textures

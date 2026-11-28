@@ -242,7 +242,9 @@ static id clientDevice(unsigned port) {
         if (auto entryID = (int (*)(unsigned, uint64_t *))dlsym(iokit, "IORegistryEntryGetRegistryEntryID")) entryID(port, &registryID);
     }
     // IOSurfaces this GPU reads or writes must be plain rows, as in the render server.
+    setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
     CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+    CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
 #if TARGET_OS_OSX
     if (geteuid() == 0 && getenv("NATIVE_METAL_PRIMER")) {
         const std::string root = systemcache::writerDirectory();

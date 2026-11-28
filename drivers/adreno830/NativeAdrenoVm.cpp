@@ -443,7 +443,7 @@ IOReturn NativeAdrenoVm::detach()
         attached_=false;regions_[0]={};regions_[1]={};context_=nullptr;kit_streams_=nullptr;has_programmer_=false;
         sync_after_map_=false;
         capacity_=0;changes_=nullptr;change_cap_=0;mappings_=nullptr;mapping_cap_=0;
-        rb_root_[0]=rb_root_[1]=kNil;stream_count_=0;window_count_=0;fence_=nullptr;
+        rb_root_[0]=rb_root_[1]=kNil;stream_count_=0;window_count_=0;fence_=nullptr;fence1_=nullptr;
     }
     lockFree(lock_);lock_=nullptr;
     return kIOReturnSuccess;
@@ -746,9 +746,20 @@ IOReturn NativeAdrenoVm::mapClient(NativeAdrenoMemory *memory,uint64_t iova,unsi
 bool NativeAdrenoVm::completed(uint64_t fence) const
 {
     if(!fence)return true;
-    if(!fence_)return false;
-    const uint32_t done=__atomic_load_n(fence_,__ATOMIC_ACQUIRE);
-    return int32_t(done-uint32_t(fence))>=0;
+    /* Packed dual-ring last_use: low 32 bits = RB0 31-bit seqno, high 32 bits = RB1 31-bit seqno. */
+    const uint32_t s0=uint32_t(fence & 0x7FFFFFFFu);
+    const uint32_t s1=uint32_t((fence >> 32) & 0x7FFFFFFFu);
+    if(s0) {
+        if(!fence_)return false;
+        const uint32_t done0=__atomic_load_n(fence_,__ATOMIC_ACQUIRE);
+        if(int32_t((done0-s0)<<1)<0)return false;
+    }
+    if(s1) {
+        if(!fence1_)return false;
+        const uint32_t done1=__atomic_load_n(fence1_,__ATOMIC_ACQUIRE);
+        if(int32_t((done1-s1)<<1)<0)return false;
+    }
+    return true;
 }
 
 IOReturn NativeAdrenoVm::unmap(uint64_t handle)
@@ -895,13 +906,29 @@ void NativeAdrenoVm::setFenceSource(const volatile uint32_t *completed)
 {
     lock();fence_=completed;unlock();
 }
+void NativeAdrenoVm::setSecondaryFenceSource(const volatile uint32_t *completed1)
+{
+    lock();fence1_=completed1;unlock();
+}
 IOReturn NativeAdrenoVm::noteUse(uint64_t handle,uint64_t fence)
 {
     if(!attached_)return kIOReturnNotReady;
     VM_LOCKED;
     if(poisoned_)return kIOReturnNotReady;
     Mapping *record=find(handle);if(!record || !fence)return kIOReturnBadArgument;
-    if(!record->last_use || int32_t(uint32_t(fence)-uint32_t(record->last_use))>0)record->last_use=fence;
+    const uint32_t f32=uint32_t(fence);
+    const uint32_t ring=(f32>>31)&1u;
+    const uint32_t seq=f32&0x7FFFFFFFu;
+    if(!seq)return kIOReturnBadArgument;
+    if(ring==0) {
+        const uint32_t cur0=uint32_t(record->last_use & 0x7FFFFFFFu);
+        if(!cur0 || int32_t((seq-cur0)<<1)>0)
+            record->last_use=(record->last_use & ~uint64_t(0xFFFFFFFFull)) | uint64_t(seq);
+    } else {
+        const uint32_t cur1=uint32_t((record->last_use >> 32) & 0x7FFFFFFFu);
+        if(!cur1 || int32_t((seq-cur1)<<1)>0)
+            record->last_use=(record->last_use & uint64_t(0xFFFFFFFFull)) | (uint64_t(seq) << 32);
+    }
     return kIOReturnSuccess;
 }
 uint64_t NativeAdrenoVm::lastUse(uint64_t handle) const

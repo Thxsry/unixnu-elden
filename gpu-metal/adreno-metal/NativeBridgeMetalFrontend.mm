@@ -794,10 +794,15 @@ __attribute__((weak)) volatile uint32_t native_prime_scope;              // 0 no
 }
 #endif
 static void refuseSurface(uint32_t step,IOSurfaceRef surface,MTLTextureDescriptor *d,NSUInteger plane,uint64_t offset,uint64_t row) {
- gSurfaceRefusals++;
+ const uint32_t n=++gSurfaceRefusals;
  SurfaceRefusal r={step,surface?IOSurfaceGetPixelFormat(surface):0,surface?(uint32_t)IOSurfaceGetPlaneCount(surface):0,(uint32_t)plane,
                    d?(uint32_t)d.pixelFormat:0,offset,row,surface?IOSurfaceGetAllocSize(surface):0,d?d.width:0,d?d.height:0,
                    surface?IOSurfaceGetWidth(surface):0,surface?IOSurfaceGetHeight(surface):0,textureRotation(d),textureFlag(d,"framebufferOnly")};
+ if(step<=3 && (n<=8 || (n&63)==0))
+  NBLOG(@"refuseSurface step=%u n=%u sf=%#x planes=%u/%u pf=%u off=%llu row=%llu alloc=%llu d=%lux%lu s=%lux%lu rot=%llu fbo=%u",
+        r.step,n,r.format,r.plane,r.planes,r.pixelFormat,(unsigned long long)r.offset,(unsigned long long)r.row,
+        (unsigned long long)r.allocation,(unsigned long)r.width,(unsigned long)r.height,
+        (unsigned long)r.surfaceWidth,(unsigned long)r.surfaceHeight,(unsigned long long)r.rotation,(unsigned)r.framebufferOnly);
  std::lock_guard<std::mutex> lock(gProblemLock);gSurfaceLastRefusal=r;
 }
 static void noteFormat(uint32_t format,bool made) {
@@ -4040,9 +4045,10 @@ static void nbVerifyStanding(NBTexture *texture) {
  }
 }
 static void scanoutSeedBump(NSSet *surfaces) {
+ const uint64_t minPixels=isRenderServer()?2000000ull:16384ull;
  for(NBTexture *texture in surfaces) {
   IOSurfaceRef surface=texture.surface;
-  if(!surface || (uint64_t)IOSurfaceGetWidth(surface)*IOSurfaceGetHeight(surface)<2000000)continue;
+  if(!surface || (uint64_t)IOSurfaceGetWidth(surface)*IOSurfaceGetHeight(surface)<minPixels)continue;
   const uint64_t began=nowUs();
   uint32_t seed=0;
   if(texture->_externalStanding) {
@@ -5883,10 +5889,9 @@ static char kUserDictionaryKey;
  // deadlock checks. The queue's completionQueue routes completed handlers only.
  if(kernelGate) {
   [self waitKernelAccepted];
-  if(!isRenderServer() && scanoutSeedBumpOn() && !self.failedLocally && _writtenSurfaces.count && !_seedBumped) {
-   _seedBumped=YES;
-   scanoutSeedBump(_writtenSurfaces);
-  }
+  /* Do NOT bump IOSurface seed or set _seedBumped in -didSchedule: waitKernelAccepted only
+   * guarantees the IB entered the kernel FIFO, not GPU completion (especially with 2-ring HW
+   * preemption where RB0 can preempt RB1). -finish bumps the seed once the GPU fence retires. */
  }
  run();
 }
@@ -5894,13 +5899,13 @@ static char kUserDictionaryKey;
 - (void)waitKernelAccepted {
  const uint64_t began=nowUs();
  const auto probe=nativeScanoutPending();
- uint64_t signal[3]={};bool installed=false;uint64_t published=0;bool first=true,waited=false;
+ uint64_t signal[3]={};bool installed=false;uint64_t published=0;bool first=true,waited=false;unsigned spins=0;
  while(probe && nowUs()-began<50000) {
-  if(!signal[2] && !nmb_command_buffer_scanout_submission_signal(_handle,signal)){signal[2]=0;first=false;waited=true;usleep(25);continue;}
+  if(!signal[2] && !nmb_command_buffer_scanout_submission_signal(_handle,signal)){signal[2]=0;first=false;waited=true;if(spins++<4)sched_yield();else usleep(10);continue;}
   if(first && !published)gGateFirstHit++;else if(waited && !published)gGateWaited++;
   if(!published)published=nowUs();
   if(probe(signal[0],signal[1],signal[2])){installed=true;break;}
-  usleep(50);
+  if(spins++<4)sched_yield();else usleep(15);
  }
  // The two phases: until the runtime published the batch's Vulkan submission, then until Turnip installed it in the native FIFO.
  const uint64_t end=nowUs(),pub=(published?published:end)-began,pend=published?end-published:0;
@@ -5961,7 +5966,14 @@ static char kUserDictionaryKey;
  self.wallpaperOutput=nil;
  @synchronized(gInFlight){[gInFlight removeObject:self];}
  // Surfaces this command buffer kept alive may now have no other owner: their held imports go.
- trimHeldImports(false);
+ // Rate-limit routine import pruning off every 8.3ms frame completion (keep <=250ms responsiveness).
+ {
+  static std::atomic<uint64_t> lastTrimUs{0};
+  const uint64_t tNow=nowUs();
+  uint64_t prev=lastTrimUs.load(std::memory_order_relaxed);
+  if(tNow>=prev+250000ull && lastTrimUs.compare_exchange_strong(prev,tNow,std::memory_order_relaxed))
+   trimHeldImports(false);
+ }
  frontStage(traceNumber,self.commitIndex,11);
  // A local refusal never reaches the runtime's completion: its runtime command buffer, which holds every resource its encoders
  // recorded, goes now, as Metal releases a failed command buffer's resources once it completes with its error, however long the
@@ -8974,12 +8986,12 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
   if(nmb_device_texture_counts_ext(gDevice,tce))
    row("Lb rw %llu pl %llu ex %llu lz %llu/%llu ap %llu st %llu/%llu",(ull)tce[0],(ull)tce[1],(ull)tce[2],
     (ull)tce[3],(ull)tce[4],(ull)tce[5],(ull)tce[6],(ull)tce[7]);
-  uint64_t prc[16]={};
+  uint64_t prc[17]={};
   if(nmb_device_pass_run_counts(prc)) {
    row("Lr rot %llu/%llu/%llu cmp %llu/%llu rej %llx pl %llu/%llu",(ull)prc[0],(ull)prc[1],(ull)prc[2],
     (ull)prc[3],(ull)prc[4],(ull)prc[5],(ull)prc[6],(ull)prc[7]);
-   row("Lrb end %llu/%llu/%llu/%llu m%llx stp %llu ut %llu in %llu",(ull)prc[8],(ull)prc[9],(ull)prc[10],
-    (ull)prc[11],(ull)prc[12],(ull)prc[13],(ull)prc[14],(ull)prc[15]);
+   row("Lrb end %llu/%llu/%llu/%llu m%llx stp %llu ut %llu in %llu rr %llu",(ull)prc[8],(ull)prc[9],(ull)prc[10],
+    (ull)prc[11],(ull)prc[12],(ull)prc[13],(ull)prc[14],(ull)prc[15],(ull)prc[16]);
   }
   // Textures over host pages at rows or offsets this GPU's linear images cannot take: how many, MiB, the largest and who made it.
   {

@@ -1732,12 +1732,18 @@ struct EldenLatchProbe {
             return false;
         qseedVer[0] = vig[0].read(0xa00);
         qseedVer[1] = vig[1].read(0xa00);
-        IOLog("ELDEN-DPU-QSEED: vig0_ver=%#x vig1_ver=%#x csc=%#x/%#x op=%#x/%#x\n",
+        unsigned qm = 0;
+        if (PE_parse_boot_argn("dpu-qseed", &qm, sizeof(qm)) && qm <= 5u)
+            __atomic_store_n(&gEldenQseedMode, qm, __ATOMIC_RELEASE);
+        IOLog("ELDEN-DPU-QSEED: vig0_ver=%#x vig1_ver=%#x csc=%#x/%#x op=%#x/%#x dir_w=%#x/%#x mode=%u\n",
               qseedVer[0], qseedVer[1], vig[0].read(0x1a00), vig[1].read(0x1a00),
-              vig[0].read(0xa04), vig[1].read(0xa04));
+              vig[0].read(0xa04), vig[1].read(0xa04), vig[0].read(0xa60), vig[1].read(0xa60),
+              __atomic_load_n(&gEldenQseedMode, __ATOMIC_RELAXED));
         return true;
     }
     uint32_t qseedVer[2] = {0, 0};
+    uint32_t lastQseedMode = UINT32_MAX;
+    static volatile uint32_t gEldenQseedMode;
 
     bool smmuIdentity() const
     {
@@ -1808,7 +1814,7 @@ struct EldenLatchProbe {
     // Program VIG0/VIG1 SSPP source geometry, pixel-extension, CSC10 bypass, and QSEED3LITE v3.4 scaler.
     // All registers are double-buffered behind CTL0_FLUSH (bits 0|1) and latch atomically on VBlank.
     static void programPipeGeometry(EldenRouteRegion &v, unsigned i, uint32_t srcW, uint32_t srcH,
-                                    uint32_t stride, uint32_t fmt)
+                                    uint32_t stride, uint32_t fmt, uint32_t qm)
     {
         const uint32_t halfSrcW = srcW / 2u;
         const uint32_t srcSize = (srcH << 16) | halfSrcW;
@@ -1834,9 +1840,11 @@ struct EldenLatchProbe {
 
         // Pixel extension + QSEED3LITE v3.4 scaler at +0xa00 (verified against Qualcomm sde_plane.c & dpu_hw_util.c).
         if (scaled) {
+            const bool symFtch = (qm >= 2u && qm <= 5u && halfSrcW >= 8u);
+            const uint32_t leftFtch = (i == 1u && symFtch) ? 4u : 0u;
             const uint32_t rightFtch = (i == 0u && halfSrcW >= 8u) ? 4u : 0u;
-            const uint32_t lrPe = (rightFtch << 24);
-            const uint32_t reqW = halfSrcW + rightFtch;
+            const uint32_t lrPe = (leftFtch << 8) | (rightFtch << 24);
+            const uint32_t reqW = halfSrcW + leftFtch + rightFtch;
             const uint32_t reqSize = (srcH << 16) | reqW;
             store(v, 0x100, lrPe);     // SW_PIX_EXT_C0_LR
             store(v, 0x104, 0u);       // SW_PIX_EXT_C0_TB
@@ -1850,21 +1858,36 @@ struct EldenLatchProbe {
 
             const uint32_t stepX = uint32_t(((uint64_t(1u << 21) * srcW + 952u) / 1904u) & 0xffffffu);
             const uint32_t stepY = uint32_t(((uint64_t(1u << 21) * srcH + 1520u) / 3040u) & 0xffffffu);
-            store(v, 0xa90, 0u);       // QSEED3_PHASE_INIT_Y_H
-            store(v, 0xa94, 0u);       // QSEED3_PHASE_INIT_Y_V
-            store(v, 0xa98, 0u);       // QSEED3_PHASE_INIT_UV_H
-            store(v, 0xa9c, 0u);       // QSEED3_PHASE_INIT_UV_V
-            store(v, 0xa10, stepX);    // QSEED3_PHASE_STEP_Y_H
-            store(v, 0xa14, stepY);    // QSEED3_PHASE_STEP_Y_V
-            store(v, 0xa18, stepX);    // QSEED3_PHASE_STEP_UV_H
-            store(v, 0xa1c, stepY);    // QSEED3_PHASE_STEP_UV_V
-            store(v, 0xa20, 0x02040204u); // QSEED3_PRELOAD (QSEED4/v3.4: H=4, V=2)
-            store(v, 0xa40, reqSize);  // QSEED3_SRC_SIZE_Y_RGB_A
-            store(v, 0xa44, reqSize);  // QSEED3_SRC_SIZE_UV
-            store(v, 0xa48, dstSize);  // QSEED3_DST_SIZE
-            store(v, 0xa4c, 0u);       // QSEED3_COEF_LUT_CTRL (bilinear needs no LUT)
-            // BIT(0)=enable, (3<<16)=Y/RGB DPU_SCALE_BIL, BIT(31)=blend_cfg=1, BIT(14)=!DX
-            store(v, 0xa04, isDx10 ? 0x80030001u : 0x80034001u);
+            const bool candB = (qm == 3u || qm == 5u);
+            const uint32_t phaseInitH = (i == 1u && symFtch && candB) ? ((leftFtch << 15) & 0x1fffffu) : 0u;
+            const uint32_t preloadH = (i == 1u && symFtch && !candB) ? (4u + leftFtch) : 4u;
+            const uint32_t preloadVal = (2u << 24) | (preloadH << 16) | (2u << 8) | preloadH;
+            store(v, 0xa90, phaseInitH); // QSEED3_PHASE_INIT_Y_H
+            store(v, 0xa94, 0u);         // QSEED3_PHASE_INIT_Y_V
+            store(v, 0xa98, phaseInitH); // QSEED3_PHASE_INIT_UV_H
+            store(v, 0xa9c, 0u);         // QSEED3_PHASE_INIT_UV_V
+            store(v, 0xa10, stepX);      // QSEED3_PHASE_STEP_Y_H
+            store(v, 0xa14, stepY);      // QSEED3_PHASE_STEP_Y_V
+            store(v, 0xa18, stepX);      // QSEED3_PHASE_STEP_UV_H
+            store(v, 0xa1c, stepY);      // QSEED3_PHASE_STEP_UV_V
+            store(v, 0xa20, preloadVal); // QSEED3_PRELOAD (QSEED4/v3.4: H=4[+leftFtch], V=2)
+            store(v, 0xa40, reqSize);    // QSEED3_SRC_SIZE_Y_RGB_A
+            store(v, 0xa44, reqSize);    // QSEED3_SRC_SIZE_UV
+            store(v, 0xa48, dstSize);    // QSEED3_DST_SIZE
+            store(v, 0xa4c, 0u);         // QSEED3_COEF_LUT_CTRL (hardcoded silicon modes need no LUT)
+            uint32_t opMode;
+            if (qm == 1u || qm == 2u || qm == 3u) {
+                store(v, 0xa60, 0xffu);  // QSEED3L_DIR_FILTER_WEIGHT
+                // 2D_4X4 + dir_en, blend_cfg=0 (circular), BIT(14)=!DX
+                opMode = isDx10 ? 0x00000011u : 0x00004011u;
+            } else if (qm == 4u || qm == 5u) {
+                // 2D_CIR, blend_cfg=0, BIT(14)=!DX
+                opMode = isDx10 ? 0x00010001u : 0x00014001u;
+            } else {
+                // Default bilinear: BIT(0)=enable, (3<<16)=DPU_SCALE_BIL, BIT(31)=blend_cfg=1, BIT(14)=!DX
+                opMode = isDx10 ? 0x80030001u : 0x80034001u;
+            }
+            store(v, 0xa04, opMode);
         } else {
             store(v, 0x100, 0u);       // SW_PIX_EXT_C0_LR
             store(v, 0x104, 0u);       // SW_PIX_EXT_C0_TB
@@ -1903,11 +1926,13 @@ struct EldenLatchProbe {
         const uint32_t prevW = (prevSize & 0xffffu) * 2u;
         const uint32_t prevH = (prevSize >> 16) & 0xffffu;
         const uint32_t prevStride = vig[0].read(0x24) & 0xffffu;
-        const bool geomChanged = (targetW != prevW || targetH != prevH || targetStride != prevStride);
+        const uint32_t curQm = __atomic_load_n(&gEldenQseedMode, __ATOMIC_ACQUIRE);
+        const uint32_t prevQm = (lastQseedMode <= 5u) ? lastQseedMode : 0u;
+        const bool geomChanged = (targetW != prevW || targetH != prevH || targetStride != prevStride || curQm != lastQseedMode);
         result.staged = true;
         if (geomChanged) {
-            programPipeGeometry(vig[0], 0, targetW, targetH, targetStride, targetFmt);
-            programPipeGeometry(vig[1], 1, targetW, targetH, targetStride, targetFmt);
+            programPipeGeometry(vig[0], 0, targetW, targetH, targetStride, targetFmt, curQm);
+            programPipeGeometry(vig[1], 1, targetW, targetH, targetStride, targetFmt, curQm);
         } else if (targetFmt != prevFmt) {
             store(vig[0], 0x30, targetFmt);
             store(vig[1], 0x30, targetFmt);
@@ -1923,10 +1948,11 @@ struct EldenLatchProbe {
             result.pending = ctl.read(kCtlFlush);
             result.state = "submitted";
             result.sent = true;
+            lastQseedMode = curQm;
         } else {
             if (geomChanged) {
-                programPipeGeometry(vig[0], 0, prevW, prevH, prevStride, prevFmt);
-                programPipeGeometry(vig[1], 1, prevW, prevH, prevStride, prevFmt);
+                programPipeGeometry(vig[0], 0, prevW, prevH, prevStride, prevFmt, prevQm);
+                programPipeGeometry(vig[1], 1, prevW, prevH, prevStride, prevFmt, prevQm);
             } else if (targetFmt != prevFmt) {
                 store(vig[0], 0x30, prevFmt);
                 store(vig[1], 0x30, prevFmt);
@@ -1999,6 +2025,8 @@ struct EldenLatchProbe {
         return false;
     }
 };
+
+volatile uint32_t EldenLatchProbe::gEldenQseedMode = 0u;
 
 static void eldenProbePrintFlip(const char *name, const EldenProbeFlip &r)
 {
@@ -2563,7 +2591,7 @@ extern "C" void elden_panel_latch_report(void)
 // ---------------------------------------------------------------------------
 namespace {
 constexpr IOPhysicalAddress64 kDpuSmmu = 0x15000000;
-constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = 4, kDpuSlotBytes = 32U << 20,
+constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = 4, kDpuSlotBytes = 64U << 20,
                    kDpuSlotTables = kDpuSlotBytes >> 21;
 constexpr uint32_t kDpuFaults = 0xc00001feU;
 IOMemoryMap *gDpuSmmuMap;

@@ -1,0 +1,273 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Round 31B: Interactive 120 Hz CPU fluidity + active screen-on power:
+# - Live lock-free perfcontrol v10 .csw hook boosting UI/RT/AboveUI on active-UI cold Prime or >=2ms UI starvation (zero idle ping-pong);
+# - Pre-warm Prime (NCC1 >= 2842 MHz) BEFORE unparking (eliminates 1017 MHz Prime trap);
+# - Unlock single-thread Prime peak (3.28-4.32 GHz) for Spotlight/app launch/Metal encode;
+# - Fix touch_until 500->350ms overwrite, extend touch window to 850ms, restore flip_until NCC0 floor (1997-2496 MHz),
+#   remove CPU0 <35% blindfold during active UI, remove upward slew cap during active UI, 10ms active / 50ms static tick;
+# - Screen-on Prime-only CL5 when parked (rec_mask == 0x3Fu) + 1.0ms Silver C4 floor for passive video + 768 MHz static NCC0.
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -166,6 +166,7 @@
+ extern volatile uint64_t native_ufs_last_io_ticks __attribute__((weak_import));
+ extern volatile uint32_t sm8750_rpmh_drv2_owner __attribute__((weak_import));
+ extern volatile uint64_t elden_cpugov_interactive_until_abs __attribute__((weak_import));
++extern volatile uint32_t elden_cpugov_rec_mask __attribute__((weak_import));
+ 
+ TUNABLE(uint32_t, elden_psci_idle_boot_mode, "elden-psci-idle", 7u);
+ uint32_t elden_psci_idle_mode = 7u;
+@@ -235,17 +236,21 @@
+ 			interactive = (now < iuntil);
+ 		}
+ 	}
+-	/* Round 25: aggressive C4(560/686us)+CL5+SS3 when dark; while screen-on, inhibit C4 during
+-	 * active touch/UI bursts, raise idle C4 floor to 2.5ms, and never enter CL5 (stops Prime L2 thrash). */
+-	const uint64_t min_c4 = scr_off ? ((cpu < 6u) ? 10752ULL : 13171ULL) : 48000ULL;
++	/* Round 31: aggressive C4(560/686us)+CL5+SS3 when dark; while screen-on, inhibit C4 during
++	 * active touch/UI bursts, use 1.0ms non-interactive C4 floor (allows Silver C4 on passive 60fps video),
++	 * and allow Prime-only CL5 when scheduler-parked (rec_mask == 0x3Fu, zero L2 thrash). */
++	const uint64_t min_c4 = scr_off ? ((cpu < 6u) ? 10752ULL : 13171ULL) : 19200ULL;
+ 	const uint32_t mask = __atomic_or_fetch(&elden_psci_idle_mask, bit, __ATOMIC_ACQ_REL);
+ 	uint32_t state = 0u;
+ 	if (!(mode & 8u) || scr_off) {
+ 		if ((mode & 1u) && !interactive && rem_ticks >= min_c4) {
+ 			state = 0x00000004u;
+ 		}
+-		if ((mode & 2u) && scr_off && __atomic_load_n(&elden_psci_osi_ok, __ATOMIC_ACQUIRE) &&
+-		    (mask & cl_mask) == cl_mask && rem_ticks >= 175565ULL) { /* 9144us, screen-off only */
++		const bool prime_parked_cl5 = (!scr_off && cpu >= 6u && !interactive &&
++		    &elden_cpugov_rec_mask != NULL &&
++		    __atomic_load_n(&elden_cpugov_rec_mask, __ATOMIC_ACQUIRE) == 0x3Fu);
++		if ((mode & 2u) && (scr_off || prime_parked_cl5) && __atomic_load_n(&elden_psci_osi_ok, __ATOMIC_ACQUIRE) &&
++		    (mask & cl_mask) == cl_mask && rem_ticks >= 175565ULL) { /* 9144us */
+ 			state = 0x01000054u;
+ 		}
+ 		if ((mode & 4u) && __atomic_load_n(&elden_psci_osi_ok, __ATOMIC_ACQUIRE) &&
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -941,9 +941,39 @@
+ 
+ static volatile uint32_t elden_cpugov_wake_req;
+ volatile uint64_t elden_cpugov_interactive_until_abs = 0ULL;
++volatile uint32_t elden_cpugov_rec_mask = 0xFFu;
++static volatile uint32_t elden_cpugov_active_ui = 0u;
++static volatile uint64_t elden_cpugov_ui_csw_until_abs = 0ULL;
+ static volatile uint64_t elden_cpugov_wi_until_ms = 0ULL;
+ static volatile uint64_t elden_cpugov_wi_last_wake_ms = 0ULL;
+ void elden_cpugov_wake_kick(void);
++static void
++elden_perfctl_csw(perfcontrol_event event __unused, uint32_t cpu_id, uint64_t timestamp,
++    uint32_t flags __unused, struct perfcontrol_thread_data *offcore __unused,
++    struct perfcontrol_thread_data *oncore,
++    struct perfcontrol_cpu_counters *cpu_counters __unused, uint64_t *timeout_ticks __unused)
++{
++	if (!oncore || adreno830_screen_off() != 0u) {
++		return;
++	}
++	const perfcontrol_class_t cls = oncore->perfctl_class;
++	if (cls != PERFCONTROL_CLASS_REALTIME && cls != PERFCONTROL_CLASS_UI && cls != PERFCONTROL_CLASS_ABOVEUI) {
++		return;
++	}
++	/* Lock-free IRQ-safe boost ONLY during active touch/flip UI (prevents idle Prime ping-pong)
++	 * or real >=2ms runnable starvation on UI/AboveUI threads. */
++	const bool act_ui = (__atomic_load_n(&elden_cpugov_active_ui, __ATOMIC_RELAXED) != 0u);
++	const bool cold_prime_ui = (act_ui && cpu_id >= 6u && elden_cpugov.cur[1] < 8u);
++	const bool starved_ui = (cls != PERFCONTROL_CLASS_REALTIME &&
++	    oncore->scheduling_latency_at_same_basepri >= 38400ULL);
++	if (cold_prime_ui || starved_ui) {
++		const uint64_t until = timestamp + 19200ULL * 80ULL;
++		if (until > __atomic_load_n(&elden_cpugov_ui_csw_until_abs, __ATOMIC_RELAXED)) {
++			__atomic_store_n(&elden_cpugov_ui_csw_until_abs, until, __ATOMIC_RELEASE);
++		}
++		__atomic_fetch_add(&elden_cpugov.wi_notifies, 1u, __ATOMIC_RELAXED);
++	}
++}
+ static void
+ elden_work_interval_notify(perfcontrol_state_t state __unused, perfcontrol_work_interval_t wi)
+ {
+@@ -1057,10 +1087,12 @@
+ 	uint32_t cur_rec = 0xFFu;
+ 	uint64_t prime_idle_since = 0ull;
+ 	elden_cpugov.rec_mask = cur_rec;
++	__atomic_store_n(&elden_cpugov_rec_mask, cur_rec, __ATOMIC_RELEASE);
+ 	if (turbo_mode) {
+ 		static struct sched_perfcontrol_callbacks elden_perfctl_cb = {
+-			.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_2,
++			.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_10,
+ 			.work_interval_notify = elden_work_interval_notify,
++			.csw = elden_perfctl_csw,
+ 		};
+ 		sched_perfcontrol_register_callbacks(&elden_perfctl_cb, 0);
+ 	}
+@@ -1074,6 +1106,7 @@
+ 				sched_perfcontrol_update_recommended_cores(0xFFu);
+ 				cur_rec = 0xFFu;
+ 				elden_cpugov.rec_mask = cur_rec;
++				__atomic_store_n(&elden_cpugov_rec_mask, cur_rec, __ATOMIC_RELEASE);
+ 			}
+ 			if (elden_scmi_lock_take(100)) {
+ 				bool b = false;
+@@ -1095,15 +1128,22 @@
+ 		const uint32_t cur_touch = __atomic_load_n(&pagani_input_touch_events, __ATOMIC_RELAXED);
+ 		if (cur_touch != seen_touch) {
+ 			seen_touch = cur_touch;
+-			touch_until = now + (turbo_mode ? 350ull : 1500ull);
++			const uint64_t next_t = now + (turbo_mode ? 850ull : 1500ull);
++			if (next_t > touch_until) { touch_until = next_t; }
+ 		}
+ 		const uint32_t cur_flips = __atomic_load_n(&native_legacy_direct[0], __ATOMIC_RELAXED);
+ 		const uint32_t cur_gpu = adreno830_cpu_hint();
+ 		if (cur_flips != seen_flips || cur_gpu != seen_gpu) {
+ 			seen_flips = cur_flips;
+ 			seen_gpu = cur_gpu;
+-			flip_until = now + (turbo_mode ? 80ull : 500ull);
+-		}
++			flip_until = now + (turbo_mode ? 200ull : 500ull);
++		}
++		const uint64_t ui_csw_until = cur_scr_off ? 0ULL :
++		    __atomic_load_n(&elden_cpugov_ui_csw_until_abs, __ATOMIC_ACQUIRE);
++		const bool ui_csw_active = (!cur_scr_off && ui_csw_until != 0ULL &&
++		    mach_absolute_time() < ui_csw_until);
++		__atomic_store_n(&elden_cpugov_active_ui, (!cur_scr_off && (now < touch_until || now < flip_until)) ? 1u : 0u, __ATOMIC_RELAXED);
++		const bool ui_active = (!cur_scr_off && (now < touch_until || now < flip_until || ui_csw_active));
+ 
+ 		unsigned b0 = 0, b0_heavy = 0, b1 = 0, b1_heavy = 0;
+ 		unsigned max_pct0 = 0, max_pct1 = 0;
+@@ -1128,7 +1168,7 @@
+ 				prev_act[c] = act1;
+ 				prev_idle[c] = idle_t;
+ 				if (c < 6) {
+-					const unsigned eff_pct = (c == 0u && pct < 35u) ? 0u : pct;
++					const unsigned eff_pct = (c == 0u && !ui_active && pct < 35u) ? 0u : pct;
+ 					if (eff_pct > max_pct0) { max_pct0 = eff_pct; }
+ 					if (eff_pct >= 25u) { b0++; }
+ 					if (eff_pct >= 60u) { b0_heavy++; }
+@@ -1162,14 +1202,14 @@
+ 			}
+ 			if (b1 >= 1u) {
+ 				busy1_streak++;
+-				/* Require >=2 ticks (40 ms) before leaving 1018 MHz, >=4 ticks (80 ms) before high Prime OPP. */
+-				if (busy1_streak >= 2u) {
+-					act1_until = (act1_until > now + 120ull) ? act1_until : (now + 120ull);
++				/* Round 31: instant Prime step on active UI/touch/flip; unlock single-thread 3.88-4.32 GHz. */
++				if (busy1_streak >= (ui_active ? 1u : 2u)) {
++					act1_until = (act1_until > now + 160ull) ? act1_until : (now + 160ull);
+ 				}
+-				if (!scr_off && (busy1_streak >= 4u || (now < touch_until && b1_heavy >= 1u && busy1_streak >= 2u))) {
+-					high1_until = (high1_until > now + 140ull) ? high1_until : (now + 140ull);
++				if (!scr_off && (busy1_streak >= 3u || (ui_active && b1_heavy >= 1u))) {
++					high1_until = (high1_until > now + 180ull) ? high1_until : (now + 180ull);
+ 				}
+-				if (!scr_off && b1_heavy >= 2u && busy1_streak >= 12u && elden_cpugov.cpu1_deci < 680) {
++				if (!scr_off && ((ui_active && b1_heavy >= 1u && busy1_streak >= 2u) || (b1_heavy >= 2u && busy1_streak >= 8u)) && elden_cpugov.cpu1_deci < 720) {
+ 					load1_until = now + 200ull;
+ 				}
+ 			} else {
+@@ -1273,7 +1313,7 @@
+ 		const uint64_t wi_until = cur_scr_off ? 0ull : __atomic_load_n(&elden_cpugov_wi_until_ms, __ATOMIC_ACQUIRE);
+ 		if (turbo_mode) {
+ 			const bool need_prime = (now < boot_until) ||
+-			    (!cur_scr_off && (now < touch_until || now < wi_until || now < high0_until ||
++			    (!cur_scr_off && (now < touch_until || now < flip_until || now < wi_until || now < high0_until ||
+ 			        now < load0_until || now < act1_until || now < high1_until || now < load1_until ||
+ 			        max_pct0 >= 40u || b0 >= 2u || b1 >= 1u)) ||
+ 			    (cur_scr_off && (b0_heavy >= 2u || b1 >= 1u));
+@@ -1285,14 +1325,25 @@
+ 				if (prime_idle_since == 0ull) {
+ 					prime_idle_since = now;
+ 				}
+-				if (now >= prime_idle_since + 250ull) {
++				if (now >= prime_idle_since + 1200ull) {
+ 					want_rec = 0x3Fu;
+ 				}
+ 			}
+ 			if (want_rec != cur_rec) {
++				/* Pre-warm Prime (NCC1 >= 2842 MHz) BEFORE unparking so XNU SMP never dispatches
++				 * UI/Spotlight/app-launch threads onto a 1017 MHz core. */
++				if (want_rec == 0xFFu && !cur_scr_off && elden_cpugov.cur[1] < 8u && cap1 >= 4u) {
++					const uint32_t pre1 = (8u <= cap1) ? 8u : cap1;
++					if (elden_scmi_lock_take(5)) {
++						bool b = false;
++						if (elden_cpugov_set_one(1, pre1, &b)) { last_set1_ms = now; }
++						elden_scmi_lock_drop();
++					}
++				}
+ 				sched_perfcontrol_update_recommended_cores(want_rec);
+ 				cur_rec = want_rec;
+ 				elden_cpugov.rec_mask = cur_rec;
++				__atomic_store_n(&elden_cpugov_rec_mask, cur_rec, __ATOMIC_RELEASE);
+ 				if (want_rec == 0x3Fu) {
+ 					elden_cpugov.rec_parks++;
+ 				}
+@@ -1302,8 +1353,8 @@
+ 		if (turbo_mode) {
+ 			if (cur_scr_off) {
+ 				__atomic_store_n(&elden_cpugov_interactive_until_abs, 0ULL, __ATOMIC_RELEASE);
+-			} else if (now < touch_until || now < high0_until || now < load0_until ||
+-			    now < high1_until || now < load1_until || (now < flip_until && (b0 >= 1u || b1 >= 1u))) {
++			} else if (now < touch_until || ui_csw_active || now < high0_until || now < load0_until ||
++			    now < high1_until || now < load1_until || (now < flip_until && (max_pct0 >= 45u || b0 >= 2u || b1 >= 1u))) {
+ 				const uint64_t next_abs = mach_absolute_time() + 19200ULL * 120ULL;
+ 				if (next_abs > __atomic_load_n(&elden_cpugov_interactive_until_abs, __ATOMIC_RELAXED)) {
+ 					__atomic_store_n(&elden_cpugov_interactive_until_abs, next_abs, __ATOMIC_RELEASE);
+@@ -1311,27 +1362,28 @@
+ 			}
+ 			if (now < load0_until) { want0 = boost0; }
+ 			else if (now < high0_until) { want0 = 13u; }      /* 3072 MHz sustained multi-core */
+-			else if (now < touch_until) { want0 = (b0_heavy > 0u || b0 >= 2u) ? active0 : 9u; } /* 2227-2746 MHz touch */
++			else if (now < touch_until || ui_csw_active) { want0 = (b0_heavy > 0u || b0 >= 2u) ? active0 : 10u; } /* 2400-2746 MHz touch/UI */
+ 			else if (now < boot_until) { want0 = boot0; }     /* 2400 MHz early boot */
+ 			else if (cur_scr_off) {
+ 				if (now < act0_until) { want0 = 6u; }     /* 1555 MHz screen-off burst */
+ 			} else {
+-				/* Round 25 proportional screen-on NCC0 ladder: low power on passive video/reading,
+-				 * smooth ramp on UI/render bursts. */
++				/* Round 31 screen-on NCC0 ladder: 1997 MHz floor during active flips,
++				 * 768 MHz floor on completely static reading (>1s no flip/touch). */
+ 				if (max_pct0 >= 75u || b0_heavy >= 2u) { want0 = active0; }       /* 2746 MHz */
+-				else if (max_pct0 >= 55u || b0_heavy >= 1u || (now < wi_until && b0 >= 2u)) { want0 = 9u; } /* 2227 MHz */
+-				else if (max_pct0 >= 35u || b0 >= 2u || (now < wi_until && (b0 >= 1u || now < flip_until))) { want0 = 7u; } /* 1786 MHz */
++				else if (max_pct0 >= 55u || b0_heavy >= 1u) { want0 = 9u; }       /* 2227 MHz */
++				else if (max_pct0 >= 35u || b0 >= 2u || (now < flip_until && (b0 >= 1u || max_pct0 >= 20u))) { want0 = 8u; } /* 1997 MHz */
+ 				else if (max_pct0 >= 20u || now < act0_until) { want0 = 5u; }     /* 1382 MHz */
++				else if (now >= flip_until + 1000ull && max_pct0 < 10u) { want0 = 2u; } /* 768 MHz static reading */
+ 				else { want0 = 3u; }                                              /*  960 MHz floor */
+ 			}
+-			if (!cur_scr_off && want0 < 3u) { want0 = 3u; }   /* 960 MHz screen-on floor prevents 384 MHz thread_lock spikes */
+-
+-			if (now < load1_until) { want1 = (now < touch_until && elden_cpugov.cpu1_deci < 720) ? boost1 : 13u; } /* 4090 MHz (4320 only on cool touch) */
+-			else if (now < high1_until) { want1 = 9u; }       /* 3072 MHz sustained Prime */
+-			else if (now < touch_until && b1 > 0u) { want1 = (b1_heavy > 0u) ? 8u : 5u; } /* 2246-2842 MHz only when Prime active on touch */
++			if (!cur_scr_off && want0 < 2u) { want0 = 2u; }   /* >=768 MHz screen-on floor prevents 384 MHz thread_lock spikes */
++
++			if (now < load1_until) { want1 = (elden_cpugov.cpu1_deci < 720) ? boost1 : 13u; } /* 4090-4320 MHz single/multi Prime burst */
++			else if (now < high1_until) { want1 = 10u; }      /* 3283 MHz sustained Prime */
++			else if ((now < touch_until || ui_csw_active) && (b1 > 0u || cur_rec == 0xFFu)) { want1 = (b1_heavy > 0u) ? 10u : 8u; } /* 2842-3283 MHz ready Prime */
+ 			else if (now < act1_until) { want1 = 4u; }        /* 1958 MHz efficient Prime step */
+ 			else if (now < boot_until && b1 > 0u) { want1 = 5u; } /* 2246 MHz early boot only when Prime busy */
+-			else if (now < flip_until && b1 > 0u) { want1 = (b1_heavy > 0u) ? 8u : 4u; } /* 1958-2842 MHz only when Prime busy */
++			else if (now < flip_until && b1 > 0u) { want1 = (b1_heavy > 0u) ? 9u : 6u; } /* 2438-3072 MHz when Prime busy on flips */
+ 		} else {
+ 			if (now < touch_until) { want0 = boost0; want1 = boost1; }
+ 			else if (now < boot_until) { want0 = boot0; want1 = boot1; }
+@@ -1353,7 +1405,7 @@
+ 
+ 		/* Upward slew-rate limit (v25): uncapped on touch (instant UI ramp within thermal cap),
+ 		 * relaxed (+8/+6 OPP/tick) during active flips, conservative (+4/+3 OPP/tick) on background load. */
+-		if (turbo_mode && now >= touch_until) {
++		if (turbo_mode && !ui_active) {
+ 			const uint32_t slew0 = (now < flip_until) ? 8u : 4u;
+ 			const uint32_t slew1 = (now < flip_until) ? 6u : 3u;
+ 			if (want0 > elden_cpugov.cur[0] + slew0) {
+@@ -1412,7 +1464,10 @@
+ 			printf("ELDEN-CPUGOV: too many SCMI errors, stopping\n");
+ 			break;
+ 		}
+-		uint32_t gov_sleep = (turbo_mode && now < touch_until) ? 10u : tick_ms;
++		uint32_t gov_sleep = (turbo_mode && ui_active) ? 10u : tick_ms;
++		if (turbo_mode && !cur_scr_off && !ui_active && now >= flip_until + 1000ull && want0 <= 3u && want1 == idle1) {
++			gov_sleep = 50u;
++		}
+ 		if (turbo_mode && adreno830_screen_off() != 0u &&
+ 		    elden_cpugov.cur[0] == idle0 && elden_cpugov.cur[1] == idle1 &&
+ 		    want0 == idle0 && want1 == idle1 && elden_cpugov.tier == 0u &&

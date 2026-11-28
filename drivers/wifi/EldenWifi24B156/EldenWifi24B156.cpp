@@ -1982,9 +1982,9 @@ void runPhase2(WifiPlatform *p, unsigned mode)
                 lastScreenOff = screenOff;
                 nw_wifi_set_screen_off(screenOff ? 1 : 0);
                 if (scanTriggered && (p->wifiPmMask & 1u)) {
-                    /* Dynamic 802.11 STA PS: 100 ms inactivity screen-off, 200 ms screen-on (0 ms active TX/RX burst latency,
+                    /* Dynamic 802.11 STA PS: 100 ms inactivity screen-off, 80 ms screen-on (0 ms active TX/RX burst latency,
                      * auto-sleeps on static reading/buffered video; WMI_STA_PS_RX_WAKE_POLICY_WAKE preserves inbound TCP/SSH). */
-                    nw_wifi_set_power_save(1, screenOff ? 100 : 200);
+                    nw_wifi_set_power_save(1, screenOff ? 100 : 80);
                 }
             }
 
@@ -1997,7 +1997,7 @@ void runPhase2(WifiPlatform *p, unsigned mode)
                        st.channels, p->pcieMsi.irq_count);
                 logWifiDiag(p, "ready4", false);
                 if (p->wifiPmMask & 2u) (void)setPcieAspmL1(p, true, true);
-                if (p->wifiPmMask & 1u) nw_wifi_set_power_save(1, screenOff ? 100 : 200);
+                if (p->wifiPmMask & 1u) nw_wifi_set_power_save(1, screenOff ? 100 : 80);
                 if (mode >= 3u) {
                     netStart();
                 } else {
@@ -2065,13 +2065,29 @@ void runPhase2(WifiPlatform *p, unsigned mode)
                         printf("ELDEN-WIFI-PM: floor auto enabled\n");
                     }
                 }
-                /* Automatic dark-screen PCIe0 RPMh floor relaxation (NOM/3773 <-> LOW_SVS/SN4=1). */
+                /* Automatic PCIe0 RPMh floor relaxation (NOM/3773 <-> LOW_SVS/SN4=1):
+                 * - Screen off: relax after 1.0s once L1SS is active.
+                 * - Screen on (Round 31): relax after 2.5s of zero Wi-Fi packet activity while associated
+                 *   (MHI remains in M0 for 0ms inbound wake latency); restore to NOM immediately on any TX/RX. */
                 if (scanTriggered && (p->wifiPmMask & 8u) && !p->pcieFloorManual) {
-                    static uint64_t darkFloorSince = 0;
-                    const bool wantLow = (screenOff && p->l1ssEnabled && stNow.state == 6u);
-                    if (wantLow) {
+                    static uint64_t darkFloorSince = 0, netIdleSince = 0;
+                    static uint32_t lastFrames = 0;
+                    const uint32_t curFrames = nw_wifi_stats.frames;
+                    if (pulled || curFrames != lastFrames || stNow.state != 6u) {
+                        lastFrames = curFrames;
+                        netIdleSince = 0;
+                    } else if (!netIdleSince) {
+                        netIdleSince = now;
+                    }
+                    const bool wantDarkLow = (screenOff && p->l1ssEnabled && stNow.state == 6u);
+                    const bool wantScreenIdleLow = (!screenOff && stNow.state == 6u && netIdleSince && (now - netIdleSince) >= 2500ull);
+                    if (wantDarkLow) {
                         if (!darkFloorSince) darkFloorSince = now;
                         if (p->pcieFloorCur != 1u && (now - darkFloorSince) >= 1000ull)
+                            (void)setPcieRpmhFloor(p, 1u);
+                    } else if (wantScreenIdleLow) {
+                        darkFloorSince = 0;
+                        if (p->pcieFloorCur != 1u)
                             (void)setPcieRpmhFloor(p, 1u);
                     } else {
                         darkFloorSince = 0;

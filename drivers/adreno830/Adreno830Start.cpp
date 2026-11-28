@@ -22,6 +22,7 @@ extern "C" const A830ZapMemoryOps *EldenAdreno830MetalZapMemory(void);
 #include "A830PowerState.h"
 #include "A830Recovery.h"
 #include "A830Dcvs.h"
+#include "A830Preempt.h"
 #include "A830Trace.h"
 #include "NativeAdrenoABI.h"
 #include "NativeAdrenoFirmware.h"
@@ -122,6 +123,8 @@ struct Adreno830Device {
     NativeAdrenoRingCache ring_cache;
     NativeAdrenoRingClock clock;
     NativeAdrenoRing ring;
+    NativeAdrenoRing ring1;
+    A830Preempt preempt;
     A830CpIo cp_io;
     A830CpSmmu cp_smmu;
     A830Cp cp;
@@ -1491,10 +1494,30 @@ IOReturn stageFirmware(Adreno830Device *d,Adreno830Failure *f)
     d->ring_cache={nullptr,nullptr,nullptr};
     d->clock={nullptr,clockNow,clockIdle};
     const NativeAdrenoGpuBuffer &ring=d->buffers[GpuBufferRing],&memptrs=d->buffers[GpuBufferMemptrs],&pwrup=d->buffers[GpuBufferPwrup];
+    d->ring.setRingId(0);
     if(!d->ring.attached() &&
        (r=d->ring.attach(&d->ring_io,&d->ring_cache,const_cast<void *>(ring.cpu),size_t(ring.bytes),ring.iova,
                          const_cast<void *>(memptrs.cpu),size_t(memptrs.bytes),memptrs.iova))!=kIOReturnSuccess)
         return refuse(f,A830S4StepBuffers,A830ReasonArgument,ring.iova,r,0,r);
+    const NativeAdrenoGpuBuffer &ring1=d->buffers[GpuBufferRing1],&memptrs1=d->buffers[GpuBufferMemptrs1];
+    d->ring1.setRingId(1);
+    if(!d->ring1.attached() && ring1.cpu && memptrs1.cpu &&
+       (r=d->ring1.attach(&d->ring_io,&d->ring_cache,const_cast<void *>(ring1.cpu),size_t(ring1.bytes),ring1.iova,
+                          const_cast<void *>(memptrs1.cpu),size_t(memptrs1.bytes),memptrs1.iova))!=kIOReturnSuccess)
+        return refuse(f,A830S4StepBuffers,A830ReasonArgument,ring1.iova,r,0,r);
+    /* Default to Level-0 hardware 2-ring preemption (mode=1: STOP|LEVEL(0), RB0 compositor + RB1 apps).
+     * Proven 100% reliable (to=0) on A830 gen8_0_0 (0x44050001); Level-1 mid-IB1 modes (2/3/4) hit a
+     * gen80000_sqe BR 0x10f->0x13b PC_BUSY restore hang on 2.7% of L1 restores and stay opt-in via a830-preempt=. */
+    uint32_t preemptMode=A830PreemptLevel0;
+#ifndef ADRENO830_HOST_TEST
+    PE_parse_boot_argn("a830-preempt",&preemptMode,sizeof preemptMode);
+#endif
+    if(adreno830_bringup_lite())preemptMode=A830PreemptOff;
+    const A830PreemptIo preemptIo={nullptr,dwordWrite,dwordRead,dwordBarrier,nullptr,ahbFenceStatus,ringDelay,envNowNs};
+    if(d->ring1.attached()) {
+        const IOReturn pr=d->preempt.init(preemptIo,&d->ring,&d->ring1,d->buffers,preemptMode);
+        if(pr!=kIOReturnSuccess)printf("ELDEN-A830-PREEMPT: init FAIL err=0x%08x -> single-ring\n",uint32_t(pr));
+    }
     memset(const_cast<void *>(pwrup.cpu),0,size_t(pwrup.bytes));
     __asm__ volatile("dsb sy" ::: "memory");
     return kIOReturnSuccess;
@@ -1739,6 +1762,7 @@ IOReturn cpStartOnce(Adreno830Device *d,Adreno830Failure *f)
     if((r=d->cp.loadMicrocode(GpuSqeIova,GpuAqeIova))!=kIOReturnSuccess)return cpFailure(f,r);
     const NativeAdrenoGpuBuffer &ring=d->buffers[GpuBufferRing],&memptrs=d->buffers[GpuBufferMemptrs];
     if((r=d->cp.startRing(ring.iova,ring.bytes,memptrs.iova))!=kIOReturnSuccess)return cpFailure(f,r);
+    d->preempt.hwInit(d->gpu_context.vm()?d->gpu_context.vm()->ttbr0():0ull);
     uint32_t fence=0;
     if((r=d->cp.startCp(GpuPwrupIova,&fence))!=kIOReturnSuccess) {
         d->cp.dumpStall(&adreno830_status);
@@ -1794,6 +1818,13 @@ IOReturn stageZap(Adreno830Device *d,Adreno830Failure *f)
         d->cp.dumpStall(&adreno830_status);
         return cpFailure(f,r);
     }
+    if(!adreno830_bringup_lite() && d->preempt.mode()!=A830PreemptOff) {
+        const IOReturn pr=d->preempt.start(&d->cp,A830_T_CP_IDLE_US);
+        if(pr!=kIOReturnSuccess) {
+            printf("ELDEN-A830-PREEMPT: start FAIL err=0x%08x -> fallback single-ring\n",uint32_t(pr));
+            d->preempt.disable();
+        }
+    }
     /* Step 12: OOB_GPU cleared in Design (0) and Native (2) so GMU IFPC/slumber power collapse can engage. */
     if(!adreno830_bringup_lite()) {
         adreno830_status_step(A830ZapStepOobClear);
@@ -1833,6 +1864,8 @@ void irqSmmuSnapshot(void *,uint32_t *fsr,uint64_t *far)
     *far=smmuFar(cb);
 }
 void irqErrorNoted(void *,uint32_t) {}
+void irqPreemptSw(void *) {g830.preempt.onSwIrq();}
+void irqPreemptRetire(void *) {g830.preempt.onRetire();}
 /* The self-test's view of the GPU address space (V4 and V9, 4.14.2): one cacheable probe page at a time, mapped at a fixed
  * kernel address below the GMEM window. */
 enum : uint64_t {ProbeIova=0x00310000};
@@ -1953,7 +1986,7 @@ IOReturn stageFence(Adreno830Device *d,Adreno830Failure *f)
     irq.cx_misc=traceIrqWindow(2,A830WinCxMisc,a830MmioDirect(d->win[A830WinCxMisc].base));
     irq.platform=nullptr;irq.fence=&d->fence;
     irq.hooks={nullptr,d->mmio_mutex?mmioLock:nullptr,d->mmio_mutex?mmioUnlock:nullptr,irqRetire,irqDeviceLost,irqSmmuSnapshot,
-               irqErrorNoted};
+               irqErrorNoted,irqPreemptSw,irqPreemptRetire};
     /* Annibale lite with pagani-gpu-irq=1: hw_init masked every RBBM IRQ, so A830Irq owns fence-only mask.
      * Design (0) and Native (2) unmask full A8XX_INT_MASK in hw_init, so own_mask stays 0. */
     irq.own_mask=adreno830_bringup_lite() && b->knobs.irq?uint32_t(A830_INT_MASK_FENCE_ONLY):0u;
@@ -1964,9 +1997,15 @@ IOReturn stageFence(Adreno830Device *d,Adreno830Failure *f)
     const A830FenceConfig fence={static_cast<volatile uint32_t *>(const_cast<void *>(d->buffers[GpuBufferMemptrs].cpu)),&d->irq,
                                  0,0,0};
     if((r=d->fence.start(fence))!=kIOReturnSuccess)return refuse(f,A830S8StepStart,A830ReasonNoMemory,1,r,0,r);
+    if(d->buffers[GpuBufferMemptrs1].cpu)
+        d->fence.setSecondaryMemptrs(static_cast<volatile uint32_t *>(const_cast<void *>(d->buffers[GpuBufferMemptrs1].cpu)));
     /* The completion waits, and the queue meter's stamp of every fenced submission (ARCHITECTURE 4.13.5). */
     const NativeAdrenoRingWaiter waiter={&d->fence,A830Fence::ringWaiter,A830Fence::ringStamp};
     d->ring.setWaiter(&waiter);
+    if(d->ring1.attached()) {
+        const NativeAdrenoRingWaiter waiter1={&d->fence,A830Fence::ring1Waiter,nullptr};
+        d->ring1.setWaiter(&waiter1);
+    }
     /* The GMU AO counter for GetTimestamp and the S8 counter comparison (1.3 #5). */
     adreno830_status_step(A830S8StepTimer);
     d->time_io={nullptr,timeRead};
@@ -2033,8 +2072,10 @@ IOReturn stageMetal(Adreno830Device *d,Adreno830Failure *f)
     NativeAdrenoVm *vm=d->gpu_context.vm();
     IOReturn r=d->submit.attach(vm,&d->ring);
     if(r!=kIOReturnSuccess)return refuse(f,A830S9StepSubmit,A830ReasonPublish,0,r,0,r);
-    /* Install the live fence source before per-process table self-test so probe VM unmaps see completed fences. */
+    if(d->ring1.attached())d->submit.attachSecondaryRing(&d->ring1);
+    /* Install the live fence sources before per-process table self-test so probe VM unmaps see completed fences. */
     if(d->ring.memptrs())vm->setFenceSource(d->ring.memptrs()+1);
+    if(d->ring1.attached() && d->ring1.memptrs())vm->setSecondaryFenceSource(d->ring1.memptrs()+1);
     /* Phase 2A: enable & self-test per-process SMMU Stage-1 TTBR0 switching (Mode 2 CP_SMMU_TABLE_UPDATE -> Mode 1 CPU fallback). */
     {
         uint32_t ppMode=1;
@@ -2095,7 +2136,7 @@ IOReturn stageMetal(Adreno830Device *d,Adreno830Failure *f)
                         (void)probeFaults(nullptr,nullptr);
                         if(d->submit.setTableSwitching(mode,writeTtbr0Cb,&d->gpu_context)!=kIOReturnSuccess)return false;
                         uint32_t fence=0;
-                        IOReturn sr=d->submit.submit(probe->vm(),&ib,1,0,&fence);
+                        IOReturn sr=d->submit.submit(probe->vm(),&ib,1,0,&fence,nullptr,0,NativeAdrenoRingSourceKernel,true);
                         if(!sr && fence)sr=d->submit.wait(fence,&d->clock,500000);
                         __asm__ volatile("dsb sy" ::: "memory");
                         seenVal=*tcpu;
@@ -2114,6 +2155,40 @@ IOReturn stageMetal(Adreno830Device *d,Adreno830Failure *f)
                     }
                     if(!passed) {
                         if(runMode(1)) {passed=true;activeMode=1;}
+                    }
+                    /* Gen8 2-ring hardware preemption boot self-test: prove RB0->RB1 and RB1->RB0 CP_SW round-trip before publishing Metal. */
+                    if(passed && activeMode==2 && d->preempt.active()) {
+                        *tcpu=0x55667788u;
+                        __asm__ volatile("dsb sy" ::: "memory");
+                        (void)probeFaults(nullptr,nullptr);
+                        uint32_t rb1Fence=0,rb0Fence=0;
+                        IOReturn sr1=d->submit.submit(probe->vm(),&ib,1,1,&rb1Fence,nullptr,0,NativeAdrenoRingSourceExternal,false);
+                        if(!sr1 && rb1Fence)sr1=d->submit.wait(rb1Fence,&d->clock,500000);
+                        __asm__ volatile("dsb sy" ::: "memory");
+                        const uint32_t val1=*tcpu;
+                        const uint32_t fsr1=d->smmu.readFsr(b->cb_gpu)&A830_SMMU_FSR_FAULT_MASK;
+                        if(fsr1)(void)probeFaults(nullptr,nullptr);
+                        *tcpu=0x99AABBCCu;
+                        __asm__ volatile("dsb sy" ::: "memory");
+                        IOReturn sr0=kIOReturnError;
+                        uint32_t val0=0,fsr0=0;
+                        if(!sr1 && val1==kMagic && !fsr1) {
+                            sr0=d->submit.submit(probe->vm(),&ib,1,0,&rb0Fence,nullptr,0,NativeAdrenoRingSourceKernel,true);
+                            if(!sr0 && rb0Fence)sr0=d->submit.wait(rb0Fence,&d->clock,500000);
+                            __asm__ volatile("dsb sy" ::: "memory");
+                            val0=*tcpu;
+                            fsr0=d->smmu.readFsr(b->cb_gpu)&A830_SMMU_FSR_FAULT_MASK;
+                            if(fsr0)(void)probeFaults(nullptr,nullptr);
+                        }
+                        (void)d->submit.forgetVm(probe->vm(),&d->clock,500000);
+                        const A830PreemptStats ps=d->preempt.stats();
+                        const bool pPass=!sr1 && !sr0 && (rb1Fence>>31)==1u && (rb0Fence>>31)==0u &&
+                            val1==kMagic && val0==kMagic && fsr1==0 && fsr0==0 && ps.sw_irqs>=2 && ps.faults==0;
+                        printf("ELDEN-A830-PREEMPT: selftest %s mode=%u sr1=0x%x f1=0x%x v1=0x%x sr0=0x%x f0=0x%x v0=0x%x fsr=0x%x/0x%x sw=%llu r0to1=%llu r1to0=%llu faults=%u\n",
+                            pPass?"PASS":"FAIL",d->preempt.mode(),uint32_t(sr1),rb1Fence,val1,uint32_t(sr0),rb0Fence,val0,
+                            fsr1,fsr0,(unsigned long long)ps.sw_irqs,(unsigned long long)ps.rb0_to_rb1,
+                            (unsigned long long)ps.rb1_to_rb0,ps.faults);
+                        if(!pPass)d->preempt.disable();
                     }
                     if(heldS9Oob)d->gmu.oobClear();
                 }
@@ -2251,6 +2326,7 @@ IOReturn opGmuStart(void *,const A830GmuStartArgs *args,uint16_t *step)
 IOReturn opGmuForceOff(void *)
 {
     TraceScope scope("gmuForceOff");
+    g830.preempt.disable();
     const IOReturn r=g830.gmu.forceOff();
     g830.hfi.stop();
     return scope.end(r);
@@ -2279,16 +2355,18 @@ IOReturn opHfiSend(void *,uint8_t id,const uint32_t *payload,uint8_t dwords)
     TraceScope scope("hfiSend");
     return scope.end(g830.hfi.send(id,payload,dwords,nullptr));
 }
-IOReturn opCpStart(void *,uint32_t fence,uint16_t *step)
+IOReturn opCpStart(void *,uint32_t /*fence*/,uint16_t *step)
 {
     TraceScope scope("cpStart");
     Adreno830Failure f={};
-    uint32_t last=0;
-    /* The fence is about to be forced (ring.recover, then fence below) over the jobs the recovery failed: the queue meter
-     * skips them (4.13.5). */
-    const uint32_t issued=g830.ring.lastSubmitted();
-    g830.fence.queueSkip(static_cast<int32_t>(fence-issued)>0?fence:issued);
-    g830.ring.recover(&last);
+    g830.preempt.disable();
+    uint32_t last0=0,last1=0;
+    /* Each ring keeps its own 31-bit seqno domain; ignore the summed fence argument and restore both rings cleanly. */
+    const uint32_t issued0=g830.ring.lastSubmitted();
+    const uint32_t issued1=g830.ring1.attached()?g830.ring1.lastSubmitted():0u;
+    g830.fence.queueSkip(issued0);
+    g830.ring.recover(&last0);
+    if(g830.ring1.attached())g830.ring1.recover(&last1);
     /* Fix #1b: restore CB0 TTBR0 to KernelVm (in case CxKeep slumber left a client VM installed) and reset
      * table_vm_ / installed_table_ back to KernelVm so the very first post-wake client submission ALWAYS emits
      * CP_SMMU_TABLE_UPDATE instead of faulting under KernelVm TTBR0. */
@@ -2301,10 +2379,15 @@ IOReturn opCpStart(void *,uint32_t fence,uint16_t *step)
         g830.failure=f;g830.failure.stage=A830SCp;
         return scope.end(r);
     }
-    /* startRing cleared the memptrs: the completed fences go back to the last issued seqno before any waiter looks. */
-    volatile uint32_t *memptrs=static_cast<volatile uint32_t *>(const_cast<void *>(g830.buffers[GpuBufferMemptrs].cpu));
-    __atomic_store_n(&memptrs[3],fence,__ATOMIC_RELEASE);
-    __atomic_store_n(&memptrs[1],fence,__ATOMIC_RELEASE);
+    /* startRing cleared the memptrs: both rings' completed fences go back to their own last issued seqnos. */
+    volatile uint32_t *memptrs0=static_cast<volatile uint32_t *>(const_cast<void *>(g830.buffers[GpuBufferMemptrs].cpu));
+    __atomic_store_n(&memptrs0[3],issued0,__ATOMIC_RELEASE);
+    __atomic_store_n(&memptrs0[1],issued0,__ATOMIC_RELEASE);
+    if(g830.buffers[GpuBufferMemptrs1].cpu) {
+        volatile uint32_t *memptrs1=static_cast<volatile uint32_t *>(const_cast<void *>(g830.buffers[GpuBufferMemptrs1].cpu));
+        __atomic_store_n(&memptrs1[3],issued1,__ATOMIC_RELEASE);
+        __atomic_store_n(&memptrs1[1],issued1,__ATOMIC_RELEASE);
+    }
     __asm__ volatile("dsb sy" ::: "memory");
     g830.fence.wakeAll();
     return scope.end(kIOReturnSuccess);
@@ -2317,6 +2400,13 @@ IOReturn opSecureResume(void *,uint16_t *step)
     if((r=g830.cp.finishSecure(nullptr,A830_T_CP_IDLE_US))!=kIOReturnSuccess) {
         if(step)*step=g830.cp.failure().step;
         return scope.end(r);
+    }
+    if(!adreno830_bringup_lite() && g830.preempt.mode()!=A830PreemptOff) {
+        const IOReturn pr=g830.preempt.start(&g830.cp,A830_T_CP_IDLE_US);
+        if(pr!=kIOReturnSuccess) {
+            printf("ELDEN-A830-PREEMPT: resume start FAIL err=0x%08x -> fallback single-ring\n",uint32_t(pr));
+            g830.preempt.disable();
+        }
     }
     /* As S7: Design (0) and Native (2) clear OOB_GPU after secureResume so GMU IFPC/slumber engages cleanly. */
     if(!adreno830_bringup_lite())opOobClear(nullptr);
@@ -2338,10 +2428,20 @@ void opIrqEnable(void *,uint32_t lines,bool enable)
     }
     if((lines&(A830PowerIrqHfi|A830PowerIrqGmu)) && enable)g830.gmu.reenableInterrupts();
 }
-uint32_t opLastSubmitted(void *) {return g830.ring.lastSubmitted();}
-uint32_t opRetired(void *) {return g830.fence.completed();}
+uint32_t opLastSubmitted(void *)
+{
+    return uint32_t(g830.ring.lastSubmitted()+(g830.ring1.attached()?g830.ring1.lastSubmitted():0u));
+}
+uint32_t opRetired(void *)
+{
+    if(g830.preempt.inProgress())return opLastSubmitted(nullptr)-1u;
+    return uint32_t(g830.fence.completedRing(0)+(g830.ring1.attached()?g830.fence.completedRing(1):0u));
+}
 /* A830RecoveryOps: the publish shell's gate and fault accounting, the fence, the interrupt lines, the CP pipe registers. */
-uint32_t ropFailInflight(void *) {return g830.ring.outstanding();}
+uint32_t ropFailInflight(void *)
+{
+    return g830.ring.outstanding()+(g830.ring1.attached()?g830.ring1.outstanding():0u);
+}
 /* The publish shell halts the ring and faults the connections with work in flight whatever the cause; only a hang a client's job can
  * produce (A830FaultBlamesClient) is also charged to the process whose job the CP stood in. */
 void ropGate(void *,uint8_t gate,uint8_t cause)
@@ -2398,7 +2498,7 @@ void bindPower(Adreno830Device *d)
     /* Block A830SlumberFull (CX collapse) until SMMU TLB power guards & SPI 710/712 mask are implemented. */
     power.slumber=knobs.slumber==2?A830SlumberCxKeep:A830SlumberOff;
     power.ifpc=knobs.ifpc!=0;power.ahbTimeout=knobs.ahbto!=0;power.defaultLevel=d->level;power.defaultBus=d->bus;
-    power.ifpcBurstMs=power.ifpc?24u:0u;
+    power.ifpcBurstMs=power.ifpc?20u:0u;
     power.ifpcTouchBurstMs=power.ifpc?45u:0u;
     /* elden-a830-pwr bit 1: CxKeep slumber; bit 3 (8): Full CX collapse (with SMMU TLB power guards + SPI 710/712 mask). */
     power.screenSlumber=(knobs.screenoff&8u)?A830SlumberFull:((knobs.screenoff&2u)?A830SlumberCxKeep:A830SlumberOff);

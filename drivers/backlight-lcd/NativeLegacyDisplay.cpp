@@ -548,13 +548,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
         mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
         if(memory)memory->release();
-        directPages=static_cast<uint64_t *>(IOMallocData(8192*sizeof(uint64_t)));
+        directPages=static_cast<uint64_t *>(IOMallocData(16384*sizeof(uint64_t)));
         IOWorkLoop *loop=getWorkLoop();
         latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;
         fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;
         if(!mdpMap || !directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {
             OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);
-            if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}
+            if(directPages){IOFreeData(directPages,16384*sizeof(uint64_t));directPages=nullptr;}
             return;
         }
         mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
@@ -576,7 +576,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
         mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
         OSSafeReleaseNULL(memory);
-        directPages=static_cast<uint64_t *>(IOMallocData(8192*sizeof(uint64_t)));
+        directPages=static_cast<uint64_t *>(IOMallocData(16384*sizeof(uint64_t)));
         latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;
         fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;
         bool latchAdded=false,fenceAdded=false;
@@ -590,7 +590,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(latchAdded)loop->removeEventSource(latchTimer);
             if(fenceAdded)loop->removeEventSource(fenceTimer);
             OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);
-            if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}
+            if(directPages){IOFreeData(directPages,16384*sizeof(uint64_t));directPages=nullptr;}
             return;
         }
         boardDpu=true;
@@ -604,16 +604,33 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // The diagnostic screenshot reads the boot memory, which the display no longer scans: draw the surface on screen into it (rows of the
     // visible width) so the picture shows what the panel shows.
     friend void elden_dpu_qseed_cmd(const char *arg);
-    bool dpuAvrActive,dpuAvrAuto,dpuAvrInited;
-    uint32_t dpuAvrTouchSeen,dpuAvrDrops,dpuAvrWakes;
-    uint64_t dpuAvrLastActUs;
+    bool dpuAvrActive,dpuAvrAuto,dpuAvrInited,dpuAvrPrimed,dpuAvrIdleArmed;
+    uint32_t dpuAvrTouchSeen,dpuAvrDrops,dpuAvrWakes,dpuAvrSlowStreak,dpuAvrPrimeFrame;
+    uint64_t dpuAvrLastActUs,dpuAvrLastFlipUs,dpuAvrLastTouchUs;
+    __attribute__((noinline,minsize)) void dpuAvrPrime() {
+        if(!directOn || !mdp || __atomic_load_n(&displaySleeping,__ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&dispHwCollapsed,__ATOMIC_ACQUIRE) || !(mdp[0x35000/4]&1u))return;
+        if(dispDsi0 && dispDsi1){dispDsi0[4]|=1u<<29;dispDsi1[4]|=1u<<29;}
+        mdp[(0x3527cu)/4]=2883200u;mdp[(0x3627cu)/4]=2883200u;
+        mdp[(0x35274u)/4]=0u;mdp[(0x36274u)/4]=0u;
+        mdp[(0x35270u)/4]=0u;mdp[(0x36270u)/4]=0u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        mdp[0x15110u/4]=6u;mdp[kCtlFlush/4]=1u<<31;
+        __asm__ volatile("dsb sy" ::: "memory");
+        dpuAvrPrimeFrame=__atomic_load_n(&hwVsyncFrame,__ATOMIC_ACQUIRE);
+        dpuAvrPrimed=true;
+    }
     __attribute__((noinline,minsize)) void dpuAvrApply(bool to60) {
         if(!directOn || !mdp || __atomic_load_n(&displaySleeping,__ATOMIC_ACQUIRE) ||
            __atomic_load_n(&dispHwCollapsed,__ATOMIC_ACQUIRE) || !(mdp[0x35000/4]&1u))return;
         if(to60) {
-            if(dispDsi0 && dispDsi1){dispDsi0[4]|=1u<<29;dispDsi1[4]|=1u<<29;}
-            mdp[(0x3527cu)/4]=2883200u;mdp[(0x3627cu)/4]=2883200u;
-            mdp[(0x35274u)/4]=0u;mdp[(0x36274u)/4]=0u;
+            /* Pre-latch AVR_TOTAL=2883200 on an earlier frame with AVR_CONTROL=0 so the hardware never
+             * enables AVR against a stale/reset 0 total (which wraps 2^32 pixel clocks = 24.83s). */
+            if(!dpuAvrPrimed || mdp[(0x3527cu)/4]!=2883200u || mdp[(0x3627cu)/4]!=2883200u) {
+                dpuAvrPrime();
+                return;
+            }
+            if(__atomic_load_n(&hwVsyncFrame,__ATOMIC_ACQUIRE)==dpuAvrPrimeFrame)return;
         }
         const uint32_t en=to60?1u:0u;
         mdp[(0x35270u)/4]=en;mdp[(0x36270u)/4]=en;
@@ -625,27 +642,66 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         dpuAvrActive=to60;
     }
     __attribute__((noinline,minsize)) void dpuAvrNoteActivity() {
-        dpuAvrLastActUs=nowUs();dpuAvrTouchSeen=pagani_input_touch_events;
-        if(dpuAvrActive && dpuAvrAuto)dpuAvrApply(false);
+        const uint64_t now=nowUs();
+        const uint32_t t=pagani_input_touch_events;
+        if(t!=dpuAvrTouchSeen){dpuAvrTouchSeen=t;dpuAvrLastTouchUs=now;dpuAvrSlowStreak=0;dpuAvrIdleArmed=false;}
+        const uint64_t dt=(dpuAvrLastFlipUs && now>=dpuAvrLastFlipUs)?(now-dpuAvrLastFlipUs):0ull;
+        dpuAvrLastFlipUs=now;
+        const bool touchRecent=(dpuAvrLastTouchUs && now>=dpuAvrLastTouchUs && (now-dpuAvrLastTouchUs)<1500000ull);
+        /* Wake 60->120 Hz on non-touch animations (key home, synthetic HID, app transition) starting from static idle:
+         * 1st frame after >=250ms idle arms dpuAvrIdleArmed (keeping 1 Hz / 10 Hz idle ticks at 60 Hz);
+         * 2nd frame within 45ms breaks idle back to 120 Hz, while steady 60 Hz video (>=30 frames at 15..18.5 ms
+         * after 1.5 s post-touch quiet) stays at 60 Hz and never drops mid-animation on transient 16-45 ms UI frames. */
+        const bool burstFromIdle=dpuAvrIdleArmed && dt>0ull && dt<=45000ull;
+        if(dt>=250000ull)dpuAvrIdleArmed=true;
+        else if(burstFromIdle)dpuAvrIdleArmed=false;
+        const bool steady60Video=!touchRecent && dt>=15000ull && dt<=18500ull;
+        const bool uiAnimFrame=dt>0ull && dt<55000ull && !steady60Video;
+        if(touchRecent || burstFromIdle || (dt>0ull && dt<13500ull)) {
+            dpuAvrSlowStreak=0;
+            dpuAvrLastActUs=now;
+            if(dpuAvrActive && dpuAvrAuto)dpuAvrApply(false);
+        } else if(uiAnimFrame) {
+            /* Transient slow UI animation frame (13.5..55 ms): keep 120 Hz active without counting as steady 60 Hz video. */
+            dpuAvrSlowStreak=0;
+            dpuAvrLastActUs=now;
+            if(dpuAvrActive && dpuAvrAuto && dt<=45000ull)dpuAvrApply(false);
+        } else if(steady60Video) {
+            if(dpuAvrSlowStreak<64u)++dpuAvrSlowStreak;
+            if(dpuAvrSlowStreak<30u)dpuAvrLastActUs=now;
+        } else {
+            /* >=55 ms interval (10 Hz clock tick / 1 Hz status tick): do not hold 120 Hz alive. */
+            if(dpuAvrSlowStreak<64u)++dpuAvrSlowStreak;
+        }
     }
     __attribute__((noinline,minsize)) void dpuAvrTick() {
         if(!directOn || !mdp)return;
+        const uint64_t now=nowUs();
         if(!dpuAvrInited) {
-            dpuAvrInited=true;unsigned en=0;PE_parse_boot_argn("dpu-avr",&en,sizeof(en));
-            dpuAvrAuto=en!=0;dpuAvrLastActUs=nowUs();dpuAvrTouchSeen=pagani_input_touch_events;
+            dpuAvrInited=true;unsigned en=1;PE_parse_boot_argn("dpu-avr",&en,sizeof(en));
+            dpuAvrAuto=en!=0;dpuAvrLastActUs=now+2000000ull;dpuAvrLastTouchUs=now;dpuAvrTouchSeen=pagani_input_touch_events;
+            if(dpuAvrAuto)dpuAvrPrime();
+            return;
         }
         if(!dpuAvrAuto)return;
+        if(!dpuAvrPrimed){dpuAvrPrime();return;}
         const uint32_t t=pagani_input_touch_events;
-        if(t!=dpuAvrTouchSeen){dpuAvrTouchSeen=t;dpuAvrLastActUs=nowUs();if(dpuAvrActive)dpuAvrApply(false);return;}
-        if(!dpuAvrActive && dpuAvrLastActUs && (nowUs()-dpuAvrLastActUs)>=1000000ull &&
+        if(t!=dpuAvrTouchSeen){dpuAvrTouchSeen=t;dpuAvrLastTouchUs=now;dpuAvrLastActUs=now;dpuAvrSlowStreak=0;if(dpuAvrActive)dpuAvrApply(false);return;}
+        const bool touchQuiet=!dpuAvrLastTouchUs || (now>=dpuAvrLastTouchUs && (now-dpuAvrLastTouchUs)>=1500000ull);
+        const bool staticIdle=dpuAvrLastActUs && now>=dpuAvrLastActUs && (now-dpuAvrLastActUs)>=500000ull;
+        if(!dpuAvrActive && touchQuiet && (staticIdle || dpuAvrSlowStreak>=30u) &&
            !latchRequest && !__atomic_load_n(&dfAwait,__ATOMIC_ACQUIRE))dpuAvrApply(true);
     }
     __attribute__((noinline,minsize)) void dpuAvrCmd(const char *arg) {
         if(!directOn || !mdp)return;
         const bool awake=!__atomic_load_n(&displaySleeping,__ATOMIC_ACQUIRE) && (mdp[0x35000/4]&1u);
-        if(arg && !strcmp(arg,"auto")){dpuAvrInited=true;dpuAvrAuto=true;dpuAvrLastActUs=nowUs();dpuAvrTouchSeen=pagani_input_touch_events;}
+        if(arg && !strcmp(arg,"auto")){dpuAvrInited=true;dpuAvrAuto=true;dpuAvrLastActUs=nowUs();dpuAvrTouchSeen=pagani_input_touch_events;if(awake && !dpuAvrPrimed)dpuAvrPrime();}
         else if(arg && !strcmp(arg,"off")){dpuAvrInited=true;dpuAvrAuto=false;if(awake && dpuAvrActive){dpuAvrApply(false);IOSleep(30);}}
-        else if(awake && arg && (!strcmp(arg,"60") || !strcmp(arg,"120"))){dpuAvrInited=true;dpuAvrAuto=false;dpuAvrApply(arg[0]=='6');IOSleep(40);}
+        else if(awake && arg && (!strcmp(arg,"60") || !strcmp(arg,"120"))){
+            dpuAvrInited=true;dpuAvrAuto=false;
+            if(arg[0]=='6' && !dpuAvrPrimed){dpuAvrPrime();IOSleep(20);}
+            dpuAvrApply(arg[0]=='6');IOSleep(40);
+        }
         IOLog("ELDEN-DPU-AVR: %s aw=%u auto=%u act=%u d=%u w=%u ctl=%#x/%#x vtot=%u vsync=%u ur=%u\n",
               (arg&&arg[0])?arg:"st",unsigned(awake),unsigned(dpuAvrAuto),unsigned(dpuAvrActive),
               dpuAvrDrops,dpuAvrWakes,mdp[0x35270u/4],mdp[0x36270u/4],mdp[0x3527cu/4],
@@ -1157,7 +1213,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             slot.memory->complete();OSSafeReleaseNULL(slot.memory);OSSafeReleaseNULL(slot.surface);
             native_legacy_direct[6]=native_legacy_direct[6]+1;
         }
-        if(memory->getLength()>8192ull*4096 || memory->prepare()!=kIOReturnSuccess){native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}
+        const uint64_t maxDirectBytes=boardDpu?(64ull<<20):(32ull<<20);
+        if(memory->getLength()>maxDirectBytes || memory->prepare()!=kIOReturnSuccess){native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}
         unsigned count=0;bool ok=true;
         for(IOByteCount offset=0;offset<memory->getLength() && ok;) {
             IOByteCount length=0;
@@ -1684,7 +1741,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         else reason=(half && dflipMode>=2)?7:4;
         if(!reason && !((srcW&1u)==0u && srcW<=1904u && srcH<=3040u && srcW*4u>=1904u && srcH*4u>=3040u))reason=5;
         if(!reason && (stride<uint64_t(srcW)*bpp || (stride&15) || stride>0xffffu))reason=5;
-        if(!reason && (allocation>(32ull<<20) || memory->getLength()>(32ull<<20)))reason=6;
+        const uint64_t maxDirectBytes=boardDpu?(64ull<<20):(32ull<<20);
+        if(!reason && (allocation>maxDirectBytes || memory->getLength()>maxDirectBytes))reason=6;
         if(!reason) {
             if(!gpuWrote(request)){transferred=true;return;}   // the fence poll kicks again
             const int slot=directSlot(surface,memory);
@@ -1693,16 +1751,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 uint32_t target=0;
                 const bool replay=dflipLeftValid[slot] && validatedFenceFor(request,&target) && target==dflipLeftSubmitted[slot];
                 if(replay)dfCount(17);
-                int flipSlot=slot;
-                if(replay) {
-                    static int skipIdleFlip=-1;
-                    if(skipIdleFlip<0){unsigned v=1;PE_parse_boot_argn("skip-idle-flip",&v,sizeof(v));skipIdleFlip=v?1:0;}
-                    if(skipIdleFlip && shownSlot>=0 && shownSlot<int(kDirectSlots) && shownSlot!=slot && !directBoot &&
-                       directSlots[shownSlot].iova && directSlots[shownSlot].width==srcW && directSlots[shownSlot].height==srcH &&
-                       directActiveFmt==fmt && directActiveUnpack==unpack) {
-                        flipSlot=shownSlot;
-                    }
-                }
+                /* Round 31: never substitute a different shownSlot on replay — fence equality alone
+                 * does not prove two distinct IOSurfaces have identical pixels across rotation transitions. */
+                const int flipSlot=slot;
                 DflipFrame f={};
                 f.request=request;f.slot=flipSlot;f.iova=directSlots[flipSlot].iova;
                 f.stride=directSlots[flipSlot].stride?directSlots[flipSlot].stride:uint32_t(stride);
@@ -1809,7 +1860,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                (!__atomic_load_n(&self->hwVsyncActive,__ATOMIC_RELAXED) ||
                 self->vsyncWanted() ||
                 __atomic_load_n(&self->latchRequest,__ATOMIC_RELAXED) || __atomic_load_n(&self->dfAwait,__ATOMIC_RELAXED) ||
-                (self->dpuAvrAuto && ((cnt&63u)==0u || (self->dpuAvrActive && pagani_input_touch_events!=self->dpuAvrTouchSeen))) ||
+                (self->dpuAvrAuto && ((cnt&31u)==0u || (self->dpuAvrActive && pagani_input_touch_events!=self->dpuAvrTouchSeen))) ||
                 cnt==1 || cnt==2 || cnt==120 || cnt==600 || (cnt%3600)==0)) {
                 self->vsyncIrqEvent->interruptOccurred(nullptr,nullptr,0);
             }
@@ -1869,8 +1920,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                   __atomic_load_n(&hwUnderruns,__ATOMIC_RELAXED),__atomic_load_n(&hwIrqSpuriousTotal,__ATOMIC_RELAXED));
         }
         if(vsyncWanted()) {
-            native_legacy_vsync_notify(this,absNow,contNow,vsyncInterval);
-            native_legacy_vsync_observed(1,vsyncHz);
+            const uint64_t effInterval=dpuAvrActive?(vsyncInterval*2ull):vsyncInterval;
+            const uint32_t effHz=dpuAvrActive?60u:vsyncHz;
+            native_legacy_vsync_notify(this,absNow,contNow,effInterval);
+            native_legacy_vsync_observed(1,effHz);
         }
         if(&adreno830_dcvs_vsync)adreno830_dcvs_vsync();
         if(latchRequest || __atomic_load_n(&dfAwait,__ATOMIC_ACQUIRE)){__atomic_fetch_add(&latchIrqHits,1u,__ATOMIC_RELAXED);latchTick();}
@@ -2114,6 +2167,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 __asm__ volatile("dsb sy" ::: "memory");
                 dpuAvrActive=false;
             }
+            dpuAvrPrimed=false;
             if(latchTimer)latchTimer->cancelTimeout();
             if(fenceTimer)fenceTimer->cancelTimeout();
 

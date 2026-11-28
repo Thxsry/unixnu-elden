@@ -81,6 +81,17 @@ void NativeAdrenoRing::setLock(const NativeAdrenoRingLock *lock)
 {
     lock_=lock && lock->lock && lock->unlock?*lock:NativeAdrenoRingLock{};
 }
+void NativeAdrenoRing::setPreemptConfig(uint64_t record_iova,uint64_t postamble_iova,uint32_t postamble_dwords,
+    bool ib1_markers,bool yield_enabled,void *flush_cookie,IOReturn (*flush_fn)(void *,uint32_t,uint32_t,uint32_t))
+{
+    preempt_record_iova_=record_iova;
+    preempt_postamble_iova_=postamble_iova;
+    preempt_postamble_dwords_=postamble_dwords;
+    preempt_ib1_markers_=ib1_markers;
+    preempt_yield_=yield_enabled;
+    preempt_flush_cookie_=flush_cookie;
+    preempt_flush_=flush_fn;
+}
 /* KGSL gen8_fenced_write (ARCHITECTURE 4.13.2): CP_RB_WPTR is behind the GMU AHB fence; a write that arrives while the GX
  * domain is not ready is dropped and flagged in WRITEDROPPED0. The write is then given again after 10 us, at most 200 times;
  * more than 100 tries is recorded, the 200th failure is an error and poisons the ring (the device goes to recovery). The
@@ -154,11 +165,19 @@ IOReturn NativeAdrenoRing::kick()
 IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool table,uint32_t *end)
 {
     const uint32_t mask=(uint32_t)(ring_bytes_/4-1);
-    uint32_t words[NativeAdrenoRingPrologueWords+NativeAdrenoRingResetWords+NativeAdrenoRingTableWords]={0};
+    const bool preempt=preemptEnabled() && preempt_record_iova_ && preempt_postamble_iova_ && preempt_postamble_dwords_;
+    const bool ib1_mark=preempt && preempt_ib1_markers_;
+    enum : uint32_t {
+        kMaxPrologueWords=NativeAdrenoRingPrologueWords+NativeAdrenoRingResetWords+NativeAdrenoRingTableWords+
+            NativeAdrenoRingPreemptResetWords+NativeAdrenoRingPreemptAmbleWords+NativeAdrenoRingPreemptMarkerWords
+    };
+    uint32_t words[kMaxPrologueWords]={0};
     const uint32_t br=RingSyncThreads|RingThreadBr,syncBoth=RingSyncThreads|RingThreadBoth,both=RingThreadBoth,
         marker=A830_CP_SET_MARKER_IFPC_DISABLE;
     if(table && !reset)return poison();
-    const uint32_t count=NativeAdrenoRingPrologueWords+(reset?NativeAdrenoRingResetWords:0)+(table?NativeAdrenoRingTableWords:0);
+    const uint32_t count=NativeAdrenoRingPrologueWords+(reset?NativeAdrenoRingResetWords:0)+(table?NativeAdrenoRingTableWords:0)+
+        (preempt?(NativeAdrenoRingPreemptResetWords+NativeAdrenoRingPreemptAmbleWords):0)+
+        (ib1_mark?NativeAdrenoRingPreemptMarkerWords:0);
     size_t n=packet(words,0,RingThreadControl,&br,1);
     if(reset) {
         const uint64_t at4=fence_iova_+A830_MEMPTRS_FENCE;
@@ -176,6 +195,10 @@ IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool table,uint32
         if(table) {
             const uint32_t update[4]={uint32_t(table_),uint32_t(table_>>32),0u,0u};
             if(n)n=packet(words,n,A8XX_PM4_CP_SMMU_TABLE_UPDATE,update,4);
+            /* Record active TTBR0 + context into GPU-written memptrs+0x10..0x18 so preemption restores the exact executed table. */
+            const uint64_t ttbr_dst=fence_iova_+A830_MEMPTRS_TTBR0_LO;
+            const uint32_t memw[5]={uint32_t(ttbr_dst),uint32_t(ttbr_dst>>32),uint32_t(table_),uint32_t(table_>>32),context_};
+            if(n)n=packet(words,n,A8XX_PM4_CP_MEM_WRITE,memw,5);
             if(n)n=packet(words,n,RingThreadControl,&br,1);
         }
         if(n)n=packet(words,n,RingFenceOpcode,&invalidate,1);
@@ -186,8 +209,27 @@ IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool table,uint32
         if(n)n=packet(words,n,RingFenceOpcode,&invalidate7,1);
         if(n)n=packet(words,n,RingWaitForIdle,nullptr,0);
     }
+    /* Match Linux a7xx_submit() + a6xx_emit_set_pseudo_reg(): ALWAYS emit CP_SET_PSEUDO_REG + CP_SET_AMBLE
+     * on BR AFTER CP_RESET_CONTEXT_STATE + WAIT_FOR_IDLE on every framed submission so NON_SECURE_SAVE_ADDR
+     * is never cleared by context reset and always points at this ring's full 13536 KiB save record. */
+    if(preempt) {
+        const uint32_t pseudo[12]={
+            0u,0u,0u,
+            1u,uint32_t(preempt_record_iova_),uint32_t(preempt_record_iova_>>32),
+            3u,0u,0u,
+            4u,0u,0u};
+        if(n)n=packet(words,n,A8XX_PM4_CP_SET_PSEUDO_REG,pseudo,12);
+        const uint32_t amble[3]={
+            uint32_t(preempt_postamble_iova_),uint32_t(preempt_postamble_iova_>>32),
+            (preempt_postamble_dwords_&0xFFFFFu)|A830_CP_AMBLE_KMD_TYPE};
+        if(n)n=packet(words,n,A8XX_PM4_CP_SET_AMBLE,amble,3);
+    }
     if(n)n=packet(words,n,RingThreadControl,&both,1);
     if(n)n=packet(words,n,RingSetMarker,&marker,1);
+    if(ib1_mark) {
+        const uint32_t ibStart=A830_CP_SET_MARKER_IB1LIST_START;
+        if(n)n=packet(words,n,RingSetMarker,&ibStart,1);
+    }
     if(n!=count)return poison();
     for(uint32_t i=0;i<count;++i)ring_[(at+i)&mask]=words[i];
     *end=(at+count)&mask;return kIOReturnSuccess;
@@ -197,14 +239,21 @@ IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool table,uint32
 IOReturn NativeAdrenoRing::emitFence(uint32_t at,uint32_t seqno,uint32_t *end)
 {
     const uint32_t mask=(uint32_t)(ring_bytes_/4-1);
-    uint32_t words[NativeAdrenoRingFenceWords]={0};
+    const bool yield_on=preemptEnabled() && preempt_yield_;
+    const uint32_t count=NativeAdrenoRingFenceWords+(yield_on?NativeAdrenoRingPreemptYieldWords:0);
+    uint32_t words[NativeAdrenoRingFenceWords+NativeAdrenoRingPreemptYieldWords]={0};
     const uint64_t at4=fence_iova_+A830_MEMPTRS_FENCE;
     const uint32_t event[4]={RingFenceEvent|RingFenceEnable|RingFenceIrq,(uint32_t)at4,(uint32_t)(at4>>32),seqno};
     if(AdrenoPM4Type4(regs_.scratch,1,&words[0])!=AdrenoPM4Success)return poison();
     words[1]=seqno;
-    if(packet(words,2,RingFenceOpcode,event,4)!=NativeAdrenoRingFenceWords)return poison();
-    for(uint32_t i=0;i<NativeAdrenoRingFenceWords;++i)ring_[(at+i)&mask]=words[i];
-    *end=(at+NativeAdrenoRingFenceWords)&mask;return kIOReturnSuccess;
+    size_t n=packet(words,2,RingFenceOpcode,event,4);
+    if(yield_on && n) {
+        const uint32_t y[4]={0u,0u,1u,0u};
+        n=packet(words,n,A8XX_PM4_CP_CONTEXT_SWITCH_YIELD,y,4);
+    }
+    if(n!=count)return poison();
+    for(uint32_t i=0;i<count;++i)ring_[(at+i)&mask]=words[i];
+    *end=(at+count)&mask;return kIOReturnSuccess;
 }
 /* The fence of a framed submission (Linux a7xx_submit): CP_SCRATCH_GLOBAL[2]; BR invalidates the CCU depth and color caches;
  * BV writes its timestamp (CACHE_CLEAN) to memptrs+12; BR waits for it, so BR cannot report the submission while BV still
@@ -217,9 +266,22 @@ extern "C" {volatile uint32_t native_adreno_fence_ccu_flush=0;}
 IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end)
 {
     const uint32_t mask=(uint32_t)(ring_bytes_/4-1);
-    uint32_t words[NativeAdrenoRingFramedFenceWords]={0};
-    if(AdrenoPM4Type4(regs_.scratch,1,&words[0])!=AdrenoPM4Success)return poison();
-    words[1]=seqno;
+    const bool preempt=preemptEnabled();
+    const bool ib1_mark=preempt && preempt_ib1_markers_;
+    const bool yield_on=preempt && preempt_yield_;
+    const uint32_t count=NativeAdrenoRingFramedFenceWords+
+        (ib1_mark?NativeAdrenoRingPreemptMarkerWords:0)+
+        (yield_on?NativeAdrenoRingPreemptYieldWords:0);
+    uint32_t words[NativeAdrenoRingFramedFenceWords+NativeAdrenoRingPreemptMarkerWords+NativeAdrenoRingPreemptYieldWords]={0};
+    size_t n=0;
+    if(ib1_mark) {
+        const uint32_t ibEnd=A830_CP_SET_MARKER_IB1LIST_END;
+        n=packet(words,0,RingSetMarker,&ibEnd,1);
+        if(!n)return poison();
+    }
+    if(AdrenoPM4Type4(regs_.scratch,1,&words[n])!=AdrenoPM4Success)return poison();
+    words[n+1]=seqno;
+    n+=2;
     const uint64_t at4=fence_iova_+A830_MEMPTRS_FENCE,bv=fence_iova_+NativeAdrenoRingFenceBvOffset;
     const uint32_t br=RingThreadBr,bvThread=RingThreadBv,both=RingThreadBoth,depth=RingCcuInvalidateDepth,
         color=RingCcuInvalidateColor,marker=A830_CP_SET_MARKER_IFPC_ENABLE;
@@ -227,7 +289,7 @@ IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *
     const uint32_t bvWrite[4]={RingFenceEvent|RingFenceEnable,(uint32_t)bv,(uint32_t)(bv>>32),seqno};
     const uint32_t bvWait[4]={0,(uint32_t)bv,(uint32_t)(bv>>32),seqno};
     const uint32_t fence[4]={RingFenceEvent|RingFenceEnable|RingFenceIrq,(uint32_t)at4,(uint32_t)(at4>>32),seqno};
-    size_t n=packet(words,2,RingThreadControl,&br,1);
+    if(n)n=packet(words,n,RingThreadControl,&br,1);
     if(n)n=packet(words,n,RingFenceOpcode,&depthEvent,1);
     if(n)n=packet(words,n,RingFenceOpcode,&colorEvent,1);
     if(n)n=packet(words,n,RingThreadControl,&bvThread,1);
@@ -237,9 +299,13 @@ IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *
     if(n)n=packet(words,n,RingFenceOpcode,fence,4);
     if(n)n=packet(words,n,RingThreadControl,&both,1);
     if(n)n=packet(words,n,RingSetMarker,&marker,1);
-    if(n!=NativeAdrenoRingFramedFenceWords)return poison();
-    for(uint32_t i=0;i<NativeAdrenoRingFramedFenceWords;++i)ring_[(at+i)&mask]=words[i];
-    *end=(at+NativeAdrenoRingFramedFenceWords)&mask;return kIOReturnSuccess;
+    if(yield_on && n) {
+        const uint32_t y[4]={0u,0u,1u,0u};
+        n=packet(words,n,A8XX_PM4_CP_CONTEXT_SWITCH_YIELD,y,4);
+    }
+    if(n!=count)return poison();
+    for(uint32_t i=0;i<count;++i)ring_[(at+i)&mask]=words[i];
+    *end=(at+count)&mask;return kIOReturnSuccess;
 }
 /* Write-combined ring memory needs only the barrier before WPTR; a cache-maintaining client cleans exactly what was written. */
 IOReturn NativeAdrenoRing::publish(uint32_t from,uint32_t to)
@@ -289,8 +355,14 @@ IOReturn NativeAdrenoRing::detach()
 }
 uint32_t NativeAdrenoRing::extraWords(bool framed,bool reset,bool table) const
 {
-    return framed?NativeAdrenoRingPrologueWords+(reset?NativeAdrenoRingResetWords:0)+(table?NativeAdrenoRingTableWords:0)+
-        NativeAdrenoRingFramedFenceWords:NativeAdrenoRingFenceWords;
+    const bool preempt=preemptEnabled() && preempt_record_iova_ && preempt_postamble_iova_ && preempt_postamble_dwords_;
+    const bool yield_on=preemptEnabled() && preempt_yield_;
+    if(!framed)return NativeAdrenoRingFenceWords+(yield_on?NativeAdrenoRingPreemptYieldWords:0);
+    const bool ib1_mark=preempt && preempt_ib1_markers_;
+    return NativeAdrenoRingPrologueWords+(reset?NativeAdrenoRingResetWords:0)+(table?NativeAdrenoRingTableWords:0)+
+        (preempt?(NativeAdrenoRingPreemptResetWords+NativeAdrenoRingPreemptAmbleWords):0)+
+        (ib1_mark?2u*NativeAdrenoRingPreemptMarkerWords:0)+
+        NativeAdrenoRingFramedFenceWords+(yield_on?NativeAdrenoRingPreemptYieldWords:0);
 }
 IOReturn NativeAdrenoRing::submit(const uint32_t *words,size_t word_count,uint32_t *fence)
 {
@@ -330,25 +402,40 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
         for(size_t i=0;i<word_count;++i)ring_[(at+i)&mask]=words[i];
         at=(at+(uint32_t)word_count)&mask;
         uint32_t end=at;
-        if(kind==RingFenceKernel)status=emitFence(at,seqno_+1,&end);
-        else if(kind==RingFenceFramed)status=emitFramedFence(at,seqno_+1,&end);
+        const uint32_t next_seq=NativeAdrenoNextSeq31(seqno_);
+        if(kind==RingFenceKernel)status=emitFence(at,next_seq,&end);
+        else if(kind==RingFenceFramed)status=emitFramedFence(at,next_seq,&end);
         if(status)break;
         if((status=publish(next_,end)))break;
         /* The queue meter's stamp (4.13.5) before the barrier: it is in memory before the CP can complete the work. It names whose
          * work this is and whether it enters a new context (a client switch). */
         if(kind!=RingFenceNone && waiter_.stamp)
-            waiter_.stamp(waiter_.cookie,seqno_+1,(source&NativeAdrenoRingSourceMask)|(reset?NativeAdrenoRingStampContext:0u));
+            waiter_.stamp(waiter_.cookie,next_seq,(source&NativeAdrenoRingSourceMask)|(reset?NativeAdrenoRingStampContext:0u));
         if(io_.barrier(io_.cookie)) {status=poison();break;}   /* dsb: every ring word lands before the CP sees WPTR */
-        if((status=writeWptr(end)))break;
-        next_=end;++submissions_;
-        if(kind==RingFenceNone)*fence=end;
-        else {
-            __atomic_store_n(&seqno_,seqno_+1,__ATOMIC_RELEASE);
-            *fence=seqno_;
+        if(kind!=RingFenceNone && preemptEnabled() && preempt_flush_) {
+            next_=end;++submissions_;
+            __atomic_store_n(&seqno_,next_seq,__ATOMIC_RELEASE);
             if(reset)reset_pending_=false;
             if(table) {
                 installed_table_=table_;
                 __atomic_fetch_add(&native_adreno_table_switches[0],1u,__ATOMIC_RELAXED);
+            }
+            /* Atomically publish (wptr, seqno) into A830Preempt under spin_lock_ so trigger() never sees a bumped seqno with a stale wptr. */
+            status=preempt_flush_(preempt_flush_cookie_,ring_id_,end,next_seq);
+            if(status) {poison();break;}
+            *fence=next_seq;
+        } else {
+            if((status=writeWptr(end)))break;
+            next_=end;++submissions_;
+            if(kind==RingFenceNone)*fence=end;
+            else {
+                __atomic_store_n(&seqno_,next_seq,__ATOMIC_RELEASE);
+                *fence=next_seq;
+                if(reset)reset_pending_=false;
+                if(table) {
+                    installed_table_=table_;
+                    __atomic_fetch_add(&native_adreno_table_switches[0],1u,__ATOMIC_RELAXED);
+                }
             }
         }
     } while(false);
@@ -357,23 +444,25 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
 }
 void NativeAdrenoRing::noteCompleted(uint32_t value)
 {
+    const uint32_t v=NativeAdrenoFenceSeq(value);
     uint32_t seen=__atomic_load_n(&completed_,__ATOMIC_RELAXED);
-    while((int32_t)(value-seen)>0 &&
-        !__atomic_compare_exchange_n(&completed_,&seen,value,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED)) {}
+    while(v!=seen && NativeAdrenoSeqAtOrAfter(v,seen) &&
+        !__atomic_compare_exchange_n(&completed_,&seen,v,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED)) {}
 }
 /* Without a waiter: the memptrs fence polled with the caller's clock (each round may sleep in clock->idle). */
 NativeAdrenoRingFence NativeAdrenoRing::poll(uint32_t fence,const NativeAdrenoRingClock *clock,uint32_t timeout_us,
     uint32_t *observed,bool retire)
 {
+    const uint32_t target=NativeAdrenoFenceSeq(fence);
     const uint64_t start=clock && clock->now_us?clock->now_us(clock->cookie):0;
     const uint32_t issued=lastSubmitted();
     for(;;) {
         if(cache_.acquire && cache_.acquire(cache_.cookie,fence_,16)) {poison();return NativeAdrenoRingFencePoisoned;}
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        const uint32_t value=fence_[A830_MEMPTRS_FENCE/4];
+        const uint32_t value=NativeAdrenoFenceSeq(fence_[A830_MEMPTRS_FENCE/4]);
         if(observed)*observed=value;
-        if((int32_t)(value-issued)>0) {poison();return NativeAdrenoRingFencePoisoned;}   /* a fence never issued */
-        if((int32_t)(value-fence)>=0) {
+        if(value!=issued && NativeAdrenoSeqAtOrAfter(value,issued)) {poison();return NativeAdrenoRingFencePoisoned;}   /* a fence never issued */
+        if(NativeAdrenoSeqAtOrAfter(value,target)) {
             if(retire)noteCompleted(value);
             return NativeAdrenoRingFenceComplete;
         }
@@ -387,14 +476,16 @@ NativeAdrenoRingFence NativeAdrenoRing::wait(uint32_t fence,const NativeAdrenoRi
 {
     if(observed)*observed=0;
     if(!attached_ || poisoned_)return NativeAdrenoRingFencePoisoned;
-    if(!fence || (int32_t)(fence-lastSubmitted())>0)return NativeAdrenoRingFenceArgument;
-    if(!waiter_.wait)return poll(fence,clock,timeout_us,observed,true);
+    const uint32_t target=NativeAdrenoFenceSeq(fence);
+    if(!target || !NativeAdrenoSeqAtOrAfter(lastSubmitted(),target))return NativeAdrenoRingFenceArgument;
+    if(!waiter_.wait)return poll(target,clock,timeout_us,observed,true);
     uint32_t seen=0;
-    const IOReturn result=waiter_.wait(waiter_.cookie,fence,timeout_us,&seen);
+    const IOReturn result=waiter_.wait(waiter_.cookie,target,timeout_us,&seen);
+    seen=NativeAdrenoFenceSeq(seen);
     if(observed)*observed=seen;
     if(result==kIOReturnSuccess) {
-        if((int32_t)(seen-lastSubmitted())>0) {poison();return NativeAdrenoRingFencePoisoned;}
-        noteCompleted((int32_t)(seen-fence)>=0?seen:fence);
+        if(seen!=lastSubmitted() && NativeAdrenoSeqAtOrAfter(seen,lastSubmitted())) {poison();return NativeAdrenoRingFencePoisoned;}
+        noteCompleted(NativeAdrenoSeqAtOrAfter(seen,target)?seen:target);
         return NativeAdrenoRingFenceComplete;
     }
     return result==kIOReturnTimeout?NativeAdrenoRingFenceTimeout:NativeAdrenoRingFenceLost;
@@ -404,11 +495,12 @@ NativeAdrenoRingFence NativeAdrenoRing::observeFence(uint32_t fence,const Native
 {
     if(observed)*observed=0;
     if(!attached_ || poisoned_)return NativeAdrenoRingFencePoisoned;
-    if(!fence || (int32_t)(fence-lastSubmitted())>0)return NativeAdrenoRingFenceArgument;
-    if(!waiter_.wait || !timeout_us)return poll(fence,clock,timeout_us,observed,false);
+    const uint32_t target=NativeAdrenoFenceSeq(fence);
+    if(!target || !NativeAdrenoSeqAtOrAfter(lastSubmitted(),target))return NativeAdrenoRingFenceArgument;
+    if(!waiter_.wait || !timeout_us)return poll(target,clock,timeout_us,observed,false);
     uint32_t seen=0;
-    const IOReturn result=waiter_.wait(waiter_.cookie,fence,timeout_us,&seen);
-    if(observed)*observed=seen;
+    const IOReturn result=waiter_.wait(waiter_.cookie,target,timeout_us,&seen);
+    if(observed)*observed=NativeAdrenoFenceSeq(seen);
     if(result==kIOReturnSuccess)return NativeAdrenoRingFenceComplete;
     return result==kIOReturnTimeout?NativeAdrenoRingFenceTimeout:NativeAdrenoRingFenceLost;
 }
@@ -426,8 +518,8 @@ IOReturn NativeAdrenoRing::waitForSpace(size_t word_count,bool framed,const Nati
         const uint64_t spent=clock && clock->now_us?clock->now_us(clock->cookie)-start:timeout_us;
         if(spent>=timeout_us)return kIOReturnTimeout;
         /* The CP frees space as it retires work: sleep until the next fence completes (the oldest outstanding one). */
-        const uint32_t next=completedFence()+1;
-        if(waiter_.wait && (int32_t)(next-lastSubmitted())<=0) {
+        const uint32_t next=NativeAdrenoNextSeq31(completedFence());
+        if(waiter_.wait && NativeAdrenoSeqAtOrAfter(lastSubmitted(),next)) {
             uint32_t seen=0;
             const IOReturn result=waiter_.wait(waiter_.cookie,next,uint32_t(timeout_us-spent),&seen);
             if(result==kIOReturnSuccess)noteCompleted(seen);

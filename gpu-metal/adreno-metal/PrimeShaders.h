@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -152,7 +153,7 @@ static std::vector<std::string> libraries(const std::string &listPath, std::stri
 // compiled through it (in four runs' process samples the priming thread was compiling or writing its progress in 88 to 94 % of the
 // samples, in two of them beside the encoding thread's draws). There any command buffer in the window is the render server at work.
 #if !TARGET_OS_OSX
-static constexpr unsigned kQuietCommits = 8;
+static constexpr unsigned kQuietCommits = 2;
 #endif
 static uint64_t waitForQuiet() {
 #if TARGET_OS_OSX
@@ -163,15 +164,16 @@ static uint64_t waitForQuiet() {
     bool busy = false;
     native_prime_rate = 0;
     for (;;) {
+        if (stopping()) return nowMs() - began;
         const uint64_t now = nowMs();
         const unsigned commits = native_bridge_metal_recent_commits(250000);
         if (commits > native_prime_rate) native_prime_rate = commits;
-        if (now - began >= 10000) return now - began;
         if (commits > kQuietCommits) {busy = true; quietSince = 0; native_prime_compiling = 2;}
         else if (!busy) return 0;
         else if (!quietSince) quietSince = now;
-        // After animation, two seconds without it before the next compile, so a pause between two swipes does not let one in.
-        else if (now - quietSince >= 2000) return now - began;
+        // Require 15 s of true UI idle before resuming background shader priming so interactive
+        // sessions and inter-gesture pauses never suffer 100-565 ms CPU/thermal spikes.
+        else if (now - quietSince >= 15000) return now - began;
         usleep(100000);
     }
 #endif
@@ -379,11 +381,14 @@ static std::string library(id<MTLDevice> device, const std::string &path, const 
                 const std::string attemptKey = doneKey + "-inputs3";
                 if (refusedDone.count(attemptKey)) {++refused; continue;}
                 if (functionsDone.count(doneKey)) {++made; continue;}
+                waited += waitForQuiet();
+                if (stopping()) break;
                 id<MTLFunction> function = defaultFunction(lib, name, zeroed);
                 if (!function) {++refused; native_prime_functions_refused = earlierRefusals + refused; appendLine(refusedPath, attemptKey); report(path, name.UTF8String); continue;}
                 const MTLFunctionType type = function.functionType;
                 if (type != MTLFunctionTypeKernel && type != MTLFunctionTypeVertex) continue;
                 waited += waitForQuiet();
+                if (stopping()) break;
                 writeCurrent(current, doneKey);
                 native_prime_compiling = 1;
                 bool ok = false;
@@ -470,6 +475,7 @@ static void run(id<MTLDevice> device, std::string root, unsigned delaySeconds, c
         ~SuppressRecordsGuard() { nmb_set_suppress_pipeline_records(false); }
     } suppressRecords;
     pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+    (void)setpriority(PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG);
     native_bridge_metal_quiet_problems(true);
     while (root.size() > 1 && root.back() == '/') root.pop_back();
     const std::string donePath = root + "/prime-done", badPath = root + "/prime-bad", current = root + "/prime-current",

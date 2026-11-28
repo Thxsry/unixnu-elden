@@ -108,7 +108,11 @@ struct NativeAdrenoRingWptrStats {
 enum : uint32_t {
     NativeAdrenoRingPrologueWords = 6,       /* framed prologue without context switch (BR + BOTH + IFPC_DISABLE) */
     NativeAdrenoRingResetWords = 33,         /* a6xx_set_pagetable() A8XX context entry + CACHE_FLUSH7/INVAL7/WFI */
-    NativeAdrenoRingTableWords = 7,          /* CP_SMMU_TABLE_UPDATE (5) + CP_THREAD_CONTROL SYNC|BR (2) */
+    NativeAdrenoRingTableWords = 13,         /* CP_SMMU_TABLE_UPDATE (5) + CP_MEM_WRITE memptrs ttbr0 (6) + SYNC|BR (2) */
+    NativeAdrenoRingPreemptResetWords = 13,  /* CP_SET_PSEUDO_REG (13) on BR when reset & preempt_enabled */
+    NativeAdrenoRingPreemptAmbleWords = 4,   /* CP_SET_AMBLE (4) on BR when preempt_enabled */
+    NativeAdrenoRingPreemptMarkerWords = 2,  /* CP_SET_MARKER IB1LIST_START or IB1LIST_END (2 each) */
+    NativeAdrenoRingPreemptYieldWords = 5,   /* CP_CONTEXT_SWITCH_YIELD (5) */
     NativeAdrenoRingFenceWords = 7,          /* kernel submissions: CP_SCRATCH_GLOBAL[2] + CACHE_CLEAN|IRQ timestamp */
     NativeAdrenoRingFramedFenceWords = 31,   /* user submissions: scratch, BV timestamp, BR wait, ring timestamp */
     NativeAdrenoRingGapWords = 8,            /* never filled: a full ring is never mistaken for an empty one */
@@ -117,6 +121,22 @@ enum : uint32_t {
     NativeAdrenoRingWptrDelayUs = 10,        /* KGSL GMU_CORE_WAKEUP_DELAY_US */
     NativeAdrenoRingFenceBvOffset = 12       /* msm_rbmemptrs.bv_fence */
 };
+/* Ring-tagged 32-bit fence encoding: bit 31 = ring_id (0 = RB0 high-prio/compositor/kernel, 1 = RB1 normal),
+ * bits [30:0] = 31-bit wrapping seqno (1..0x7FFFFFFF). RB0 fences stay identical to untagged seqnos. */
+static constexpr uint32_t NativeAdrenoFenceRingBit = 0x80000000u;
+static constexpr uint32_t NativeAdrenoFenceSeqMask = 0x7FFFFFFFu;
+static inline uint32_t NativeAdrenoFenceRing(uint32_t f) { return (f >> 31) & 1u; }
+static inline uint32_t NativeAdrenoFenceSeq(uint32_t f) { return f & NativeAdrenoFenceSeqMask; }
+static inline uint32_t NativeAdrenoMakeFence(uint32_t ring_id, uint32_t seq31) {
+    return ((ring_id & 1u) << 31) | (seq31 & NativeAdrenoFenceSeqMask);
+}
+static inline bool NativeAdrenoSeqAtOrAfter(uint32_t completed_seq31, uint32_t target_seq31) {
+    return static_cast<int32_t>((completed_seq31 - target_seq31) << 1) >= 0;
+}
+static inline uint32_t NativeAdrenoNextSeq31(uint32_t seq31) {
+    const uint32_t next = (seq31 + 1u) & NativeAdrenoFenceSeqMask;
+    return next ? next : 1u;
+}
 class NativeAdrenoRing final {
     NativeAdrenoRingIo io_{};
     NativeAdrenoRingCache cache_{};
@@ -131,6 +151,13 @@ class NativeAdrenoRing final {
     bool attached_=false,poisoned_=false,reset_pending_=false;
     uint32_t context_=0;
     uint64_t table_=0,installed_table_=0;
+    /* Hardware multi-ring preemption state (Gen8). */
+    uint32_t ring_id_=0;
+    uint64_t preempt_record_iova_=0,preempt_postamble_iova_=0;
+    uint32_t preempt_postamble_dwords_=0;
+    bool preempt_ib1_markers_=false,preempt_yield_=false,preempt_enabled_=false;
+    void *preempt_flush_cookie_=nullptr;
+    IOReturn (*preempt_flush_)(void *,uint32_t ring_id,uint32_t wptr,uint32_t seqno)=nullptr;
     IOReturn poison();
     void enter() const;
     void leave() const;
@@ -162,6 +189,12 @@ public:
     /* Optional hooks (copied; null clears). */
     void setWaiter(const NativeAdrenoRingWaiter *);
     void setLock(const NativeAdrenoRingLock *);
+    void setRingId(uint32_t id) {ring_id_=id&1u;}
+    uint32_t ringId() const {return ring_id_;}
+    void setPreemptConfig(uint64_t record_iova,uint64_t postamble_iova,uint32_t postamble_dwords,
+        bool ib1_markers,bool yield_enabled,void *flush_cookie,IOReturn (*flush_fn)(void *,uint32_t,uint32_t,uint32_t));
+    void setPreemptEnabled(bool enabled) {__atomic_store_n(&preempt_enabled_,enabled,__ATOMIC_RELEASE);}
+    bool preemptEnabled() const {return __atomic_load_n(&preempt_enabled_,__ATOMIC_ACQUIRE);}
     /* Kernel command stream followed by the 7-word timestamp fence (CP_SCRATCH_GLOBAL[2], CP_EVENT_WRITE7 CACHE_CLEAN with
      * IRQ to memptrs+4), committed with one fenced WPTR update. Returns a nonzero fence on success. The words are copied.
      * kIOReturnBusy: the ring is full now (retry after a completion, see waitForSpace); kIOReturnNoResources: the stream can

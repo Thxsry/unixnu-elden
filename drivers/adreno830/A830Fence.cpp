@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "A830Fence.h"
 #include "A830Irq.h"
+#include "A830Preempt.h"
 #include "A830Regs.h"
 #include "Adreno830Status.h"
 #include "NativeAdrenoRing.h"
@@ -90,7 +91,12 @@ IOReturn A830Fence::wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats
     /* (The publish shell counts WaitFence calls and their timeouts in the status block; only late wakeups are counted here.)
      * A seqno somebody waits for has been handed to the CP: the watchdog learns about it here even when the submit path does
      * not report it with submitted(). */
-    if(!passed(seq) && (!any() || static_cast<int32_t>(seq-lastSubmitted())>0))submitted(seq);
+    if(!passed(seq)) {
+        const uint32_t r=NativeAdrenoFenceRing(seq),s=NativeAdrenoFenceSeq(seq);
+        const bool anyR=r?any1():any();
+        const uint32_t lastR=r?lastSubmitted1():lastSubmitted();
+        if(!anyR || (s!=lastR && NativeAdrenoSeqAtOrAfter(s,lastR)))submitted(seq);
+    }
     const uint64_t slice=sliceAbs();
     bool after_slice=false;
     IOReturn result;
@@ -146,9 +152,9 @@ IOReturn A830Fence::waitFor(bool (*met)(void *),void *ctx,uint64_t timeout_ns,co
     const uint64_t slice=sliceAbs();
     for(;;) {
         /* met() takes the sync objects' mutexes, so it runs only before the wait is asserted. After the assert only lock-free state is
-         * read: the completed fence (changes on every retirement, the IRQ wakes event_ after it) and the poke count (bumped after every
+         * read: the dual-ring completed pair (changes on retirement of EITHER ring) and the poke count (bumped after every
          * sync mutation). A change between met() and the assert is seen here and the loop re-evaluates instead of sleeping. */
-        const uint32_t seen_completed=completed();
+        const uint64_t seen_completed=completedPair();
         const uint32_t seen_pokes=__atomic_load_n(&pokes_,__ATOMIC_ACQUIRE);
         if(met(ctx))return kIOReturnSuccess;
         if(lost())return kA830NotResponding;
@@ -157,7 +163,7 @@ IOReturn A830Fence::waitFor(bool (*met)(void *),void *ctx,uint64_t timeout_ns,co
         if(!timeout_ns || now>=deadline_abs)return kIOReturnTimeout;
         const uint64_t until=deadline_abs-now>slice?now+slice:deadline_abs;
         int wait=a830AssertWait(&event_,until);
-        if(completed()!=seen_completed || __atomic_load_n(&pokes_,__ATOMIC_ACQUIRE)!=seen_pokes || lost() || (closing && *closing)) {
+        if(completedPair()!=seen_completed || __atomic_load_n(&pokes_,__ATOMIC_ACQUIRE)!=seen_pokes || lost() || (closing && *closing)) {
             if(wait==A830WaitWaiting)a830ClearWait();
             continue;
         }
@@ -172,8 +178,17 @@ IOReturn A830Fence::ringWaiter(void *cookie,uint32_t seq,uint32_t timeout_us,uin
 {
     A830Fence *fence=static_cast<A830Fence *>(cookie);
     if(!fence)return kIOReturnBadArgument;
-    const IOReturn result=fence->waitNs(seq,uint64_t(timeout_us)*1000);
-    if(observed)*observed=fence->completed();
+    const IOReturn result=fence->waitNs(NativeAdrenoMakeFence(0,seq),uint64_t(timeout_us)*1000);
+    if(observed)*observed=fence->completedRing(0);
+    return result;
+}
+
+IOReturn A830Fence::ring1Waiter(void *cookie,uint32_t seq,uint32_t timeout_us,uint32_t *observed)
+{
+    A830Fence *fence=static_cast<A830Fence *>(cookie);
+    if(!fence)return kIOReturnBadArgument;
+    const IOReturn result=fence->waitNs(NativeAdrenoMakeFence(1,seq),uint64_t(timeout_us)*1000);
+    if(observed)*observed=fence->completedRing(1);
     return result;
 }
 
@@ -199,20 +214,28 @@ void A830Fence::clearLost()
 
 void A830Fence::submitted(uint32_t seq)
 {
-    /* Seqnos only grow (one ring); a stale caller never moves it back. */
-    uint32_t old=__atomic_load_n(&submitted_,__ATOMIC_RELAXED);
-    while((!any() || static_cast<int32_t>(seq-old)>0) &&
-          !__atomic_compare_exchange_n(&submitted_,&old,seq,true,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {}
-    __atomic_store_n(&any_submitted_,true,__ATOMIC_RELEASE);
+    const uint32_t r=NativeAdrenoFenceRing(seq),s=NativeAdrenoFenceSeq(seq);
+    if(r==0) {
+        uint32_t old=__atomic_load_n(&submitted_,__ATOMIC_RELAXED);
+        while((!any() || (s!=old && NativeAdrenoSeqAtOrAfter(s,old))) &&
+              !__atomic_compare_exchange_n(&submitted_,&old,s,true,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {}
+        __atomic_store_n(&any_submitted_,true,__ATOMIC_RELEASE);
+    } else {
+        uint32_t old=__atomic_load_n(&submitted1_,__ATOMIC_RELAXED);
+        while((!any1() || (s!=old && NativeAdrenoSeqAtOrAfter(s,old))) &&
+              !__atomic_compare_exchange_n(&submitted1_,&old,s,true,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {}
+        __atomic_store_n(&any1_submitted_,true,__ATOMIC_RELEASE);
+    }
     armWatchdog();
 }
 
 void A830Fence::forceComplete(uint32_t seq)
 {
     if(!config_.memptrs)return;
-    queueSkip(seq);   /* failed jobs, not measured ones */
+    const uint32_t s=NativeAdrenoFenceSeq(seq);
+    queueSkip(s);   /* failed jobs, not measured ones */
     __atomic_store_n(&config_.memptrs[0],0u,__ATOMIC_RELAXED);
-    __atomic_store_n(&config_.memptrs[1],seq,__ATOMIC_RELEASE);
+    __atomic_store_n(&config_.memptrs[1],s,__ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     wakeAll();
 }
@@ -225,7 +248,10 @@ void A830Fence::armWatchdog()
     if(__atomic_exchange_n(&watchdog_armed_,true,__ATOMIC_ACQ_REL))return;
     while(__atomic_exchange_n(&wd_lock_,1u,__ATOMIC_ACQUIRE)) {}
     /* A fresh run: the signature restarts from the first look. */
-    wd_stalled_ms_=0;wd_fence_=completed();wd_rptr_shadow_=__atomic_load_n(&config_.memptrs[0],__ATOMIC_RELAXED);
+    wd_stalled_ms_=0;
+    wd_fence_=completedRing(0);wd_rptr_shadow_=__atomic_load_n(&config_.memptrs[0],__ATOMIC_RELAXED);
+    volatile uint32_t *m1=__atomic_load_n(&memptrs1_,__ATOMIC_ACQUIRE);
+    wd_fence1_=completedRing(1);wd_rptr1_shadow_=m1?__atomic_load_n(&m1[0],__ATOMIC_RELAXED):0u;
     wd_rptr_=~0u;wd_ib1_base_=~0ull;wd_ib1_rem_=~0u;
     ++wd_stats_.armed;
     __atomic_store_n(&wd_lock_,0u,__ATOMIC_RELEASE);
@@ -242,21 +268,28 @@ void A830Fence::watchdogTick()
     bool rearm=false,hang=false;
     uint32_t stalled=0;
     if(!lost() && !__atomic_load_n(&watchdog_stopped_,__ATOMIC_ACQUIRE) && inFlight()) {
-        const uint32_t fence=completed(),shadow=__atomic_load_n(&config_.memptrs[0],__ATOMIC_RELAXED);
-        uint32_t rptr=wd_rptr_,rem=wd_ib1_rem_;
-        uint64_t base=wd_ib1_base_;
-        const bool probed=config_.irq && config_.irq->probe(&rptr,&base,&rem);
-        /* Any change of fence, RPTR (shadow or register), IB1 base or IB1 remaining size is progress. */
-        const bool progressed=fence!=wd_fence_ || shadow!=wd_rptr_shadow_ ||
-                              (probed && (rptr!=wd_rptr_ || base!=wd_ib1_base_ || rem!=wd_ib1_rem_));
-        wd_fence_=fence;wd_rptr_shadow_=shadow;
-        if(probed) {wd_rptr_=rptr;wd_ib1_base_=base;wd_ib1_rem_=rem;}
-        wd_stalled_ms_=progressed?0:wd_stalled_ms_+config_.watchdog_period_ms;
-        stalled=wd_stalled_ms_;
-        wd_stats_.stalled_ms=stalled;wd_stats_.last_fence=fence;wd_stats_.last_rptr=probed?rptr:shadow;
-        wd_stats_.last_ib1_base=base;wd_stats_.last_ib1_rem=rem;
-        if(stalled>=config_.hang_ms) {hang=true;++wd_stats_.hangs;}
-        else rearm=true;
+        if(A830Preempt *preempt=A830Preempt::instance(); preempt && preempt->checkTimeout(a830AbsToNs(a830Now()))) {
+            hang=true;stalled=config_.hang_ms;++wd_stats_.hangs;
+        } else {
+            const uint32_t fence=completedRing(0),shadow=__atomic_load_n(&config_.memptrs[0],__ATOMIC_RELAXED);
+            volatile uint32_t *m1=__atomic_load_n(&memptrs1_,__ATOMIC_ACQUIRE);
+            const uint32_t fence1=completedRing(1),shadow1=m1?__atomic_load_n(&m1[0],__ATOMIC_RELAXED):0u;
+            uint32_t rptr=wd_rptr_,rem=wd_ib1_rem_;
+            uint64_t base=wd_ib1_base_;
+            const bool probed=config_.irq && config_.irq->probe(&rptr,&base,&rem);
+            /* Any change of fence/RPTR on EITHER ring, IB1 base or IB1 remaining size is progress. */
+            const bool progressed=fence!=wd_fence_ || shadow!=wd_rptr_shadow_ ||
+                                  fence1!=wd_fence1_ || shadow1!=wd_rptr1_shadow_ ||
+                                  (probed && (rptr!=wd_rptr_ || base!=wd_ib1_base_ || rem!=wd_ib1_rem_));
+            wd_fence_=fence;wd_rptr_shadow_=shadow;wd_fence1_=fence1;wd_rptr1_shadow_=shadow1;
+            if(probed) {wd_rptr_=rptr;wd_ib1_base_=base;wd_ib1_rem_=rem;}
+            wd_stalled_ms_=progressed?0:wd_stalled_ms_+config_.watchdog_period_ms;
+            stalled=wd_stalled_ms_;
+            wd_stats_.stalled_ms=stalled;wd_stats_.last_fence=fence;wd_stats_.last_rptr=probed?rptr:shadow;
+            wd_stats_.last_ib1_base=base;wd_stats_.last_ib1_rem=rem;
+            if(stalled>=config_.hang_ms) {hang=true;++wd_stats_.hangs;}
+            else rearm=true;
+        }
     }
     if(!rearm)__atomic_store_n(&watchdog_armed_,false,__ATOMIC_RELEASE);
     __atomic_store_n(&wd_lock_,0u,__ATOMIC_RELEASE);

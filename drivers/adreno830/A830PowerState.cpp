@@ -105,6 +105,9 @@ void A830PowerState::touchBurstOob(uint64_t nowNs,uint32_t burstMs)
             __atomic_fetch_add(&elden_a830_pwr_ifpc_fail,1u,__ATOMIC_RELAXED);
             __atomic_store_n(&burstOobState_,0u,__ATOMIC_RELEASE);
         }
+    } else if(expected==1u && env_.sleepUs) {
+        for(unsigned w=0;w<50u && __atomic_load_n(&burstOobState_,__ATOMIC_ACQUIRE)==1u;++w)
+            env_.sleepUs(env_.context,20u);
     }
 }
 

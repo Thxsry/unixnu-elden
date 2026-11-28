@@ -366,7 +366,7 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         if render_server && flow_bits() & 1 != 0 {
             options.policy.render_lowering = metal2vulkan::device::RenderLoweringPolicy::Worker;
         }
-        let records = (render_server && flow_bits() & 4 != 0).then(|| PipelineRecords::open(cache.to_string_lossy().as_ref())).flatten();
+        let records = (flow_bits() & 4 != 0).then(|| PipelineRecords::open(cache.to_string_lossy().as_ref())).flatten();
         if let Some(records) = records.clone() {
             options.pipeline_records = Some(std::sync::Arc::new(move |record| records.keep(&record)));
         }
@@ -656,15 +656,15 @@ pub extern "C" fn nmb_device_texture_counts_ext(device: *const NmbDevice, out: *
     })
 }
 
-/// Rotated pass-run and host-image placement diagnostics into the caller's sixteen words.
+/// Rotated pass-run and host-image placement diagnostics into the caller's seventeen words.
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_pass_run_counts(out: *mut u64) -> bool {
     guard(false, || {
         if out.is_null() {
             return Err("null counts".into());
         }
-        // SAFETY: the header's sixteen words.
-        let out = unsafe { std::slice::from_raw_parts_mut(out, 16) };
+        // SAFETY: the header's seventeen words.
+        let out = unsafe { std::slice::from_raw_parts_mut(out, 17) };
         out.copy_from_slice(&metal2vulkan_runtime::pass_run_diagnostics());
         Ok(true)
     })

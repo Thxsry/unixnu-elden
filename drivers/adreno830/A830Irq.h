@@ -169,6 +169,9 @@ struct A830IrqHooks {
     void (*smmuSnapshot)(void *cookie,uint32_t *fsr,uint64_t *far);
     /* A non-fatal error interrupt was recorded (the status bits): the owner may republish the status page. */
     void (*errorNoted)(void *cookie,uint32_t status);
+    /* Gen8 hardware 2-ring preemption top-half hooks (IRQ context, GX kept alive): CP_SW (bit 8) and retire trigger (bit 20). */
+    void (*preemptSw)(void *cookie);
+    void (*preemptRetire)(void *cookie);
 };
 
 struct A830IrqConfig {

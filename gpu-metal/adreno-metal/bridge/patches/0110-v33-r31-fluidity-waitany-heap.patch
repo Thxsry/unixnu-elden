@@ -1,0 +1,35 @@
+diff --git a/crates/metal2vulkan-runtime/src/event.rs b/crates/metal2vulkan-runtime/src/event.rs
+index aa7fdc2..ca73359 100644
+--- a/crates/metal2vulkan-runtime/src/event.rs
++++ b/crates/metal2vulkan-runtime/src/event.rs
+@@ -989,8 +989,8 @@ struct Watched {
+ const WATCH_BATCH_MAX: usize = 16;
+ 
+ /// Short slice for multi-event `WAIT_ANY` polling so newly added reservations are folded into the
+-/// wait set within <=8 ms while any already-watched semaphore wakes immediately (<0.1 ms).
+-const WATCH_ANY_SLICE: Duration = Duration::from_millis(8);
++/// wait set within <=2 ms while any already-watched semaphore wakes immediately (<0.1 ms).
++const WATCH_ANY_SLICE: Duration = Duration::from_millis(2);
+ 
+ /// The watcher's thread (the module docs): wait for reserved/cross-process signals using batched
+ /// `VK_SEMAPHORE_WAIT_ANY_BIT` (eliminating 100 ms head-of-line blocking when multiple cross-process
+diff --git a/crates/metal2vulkan-runtime/src/texture/heap.rs b/crates/metal2vulkan-runtime/src/texture/heap.rs
+index 5025ac0..39c9b75 100644
+--- a/crates/metal2vulkan-runtime/src/texture/heap.rs
++++ b/crates/metal2vulkan-runtime/src/texture/heap.rs
+@@ -2812,6 +2812,15 @@ impl Device {
+         if !shared.host_image_copy || !keeps || !facts.optimal(optimal.format).contains(transfer) {
+             return Ok(None);
+         }
++        // Keep Turnip UBWC active on heap render-target and storage images (Turnip disables UBWC
++        // and forces BGRA8 to TILE6_LINEAR when VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT is set).
++        if optimal.usage.intersects(
++            ImageUsageFlags::COLOR_ATTACHMENT
++                | ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
++                | ImageUsageFlags::STORAGE,
++        ) {
++            return Ok(None);
++        }
+         let mut plan = optimal.clone();
+         plan.usage |= ImageUsageFlags::HOST_TRANSFER;
+         let requirements =

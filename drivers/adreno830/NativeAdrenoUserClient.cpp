@@ -699,7 +699,7 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
     const bool high_prio=effectiveHighPriority();
     const uint64_t now_us=(clock && clock->now_us)?clock->now_us(clock->cookie):0;
     const IOReturn status=submit_->submit(vm_,buffers,request->buffer_count,queue_base_+static_cast<uint32_t>(request->queue),&fence,&retry,
-        context_,source_,high_prio,now_us,allow_throttle_,&retry_wait,allow_heavy_pace_);
+        context_,source_,high_prio,now_us,allow_throttle_,&retry_wait,allow_heavy_pace_,static_cast<uint32_t>(request->wait_fence));
     if(status==NativeAdrenoSubmitRetry) {retry_fence_=retry;retry_wait_us_=retry_wait;}
     if(status)return status;
     reply->fence=fence;

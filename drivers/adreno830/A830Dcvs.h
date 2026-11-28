@@ -170,6 +170,7 @@ public:
 
     /* Hooks (lock-free, interrupt-safe). */
     void noteSubmit();                  /* every submission (wake boost, idle clock) */
+    void noteHeavySubmit();             /* heavy (>2ms EMA) or high-prio submit: avoid 160 MHz cliff */
     void noteTouchWake();               /* touch down/move: wake DCVS thread immediately */
     void noteVsync();                   /* a display TE */
     void noteLateFrame(uint32_t lateUs);/* a swap after its target TE */
@@ -240,7 +241,9 @@ private:
     uint8_t sustainLevel_=1;            /* the highest level a burst reaches (A830DcvsConfig::sustainKhz) */
     uint16_t down_=0,saturated_=0;      /* qualifying windows in a row: down rule, sustain rule */
     bool raisedLast_=false,idle_=false;
-    uint64_t wakeUntil_=0,touchUntil_=0,touchStart_=0,lateUntil_=0,retryAt_=0;
+    uint64_t wakeUntil_=0,touchUntil_=0,touchStart_=0,lastTouchNs_=0,lateUntil_=0,heavyUntil_=0,retryAt_=0;
+    uint32_t lastBw_=0;
+    volatile uint32_t heavyFlag_=0;
     uint8_t lateLevel_=0;
     uint32_t lastBusyPermille_=0;
     /* hooks */

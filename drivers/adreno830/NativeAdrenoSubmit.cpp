@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoSubmit.h"
+#include "A830Preempt.h"
 #include "Adreno830Status.h"
 #include "AdrenoPM4.h"
 #if defined(KERNEL)
@@ -13,6 +14,8 @@ extern "C" {volatile uint64_t native_adreno_prio_stats[9];}
 
 enum : uint32_t {SubmitIndirectBuffer=0x3f,SubmitIbWords=3,SubmitMaxBuffers=(uint32_t)NativeAdrenoSubmitMaxBuffers,
     SubmitMaxIbBytes=0xfffffu*4u,SubmitEmaClampUs=500000u};
+
+extern "C" void adreno830_dcvs_heavy_submit(void);
 
 namespace {
 bool atOrAfter(uint32_t a,uint32_t b) {return a-b<0x80000000u;}
@@ -34,15 +37,50 @@ IOReturn NativeAdrenoSubmit::poison()
 }
 uint32_t NativeAdrenoSubmit::completedValue() const
 {
-    const volatile uint32_t *memptrs=ring_?ring_->memptrs():nullptr;
-    return memptrs?__atomic_load_n(const_cast<const uint32_t *>(&memptrs[1]),__ATOMIC_ACQUIRE):0;
+    return completedValueFor(0);
+}
+uint32_t NativeAdrenoSubmit::completedValueFor(uint32_t ring_id) const
+{
+    NativeAdrenoRing *r=ringFor(ring_id);
+    const volatile uint32_t *memptrs=r?r->memptrs():nullptr;
+    return memptrs?(__atomic_load_n(const_cast<const uint32_t *>(&memptrs[1]),__ATOMIC_ACQUIRE)&NativeAdrenoFenceSeqMask):0u;
+}
+bool NativeAdrenoSubmit::fenceCompletedLocked(uint32_t tagged_fence) const
+{
+    if(!tagged_fence)return true;
+    const uint32_t r=NativeAdrenoFenceRing(tagged_fence),s=NativeAdrenoFenceSeq(tagged_fence);
+    return NativeAdrenoSeqAtOrAfter(completedValueFor(r),s);
 }
 NativeAdrenoRingFence NativeAdrenoSubmit::state(uint32_t fence,uint32_t *observed) const
 {
-    const uint32_t value=completedValue();
+    const uint32_t r=NativeAdrenoFenceRing(fence),s=NativeAdrenoFenceSeq(fence);
+    NativeAdrenoRing *ring=ringFor(r);
+    const uint32_t value=completedValueFor(r);
     if(observed)*observed=value;
-    if(!ring_ || !fence || !atOrAfter(ring_->lastSubmitted(),fence))return NativeAdrenoRingFenceArgument;
-    return atOrAfter(value,fence)?NativeAdrenoRingFenceComplete:NativeAdrenoRingFenceTimeout;
+    if(!ring || !s || !NativeAdrenoSeqAtOrAfter(ring->lastSubmitted(),s))return NativeAdrenoRingFenceArgument;
+    return NativeAdrenoSeqAtOrAfter(value,s)?NativeAdrenoRingFenceComplete:NativeAdrenoRingFenceTimeout;
+}
+NativeAdrenoRingFence NativeAdrenoSubmit::observeFence(uint32_t fence,const NativeAdrenoRingClock *clock,uint32_t timeout_us,uint32_t *observed) const
+{
+    const uint32_t r=NativeAdrenoFenceRing(fence),s=NativeAdrenoFenceSeq(fence);
+    NativeAdrenoRing *ring=ringFor(r);
+    if(!ring || !s)return NativeAdrenoRingFenceArgument;
+    return ring->observeFence(s,clock,timeout_us,observed);
+}
+uint32_t NativeAdrenoSubmit::otherRingRangeFenceLocked(uint32_t range,uint32_t other_ring) const
+{
+    const uint32_t done=completedValueFor(other_ring);
+    uint32_t newest=0,max_ahead=0;
+    for(size_t i=0;jobs_ && i<job_cap_;++i) {
+        const Job &job=jobs_[i];
+        if(!job.active || !job.fence || job.queue/NativeAdrenoSubmitRangeQueues!=range)continue;
+        if(NativeAdrenoFenceRing(job.fence)!=other_ring)continue;
+        const uint32_t s=NativeAdrenoFenceSeq(job.fence);
+        if(NativeAdrenoSeqAtOrAfter(done,s))continue;
+        const uint32_t ahead=(s-done)&NativeAdrenoFenceSeqMask;
+        if(ahead>max_ahead) {max_ahead=ahead;newest=job.fence;}
+    }
+    return newest;
 }
 NativeAdrenoSubmit::Job *NativeAdrenoSubmit::findLocked(uint32_t fence)
 {
@@ -106,14 +144,14 @@ bool NativeAdrenoSubmit::rangeOutstandingLocked(uint32_t first,uint32_t count) c
 }
 uint32_t NativeAdrenoSubmit::oldestRangeFenceLocked(uint32_t range,uint32_t *unfinished_count) const
 {
-    const uint32_t done=completedValue();
     uint32_t oldest=0,distance=UINT32_MAX,count=0;
     for(size_t i=0;jobs_ && i<job_cap_;++i) {
         const Job &job=jobs_[i];
         if(!job.active || job.queue/NativeAdrenoSubmitRangeQueues!=range)continue;
-        if(!job.fence || atOrAfter(done,job.fence))continue;
+        if(!job.fence || fenceCompletedLocked(job.fence))continue;
         ++count;
-        const uint32_t ahead=job.fence-done;
+        const uint32_t r=NativeAdrenoFenceRing(job.fence),s=NativeAdrenoFenceSeq(job.fence);
+        const uint32_t ahead=(s-completedValueFor(r))&NativeAdrenoFenceSeqMask;
         if(ahead<distance) {distance=ahead;oldest=job.fence;}
     }
     if(unfinished_count)*unfinished_count=count;
@@ -121,13 +159,13 @@ uint32_t NativeAdrenoSubmit::oldestRangeFenceLocked(uint32_t range,uint32_t *unf
 }
 uint32_t NativeAdrenoSubmit::newestHighFenceLocked(uint32_t *unfinished_count) const
 {
-    const uint32_t done=completedValue();
     uint32_t newest=0,max_ahead=0,count=0;
     for(size_t i=0;jobs_ && i<job_cap_;++i) {
         const Job &job=jobs_[i];
-        if(!job.active || !job.high_prio || !job.fence || atOrAfter(done,job.fence))continue;
+        if(!job.active || !job.high_prio || !job.fence || fenceCompletedLocked(job.fence))continue;
         ++count;
-        const uint32_t ahead=job.fence-done;
+        const uint32_t r=NativeAdrenoFenceRing(job.fence),s=NativeAdrenoFenceSeq(job.fence);
+        const uint32_t ahead=(s-completedValueFor(r))&NativeAdrenoFenceSeqMask;
         if(ahead>max_ahead) {max_ahead=ahead;newest=job.fence;}
     }
     if(unfinished_count)*unfinished_count=count;
@@ -135,10 +173,9 @@ uint32_t NativeAdrenoSubmit::newestHighFenceLocked(uint32_t *unfinished_count) c
 }
 bool NativeAdrenoSubmit::hasUnfinishedJobLocked() const
 {
-    const uint32_t done=completedValue();
     for(size_t i=0;jobs_ && i<job_cap_;++i) {
         const Job &job=jobs_[i];
-        if(job.active && job.fence && !atOrAfter(done,job.fence))return true;
+        if(job.active && job.fence && !fenceCompletedLocked(job.fence))return true;
     }
     return false;
 }
@@ -217,7 +254,11 @@ IOReturn NativeAdrenoSubmit::releaseLocked(Job &job)
 IOReturn NativeAdrenoSubmit::retireCompletedLocked(uint64_t now_us)
 {
     if(!jobs_)return kIOReturnSuccess;
-    const uint32_t observed=completedValue();
+    const uint32_t obs0=completedValueFor(0),obs1=ring1_?completedValueFor(1):0u;
+    auto isDone=[&](uint32_t f)->bool {
+        const uint32_t r=NativeAdrenoFenceRing(f),s=NativeAdrenoFenceSeq(f);
+        return NativeAdrenoSeqAtOrAfter(r?obs1:obs0,s);
+    };
     uint32_t completed_count=0;
     bool any_high=false,same_client=true;
     uint32_t common_range=0,common_ctx=0;
@@ -228,7 +269,7 @@ IOReturn NativeAdrenoSubmit::retireCompletedLocked(uint64_t now_us)
     for(size_t i=0;i<job_cap_;++i) {
         Job &job=jobs_[i];
         if(!job.active || !job.fence)continue;
-        if(atOrAfter(observed,job.fence)) {
+        if(isDone(job.fence)) {
             ++completed_count;
             if(job.high_prio)any_high=true;
             const uint32_t r=job.queue/NativeAdrenoSubmitRangeQueues;
@@ -241,7 +282,8 @@ IOReturn NativeAdrenoSubmit::retireCompletedLocked(uint64_t now_us)
                 (last_job_complete_us_>job.submit_us?last_job_complete_us_:job.submit_us);
             if(st && (!earliest_start || st<earliest_start))earliest_start=st;
         } else {
-            const uint32_t ahead=job.fence-observed;
+            const uint32_t ring=NativeAdrenoFenceRing(job.fence),s=NativeAdrenoFenceSeq(job.fence);
+            const uint32_t ahead=(s-(ring?obs1:obs0))&NativeAdrenoFenceSeqMask;
             if(ahead<next_ahead) {next_ahead=ahead;next_inflight=&job;}
         }
     }
@@ -269,7 +311,7 @@ IOReturn NativeAdrenoSubmit::retireCompletedLocked(uint64_t now_us)
     }
     for(size_t i=0;i<job_cap_;++i) {
         Job &job=jobs_[i];
-        if(!job.active || !job.fence || !atOrAfter(observed,job.fence))continue;
+        if(!job.active || !job.fence || !isDone(job.fence))continue;
         const IOReturn status=releaseLocked(job);
         if(status)return status;
         ++stats_.completed;
@@ -286,13 +328,20 @@ IOReturn NativeAdrenoSubmit::attach(NativeAdrenoVm *vm,NativeAdrenoRing *ring)
     if(!pool)return kIOReturnNoMemory;
     for(size_t i=0;i<NativeAdrenoSubmitInitialJobs;++i)pool[i]=Job{};
     jobs_=pool;job_cap_=NativeAdrenoSubmitInitialJobs;
-    vm_=vm;table_vm_=vm;ring_=ring;attached_=true;stats_={};
+    vm_=vm;table_vm_=vm;table_vm1_=vm;ring_=ring;ring1_=nullptr;attached_=true;stats_={};
     __atomic_store_n(&high_prio_waiters_,0u,__ATOMIC_RELEASE);
     last_high_submit_us_=0;last_high_gap_us_=0;last_high_complete_us_=0;last_job_complete_us_=0;
     for(auto &cp:client_pacing_)cp=ClientPacing{};
     table_mode_=0;write_table_=nullptr;table_cookie_=nullptr;
-    for(auto &entry:history_)entry=HistoryEntry{};
+    for(unsigned r=0;r<2;++r)for(auto &entry:history_[r])entry=HistoryEntry{};
     return kIOReturnSuccess;
+}
+void NativeAdrenoSubmit::attachSecondaryRing(NativeAdrenoRing *ring1)
+{
+    NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
+    ring1_=ring1;
+    table_vm1_=vm_;
+    if(ring1_ && table_mode_==2 && vm_)ring1_->tableInstalled(vm_->ttbr0());
 }
 IOReturn NativeAdrenoSubmit::detach()
 {
@@ -301,7 +350,7 @@ IOReturn NativeAdrenoSubmit::detach()
     if(!attached_)return kIOReturnNotReady;
     if(jobs_)IODeleteData(jobs_,Job,job_cap_);
     jobs_=nullptr;job_cap_=0;
-    attached_=false;vm_=nullptr;table_vm_=nullptr;ring_=nullptr;
+    attached_=false;vm_=nullptr;table_vm_=nullptr;table_vm1_=nullptr;ring_=nullptr;ring1_=nullptr;
     __atomic_store_n(&high_prio_waiters_,0u,__ATOMIC_RELEASE);
     last_high_submit_us_=0;last_high_gap_us_=0;last_high_complete_us_=0;last_job_complete_us_=0;
     for(auto &cp:client_pacing_)cp=ClientPacing{};
@@ -320,9 +369,10 @@ IOReturn NativeAdrenoSubmit::setTableSwitching(unsigned mode,IOReturn (*write)(v
     NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
     if(!attached_ || poisoned_)return kIOReturnNotReady;
     if(mode>2 || (mode && !write) || outstandingLocked())return kIOReturnBadArgument;
-    table_mode_=mode;write_table_=write;table_cookie_=cookie;table_vm_=vm_;
-    if(mode==2)ring_->tableInstalled(vm_->ttbr0());
-    else ring_->tableInstalled(0);
+    table_mode_=mode;write_table_=write;table_cookie_=cookie;table_vm_=vm_;table_vm1_=vm_;
+    const uint64_t kt=(mode==2 && vm_)?vm_->ttbr0():0ull;
+    ring_->tableInstalled(kt);
+    if(ring1_)ring1_->tableInstalled(kt);
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoSubmit::forgetVm(NativeAdrenoVm *vm,const NativeAdrenoRingClock *clock,uint32_t timeout_us)
@@ -338,17 +388,29 @@ IOReturn NativeAdrenoSubmit::forgetVm(NativeAdrenoVm *vm,const NativeAdrenoRingC
             if(swept)return swept;
             const uint64_t ttbr0=vm->ttbr0();
             const bool active_jobs=vmOutstandingLocked(vm);
-            const bool installed=(table_vm_==vm) || (ttbr0 && ring_->table()==ttbr0);
+            A830Preempt *preempt=A830Preempt::instance();
+            const bool installed=(table_vm_==vm) || (table_vm1_==vm) ||
+                (ttbr0 && (ring_->table()==ttbr0 || (ring1_ && ring1_->table()==ttbr0) ||
+                           (preempt && (preempt->ringMemptrsTtbr0(0)==ttbr0 || preempt->ringMemptrsTtbr0(1)==ttbr0))));
             if(!active_jobs && !installed)return kIOReturnSuccess;
             if(!active_jobs && !outstandingLocked()) {
-                /* GPU is completely idle and vm was the last table installed: switch CB0 back to kernel VM. */
+                /* GPU is completely idle and vm was installed on CB0 or a ring's memptrs shadow: restore kernel VM everywhere. */
+                const uint64_t kt=vm_->ttbr0();
                 if(table_mode_ && write_table_) {
-                    const IOReturn sw=write_table_(table_cookie_,vm_->ttbr0());
+                    const IOReturn sw=write_table_(table_cookie_,kt);
                     if(sw)return poison();
                     __atomic_fetch_add(&native_adreno_table_switches[1],1u,__ATOMIC_RELAXED);
                 }
-                if(table_mode_==2)ring_->tableInstalled(vm_->ttbr0());
-                table_vm_=vm_;
+                if(table_mode_==2) {
+                    ring_->tableInstalled(kt);
+                    ring_->requestContextReset();
+                    if(ring1_) {ring1_->tableInstalled(kt);ring1_->requestContextReset();}
+                }
+                if(preempt) {
+                    preempt->resetRingTable(0,kt);
+                    preempt->resetRingTable(1,kt);
+                }
+                table_vm_=vm_;table_vm1_=vm_;
                 return kIOReturnSuccess;
             }
             if(!timeout_us || !clock || !clock->now_us || clock->now_us(clock->cookie)-began>=timeout_us) {
@@ -379,7 +441,7 @@ size_t NativeAdrenoSubmit::outstanding() const
 }
 IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitBuffer *buffers,size_t count,uint32_t queue,
     uint32_t *fence,uint32_t *retry_fence,uint32_t context,uint32_t source,bool high_prio,uint64_t now_us,bool allow_throttle,
-    uint32_t *retry_wait_us,bool allow_heavy_pace)
+    uint32_t *retry_wait_us,bool allow_heavy_pace,uint32_t wait_fence)
 {
     if(!fence)return kIOReturnBadArgument;
     *fence=0;
@@ -410,30 +472,55 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         ++stats_.retries;
         return NativeAdrenoSubmitRetry;
     }
+    /* Hardware 2-ring routing (Gen8): RB0 = high-prio/compositor/kernel, RB1 = normal clients.
+     * Mode 1 (CPU TTBR0 switch while idle) stays single-ring; Mode 2 (CP_SMMU_TABLE_UPDATE) uses both rings. */
+    const bool hw_preempt=(ring1_!=nullptr) && (table_mode_!=1) && a830_preempt_active();
+    const uint32_t hw_level=hw_preempt?a830_preempt_level():0u;
+    const uint32_t ring_id=(!hw_preempt || high_prio || source==NativeAdrenoRingSourceRender ||
+        source==NativeAdrenoRingSourceKernel)?0u:1u;
+    NativeAdrenoRing *target_ring=ringFor(ring_id);
+    if(!target_ring || target_ring->poisoned())return kIOReturnNotReady;
+    /* Cross-ring wait_fence ordering: if waiting on a fence issued on the OTHER ring that has not yet retired,
+     * ask the caller to drop locks and sleep on wait_fence before enqueuing on ring_id (prevents cross-ring inversion). */
+    if(hw_preempt && wait_fence && NativeAdrenoFenceRing(wait_fence)!=ring_id && !fenceCompletedLocked(wait_fence)) {
+        const IOReturn swept=retireCompletedLocked(eff_now_us);
+        if(swept)return swept;
+        if(!fenceCompletedLocked(wait_fence)) {
+            if(retry_fence)*retry_fence=wait_fence;
+            ++stats_.retries;
+            return NativeAdrenoSubmitRetry;
+        }
+    }
+    /* Same-client priority migration guard: never let one client have concurrent unfinished jobs on BOTH rings. */
+    if(hw_preempt) {
+        uint32_t other_fence=otherRingRangeFenceLocked(range,ring_id^1u);
+        if(other_fence) {
+            const IOReturn swept=retireCompletedLocked(eff_now_us);
+            if(swept)return swept;
+            other_fence=otherRingRangeFenceLocked(range,ring_id^1u);
+            if(other_fence) {
+                if(retry_fence)*retry_fence=other_fence;
+                ++stats_.retries;
+                return NativeAdrenoSubmitRetry;
+            }
+        }
+    }
     /* Mode 1 (CPU TTBR0 switch while idle): if switching VMs while another VM has work in flight, ask caller
      * to drop locks and wait for the newest fence rather than sleeping under RingLock. */
     if(table_mode_==1 && target_vm!=table_vm_) {
         const IOReturn swept=retireCompletedLocked(eff_now_us);
         if(swept)return swept;
         if(outstandingLocked()) {
-            const uint32_t newest=ring_->lastSubmitted();
+            const uint32_t newest=NativeAdrenoMakeFence(0,ring_->lastSubmitted());
             if(retry_fence)*retry_fence=newest;
             ++stats_.retries;
             return NativeAdrenoSubmitRetry;
         }
     }
-    /* Software priority admission + zero-whitelist heavy low-prio GPU pacing (v25):
-     * - Strictly driven by Metal MTLGPUPriority (high_prio) and per-client GPU duration EMA (ema_gpu_us).
-     * - High-priority clients (High=0, Normal-High=4, Real-Time=5) are never throttled.
-     * - Non-high-priority clients yield while a high-priority submit is waiting, and are capped to 1
-     *   in-flight batch during the 50 ms contention window after a high-priority submit.
-     * - Heavy non-high-priority clients (ema_gpu_us > 6 ms) during active high-priority contention:
-     *   wait for any in-flight high-priority submit, launch only within 2.5 ms after a high-priority
-     *   completion, and pace consecutive submits to >= 33 ms (~30 Hz) so 20+ ms batches cannot block
-     *   120 Hz compositor frames.
-     * - Always returns NativeAdrenoSubmitRetry (never kIOReturnBusy) and respects allow_throttle (150 ms
-     *   anti-starvation bypass) so no client can ever starve or fail in Turnip. */
-    if(!high_prio) {
+    /* Software priority admission + single-ring heavy low-prio GPU pacing:
+     * Bypassed when Level-1 hardware preemption is active (hw_level >= 1), because Gen8 hardware interrupts RB1
+     * within ~0.3-1.5 ms whenever RB0 submits without throttling normal clients! */
+    if(!high_prio && hw_level==0) {
         const bool high_waiting=highPrioWaiters()>0;
         uint32_t hi_unfinished=0;
         uint32_t hi_newest=newestHighFenceLocked(&hi_unfinished);
@@ -468,15 +555,21 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                  *   super-heavy slot across all non-high-prio clients so 16+ ms wallpaper/preview
                  *   extensions cannot monopolize 100% of the unpreemptible ring; snaps back to full
                  *   60 Hz immediately (~80 ms) once animation settles. */
-                const bool heavy_focal=!allow_heavy_pace && pacing && pacing->has_ema && pacing->ema_gpu_us>4000u;
-                const bool super_heavy_focal=heavy_focal && pacing->ema_gpu_us>10000u;
-                if(heavy_focal && hi_unfinished>0) {
+                const bool fresh_wake=pacing && (!pacing->last_submit_us ||
+                    (eff_now_us>=pacing->last_submit_us && (eff_now_us-pacing->last_submit_us)>150000u) ||
+                    pacing->wake_grace>0u);
+                const bool heavy_focal=!allow_heavy_pace && pacing && pacing->has_ema && pacing->ema_gpu_us>4000u && !fresh_wake;
+                /* Any non-high-prio client whose measured EMA already exceeds a full 120 Hz frame (>9 ms)
+                 * cannot take a 2-frame fresh_wake bypass under Level-0 preemption: waking right as a
+                 * gesture begins would inject an unpreemptible 15-50 ms batch directly ahead of the compositor. */
+                const bool super_heavy_focal=!allow_heavy_pace && pacing && pacing->has_ema && pacing->ema_gpu_us>9000u;
+                if((heavy_focal || super_heavy_focal) && hi_unfinished>0) {
                     if(retry_fence)*retry_fence=hi_newest;
                     __atomic_fetch_add(&native_adreno_prio_stats[3],1u,__ATOMIC_RELAXED);
                     ++stats_.retries;
                     return NativeAdrenoSubmitRetry;
                 }
-                const uint32_t max_in_flight=(allow_heavy_pace || heavy_focal)?1u:2u;
+                const uint32_t max_in_flight=(allow_heavy_pace || heavy_focal || super_heavy_focal)?1u:2u;
                 if(still_recent && own_unfinished>=max_in_flight) {
                     if(retry_fence)*retry_fence=own_oldest;
                     __atomic_fetch_add(&native_adreno_prio_stats[4],1u,__ATOMIC_RELAXED);
@@ -485,11 +578,14 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                 }
                 if(super_heavy_focal && still_recent) {
                     const bool hi_animating=last_high_gap_us_>0 && last_high_gap_us_<35000u &&
-                        eff_now_us>=ref_after && (eff_now_us-ref_after)<60000u;
+                        eff_now_us>=ref_after && (eff_now_us-ref_after)<90000u;
+                    const bool outside_post_hi_window=!last_high_complete_us_ || eff_now_us<last_high_complete_us_ ||
+                        (eff_now_us-last_high_complete_us_)>NativeAdrenoSubmitPostHighWindowUs;
+                    const uint64_t sh_pace_us=650000u;
                     const bool within_sh_pace=last_super_heavy_submit_us_ && eff_now_us>=last_super_heavy_submit_us_ &&
-                        (eff_now_us-last_super_heavy_submit_us_)<65000u;
-                    if(hi_animating && within_sh_pace) {
-                        const uint64_t rem=65000u-(eff_now_us-last_super_heavy_submit_us_);
+                        (eff_now_us-last_super_heavy_submit_us_)<sh_pace_us;
+                    if(hi_animating && (within_sh_pace || outside_post_hi_window)) {
+                        const uint64_t rem=within_sh_pace?(sh_pace_us-(eff_now_us-last_super_heavy_submit_us_)):4000u;
                         if(retry_fence)*retry_fence=0;
                         if(retry_wait_us)*retry_wait_us=uint32_t(rem<16000u?(rem<500u?500u:rem):16000u);
                         __atomic_fetch_add(&native_adreno_prio_stats[8],1u,__ATOMIC_RELAXED);
@@ -572,8 +668,9 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     }
     if(!job) {
         if(!rangeOutstandingLocked(range*NativeAdrenoSubmitRangeQueues,NativeAdrenoSubmitRangeQueues)) {
-            const uint32_t done=completedValue(),newest=ring_->lastSubmitted();
-            if(retry_fence)*retry_fence=atOrAfter(done,newest)?newest:done+1;
+            const uint32_t done=completedValueFor(ring_id),newest=target_ring->lastSubmitted();
+            const uint32_t wait_seq=NativeAdrenoSeqAtOrAfter(done,newest)?newest:NativeAdrenoNextSeq31(done);
+            if(retry_fence)*retry_fence=NativeAdrenoMakeFence(ring_id,wait_seq);
             ++stats_.retries;
             return NativeAdrenoSubmitRetry;
         }
@@ -595,8 +692,9 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     }
     /* Apply per-process SMMU Stage-1 TTBR0 switch before queueing the framed ring submission. */
     if(table_mode_==2) {
-        ring_->useTable(target_vm->ttbr0());
-        table_vm_=target_vm;
+        target_ring->useTable(target_vm->ttbr0());
+        if(ring_id==0)table_vm_=target_vm;
+        else table_vm1_=target_vm;
     } else if(table_mode_==1 && target_vm!=table_vm_) {
         const IOReturn sw=write_table_(table_cookie_,target_vm->ttbr0());
         if(sw) {
@@ -605,22 +703,23 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         }
         __atomic_fetch_add(&native_adreno_table_switches[1],1u,__ATOMIC_RELAXED);
         table_vm_=target_vm;
-        ring_->requestContextReset();
+        target_ring->requestContextReset();
     }
     const bool ring_busy=hasUnfinishedJobLocked();
-    if(context)ring_->useContext(context);
-    uint32_t value=0;
-    status=ring_->submitFramed(words,word_count,&value,source);
+    if(context)target_ring->useContext(context);
+    uint32_t seq31=0;
+    status=target_ring->submitFramed(words,word_count,&seq31,source);
     if(status==kIOReturnBusy) {
         dropReferences(target_vm,handles,handle_count);
         if(rangeOutstandingLocked(range*NativeAdrenoSubmitRangeQueues,NativeAdrenoSubmitRangeQueues)) {++stats_.busy;return kIOReturnBusy;}
-        const uint32_t done=completedValue(),newest=ring_->lastSubmitted();
-        if(retry_fence)*retry_fence=atOrAfter(done,newest)?newest:done+1;
+        const uint32_t done=completedValueFor(ring_id),newest=target_ring->lastSubmitted();
+        const uint32_t wait_seq=NativeAdrenoSeqAtOrAfter(done,newest)?newest:NativeAdrenoNextSeq31(done);
+        if(retry_fence)*retry_fence=NativeAdrenoMakeFence(ring_id,wait_seq);
         ++stats_.retries;
         return NativeAdrenoSubmitRetry;
     }
     if(status) {
-        if(ring_->poisoned()) {
+        if(target_ring->poisoned()) {
             job->vm=target_vm;job->fence=0;job->queue=queue;job->context=context;job->count=(uint32_t)handle_count;
             job->active=true;job->high_prio=high_prio;job->submit_us=eff_now_us;job->start_us=0;
             for(size_t i=0;i<handle_count;++i)job->handles[i]=handles[i];
@@ -630,17 +729,26 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         dropReferences(target_vm,handles,handle_count);
         return status;
     }
+    const uint32_t value=NativeAdrenoMakeFence(ring_id,seq31);
     job->vm=target_vm;job->fence=value;job->queue=queue;job->context=context;job->count=(uint32_t)handle_count;
     job->active=true;job->high_prio=high_prio;job->submit_us=eff_now_us;job->start_us=ring_busy?0:eff_now_us;
     if(pacing) {
         ++pacing->submits;
         if(eff_now_us) {
+            if(!pacing->last_submit_us || (eff_now_us>=pacing->last_submit_us && (eff_now_us-pacing->last_submit_us)>150000u)) {
+                pacing->wake_grace=1u; /* this frame is #1 of 2-frame transition/rotation grace */
+            } else if(pacing->wake_grace>0u) {
+                --pacing->wake_grace;
+            }
             pacing->last_submit_us=eff_now_us;
-            if(!high_prio && pacing->has_ema && pacing->ema_gpu_us>10000u)
+            if(!high_prio && pacing->has_ema && pacing->ema_gpu_us>9000u)
                 last_super_heavy_submit_us_=eff_now_us;
         }
+        if(high_prio || (pacing->has_ema && pacing->ema_gpu_us>2000u)) {
+            adreno830_dcvs_heavy_submit();
+        }
     }
-    history_[value%NativeAdrenoSubmitHistory]={value,range,true};
+    history_[ring_id][seq31%NativeAdrenoSubmitHistory]={value,range,true};
     for(size_t i=0;i<handle_count;++i) {
         job->handles[i]=handles[i];
         (void)target_vm->noteUse(handles[i],value);
@@ -720,7 +828,10 @@ IOReturn NativeAdrenoSubmit::retireCompleted(uint64_t now_us)
 }
 bool NativeAdrenoSubmit::issued(uint64_t fence) const
 {
-    return attached_ && ring_ && fence && fence<=UINT32_MAX && atOrAfter(ring_->lastSubmitted(),(uint32_t)fence);
+    if(!attached_ || !fence || fence>UINT32_MAX)return false;
+    const uint32_t f=uint32_t(fence),r=NativeAdrenoFenceRing(f),s=NativeAdrenoFenceSeq(f);
+    NativeAdrenoRing *ring=ringFor(r);
+    return ring && s && NativeAdrenoSeqAtOrAfter(ring->lastSubmitted(),s);
 }
 bool NativeAdrenoSubmit::completed(uint32_t fence) const
 {
@@ -736,12 +847,15 @@ IOReturn NativeAdrenoSubmit::rangesInFlight(uint32_t completed,uint32_t issued,u
     *ranges=0;
     NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
     if(!attached_)return kIOReturnNotReady;
-    const uint32_t count=issued-completed;
+    const uint32_t r=NativeAdrenoFenceRing(issued);
+    const uint32_t cs=NativeAdrenoFenceSeq(completed),is=NativeAdrenoFenceSeq(issued);
+    const uint32_t count=(is-cs)&NativeAdrenoFenceSeqMask;
     if(count>NativeAdrenoSubmitHistory)return kIOReturnUnsupported;
     uint32_t mask=0;
     for(uint32_t i=1;i<=count;++i) {
-        const uint32_t fence=completed+i;
-        const HistoryEntry &entry=history_[fence%NativeAdrenoSubmitHistory];
+        const uint32_t s=(cs+i)&NativeAdrenoFenceSeqMask;
+        const uint32_t fence=NativeAdrenoMakeFence(r,s);
+        const HistoryEntry &entry=history_[r][s%NativeAdrenoSubmitHistory];
         if(!entry.valid || entry.fence!=fence)return kIOReturnUnsupported;
         if(entry.client_id<NativeAdrenoSubmitRanges)mask|=1u<<entry.client_id;
     }
@@ -754,12 +868,15 @@ IOReturn NativeAdrenoSubmit::clientInFlight(uint32_t completed,uint32_t issued,u
     *client_id=UINT32_MAX;
     NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
     if(!attached_)return kIOReturnNotReady;
-    const uint32_t count=issued-completed;
+    const uint32_t r=NativeAdrenoFenceRing(issued);
+    const uint32_t cs=NativeAdrenoFenceSeq(completed),is=NativeAdrenoFenceSeq(issued);
+    const uint32_t count=(is-cs)&NativeAdrenoFenceSeqMask;
     if(!count || count>NativeAdrenoSubmitHistory)return kIOReturnUnsupported;
     uint32_t who=UINT32_MAX;
     for(uint32_t i=1;i<=count;++i) {
-        const uint32_t fence=completed+i;
-        const HistoryEntry &entry=history_[fence%NativeAdrenoSubmitHistory];
+        const uint32_t s=(cs+i)&NativeAdrenoFenceSeqMask;
+        const uint32_t fence=NativeAdrenoMakeFence(r,s);
+        const HistoryEntry &entry=history_[r][s%NativeAdrenoSubmitHistory];
         if(!entry.valid || entry.fence!=fence)return kIOReturnUnsupported;
         if(who==UINT32_MAX)who=entry.client_id;
         else if(who!=entry.client_id)return kIOReturnUnsupported;
@@ -779,7 +896,6 @@ IOReturn NativeAdrenoSubmit::halt(uint32_t *ranges_in_flight,uint32_t *oldest_ra
     if(!poisoned_)(void)retireCompletedLocked();
     uint32_t ranges=0,oldest=UINT32_MAX,distance=UINT32_MAX;
     size_t id_count=0;
-    const uint32_t done=completedValue();
     for(size_t i=0;jobs_ && i<job_cap_;++i) {
         const Job &job=jobs_[i];
         if(!job.active)continue;
@@ -790,8 +906,9 @@ IOReturn NativeAdrenoSubmit::halt(uint32_t *ranges_in_flight,uint32_t *oldest_ra
             for(size_t k=0;k<id_count;++k)if(client_ids[k]==cid) {seen=true;break;}
             if(!seen)client_ids[id_count++]=cid;
         }
-        if(!job.fence || atOrAfter(done,job.fence))continue;
-        const uint32_t ahead=job.fence-done;
+        if(!job.fence || fenceCompletedLocked(job.fence))continue;
+        const uint32_t r=NativeAdrenoFenceRing(job.fence),s=NativeAdrenoFenceSeq(job.fence);
+        const uint32_t ahead=(s-completedValueFor(r))&NativeAdrenoFenceSeqMask;
         if(ahead<distance) {distance=ahead;oldest=cid;}
     }
     if(ranges_in_flight)*ranges_in_flight=ranges;
@@ -822,9 +939,17 @@ IOReturn NativeAdrenoSubmit::recover(uint32_t *abandoned_ranges)
     }
     if(abandoned_ranges)*abandoned_ranges=ranges;
     if(result)return poison();
-    /* Recovery/restore reprogrammed CB0 to the kernel VM's TTBR0: synchronize software tracking. */
-    table_vm_=vm_;
-    if(table_mode_==2)ring_->tableInstalled(vm_->ttbr0());
+    /* Recovery/restore reprogrammed CB0 to the kernel VM's TTBR0: synchronize software tracking on BOTH rings. */
+    table_vm_=vm_;table_vm1_=vm_;
+    const uint64_t kt=vm_?vm_->ttbr0():0ull;
+    if(table_mode_==2) {
+        ring_->tableInstalled(kt);
+        if(ring1_)ring1_->tableInstalled(kt);
+    }
+    if(A830Preempt *preempt=A830Preempt::instance()) {
+        preempt->resetRingTable(0,kt);
+        preempt->resetRingTable(1,kt);
+    }
     last_job_complete_us_=0;
     poisoned_=false;
     return kIOReturnSuccess;
@@ -833,10 +958,18 @@ void NativeAdrenoSubmit::resetTableTracking()
 {
     NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
     if(!attached_ || !vm_ || !ring_)return;
-    /* Post-wake / SMMU restore / CP restart: reset software tracking to KernelVm (matching recover())
-     * so the very first post-wake client submission ALWAYS emits CP_SMMU_TABLE_UPDATE (mode 2)
-     * or writes CB0 TTBR0 (mode 1) instead of faulting under KernelVm TTBR0. */
-    table_vm_=vm_;
-    if(table_mode_==2)ring_->tableInstalled(vm_->ttbr0());
-    else ring_->tableInstalled(0);
+    /* Post-wake / SMMU restore / CP restart: reset software tracking to KernelVm on BOTH rings. */
+    table_vm_=vm_;table_vm1_=vm_;
+    const uint64_t kt=vm_->ttbr0();
+    if(table_mode_==2) {
+        ring_->tableInstalled(kt);
+        if(ring1_)ring1_->tableInstalled(kt);
+    } else {
+        ring_->tableInstalled(0);
+        if(ring1_)ring1_->tableInstalled(0);
+    }
+    if(A830Preempt *preempt=A830Preempt::instance()) {
+        preempt->resetRingTable(0,kt);
+        preempt->resetRingTable(1,kt);
+    }
 }

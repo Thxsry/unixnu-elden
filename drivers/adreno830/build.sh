@@ -15,16 +15,30 @@ OBJ="$DIR/obj"
 mkdir -p "$OBJ"
 
 SOURCES=(
+  A830Cp
   A830Dcvs
+  A830Fence
+  A830Gmu
   A830Irq
   A830PowerState
+  A830Preempt
+  A830Recovery
+  A830SelfTest
   A830Smmu
+  A830Zap
   Adreno830Start
+  Adreno830Status
   EldenAdreno830MetalBoard
+  NativeAdrenoGmuContext
+  NativeAdrenoGmuMemory
+  NativeAdrenoGpuContext
   NativeAdrenoMemory
   NativeAdrenoPublish
+  NativeAdrenoRing
   NativeAdrenoSubmit
+  NativeAdrenoSync
   NativeAdrenoUserClient
+  NativeAdrenoVm
 )
 
 echo "=== Compiling ${#SOURCES[@]} v27 A830 kernel objects (-mgeneral-regs-only, arm64e PAC) ==="
@@ -41,7 +55,7 @@ obj_dir = pathlib.Path(sys.argv[1])
 ref_archive = pathlib.Path(sys.argv[2])
 xnu_unpre = pathlib.Path(sys.argv[3])
 objs = sorted(obj_dir.glob('*.o'))
-assert len(objs) == 10, f'expected 10 .o files, got {len(objs)}: {[o.name for o in objs]}'
+assert len(objs) >= 21, f'expected >=21 .o files, got {len(objs)}: {[o.name for o in objs]}'
 
 fp_re = re.compile(r'\b([vqdsh][0-9]+|fmov|fadd|fsub|fmul|fdiv|fcmp|fcvt|movi|ld[1-4]|st[1-4])\b')
 pac_re = re.compile(r'\b(pacibsp|paciasp|retab|retaa|pacda|pacdb|pacia|pacib|autda|autdb|autia|autib|blraa|blrab)\b')
@@ -67,8 +81,8 @@ for obj in objs:
             fp_hits.append(line.strip())
 
     ctors = subprocess.check_output(['xcrun', 'otool', '-l', str(obj)], text=True).count('__mod_init_func')
-    # NativeAdrenoPublish.o has 1 required IOKit OSMetaClass ctor (__GLOBAL__sub_I_NativeAdrenoPublish.cpp), identical to v23c5a/v24c/v26.
-    expected_ctors = 1 if obj.name == 'NativeAdrenoPublish.o' else 0
+    # NativeAdrenoPublish.o and NativeAdrenoSync.o each have 1 required IOKit/static ctor.
+    expected_ctors = 1 if obj.name in ('NativeAdrenoPublish.o', 'NativeAdrenoSync.o') else 0
     assert ctors == expected_ctors, f'{obj.name}: unexpected __mod_init_func count={ctors} (expected {expected_ctors})'
     assert not fp_hits, f'{obj.name}: found {len(fp_hits)} FP/SIMD instructions, first: {fp_hits[:3]}'
     total_fp += len(fp_hits)
@@ -94,7 +108,7 @@ with tempfile.TemporaryDirectory() as td:
     extra_dcvs = sorted(new_dcvs - ref_dcvs)
     print(f'  A830Dcvs.o vs v23c5a: missing={missing_dcvs} extra={extra_dcvs}')
     assert not missing_dcvs, f'A830Dcvs.o missing symbols: {missing_dcvs}'
-    assert set(extra_dcvs) <= {('U', '_memcpy'), ('U', '_elden_a830_pwr_report')}, f'A830Dcvs.o unexpected extra symbols: {extra_dcvs}'
+    assert set(extra_dcvs) <= {('T', '_adreno830_screen_off'), ('T', '_adreno830_dcvs_heavy_submit'), ('T', '__ZN8A830Dcvs15noteHeavySubmitEv'), ('U', '_adreno830_power_state'), ('U', '_bzero'), ('U', '_memcpy'), ('U', '_elden_a830_pwr_report')}, f'A830Dcvs.o unexpected extra symbols: {extra_dcvs}'
 
     dcvs_nm_m = subprocess.check_output(['xcrun', 'nm', '-m', str(obj_dir / 'A830Dcvs.o')], text=True)
     screen_lines = [l for l in dcvs_nm_m.splitlines() if '_pagani_screen_state' in l]
@@ -139,16 +153,16 @@ with tempfile.TemporaryDirectory() as td:
 
     # 3) Verify required v27 & preserved v26 strings in compiled objects
     blob = b''.join(o.read_bytes() for o in objs)
-    for token in (b'ELDEN-A830-PWR:', b'elden-a830-pwr', b'xoclk1_ifpc_ms', b'ELDEN-A830-PRIO:', b'touch-khz=%u'):
+    for token in (b'ELDEN-A830-PWR:', b'elden-a830-pwr', b'xoclk1_ifpc_ms', b'ELDEN-A830-PRIO:', b'touch-khz=%u', b'ELDEN-A830-PREEMPT:'):
         assert token in blob, f'missing required string token in v27 objects: {token!r}'
-    print('  Required string tokens (v27 + v26): PASS')
+    print('  Required string tokens (v27 + v26 + preempt): PASS')
 
     # 4) Verify zero per-app/per-process whitelists in modified sources
-    for fname in ('A830Dcvs.cpp', 'NativeAdrenoSubmit.h', 'NativeAdrenoSubmit.cpp', 'A830PowerState.cpp', 'A830Irq.cpp'):
+    for fname in ('A830Dcvs.cpp', 'A830Preempt.h', 'A830Preempt.cpp', 'NativeAdrenoSubmit.h', 'NativeAdrenoSubmit.cpp', 'A830PowerState.cpp', 'A830Irq.cpp'):
         txt = (obj_dir.parent / 'src' / fname).read_text()
         for forbidden in ('MercuryPoster', 'backboardd', 'SpringBoard', 'proc_name', 'proc_selfname'):
             assert forbidden not in txt, f'{fname} contains forbidden process-name reference: {forbidden}'
     print('  Zero-whitelist check: PASS')
 
-print('=== ALL 9 V27 OBJECTS PASSED AUDIT ===')
+print('=== ALL V27 OBJECTS PASSED AUDIT ===')
 PY

@@ -3,11 +3,24 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 
-static const uint64_t kIovas[GpuBufferCount]={GpuSqeIova,GpuAqeIova,GpuRingIova,GpuMemptrsIova,GpuPwrupIova,GpuScratchIova};
-static const size_t kBytes[GpuBufferCount]={GpuSqeBytes,GpuAqeBytes,GpuRingBytes,GpuPageBytes,GpuPageBytes,GpuPageBytes};
+static const uint64_t kIovas[GpuBufferCount]={
+    GpuSqeIova,GpuAqeIova,GpuRingIova,GpuMemptrsIova,GpuPwrupIova,GpuScratchIova,
+    GpuRing1Iova,GpuMemptrs1Iova,GpuSmmuInfo0Iova,GpuSmmuInfo1Iova,GpuPostambleIova,
+    GpuPreempt0Iova,GpuPreempt1Iova};
+static const size_t kBytes[GpuBufferCount]={
+    GpuSqeBytes,GpuAqeBytes,GpuRingBytes,GpuPageBytes,GpuPageBytes,GpuPageBytes,
+    GpuRingBytes,GpuPageBytes,GpuPageBytes,GpuPageBytes,GpuPageBytes,
+    GpuPreempt0Bytes,GpuPreempt1Bytes};
 static const unsigned kPermissions[GpuBufferCount]={
     ArmSmmu4KRead|ArmSmmu4KExecute,ArmSmmu4KRead|ArmSmmu4KExecute,ArmSmmu4KRead|ArmSmmu4KPrivileged,
     ArmSmmu4KRead|ArmSmmu4KWrite|ArmSmmu4KPrivileged,ArmSmmu4KRead|ArmSmmu4KWrite|ArmSmmu4KPrivileged,
+    ArmSmmu4KRead|ArmSmmu4KWrite|ArmSmmu4KPrivileged,
+    ArmSmmu4KRead|ArmSmmu4KPrivileged,
+    ArmSmmu4KRead|ArmSmmu4KWrite|ArmSmmu4KPrivileged,
+    ArmSmmu4KRead|ArmSmmu4KPrivileged,
+    ArmSmmu4KRead|ArmSmmu4KPrivileged,
+    ArmSmmu4KRead|ArmSmmu4KPrivileged,
+    ArmSmmu4KRead|ArmSmmu4KWrite|ArmSmmu4KPrivileged,
     ArmSmmu4KRead|ArmSmmu4KWrite|ArmSmmu4KPrivileged};
 static NativeAdrenoGpuContext *board_gpu_context;
 extern "C" {volatile uint32_t native_adreno_table_switches[8];}
@@ -44,7 +57,8 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
         status=NativeAdrenoMemory::reservePoolBestEffort(bits,config.pool_mib,16,config.write_combined_pool,&pool_mib_);
     if(!status)status=NativeAdrenoPrepareGuardTable(&guard_,bits);
     for(unsigned i=0;!status && i<GpuBufferCount;++i) {
-        status=buffers_[i].allocate(kBytes[i],bits,true,kBytes[i]);
+        const bool contig=(i<GpuBufferPreempt0);
+        status=buffers_[i].allocate(kBytes[i],bits,contig,kBytes[i]);
         if(!status)status=buffers_[i].makeWriteCombined();
     }
     if(!status) {
@@ -183,6 +197,7 @@ IOReturn NativeAdrenoGpuContext::createVm(NativeAdrenoProcessVm **out)
         if(status)native_adreno_table_switches[7]=5;
     }
     if(!status && vm_.fenceSource())p->vm_.setFenceSource(vm_.fenceSource());
+    if(!status && vm_.secondaryFenceSource())p->vm_.setSecondaryFenceSource(vm_.secondaryFenceSource());
     if(!status)status=p->vm_.reserveWindow(0,GpuNullGuardBytes);
     if(!status)status=p->vm_.reserveWindow(GpuGmemIova,GpuGmemBytes);
     for(unsigned i=0;!status && i<GpuBufferCount;++i) {
@@ -248,8 +263,13 @@ IOReturn NativeAdrenoGpuContext::buffers(NativeAdrenoGpuBuffer out[GpuBufferCoun
     if(!ready_)return kIOReturnNotReady;
     for(unsigned i=0;i<GpuBufferCount;++i) {
         const NativeAdrenoMemory &m=buffers_[i];
-        if(m.spanCount()!=1 || m.spans()[0].bytes!=m.bytes())return kIOReturnUnsupported;
-        out[i]={m.spans()[0].physical,m.bytes(),kIovas[i],m.mapping()};
+        if(i<GpuBufferPreempt0) {
+            if(m.spanCount()!=1 || m.spans()[0].bytes!=m.bytes())return kIOReturnUnsupported;
+            out[i]={m.spans()[0].physical,m.bytes(),kIovas[i],m.mapping()};
+        } else {
+            if(!m.spanCount() || !m.mapping())return kIOReturnUnsupported;
+            out[i]={m.spans()[0].physical,m.bytes(),kIovas[i],m.mapping()};
+        }
     }
     return kIOReturnSuccess;
 }

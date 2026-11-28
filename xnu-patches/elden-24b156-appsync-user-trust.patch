@@ -2,7 +2,7 @@ diff --git a/bsd/kern/appsync_trust.inc b/bsd/kern/appsync_trust.inc
 new file mode 100644
 --- /dev/null
 +++ b/bsd/kern/appsync_trust.inc
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,268 @@
 +/* SPDX-License-Identifier: APSL-2.0 */
 +/*
 + * Dynamic per-CDHash engineering trust-cache registration for user applications
@@ -15,10 +15,88 @@ new file mode 100644
 +#define APPSYNC_MAX_DYNAMIC_MODULES 65536u
 +#endif
 +
++#define APPSYNC_HT_BITS 12u
++#define APPSYNC_HT_SIZE (1u << APPSYNC_HT_BITS)
++#define APPSYNC_HT_MASK (APPSYNC_HT_SIZE - 1u)
++
++struct appsync_ht_entry {
++	uint8_t cdhash[20];
++	uint8_t used;
++};
++
 +static uint32_t appsync_module_count;
++static struct appsync_ht_entry *appsync_ht;
++static bool appsync_ht_overflow;
 +
 +kern_return_t appsync_trust_user_code(const char *path, const uint8_t *cdhash, uint8_t hash_type);
 +bool appsync_should_clear_platform(const char *path);
++bool appsync_should_clear_platform_cdhash(const char *path, const uint8_t *cdhash);
++
++static uint32_t
++appsync_ht_slot(const uint8_t *cdhash)
++{
++	uint32_t h = ((uint32_t)cdhash[0]) | ((uint32_t)cdhash[1] << 8) |
++	    ((uint32_t)cdhash[2] << 16) | ((uint32_t)cdhash[3] << 24);
++	h ^= ((uint32_t)cdhash[4]) | ((uint32_t)cdhash[5] << 8) |
++	    ((uint32_t)cdhash[6] << 16) | ((uint32_t)cdhash[7] << 24);
++	return (h ^ (h >> APPSYNC_HT_BITS)) & APPSYNC_HT_MASK;
++}
++
++/* Caller holds trust_cache_rt_lock exclusively. */
++static void
++appsync_ht_record_locked(const uint8_t *cdhash)
++{
++	if (appsync_ht == NULL) {
++		appsync_ht_overflow = true;
++		return;
++	}
++	uint32_t slot = appsync_ht_slot(cdhash);
++	for (uint32_t probe = 0; probe < APPSYNC_HT_SIZE; ++probe) {
++		uint32_t idx = (slot + probe) & APPSYNC_HT_MASK;
++		if (!appsync_ht[idx].used) {
++			memcpy(appsync_ht[idx].cdhash, cdhash, 20);
++			appsync_ht[idx].used = 1;
++			return;
++		}
++		if (memcmp(appsync_ht[idx].cdhash, cdhash, 20) == 0) {
++			return;
++		}
++	}
++	appsync_ht_overflow = true;
++}
++
++static bool
++appsync_ht_contains(const uint8_t *cdhash)
++{
++	if (cdhash == NULL) {
++		return false;
++	}
++#ifdef XNU_KERNEL_PRIVATE
++	lck_rw_lock_shared(&trust_cache_rt_lock);
++#else
++	lck_rw_lock_exclusive(&trust_cache_rt_lock);
++#endif
++	bool found = appsync_ht_overflow;
++	if (!found && appsync_ht != NULL) {
++		uint32_t slot = appsync_ht_slot(cdhash);
++		for (uint32_t probe = 0; probe < APPSYNC_HT_SIZE; ++probe) {
++			uint32_t idx = (slot + probe) & APPSYNC_HT_MASK;
++			if (!appsync_ht[idx].used) {
++				break;
++			}
++			if (memcmp(appsync_ht[idx].cdhash, cdhash, 20) == 0) {
++				found = true;
++				break;
++			}
++		}
++	}
++#ifdef XNU_KERNEL_PRIVATE
++	lck_rw_unlock_shared(&trust_cache_rt_lock);
++#else
++	lck_rw_unlock_exclusive(&trust_cache_rt_lock);
++#endif
++	return found;
++}
 +
 +static bool
 +appsync_enabled(void)
@@ -73,6 +151,19 @@ new file mode 100644
 +	return appsync_enabled() && appsync_is_user_app_path(path);
 +}
 +
++/* Only clear CS_PLATFORM_BINARY for binaries dynamically registered by AppSync in
++ * kTCTypeEngineering. Preserves CS_PLATFORM_BINARY for Apple's 52 staged stock apps and
++ * their .appex widget extensions (Calendar, Weather, Notes, Clock, etc.) under
++ * /private/var/containers/Bundle/Application/ that are already in static/OS trust caches. */
++bool
++appsync_should_clear_platform_cdhash(const char *path, const uint8_t *cdhash)
++{
++	if (!appsync_should_clear_platform(path)) {
++		return false;
++	}
++	return appsync_ht_contains(cdhash);
++}
++
 +kern_return_t
 +appsync_trust_user_code(const char *path, const uint8_t *cdhash, uint8_t hash_type)
 +{
@@ -117,22 +208,41 @@ new file mode 100644
 +	module->entries[0].constraintCategory = 0;
 +	module->entries[0].reserved0 = 0;
 +
++	const size_t ht_bytes = sizeof(struct appsync_ht_entry) * APPSYNC_HT_SIZE;
++	struct appsync_ht_entry *new_ht = NULL;
++	if (__atomic_load_n(&appsync_ht, __ATOMIC_ACQUIRE) == NULL) {
++		new_ht = kalloc_data(ht_bytes, Z_WAITOK_ZERO);
++	}
++
 +	lck_rw_lock_exclusive(&trust_cache_rt_lock);
++	if (appsync_ht == NULL && new_ht != NULL) {
++		__atomic_store_n(&appsync_ht, new_ht, __ATOMIC_RELEASE);
++		new_ht = NULL;
++	}
 +	TCReturn_t qret = amfi->TrustCache.query(trust_cache_rt, kTCQueryTypeAll, cdhash, &token);
 +	if (qret.error == kTCReturnSuccess) {
 +		lck_rw_unlock_exclusive(&trust_cache_rt_lock);
++		if (new_ht != NULL) {
++			kfree_data(new_ht, ht_bytes);
++		}
 +		kfree_data(module, module_size);
 +		kfree_type(TrustCache_t, cache);
 +		return KERN_SUCCESS;
 +	}
 +	if (qret.error != kTCReturnNotFound) {
 +		lck_rw_unlock_exclusive(&trust_cache_rt_lock);
++		if (new_ht != NULL) {
++			kfree_data(new_ht, ht_bytes);
++		}
 +		kfree_data(module, module_size);
 +		kfree_type(TrustCache_t, cache);
 +		return KERN_FAILURE;
 +	}
 +	if (appsync_module_count >= APPSYNC_MAX_DYNAMIC_MODULES) {
 +		lck_rw_unlock_exclusive(&trust_cache_rt_lock);
++		if (new_ht != NULL) {
++			kfree_data(new_ht, ht_bytes);
++		}
 +		kfree_data(module, module_size);
 +		kfree_type(TrustCache_t, cache);
 +		return KERN_RESOURCE_SHORTAGE;
@@ -141,12 +251,19 @@ new file mode 100644
 +	    trust_cache_rt, kTCTypeEngineering, cache, (uintptr_t)module, module_size);
 +	if (lret.error != kTCReturnSuccess) {
 +		lck_rw_unlock_exclusive(&trust_cache_rt_lock);
++		if (new_ht != NULL) {
++			kfree_data(new_ht, ht_bytes);
++		}
 +		kfree_data(module, module_size);
 +		kfree_type(TrustCache_t, cache);
 +		return KERN_FAILURE;
 +	}
++	appsync_ht_record_locked(cdhash);
 +	uint32_t seq = ++appsync_module_count;
 +	lck_rw_unlock_exclusive(&trust_cache_rt_lock);
++	if (new_ht != NULL) {
++		kfree_data(new_ht, ht_bytes);
++	}
 +#ifdef XNU_KERNEL_PRIVATE
 +	printf("APPSYNC-TRUST: registered #%u path=%s\n", seq, path);
 +#else
@@ -157,7 +274,7 @@ new file mode 100644
 diff --git a/bsd/sys/trust_caches.h b/bsd/sys/trust_caches.h
 --- a/bsd/sys/trust_caches.h
 +++ b/bsd/sys/trust_caches.h
-@@ -83,6 +83,12 @@
+@@ -83,6 +83,15 @@
  void
  load_static_trust_cache(void);
  
@@ -166,6 +283,9 @@ diff --git a/bsd/sys/trust_caches.h b/bsd/sys/trust_caches.h
 +
 +bool
 +appsync_should_clear_platform(const char *path);
++
++bool
++appsync_should_clear_platform_cdhash(const char *path, const uint8_t *cdhash);
 +
  #endif /* XNU_KERNEL_PRIVATE */
  
@@ -279,7 +399,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  #include <sys/random.h>
  #include <crypto/sha1.h>
  
-@@ -2104,6 +2105,22 @@
+@@ -2104,6 +2105,24 @@
  
  	assert(imgp->ip_free_map == NULL);
  
@@ -287,8 +407,10 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		char *as_path = zalloc(ZV_NAMEI);
 +		int as_len = MAXPATHLEN;
 +		if (as_path != NULL) {
++			struct cs_blob *as_blob = csvnode_get_blob(imgp->ip_vp, imgp->ip_arch_offset);
++			const uint8_t *as_cdhash = (as_blob != NULL) ? csblob_get_cdhash(as_blob) : NULL;
 +			if (vn_getpath(imgp->ip_vp, as_path, &as_len) == 0 &&
-+			    appsync_should_clear_platform(as_path)) {
++			    appsync_should_clear_platform_cdhash(as_path, as_cdhash)) {
 +				load_result.platform_binary = FALSE;
 +				load_result.csflags &= ~(CS_PLATFORM_BINARY | CS_PLATFORM_PATH);
 +#if DEVELOPMENT || DEBUG

@@ -5,16 +5,25 @@
 
 /* GPU SMMU context (CB0, ASID 1, SID 0 + LPAC SID 1) with on-demand NativeAdrenoTablePages
  * and per-process Stage-1 TTBR0 address spaces (NativeAdrenoProcessVm, ASIDs 16..4095).
- * Every process VM maps the 6 shared kernel buffers at identical fixed IOVAs below GMEM so
- * CP_SMMU_TABLE_UPDATE (0x53) switches user VA spaces without moving ring/SQE/AQE/memptrs. */
+ * Every process VM maps all shared kernel buffers (rings, memptrs, SQE/AQE, preemption records,
+ * smmu_info, postamble) at identical fixed IOVAs below GpuClientBase so CP_SMMU_TABLE_UPDATE
+ * (0x53) and hardware ring preemption switch user VA spaces without moving kernel buffers. */
 enum : uint64_t {
-    GpuSqeIova=0x100000, GpuAqeIova=0x180000, GpuRingIova=0x200000, GpuMemptrsIova=0x300000, GpuPwrupIova=0x301000,
-    GpuScratchIova=0x302000, GpuNullGuardBytes=0x100000, GpuGmemIova=0x4000000, GpuGmemBytes=0xC00000,
+    GpuSqeIova=0x100000, GpuAqeIova=0x180000, GpuRingIova=0x200000, GpuRing1Iova=0x208000,
+    GpuMemptrsIova=0x300000, GpuPwrupIova=0x301000, GpuScratchIova=0x302000,
+    GpuMemptrs1Iova=0x303000, GpuSmmuInfo0Iova=0x304000, GpuSmmuInfo1Iova=0x305000, GpuPostambleIova=0x306000,
+    GpuNullGuardBytes=0x100000, GpuGmemIova=0x4000000, GpuGmemBytes=0xC00000,
+    GpuPreempt0Iova=0x5000000, GpuPreempt1Iova=0x6000000,
     GpuApertureBytes=0x100000000, GpuApertureBytes2G=0x80000000, GpuApertureBytes16G=0x400000000, GpuClientBase=0x20000000
 };
-enum : size_t {GpuSqeBytes=0x1C000, GpuAqeBytes=0x7000, GpuRingBytes=0x8000, GpuPageBytes=0x1000};
+enum : size_t {
+    GpuSqeBytes=0x1C000, GpuAqeBytes=0x7000, GpuRingBytes=0x8000, GpuPageBytes=0x1000,
+    GpuPreempt0Bytes=0xD38000, GpuPreempt1Bytes=0xD38000
+};
 enum NativeAdrenoGpuBufferIndex : unsigned {
-    GpuBufferSqe,GpuBufferAqe,GpuBufferRing,GpuBufferMemptrs,GpuBufferPwrup,GpuBufferScratch,GpuBufferCount
+    GpuBufferSqe,GpuBufferAqe,GpuBufferRing,GpuBufferMemptrs,GpuBufferPwrup,GpuBufferScratch,
+    GpuBufferRing1,GpuBufferMemptrs1,GpuBufferSmmuInfo0,GpuBufferSmmuInfo1,GpuBufferPostamble,
+    GpuBufferPreempt0,GpuBufferPreempt1,GpuBufferCount
 };
 struct NativeAdrenoGpuBuffer {uint64_t physical,bytes,iova;volatile void *cpu;};
 struct NativeAdrenoGpuContextConfig {

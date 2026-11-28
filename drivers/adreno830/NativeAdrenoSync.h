@@ -15,7 +15,7 @@
 class NativeAdrenoSyncObj final : public OSObject {
     OSDeclareFinalStructors(NativeAdrenoSyncObj)
 public:
-    enum : unsigned { kMaxPoints = 32 };
+    enum : unsigned { kMaxPoints = 64 };
     struct Point {
         uint64_t value;
         uint32_t fence;
@@ -25,18 +25,18 @@ public:
     bool initWithValue(uint64_t initial);
     void free() override;
 
-    uint64_t currentValue(uint32_t completed_fence);
+    uint64_t currentValue(uint64_t completed_pair);
     /* Wait-before-signal availability: target <= current OR target <= highest attached/promised point. */
-    bool isAvailable(uint64_t target, uint32_t completed_fence, uint64_t *out_current = nullptr);
+    bool isAvailable(uint64_t target, uint64_t completed_pair, uint64_t *out_current = nullptr);
     /* Monotonic host signal: a value <= promised is ignored (success). */
-    IOReturn signalHost(uint64_t value, uint32_t completed_fence);
+    IOReturn signalHost(uint64_t value, uint64_t completed_pair);
     /* Pre-check before GPU submission so SubmitSync fails cleanly without partial signals. */
-    IOReturn canAttach(uint64_t value, uint32_t completed_fence);
-    /* Attach a GPU ring-fence signal. Never fails: a value <= promised is ignored, a full table coalesces into the newest point. */
-    IOReturn attachPoint(uint64_t value, uint32_t fence, uint32_t completed_fence);
+    IOReturn canAttach(uint64_t value, uint64_t completed_pair);
+    /* Attach a GPU ring-fence signal. Never fails: a value <= promised is ignored, a full table coalesces per-ring. */
+    IOReturn attachPoint(uint64_t value, uint32_t fence, uint64_t completed_pair);
 
 private:
-    void foldLocked(uint32_t completed_fence);
+    void foldLocked(uint64_t completed_pair);
 
     IOLock *lock_ = nullptr;
     uint64_t host_value_ = 0;

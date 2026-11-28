@@ -69,8 +69,8 @@ void directWrite(void *base,uint32_t offset,uint32_t value)
 template<typename T> T load(const T &value) {return __atomic_load_n(&value,__ATOMIC_RELAXED);}
 template<typename T> void bump(T &counter) {__atomic_fetch_add(&counter,1,__ATOMIC_RELAXED);}
 
-/* RBBM_INT_0 events that are not errors (ARCHITECTURE 4.12.3 step 4): PM4CPINTERRUPT, RB_DONE_TS, CACHE_FLUSH_TS. */
-constexpr uint32_t kNormal=A8XX_RBBM_INT_0_PM4CPINTERRUPT|A8XX_RBBM_INT_0_CP_RB_DONE_TS|A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS;
+/* RBBM_INT_0 events that are not errors: CP_SW (preemption complete), PM4CPINTERRUPT, RB_DONE_TS, CACHE_FLUSH_TS. */
+constexpr uint32_t kNormal=A8XX_RBBM_INT_0_CP_SW|A8XX_RBBM_INT_0_PM4CPINTERRUPT|A8XX_RBBM_INT_0_CP_RB_DONE_TS|A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS;
 static_assert((A8XX_INT_ERRORS&kNormal)==0 && (A8XX_INT_ERRORS|kNormal)==A8XX_INT_MASK,"error bits are the mask minus the events");
 }
 
@@ -370,7 +370,10 @@ void A830Irq::primary()
         __atomic_store_n(&fatal_masked_,true,__ATOMIC_RELAXED);
         hard=true;
     }
-    /* 3. the fence: the waiters directly, retire_call only while a completion waits for retirement. */
+    /* 3a. hardware preemption completion (CP_SW, bit 8): handled BEFORE fence retire so trigger() sees StateNone. */
+    if((status&A8XX_RBBM_INT_0_CP_SW) && config_.hooks.preemptSw)
+        config_.hooks.preemptSw(config_.hooks.cookie);
+    /* 3b. the fence: the waiters directly, retire_call only while a completion waits for retirement, then preempt re-eval. */
     if(status&A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS) {
         bump(stats_.fence_irqs);
         __atomic_store_n(&stats_.last_fence_irq,a830Now(),__ATOMIC_RELEASE);
@@ -382,6 +385,7 @@ void A830Irq::primary()
             }
             if(fence->retirePending()) {bump(stats_.retire_calls);a830CallEnter(retire_call_);}
         }
+        if(config_.hooks.preemptRetire)config_.hooks.preemptRetire(config_.hooks.cookie);
     }
     if(status&A8XX_RBBM_INT_0_CP_RB_DONE_TS)bump(stats_.rb_done);
     if(status&A8XX_RBBM_INT_0_PM4CPINTERRUPT)bump(stats_.pm4);
@@ -429,9 +433,10 @@ void A830Irq::retireWork()
 {
     A830Fence *fence=config_.fence;
     if(!fence)return;
-    const uint32_t completed=fence->completed();
-    if(config_.hooks.retire)config_.hooks.retire(config_.hooks.cookie,completed);
-    fence->noteRetired(completed);
+    const uint64_t pair=fence->completedPair();
+    const uint32_t c0=uint32_t(pair),c1=uint32_t(pair>>32);
+    if(config_.hooks.retire)config_.hooks.retire(config_.hooks.cookie,c0);
+    fence->noteRetiredPair(c0,c1);
 }
 
 void A830Irq::kickRetire()

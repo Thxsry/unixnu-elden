@@ -67,6 +67,7 @@ class NativeAdrenoSubmit final {
         uint32_t context=0;
         bool valid=false;
         bool has_ema=false;
+        uint8_t wake_grace=0;
         uint64_t ema_gpu_us=0;
         uint64_t max_gpu_us=0;
         uint64_t submits=0;
@@ -81,8 +82,10 @@ class NativeAdrenoSubmit final {
     Job *jobs_=nullptr;
     size_t job_cap_=0;
     NativeAdrenoVm *vm_=nullptr;         /* default/kernel VM */
-    NativeAdrenoVm *table_vm_=nullptr;   /* VM currently installed/queued on the ring */
+    NativeAdrenoVm *table_vm_=nullptr;   /* VM currently installed/queued on RB0 */
+    NativeAdrenoVm *table_vm1_=nullptr;  /* VM currently installed/queued on RB1 */
     NativeAdrenoRing *ring_=nullptr;
+    NativeAdrenoRing *ring1_=nullptr;    /* secondary lower-priority ring (RB1) for Gen8 HW preemption */
     NativeAdrenoSubmitLocks locks_{};
     NativeAdrenoSubmitStats stats_{};
     unsigned table_mode_=0;              /* 0 shared VM, 1 CPU TTBR0 switch while idle, 2 CP_SMMU_TABLE_UPDATE */
@@ -99,9 +102,13 @@ class NativeAdrenoSubmit final {
     ClientPacing client_pacing_[NativeAdrenoSubmitRanges]{};
     uint64_t scratch_handles_[NativeAdrenoSubmitMaxBuffers]{};
     uint32_t scratch_words_[NativeAdrenoSubmitMaxBuffers*4]{};
-    HistoryEntry history_[NativeAdrenoSubmitHistory]{};
+    HistoryEntry history_[2][NativeAdrenoSubmitHistory]{};
 
     static uint64_t nowUs(uint64_t hint_us=0);
+    NativeAdrenoRing *ringFor(uint32_t ring_id) const {return (ring_id && ring1_)?ring1_:ring_;}
+    uint32_t completedValueFor(uint32_t ring_id) const;
+    bool fenceCompletedLocked(uint32_t tagged_fence) const;
+    uint32_t otherRingRangeFenceLocked(uint32_t range,uint32_t other_ring) const;
     Job *findLocked(uint32_t fence);
     Job *slotLocked(uint32_t range);
     bool growJobsLocked();
@@ -125,6 +132,8 @@ public:
     NativeAdrenoSubmit &operator=(const NativeAdrenoSubmit &)=delete;
 
     IOReturn attach(NativeAdrenoVm *,NativeAdrenoRing *);
+    void attachSecondaryRing(NativeAdrenoRing *ring1);
+    NativeAdrenoRing *secondaryRing() const {return ring1_;}
     IOReturn detach();
     IOReturn attachLocks(const NativeAdrenoSubmitLocks *);
     void lock(NativeAdrenoSubmitLock which) const {if(locks_.lock)locks_.lock(locks_.cookie,which);}
@@ -145,18 +154,20 @@ public:
     void reportClients() const;
     bool clientIsSuperHeavy(uint32_t range) const {
         const ClientPacing &cp=client_pacing_[range%NativeAdrenoSubmitRanges];
-        return cp.valid && cp.range==range && cp.has_ema && cp.ema_gpu_us>10000u;
+        return cp.valid && cp.range==range && cp.has_ema && cp.ema_gpu_us>9000u;
     }
 
     IOReturn submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitBuffer *,size_t,uint32_t queue,uint32_t *fence,
         uint32_t *retry_fence=nullptr,uint32_t context=0,uint32_t source=NativeAdrenoRingSourceExternal,
         bool high_prio=false,uint64_t now_us=0,bool allow_throttle=true,uint32_t *retry_wait_us=nullptr,
-        bool allow_heavy_pace=true);
+        bool allow_heavy_pace=true,uint32_t wait_fence=0);
     IOReturn submit(const NativeAdrenoSubmitBuffer *buffers,size_t count,uint32_t queue,uint32_t *fence,
         uint32_t *retry_fence=nullptr,uint32_t context=0,uint32_t source=NativeAdrenoRingSourceExternal,
         bool high_prio=false,uint64_t now_us=0,bool allow_throttle=true,uint32_t *retry_wait_us=nullptr,
-        bool allow_heavy_pace=true)
-    {return submit(vm_,buffers,count,queue,fence,retry_fence,context,source,high_prio,now_us,allow_throttle,retry_wait_us,allow_heavy_pace);}
+        bool allow_heavy_pace=true,uint32_t wait_fence=0)
+    {return submit(vm_,buffers,count,queue,fence,retry_fence,context,source,high_prio,now_us,allow_throttle,retry_wait_us,allow_heavy_pace,wait_fence);}
+
+    NativeAdrenoRingFence observeFence(uint32_t fence,const NativeAdrenoRingClock *,uint32_t timeout_us,uint32_t *observed) const;
 
     bool queueOutstanding(uint32_t queue) const;
     bool rangeOutstanding(uint32_t first,uint32_t count) const;
