@@ -413,6 +413,7 @@ bool nmb_encoder_update_fence(NmbEncoder *, NmbFence *, uint64_t stages);
 bool nmb_encoder_wait_fence(NmbEncoder *, NmbFence *, uint64_t stages);
 
 NmbEncoder *nmb_compute_encoder_new(NmbCommandBuffer *);
+NmbEncoder *nmb_compute_encoder_new_with_dispatch_type(NmbCommandBuffer *, uint64_t dispatch_type);
 NmbEncoder *nmb_blit_encoder_new(NmbCommandBuffer *);
 struct NmbPassAttachment {
     NmbTexture *texture;
@@ -469,6 +470,8 @@ bool nmb_compute_set_threadgroup_memory(NmbEncoder *, uint32_t length, uint32_t 
 bool nmb_compute_set_imageblock_size(NmbEncoder *, uint64_t width, uint64_t height);
 bool nmb_compute_dispatch(NmbEncoder *, const uint64_t size[3], const uint64_t per_group[3], bool threads);
 bool nmb_compute_dispatch_indirect(NmbEncoder *, NmbBuffer *, uint64_t offset, const uint64_t per_group[3]);
+bool nmb_compute_memory_barrier_scope(NmbEncoder *, uint64_t scope);
+bool nmb_compute_memory_barrier_resources(NmbEncoder *, const uint32_t *kinds, void *const *resources, size_t count);
 
 bool nmb_render_set_pipeline(NmbEncoder *, NmbRenderPipeline *);
 bool nmb_render_set_depth_stencil(NmbEncoder *, NmbDepthStencil *);

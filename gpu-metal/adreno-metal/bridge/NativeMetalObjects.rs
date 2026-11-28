@@ -335,6 +335,25 @@ fn is_render_server() -> bool {
     })
 }
 
+/// Whether the current process benefits from async worker render-encoder lowering
+/// (display compositor plus SpringBoard, whose Lock Screen clock & transitions drive UI latency).
+fn wants_render_lowering_worker() -> bool {
+    if is_render_server() {
+        return true;
+    }
+    static WORKER_CLIENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WORKER_CLIENT.get_or_init(|| {
+        unsafe extern "C" {
+            fn getprogname() -> *const c_char;
+        }
+        let ptr = unsafe { getprogname() };
+        if ptr.is_null() {
+            return false;
+        }
+        unsafe { CStr::from_ptr(ptr) }.to_bytes() == b"SpringBoard"
+    })
+}
+
 /// # Safety
 /// `loader` and `cache` are C strings.
 #[unsafe(no_mangle)]
@@ -363,7 +382,7 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         // Render encoder calls are checked at the call and lowered on the device's lowering thread, so the program's thread does not
         // pay for them (the render server's main thread spent most of the plugin's CPU time lowering). A refusal only the lowering
         // finds fails the command buffer, naming the call. `metal-flow=` without bit 1 keeps the lowering at the call.
-        if render_server && flow_bits() & 1 != 0 {
+        if wants_render_lowering_worker() && flow_bits() & 1 != 0 {
             options.policy.render_lowering = metal2vulkan::device::RenderLoweringPolicy::Worker;
         }
         let records = (flow_bits() & 4 != 0).then(|| PipelineRecords::open(cache.to_string_lossy().as_ref())).flatten();
@@ -3826,6 +3845,15 @@ pub extern "C" fn nmb_compute_encoder_new(command_buffer: *mut NmbCommandBuffer)
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nmb_compute_encoder_new_with_dispatch_type(command_buffer: *mut NmbCommandBuffer, dispatch_type: u64) -> *mut NmbEncoder {
+    guard(std::ptr::null_mut(), || {
+        Ok(boxed(NmbEncoder::Compute(
+            get(command_buffer)?.0.compute_command_encoder_with_raw_dispatch_type(dispatch_type).map_err(e("compute encoder"))?
+        )))
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nmb_blit_encoder_new(command_buffer: *mut NmbCommandBuffer) -> *mut NmbEncoder {
     guard(std::ptr::null_mut(), || Ok(boxed(NmbEncoder::Blit(get(command_buffer)?.0.blit_command_encoder().map_err(e("blit encoder"))?))))
 }
@@ -4132,6 +4160,57 @@ pub extern "C" fn nmb_compute_dispatch_indirect(encoder: *mut NmbEncoder, buffer
         let g = triple(per_group)?;
         compute(encoder)?.dispatch_threadgroups_indirect(&*get(buffer)?.0.live()?, offset, Size::new(g[0], g[1], g[2]))
             .map_err(e("indirect dispatch"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_compute_memory_barrier_scope(encoder: *mut NmbEncoder, scope: u64) -> bool {
+    guard(false, || {
+        let scope = raw::<BarrierScope>(scope, "barrier scope")?;
+        compute(encoder)?.memory_barrier_with_scope(scope);
+        Ok(true)
+    })
+}
+
+/// `memoryBarrierWithResources:count:` on a compute encoder.
+///
+/// # Safety
+/// `kinds` and `resources` point to `count` valid entries (kinds: 0 buffer, 1 texture, 2 ICB).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_compute_memory_barrier_resources(encoder: *mut NmbEncoder, kinds: *const u32,
+                                                              resources: *const *mut c_void, count: usize) -> bool {
+    guard(false, || {
+        if count == 0 {
+            return Ok(true);
+        }
+        if kinds.is_null() || resources.is_null() {
+            return Err("null barrier resources".into());
+        }
+        enum Held<'a> {
+            Buffer(crate::purge::Live<'a, Buffer>),
+            Texture(crate::purge::Live<'a, Texture>),
+            Icb(&'a IndirectCommandBuffer),
+        }
+        // SAFETY: the caller provides `count` entries in both arrays.
+        let (kinds, resources) = unsafe {
+            (std::slice::from_raw_parts(kinds, count), std::slice::from_raw_parts(resources, count))
+        };
+        let mut held = Vec::with_capacity(count);
+        for (&kind, &ptr) in kinds.iter().zip(resources.iter()) {
+            match kind {
+                0 => held.push(Held::Buffer(get(ptr as *const NmbBuffer)?.0.live()?)),
+                1 => held.push(Held::Texture(get(ptr as *const NmbTexture)?.0.slot()?)),
+                2 => held.push(Held::Icb(&get(ptr as *const NmbIcb)?.0)),
+                _ => return Err(format!("barrier resource kind {kind} is invalid")),
+            }
+        }
+        let refs: Vec<ResourceRef<'_>> = held.iter().map(|item| match item {
+            Held::Buffer(b) => ResourceRef::Buffer(b),
+            Held::Texture(t) => ResourceRef::Texture(t),
+            Held::Icb(i) => ResourceRef::IndirectCommandBuffer(i),
+        }).collect();
+        compute(encoder)?.memory_barrier_with_resources(&refs).map_err(e("memory barrier with resources"))?;
         Ok(true)
     })
 }

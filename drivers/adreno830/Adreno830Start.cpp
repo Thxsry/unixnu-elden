@@ -34,6 +34,7 @@ extern "C" const A830ZapMemoryOps *EldenAdreno830MetalZapMemory(void);
 #include "NativeAdrenoStatus.h"
 #include "NativeAdrenoSubmit.h"
 #include "NativeAdrenoTimer.h"
+#include "NativeAdrenoUserClient.h"
 #include "AdrenoPM4.h"
 #include "Sm8750AossQmp.h"
 #include "Sm8750Llcc.h"
@@ -1389,8 +1390,12 @@ IOReturn stageSmmu(Adreno830Device *d,Adreno830Failure *f)
      * halved until a reservation succeeds, 64 MiB at least; none at all only costs scattered BOs (the GPU context keeps it). */
     adreno830_status_step(A830S3StepPool);
     const unsigned oas=survey.output_bits>40?40:survey.output_bits;
+    /* When owned_coherent=1 with cohtest enabled, keep the contiguous BO pool write-back so level-2
+     * IO-coherent user BOs allocate straight out of the 256 MiB contiguous pool (zero scattered 4 KiB
+     * pages / SMMU span explosion). If S8 does not prove full coherence, probePolicy() converts it to WC. */
+    const bool want_wc=!(b->knobs.cohtest && native_adreno_owned_coherent);
     uint32_t reserved=0;
-    if(b->pool_mib && (r=NativeAdrenoMemory::reservePoolBestEffort(oas?oas:40,b->pool_mib,64,true,&reserved))!=kIOReturnSuccess)
+    if(b->pool_mib && (r=NativeAdrenoMemory::reservePoolBestEffort(oas?oas:40,b->pool_mib,64,want_wc,&reserved))!=kIOReturnSuccess)
         return refuse(f,A830S3StepPool,A830ReasonNoMemory,0,b->pool_mib,reserved,r);
     /* The GMU context (CB2, slot 1, SID 5, ASID 3) with every region of the firmware's PREALLOC plan mapped: the GMU fetches
      * its code from DDR through it (4.7.1-4.7.2). */
@@ -1410,7 +1415,7 @@ IOReturn stageSmmu(Adreno830Device *d,Adreno830Failure *f)
     NativeAdrenoGpuContextConfig gpu={};
     gpu.programmer=d->smmu.programmer();gpu.bank=b->cb_gpu;gpu.asid=unsigned(b->cb_gpu)+1u;
     gpu.slot=survey.slot_gpu;gpu.lpac_slot=survey.slot_lpac;gpu.sid=b->sid_gpu;gpu.lpac_sid=b->sid_lpac;gpu.output_bits=0;
-    gpu.aperture_gib=b->knobs.va;gpu.pool_mib=b->pool_mib;gpu.write_combined_pool=true;
+    gpu.aperture_gib=b->knobs.va;gpu.pool_mib=b->pool_mib;gpu.write_combined_pool=want_wc;
     if((r=d->gpu_context.bringUp(gpu,nullptr,&d->gpu_report))!=kIOReturnSuccess) {
         const uint16_t bank=d->gpu_report.step==NativeAdrenoGpuContext::Lpac?A830S3Lpac:A830S3Cb0;
         return contextFailure(f,d->gpu_report,bank,r,NativeAdrenoGpuContext::Program,NativeAdrenoGpuContext::Lpac);
@@ -1501,12 +1506,14 @@ IOReturn stageFirmware(Adreno830Device *d,Adreno830Failure *f)
        (r=d->ring.attach(&d->ring_io,&d->ring_cache,const_cast<void *>(ring.cpu),size_t(ring.bytes),ring.iova,
                          const_cast<void *>(memptrs.cpu),size_t(memptrs.bytes),memptrs.iova))!=kIOReturnSuccess)
         return refuse(f,A830S4StepBuffers,A830ReasonArgument,ring.iova,r,0,r);
+    d->ring.setTimestampsEnabled(true);
     const NativeAdrenoGpuBuffer &ring1=d->buffers[GpuBufferRing1],&memptrs1=d->buffers[GpuBufferMemptrs1];
     d->ring1.setRingId(1);
     if(!d->ring1.attached() && ring1.cpu && memptrs1.cpu &&
        (r=d->ring1.attach(&d->ring_io,&d->ring_cache,const_cast<void *>(ring1.cpu),size_t(ring1.bytes),ring1.iova,
                           const_cast<void *>(memptrs1.cpu),size_t(memptrs1.bytes),memptrs1.iova))!=kIOReturnSuccess)
         return refuse(f,A830S4StepBuffers,A830ReasonArgument,ring1.iova,r,0,r);
+    if(d->ring1.attached())d->ring1.setTimestampsEnabled(true);
     /* Default to Level-0 hardware 2-ring preemption (mode=1: STOP|LEVEL(0), RB0 compositor + RB1 apps).
      * Proven 100% reliable (to=0) on A830 gen8_0_0 (0x44050001); Level-1 mid-IB1 modes (2/3/4) hit a
      * gen80000_sqe BR 0x10f->0x13b PC_BUSY restore hang on 2.7% of L1 restores and stay opt-in via a830-preempt=. */
@@ -1933,6 +1940,10 @@ void probePolicy(void *,const A830CoherenceResult *result)
     adreno830_status.coh_limit=result->limit;
     /* M10 (4.6.1): a proved coherent table walk publishes page-table changes with dsb ishst only. */
     if(result->tables_cacheable && g830.gpu_context.vm())g830.gpu_context.vm()->setTableWalkCoherent(true);
+    /* If S3 left the contiguous BO pool write-back for owned_coherent=1, convert it to write-combined
+     * whenever S8 did not prove full level-2 coherence (or owned_coherent is disabled). */
+    if(native_adreno_wc_enabled && (!native_adreno_owned_coherent || result->level<NativeAdrenoCoherenceCached))
+        (void)NativeAdrenoMemory::writeCombinePool();
 }
 IOReturn ringSubmit(void *ring,const uint32_t *words,size_t count,uint32_t *fence)
 {

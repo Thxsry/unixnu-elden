@@ -115,9 +115,8 @@ static NSUInteger eldenWallpaperItemCount(id layout) {
         dispatch_async(queue, ^{
             id<EldenWallpaperLayoutProvider> local =
                 [[NSClassFromString(@"PBFBasicPosterGalleryLayoutProvider") alloc] init];
-            [local handlePosterDescriptorsDidChange:descriptors withCompletion:^(__unused BOOL updated,
-                                                                               __unused NSError *error) {}];
-            [local fetchGalleryLayoutWithCompletion:^(id layout, NSError *localError) {
+            EldenGalleryReply localReply = ^(id layout, NSError *localError) {
+                (void)local;
                 NSUInteger count = eldenWallpaperItemCount(layout);
                 if (count) {
                     char line[64];
@@ -140,7 +139,16 @@ static NSUInteger eldenWallpaperItemCount(id layout) {
                     }
                     if (answered) finish(stockLayout, error);
                 }
+            };
+            // Start fetchGalleryLayoutWithCompletion: inside handlePosterDescriptorsDidChange:'s
+            // completion so the basic provider never races descriptor installation.
+            [local handlePosterDescriptorsDidChange:descriptors withCompletion:^(__unused BOOL updated,
+                                                                               __unused NSError *descError) {
+                [local fetchGalleryLayoutWithCompletion:localReply];
             }];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3000 * NSEC_PER_MSEC), queue, ^{
+                finish(nil, nil);
+            });
         });
     };
     EldenGalleryReply stockReply = ^(id layout, NSError *error) {
@@ -227,25 +235,6 @@ static void eldenInstallWallpaperGallery(void (*report)(const char *)) {
             return wrapper;
         };
         method_setImplementation(method, imp_implementationWithBlock(replacement));
-
-        // A modal opened after the initial prewarm can ask the normal DataStore
-        // queue to retry, which schedules through the same wrapped provider.
-        Class modal = NSClassFromString(@"PBFModalRootViewController");
-        SEL presentSEL = @selector(_presentGalleryForRole:);
-        Method present = class_getInstanceMethod(modal, presentSEL);
-        Ivar dataStore = eldenWallpaperObjectIvar(modal, "_dataStore");
-        if (present && dataStore && method_getNumberOfArguments(present) == 3) {
-            using Present = void (*)(id, SEL, NSString *);
-            Present stockPresent = reinterpret_cast<Present>(method_getImplementation(present));
-            method_setImplementation(present, imp_implementationWithBlock(^(id owner, NSString *role) {
-                stockPresent(owner, presentSEL, role);
-                if ([role isEqualToString:@"PRPosterRoleLockScreen"]) {
-                    id<EldenWallpaperDataStore> store = object_getIvar(owner, dataStore);
-                    if ([(id)store respondsToSelector:@selector(checkForGalleryUpdates)])
-                        [store checkForGalleryUpdates];
-                }
-            }));
-        }
         if (eldenWallpaperGalleryReport) eldenWallpaperGalleryReport("installed stock local fallback");
     });
 }

@@ -426,9 +426,9 @@ void A830Dcvs::sampleTouch(uint64_t now)
     touchUntil_=now+ms(config_.touchHoldMs);   /* DCVS clock hold after last touch */
     __atomic_store_n(&touchUntilAtomic_,touchUntil_,__ATOMIC_RELEASE);
     /* Decouple scheduler touch-protect from DCVS clock boost: a short tap (<=6 events)
-     * gets 180 ms (avoids locking Wallpaper Settings/Editor sh_pace for 1.2 s on button taps),
-     * while sustained drags/swipes (>6 events) keep full 1100 ms spring-tail protection. */
-    const uint64_t protUntil=now+ms(touchBurstEvents_>6u?400u:180u);
+     * gets 450 ms (covers app-open / spotlight / CC transitions without locking Settings 1.2 s),
+     * while sustained drags/swipes (>6 events) keep 650 ms (extended up to 1600 ms spring tail). */
+    const uint64_t protUntil=now+ms(touchBurstEvents_>6u?650u:450u);
     const uint64_t curProt=__atomic_load_n(&touchProtectUntil_,__ATOMIC_ACQUIRE);
     if(protUntil>curProt)__atomic_store_n(&touchProtectUntil_,protUntil,__ATOMIC_RELEASE);
     power_->noteTouch();
@@ -453,7 +453,7 @@ bool A830Dcvs::touchActiveNow()
             }
             __atomic_store_n(&touchBurstEvents_,burst,__ATOMIC_RELAXED);
             __atomic_store_n(&touchActiveNs_,now,__ATOMIC_RELEASE);
-            const uint64_t protUntil=now+ms(burst>6u?400u:180u);
+            const uint64_t protUntil=now+ms(burst>6u?650u:450u);
             const uint64_t curProt=__atomic_load_n(&touchProtectUntil_,__ATOMIC_ACQUIRE);
             if(protUntil>curProt)__atomic_store_n(&touchProtectUntil_,protUntil,__ATOMIC_RELEASE);
         }
@@ -465,8 +465,9 @@ bool A830Dcvs::touchActiveNow()
 void A830Dcvs::noteOrientChange()
 {
     if(!initialized_ || !env_.nowNs)return;
+    if(power_ && power_->screenOff())return;
     const uint64_t now=env_.nowNs(env_.context);
-    __atomic_store_n(&orientUntilNs_,now+ms(1200),__ATOMIC_RELEASE);
+    __atomic_store_n(&orientUntilNs_,now+ms(1500),__ATOMIC_RELEASE);
     /* Pre-boost GPU on physical rotation before Frame 1 submits so cold gyro wakes never run at 389 MHz. */
     if(config_.governor && env_.wake) {
         __atomic_store_n(&heavyFlag_,1u,__ATOMIC_RELEASE);
@@ -554,7 +555,7 @@ void A830Dcvs::window(uint64_t now)
         /* Extend spring-tail scheduler touch-protect ONLY after a multi-event swipe/drag (>6 events),
          * never after a single button tap, so taps in Wallpaper Settings/Editor never stay locked 1.2 s. */
         if(__atomic_load_n(&touchBurstEvents_,__ATOMIC_RELAXED)>6u) {
-            const uint64_t protCap=touchAnchor+ms(1100);
+            const uint64_t protCap=touchAnchor+ms(1600);
             const uint64_t nextProt=ext<protCap?ext:protCap;
             const uint64_t curProt=__atomic_load_n(&touchProtectUntil_,__ATOMIC_ACQUIRE);
             if(nextProt>curProt)__atomic_store_n(&touchProtectUntil_,nextProt,__ATOMIC_RELEASE);

@@ -111,7 +111,7 @@ public:
      * or failed cannot reach the GPU. That gate is the device's alone: a client's CPU view does not look at it, a client is kept out
      * by the user client publishing the BO only after this succeeded. On a failure the caller releases the object (under the Memory
      * lock, as ever for a pooled BO). Nothing to do for any other object, or twice. */
-    IOReturn finishPooled();
+    IOReturn finishPooled(bool skip_clean=false);
     /* One physically contiguous block taken from the VM early (while memory is not yet fragmented) and cut into BOs afterwards: a BO from it is
      * one span of the GPU's table instead of one per scattered page (int-137: 59474 spans for 332 MiB, the 65536 span capacity ran out,
      * BoMap failed, the translator answered out of device memory and the compositor fell back to the CPU; each map also walked every span, 167 ms).
@@ -131,6 +131,7 @@ public:
     static size_t poolFreeBytes();
     /* The pool's first physical byte (0 without a pool): its pages belong to pooled BOs alone. */
     static uint64_t poolPhysical();
+    static bool poolWriteCombined();
     /* The status page's MEM row (ARCHITECTURE 8.4): pool MiB, pool MiB in use, live imports (task and device). */
     static void usage(uint32_t *pool_mib,uint32_t *used_mib,uint32_t *imports);
     /* The whole pool write-combined once, for good: a pooled BO then takes no page-attribute change on allocation or release.

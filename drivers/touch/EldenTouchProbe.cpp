@@ -323,15 +323,27 @@ struct Controller {
     volatile uint32_t irqUnconsumed = 0;
     volatile uint32_t irqCount = 0;
     volatile uint32_t irqStorms = 0;
+    volatile uint32_t irqStormMasked = 0;
     volatile uint64_t irqLastTs = 0;
     volatile uint64_t irqMinDtTicks = UINT64_MAX;
+    uint64_t irqWinStart = 0;
+    uint32_t irqWinCount = 0;
+    uint32_t irqWinBadStreak = 0;
+    uint64_t irqWinTicks = 0;
+    uint64_t recoverCooldownTicks = 0;
+    uint64_t retryAt = 0;
+    uint64_t lastRecoverAt = 0;
+    uint32_t consecutiveErr = 0;
+    uint32_t consecutiveProto = 0;
+    uint32_t recoverCount = 0;
+    bool pendingHidRelease = false;
+    bool hidDeliveredSlots = false;
     bool irqMode = false;
     bool irqFallbackLogged = false;
     bool useService = false;
     IOService *hid = nullptr;
     IOService *buttons = nullptr;
     unsigned physicalSlots = 0;
-    bool retry = true;
     bool contactSeen = false, releaseSeen = false;
     unsigned logLimit = 24, logged = 0;
     uint32_t frames = 0, events = 0, errors = 0, hidFailures = 0;
@@ -341,6 +353,7 @@ struct Controller {
     static constexpr uint32_t kTouchGpioCfgOff = 162u * SM8750_TLMM_GPIO_STRIDE + 0x8u;
     static constexpr uint32_t kTouchGpioStatusOff = 162u * SM8750_TLMM_GPIO_STRIDE + 0xcu;
     static constexpr uint32_t kTouchIrqStormLimit = 2000u;
+    static constexpr uint32_t kTouchIrqWinEdgeLimit = 64u; /* >640 Hz across two consecutive 100 ms windows */
 
     // Shared TLMM summary IRQ handler (GIC INTID 240, level-triggered).
     static void touchGpioIrq(void *ctx) {
@@ -350,7 +363,8 @@ struct Controller {
         uint32_t st = regs[kTouchGpioStatusOff / 4u];
         __asm__ volatile("dmb oshld" ::: "memory");
         if (!(st & 1u)) return;  // another GPIO on TLMM summary
-        if (__atomic_load_n(&c->suspendReq, __ATOMIC_ACQUIRE) != 0u) {
+        if (__atomic_load_n(&c->suspendReq, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&c->irqStormMasked, __ATOMIC_ACQUIRE) != 0u) {
             __asm__ volatile("dmb oshst" ::: "memory");
             regs[kTouchGpioStatusOff / 4u] = 0u;
             __asm__ volatile("dsb oshst" ::: "memory");
@@ -369,13 +383,28 @@ struct Controller {
         __asm__ volatile("dsb oshst" ::: "memory");
         __atomic_add_fetch(&c->irqCount, 1u, __ATOMIC_RELAXED);
         uint32_t unconsumed = __atomic_add_fetch(&c->irqUnconsumed, 1u, __ATOMIC_ACQ_REL);
-        if (unconsumed > kTouchIrqStormLimit) {
+        bool rateStorm = false;
+        if (c->irqWinTicks) {
+            if (!c->irqWinStart || now < c->irqWinStart || (now - c->irqWinStart) >= c->irqWinTicks) {
+                if (c->irqWinStart && c->irqWinCount > kTouchIrqWinEdgeLimit) ++c->irqWinBadStreak;
+                else c->irqWinBadStreak = 0u;
+                c->irqWinStart = now;
+                c->irqWinCount = 1u;
+            } else {
+                ++c->irqWinCount;
+            }
+            rateStorm = (c->irqWinBadStreak >= 2u);
+        }
+        if (rateStorm || unconsumed > kTouchIrqStormLimit) {
             uint32_t cfg = regs[kTouchGpioCfgOff / 4u];
             __asm__ volatile("dmb oshld" ::: "memory");
             regs[kTouchGpioCfgOff / 4u] = cfg & ~1u;
             __asm__ volatile("dsb oshst" ::: "memory");
             __atomic_store_n(&c->bus.irq_routed, 0, __ATOMIC_RELEASE);
             __atomic_add_fetch(&c->irqStorms, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&c->irqStormMasked, 1u, __ATOMIC_RELEASE);
+            thread_wakeup((event_t)&c->irqEvent);
+            return;
         }
         __atomic_store_n(&c->irqPending, 1u, __ATOMIC_RELEASE);
         thread_wakeup((event_t)&c->irqEvent);
@@ -431,6 +460,9 @@ struct Controller {
         if (!result) result = elden_touch_spi4_arm_events(&bus);
         elden_touch_state[4] = (uint32_t)result;
         printf("elden-touch: arm GPIO 162 events -> %d\n", result);
+        nanoseconds_to_absolutetime(100ull * NSEC_PER_MSEC, &irqWinTicks);
+        nanoseconds_to_absolutetime(5ull * NSEC_PER_SEC, &recoverCooldownTicks);
+        retryAt = mach_absolute_time();
         if (!result && bootArg("elden-touch-irq", 1) != 0 && armcpu_spi_share) {
             __atomic_store_n(&tlmmRegs, reinterpret_cast<volatile uint32_t *>(tlmm.va()), __ATOMIC_RELEASE);
             IOReturn attachRc = armcpu_spi_share(240u, touchGpioIrq, this);
@@ -461,22 +493,111 @@ struct Controller {
             if (frame.active_slots & (1u << s)) printf(" [%u](%u,%u w%u)", s, frame.contacts[s].x, frame.contacts[s].y, frame.contacts[s].width);
         printf(" hid=%d\n", hidResult);
     }
+    void flushPendingHidRelease() {
+        if (!pendingHidRelease) return;
+        if (!hid) {
+            pendingHidRelease = false;
+            hidDeliveredSlots = false;
+            physicalSlots = 0u;
+            return;
+        }
+        struct elden_touch_frame empty = {};
+        int rc = useService ? elden_touch_service_deliver(hid, &empty, 0)
+                            : elden_touch_hid_deliver(hid, &empty);
+        if (rc == 0) {
+            pendingHidRelease = false;
+            hidDeliveredSlots = false;
+            physicalSlots = 0u;
+        } else {
+            ++hidFailures;
+        }
+    }
+    // Sole SPI owner recovery on pollThread when NT36536 drops volatile SRAM (-71 comm errors).
+    void recoverFirmware(uint64_t now) {
+        if (physicalSlots != 0u || hidDeliveredSlots) {
+            pendingHidRelease = true;
+            flushPendingHidRelease();
+        }
+        elden_touch_spi4_disarm_irq(&bus);
+        irqMode = false;
+        volatile uint32_t *regs = __atomic_load_n(&tlmmRegs, __ATOMIC_ACQUIRE);
+        if (regs) {
+            __asm__ volatile("dmb oshst" ::: "memory");
+            regs[kTouchGpioStatusOff / 4u] = 0u;
+            __asm__ volatile("dsb oshst" ::: "memory");
+        }
+        __atomic_store_n(&irqPending, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&irqUnconsumed, 0u, __ATOMIC_RELEASE);
+
+        struct elden_touch_firmware_info info = {};
+        int uploadRc = -12;
+        auto *scratch = static_cast<uint8_t *>(IOMallocData(ELDEN_TOUCH_FW_SCRATCH_BYTES));
+        if (scratch) {
+            uploadRc = elden_touch_upload_firmware(
+                &bus.spi, elden_touch_firmware, ELDEN_TOUCH_FW_BYTES,
+                scratch, ELDEN_TOUCH_FW_SCRATCH_BYTES, &info);
+            IOFreeData(scratch, ELDEN_TOUCH_FW_SCRATCH_BYTES);
+        }
+        struct elden_touch_frame probe = {};
+        int sanityRc = -1;
+        if (uploadRc == 0) {
+            sanityRc = elden_touch_read_frame(&bus.spi, &probe);
+            if (sanityRc != 0) {
+                IOSleep(10);
+                sanityRc = elden_touch_read_frame(&bus.spi, &probe);
+            }
+        }
+        ++recoverCount;
+        lastRecoverAt = mach_absolute_time();
+        printf("elden-touch: fw recovery #%u upload=%d sanity=%d product=%04x ver=%02x errors=%u\n",
+               recoverCount, uploadRc, sanityRc, info.product, info.version, errors);
+        if (uploadRc == 0 && sanityRc == 0) {
+            consecutiveErr = 0u;
+            consecutiveProto = 0u;
+            retryAt = 0u;
+            ++frames;
+            (void)elden_touch_spi4_take_event(&bus);
+            if (regs) {
+                __asm__ volatile("dmb oshst" ::: "memory");
+                regs[kTouchGpioStatusOff / 4u] = 0u;
+                __asm__ volatile("dsb oshst" ::: "memory");
+            }
+            irqWinStart = 0u;
+            irqWinCount = 0u;
+            irqWinBadStreak = 0u;
+            irqFallbackLogged = false;
+            __atomic_store_n(&irqStormMasked, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&irqPending, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&irqUnconsumed, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&irqLastTs, 0ull, __ATOMIC_RELEASE);
+            if (regs && bootArg("elden-touch-irq", 1) != 0) {
+                irqMode = (elden_touch_spi4_arm_irq(&bus) == 0);
+            }
+        } else {
+            uint64_t backTicks = 0u;
+            nanoseconds_to_absolutetime(50ull * NSEC_PER_MSEC, &backTicks);
+            retryAt = (now > lastRecoverAt ? now : lastRecoverAt) + backTicks;
+        }
+    }
     // One sample; false when polling must stop.
     bool poll() {
+        const uint64_t now = mach_absolute_time();
+        if (pendingHidRelease) flushPendingHidRelease();
         int event = 0;
         uint64_t frameTs = 0;
-        if (irqMode) {
-            if (__atomic_load_n(&irqStorms, __ATOMIC_ACQUIRE) != 0) {
-                irqMode = false;
-                if (!irqFallbackLogged) {
-                    irqFallbackLogged = true;
-                    printf("elden-touch: IRQ storm guard tripped (irqs=%u), falling back to polling\n", irqCount);
-                }
-            } else if (__atomic_exchange_n(&irqPending, 0u, __ATOMIC_ACQ_REL) != 0) {
-                frameTs = __atomic_load_n(&irqLastTs, __ATOMIC_ACQUIRE);
-                __atomic_store_n(&irqUnconsumed, 0u, __ATOMIC_RELEASE);
-                event = 1;
+        if (__atomic_load_n(&irqStormMasked, __ATOMIC_ACQUIRE) != 0u) {
+            irqMode = false;
+            __atomic_store_n(&irqPending, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&irqUnconsumed, 0u, __ATOMIC_RELEASE);
+            if (!irqFallbackLogged) {
+                irqFallbackLogged = true;
+                printf("elden-touch: IRQ storm guard tripped (irqs=%u storms=%u), falling back to polling\n",
+                       irqCount, irqStorms);
             }
+        } else if (irqMode && __atomic_exchange_n(&irqPending, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            frameTs = __atomic_load_n(&irqLastTs, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&irqUnconsumed, 0u, __ATOMIC_RELEASE);
+            event = 1;
         }
         if (!event && (!irqMode || __atomic_load_n(&irqCount, __ATOMIC_RELAXED) == 0)) {
             event = elden_touch_spi4_take_event(&bus);
@@ -485,34 +606,64 @@ struct Controller {
                 elden_touch_state[8] = (uint32_t)event;
                 return false;
             }
-            if (event) frameTs = mach_absolute_time();
+            if (event) frameTs = now;
         }
         if (event) ++events;
-        if (event || retry) {
+        const bool backoffActive = (retryAt != 0u && now < retryAt);
+        const bool retryDue = (retryAt != 0u && now >= retryAt);
+        if (!backoffActive && (event || retryDue)) {
             struct elden_touch_frame frame;
             int result = elden_touch_read_frame(&bus.spi, &frame);
             if (result) {
-                ++errors; lastError = result; retry = true;
-                if (errors <= 8 || (errors & (errors - 1)) == 0) printf("elden-touch: frame read error %d (errors=%u)\n", result, errors);
+                ++errors;
+                lastError = result;
+                ++consecutiveErr;
+                if (result == -71) ++consecutiveProto;
+                else consecutiveProto = 0u;
+                if (errors <= 8 || (errors & (errors - 1)) == 0)
+                    printf("elden-touch: frame read error %d (errors=%u streak=%u)\n", result, errors, consecutiveErr);
+                const bool cooldownElapsed = (!lastRecoverAt || now < lastRecoverAt ||
+                                              (now - lastRecoverAt) >= recoverCooldownTicks);
+                if (consecutiveProto >= 4u && cooldownElapsed) {
+                    recoverFirmware(now);
+                } else {
+                    const unsigned shift = consecutiveErr > 4u ? 3u : (consecutiveErr > 0u ? consecutiveErr - 1u : 0u);
+                    const uint64_t backoffMs = (consecutiveProto >= 4u) ? 50ull : (2ull << shift);
+                    uint64_t backTicks = 0u;
+                    nanoseconds_to_absolutetime(backoffMs * NSEC_PER_MSEC, &backTicks);
+                    retryAt = now + backTicks;
+                }
             } else {
-                retry = false; ++frames;
+                consecutiveErr = 0u;
+                consecutiveProto = 0u;
+                retryAt = 0u;
+                ++frames;
                 physicalSlots = frame.active_slots;
                 int hidResult = 0;
                 if (hid) {
                     hidResult = useService ? elden_touch_service_deliver(hid, &frame, frameTs)
                                            : elden_touch_hid_deliver(hid, &frame);
                 }
-                if (hidResult) {++hidFailures; retry = true; if (hidFailures <= 8) printf("elden-touch: HID delivery failed 0x%x\n", hidResult);}
+                if (hidResult) {
+                    ++hidFailures;
+                    uint64_t backTicks = 0u;
+                    nanoseconds_to_absolutetime(4ull * NSEC_PER_MSEC, &backTicks);
+                    retryAt = now + backTicks;
+                    if (hidFailures <= 8) printf("elden-touch: HID delivery failed 0x%x\n", hidResult);
+                } else {
+                    hidDeliveredSlots = (frame.active_slots != 0u);
+                    pendingHidRelease = false;
+                }
                 if (!contactSeen && frame.active_slots) {contactSeen = true; printf("elden-touch: first contact frame (slots=%03x)\n", frame.active_slots);}
                 else if (contactSeen && !releaseSeen && !frame.active_slots) {releaseSeen = true; printf("elden-touch: first release frame\n");}
                 logFrame(frame, hidResult);
             }
         }
-        uint64_t now; clock_get_uptime(&now);
-        if (!nextStats) nextStats = now;
+        uint64_t upNow; clock_get_uptime(&upNow);
+        if (!nextStats) nextStats = upNow;
         uint64_t abs5s; nanoseconds_to_absolutetime(5ull * NSEC_PER_SEC, &abs5s);
-        if (now >= nextStats && (frames || errors)) {
-            nextStats = now + abs5s * 6;
+        if (upNow >= nextStats && (frames || errors)) {
+            nextStats = upNow + abs5s * 6;
             uint32_t c[5] = {};
             if (hid) {
                 if (useService) elden_touch_service_counters(hid, c);
@@ -525,8 +676,8 @@ struct Controller {
                 absolutetime_to_nanoseconds(minDt, &ns);
                 minDtUs = ns / 1000ull;
             }
-            printf("elden-touch: stats frames=%u events=%u errors=%u(last %d) irq=%d(n=%u min_dt_us=%llu storms=%u) %s ok=%u fail=%u begun=%u lifts=%u multi=%u\n",
-                   frames, events, errors, lastError, irqMode ? 1 : 0, irqCount, minDtUs, irqStorms,
+            printf("elden-touch: stats frames=%u events=%u errors=%u(last %d rec=%u) irq=%d(n=%u min_dt_us=%llu storms=%u) %s ok=%u fail=%u begun=%u lifts=%u multi=%u\n",
+                   frames, events, errors, lastError, recoverCount, irqMode ? 1 : 0, irqCount, minDtUs, irqStorms,
                    useService ? "svc" : "hid", c[0], c[1], c[2], c[3], c[4]);
         }
         return true;
@@ -717,7 +868,11 @@ void pollThread(void *context, wait_result_t) {
                     else elden_touch_hid_deliver(c->hid, &empty);
                 }
             }
-            c->retry = false;
+            c->retryAt = 0u;
+            c->consecutiveErr = 0u;
+            c->consecutiveProto = 0u;
+            c->pendingHidRelease = false;
+            c->hidDeliveredSlots = false;
             __atomic_store_n(&c->irqPending, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&c->suspendAck, 1u, __ATOMIC_RELEASE);
             if (__atomic_load_n(&inputState, __ATOMIC_ACQUIRE) == InputPending) {
@@ -741,7 +896,7 @@ void pollThread(void *context, wait_result_t) {
             __atomic_store_n(&c->suspendAck, 0u, __ATOMIC_RELEASE);
         }
         if (!c->poll()) break;
-        bool busy = (c->physicalSlots != 0) || c->retry || (c->events != lastEvents);
+        bool busy = (c->physicalSlots != 0) || (c->events != lastEvents);
         lastEvents = c->events;
         if (__atomic_load_n(&inputState, __ATOMIC_ACQUIRE) == InputPending) {
             __atomic_store_n(&inputState, InputRunning, __ATOMIC_RELAXED);
@@ -751,20 +906,27 @@ void pollThread(void *context, wait_result_t) {
             busy = true;
         }
         if (c->stopping) break;
-        if (__atomic_load_n(&c->irqPending, __ATOMIC_ACQUIRE) ||
-            __atomic_load_n(&inputState, __ATOMIC_ACQUIRE) == InputPending ||
-            c->retry) {
-            continue;
-        }
+        auto workActionableNow = [c](uint64_t ts) -> bool {
+            if (c->stopping || __atomic_load_n(&c->suspendReq, __ATOMIC_ACQUIRE) != 0u) return true;
+            if (__atomic_load_n(&inputState, __ATOMIC_ACQUIRE) == InputPending) return true;
+            if (c->retryAt != 0u) return ts >= c->retryAt;
+            return c->irqMode && (__atomic_load_n(&c->irqPending, __ATOMIC_ACQUIRE) != 0u);
+        };
         uint64_t now = mach_absolute_time();
+        if (workActionableNow(now)) continue;
         if (busy) activeUntil = now + holdTicks;
         const bool irqActive = c->irqMode && (__atomic_load_n(&c->irqCount, __ATOMIC_RELAXED) > 0);
-        const unsigned waitMs = irqActive ? (c->physicalSlots ? 50u : 500u)
-                                          : (now < activeUntil ? kPollMs : 20u);
+        unsigned waitMs = irqActive ? (c->physicalSlots ? 50u : 500u)
+                                    : (now < activeUntil ? kPollMs : 20u);
+        if (c->retryAt > now) {
+            uint64_t remNs = 0u;
+            absolutetime_to_nanoseconds(c->retryAt - now, &remNs);
+            unsigned remMs = static_cast<unsigned>((remNs + NSEC_PER_MSEC - 1ull) / NSEC_PER_MSEC);
+            if (remMs < 1u) remMs = 1u;
+            if (remMs < waitMs) waitMs = remMs;
+        }
         assert_wait_timeout((event_t)&c->irqEvent, THREAD_UNINT, waitMs, NSEC_PER_MSEC);
-        if (__atomic_load_n(&c->irqPending, __ATOMIC_ACQUIRE) ||
-            __atomic_load_n(&inputState, __ATOMIC_ACQUIRE) == InputPending ||
-            c->stopping) {
+        if (workActionableNow(mach_absolute_time())) {
             clear_wait(current_thread(), THREAD_AWAKENED);
         } else {
             thread_block(THREAD_CONTINUE_NULL);
@@ -1000,7 +1162,14 @@ static void touchResumeWorker(thread_call_param_t p0, thread_call_param_t) {
     __atomic_store_n(&c->irqPending, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&c->irqUnconsumed, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&c->irqLastTs, 0ull, __ATOMIC_RELEASE);
-    c->retry = false;
+    __atomic_store_n(&c->irqStormMasked, 0u, __ATOMIC_RELEASE);
+    c->irqWinStart = 0u;
+    c->irqWinCount = 0u;
+    c->irqWinBadStreak = 0u;
+    c->irqFallbackLogged = false;
+    c->retryAt = 0u;
+    c->consecutiveErr = 0u;
+    c->consecutiveProto = 0u;
     ++c->resumeCount;
     printf("elden-touch: resume #%u dsi=%u upload=%d sanity=%d frames=%u slots=%03x errors=%u\n",
            c->resumeCount, dsiMode, uploadRc, sanityRc, c->frames, probe.active_slots, c->errors);

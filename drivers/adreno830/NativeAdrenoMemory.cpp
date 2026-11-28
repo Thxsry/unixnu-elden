@@ -183,6 +183,7 @@ void poolGive(size_t offset,size_t bytes) {
 size_t NativeAdrenoMemory::poolBytes() {return pool.bytes;}
 size_t NativeAdrenoMemory::poolFreeBytes() {return pool.descriptor && pool.bytes>pool.used?pool.bytes-pool.used:0;}
 uint64_t NativeAdrenoMemory::poolPhysical() {return pool.descriptor?pool.physical:0;}
+bool NativeAdrenoMemory::poolWriteCombined() {return pool.descriptor && pool.write_combined;}
 /* Imports alive (importTask and importDevice objects not yet released), for the MEM row. */
 static uint32_t liveImports;
 void NativeAdrenoMemory::usage(uint32_t *pool_mib,uint32_t *used_mib,uint32_t *imports)
@@ -281,12 +282,14 @@ IOReturn NativeAdrenoMemory::takePooled(size_t bytes,uint64_t limit)
     native_adreno_pool_stats[2]=native_adreno_pool_stats[2]+1;
     return kIOReturnNoResources;
 }
-IOReturn NativeAdrenoMemory::finishPooled()
+IOReturn NativeAdrenoMemory::finishPooled(bool skip_clean)
 {
     if(!unzeroed_)return kIOReturnSuccess;
     bzero(mapping_,bytes_);
-    /* Through a write-combined pool's own mapping the zeros go to DRAM; the barrier completes them. */
+    /* Through a write-combined pool's own mapping the zeros go to DRAM; the barrier completes them.
+     * Under level-2 IO-coherent owned BOs (skip_clean), GPU snoops CPU caches so dsb ishst suffices. */
     if(pool.write_combined)__asm__ volatile("dsb sy":::"memory");
+    else if(skip_clean)NativeAdrenoStoreBarrier();
     else {
         const IOReturn status=NativeAdrenoMaintainOwnedPages(mapping_,bytes_,NativeAdrenoClean);
         if(status)return status;

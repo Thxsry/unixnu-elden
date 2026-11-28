@@ -1040,23 +1040,21 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
      * synchronized orientation transitions never blow animation fences; genuine background/utility tasks keep
      * full 250ms contention + 400-900ms heavy-pacing isolation. */
     const bool focal_ui=!high_prio && isInteractiveClient(gpu_role,false);
-    /* Super-heavy focal clients whose single GPU batch exceeds a full 120 Hz frame (>10 ms EMA)
-     * get a 110 ms anti-starvation ceiling during active compositor animations so two concurrent
-     * 16 ms live-wallpaper instances cannot bypass the gate every 16 ms and pin backboardd to 28 FPS;
-     * normal focal UI apps (<=10 ms EMA) keep the 16 ms ceiling with zero pacing. */
-    const bool super_heavy_focal=focal_ui && g.submit && g.submit->clientIsSuperHeavy(client_id_);
+    /* Ring-locked policy snapshot: recent 4-sample window + 500 ms expiry (no lifetime peak branding).
+     * - Proven-light non-focal UI helpers (4 recent samples <=4 ms, EMA <=2.5 ms, e.g. thumbnail builders)
+     *   get an 8 ms discretionary wait ceiling while staying on RB1 with bounded depth & cross-ring ordering.
+     * - Super-heavy focal clients (>9 ms EMA or >=2 of last 4 samples >=14 ms) keep 150/48/80 ms ceilings.
+     * - Normal focal UI clients keep a 16 ms ceiling with zero heavy pacing. */
+    const NativeAdrenoSubmit::ClientPolicy policy=g.submit
+        ?g.submit->clientPolicySnapshot(client_id_,submit_began)
+        :NativeAdrenoSubmit::ClientPolicy{};
+    const bool super_heavy_focal=focal_ui && policy.super_heavy;
+    const bool light_non_focal=!focal_ui && policy.proven_light;
     const bool orient_active=adreno830_dcvs_orient_active()!=0u;
     const bool touch_protect=!orient_active && (adreno830_dcvs_touch_active()!=0u);
-    /* Zero-whitelist touch-tail + orientation-grace anti-starvation ceiling:
-     * - Active touch drag + spring tail (non-rotating): cap super-heavy focal wait at 210 ms and
-     *   non-focal at 380 ms (prevents 700-980 ms synchronized-CATransaction freezes in Wallpaper
-     *   Gallery/Editor while keeping heavy GPU duty cycle <= ~8% during 120 Hz swipes).
-     * - Physical orientation transition: keep 48 ms / 120 ms lockstep admission.
-     * - Non-touch animation: cap super-heavy focal at 80 ms / non-focal at 160 ms so background
-     *   live wallpaper previews cannot monopolize the GPU during steady UI animations. */
     const uint64_t throttle_limit_us=!focal_ui
-        ?(touch_protect?380000u:(orient_active?120000u:160000u))
-        :(super_heavy_focal?(touch_protect?150000u:(orient_active?48000u:80000u)):16000u);
+        ?(light_non_focal?8000u:(touch_protect?380000u:(orient_active?120000u:160000u)))
+        :(super_heavy_focal?((touch_protect || orient_active)?150000u:80000u):16000u);
     uint32_t retry_wait_us=0;
     const IOReturn status=NativeAdrenoSubmitWithRetry(
         [&](uint32_t *retry_fence)->IOReturn {

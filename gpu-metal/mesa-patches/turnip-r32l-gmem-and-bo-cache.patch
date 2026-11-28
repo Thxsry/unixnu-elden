@@ -1,0 +1,236 @@
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -1806,9 +1806,25 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+    bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && rp_state->drawcall_count < 5 &&
+                           (!latency_info || !latency_info->seen_latency_spike);
+ 
+-   if (!enabled || simultaneous_use || ignore_small_rp)
++   if (!enabled || simultaneous_use)
+       return default_mode;
+ 
++   if (ignore_small_rp) {
++      /* Tiled multi-attachment, framebuffer-fetch (input), or depth/stencil passes with >=1 draw
++       * (e.g. compositor blurred glass/clip passes with 1-4 draws) benefit substantially from
++       * on-chip GMEM over SYSMEM DRAM round-trips; keep 0-draw clears and single-color passes on
++       * SYSMEM. Linear scanout attachments were already routed to SYSMEM in tu_use_sysmem(). */
++      if (rp_state->drawcall_count >= 1) {
++         for (uint32_t s = 0; s < pass->subpass_count; s++) {
++            const struct tu_subpass *sp = &pass->subpasses[s];
++            if (sp->color_count >= 2 || sp->input_count > 0 ||
++                sp->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED)
++               return render_mode::GMEM;
++         }
++      }
++      return default_mode;
++   }
++
+    /* We can return early with the decision based on the draw call count, instead of needing to hash the renderpass
+     * instance and look up the history, which is far more expensive.
+     *
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -756,6 +756,7 @@ struct tu_cmd_buffer
+    uint64_t vsc_size;
+    bool vsc_initialized;
+ 
++   uint64_t max_rp_pixels;
+    bool prev_fsr_is_null;
+ };
+ VK_DEFINE_HANDLE_CASTS(tu_cmd_buffer, vk.base, VkCommandBuffer,
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4602,6 +4602,7 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
+    tu_cs_reset(&cmd_buffer->pre_chain.draw_epilogue_cs);
+ 
+    cmd_buffer->autotune_ctx.reset(*cmd_buffer->device->autotune);
++   cmd_buffer->max_rp_pixels = 0;
+ 
+    for (unsigned i = 0; i < MAX_BIND_POINTS; i++) {
+       memset(&cmd_buffer->descriptors[i].sets, 0, sizeof(cmd_buffer->descriptors[i].sets));
+@@ -7287,6 +7288,10 @@ tu_cmd_update_render_areas(struct tu_cmd_buffer *cmd,
+       cmd->state.render_areas[0] = *render_area;
+       cmd->state.per_layer_render_area = false;
+    }
++   const uint64_t rp_pixels = (uint64_t)cmd->state.render_areas[0].extent.width *
++                              (uint64_t)cmd->state.render_areas[0].extent.height;
++   if (rp_pixels > cmd->max_rp_pixels)
++      cmd->max_rp_pixels = rp_pixels;
+ }
+ 
+ template <chip CHIP>
+--- a/src/freedreno/vulkan/tu_knl.h
++++ b/src/freedreno/vulkan/tu_knl.h
+@@ -171,7 +171,7 @@ struct tu_knl {
+     * own command processor state (tu_init_hw), so a backend that has to cut a
+     * submission into several kernel submissions may cut before them.
+     */
+-   void (*submit_begin_command_buffer)(struct tu_device *device, void *_submit);
++   void (*submit_begin_command_buffer)(struct tu_device *device, void *_submit, bool heavy);
+    void (*submit_add_bind)(struct tu_device *device,
+                            void *_submit,
+                            struct tu_sparse_vma *vma, uint64_t vma_offset,
+@@ -338,7 +338,7 @@ tu_submit_add_entries(struct tu_device *dev, void *submit,
+                       unsigned num_entries);
+ 
+ void
+-tu_submit_begin_command_buffer(struct tu_device *dev, void *submit);
++tu_submit_begin_command_buffer(struct tu_device *dev, void *submit, bool heavy);
+ 
+ void
+ tu_submit_add_bind(struct tu_device *dev,
+--- a/src/freedreno/vulkan/tu_knl.cc
++++ b/src/freedreno/vulkan/tu_knl.cc
+@@ -319,10 +319,10 @@ tu_submit_add_entries(struct tu_device *dev, void *submit,
+ }
+ 
+ void
+-tu_submit_begin_command_buffer(struct tu_device *dev, void *submit)
++tu_submit_begin_command_buffer(struct tu_device *dev, void *submit, bool heavy)
+ {
+    if (dev->instance->knl->submit_begin_command_buffer)
+-      dev->instance->knl->submit_begin_command_buffer(dev, submit);
++      dev->instance->knl->submit_begin_command_buffer(dev, submit, heavy);
+ }
+ 
+ void
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -489,7 +489,8 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+           cmd_buffer->queue_family_index == TU_QUEUE_GENERAL &&
+           cmd_buffer->vk.pool !=
+              vk_command_pool_from_handle(device->dynamic_rendering_pool))
+-         tu_submit_begin_command_buffer(device, submit);
++         tu_submit_begin_command_buffer(device, submit,
++                                        cmd_buffer->max_rp_pixels >= 4000000ull);
+ 
+       if (perf_pass_index != ~0) {
+          struct tu_cs_entry *perf_cs_entry =
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -714,10 +714,10 @@ darwin_bo_cache_budget(void)
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, [] {
+       /* Compositor keeps 224 MiB to stay warm across wallpaper/UI browsing without VA bloat;
+-       * non-compositor clients/extensions cap at 24 MiB so 4-6 concurrent PosterBoard extensions
+-       * never cross XNU's 512 MB Jetsam high watermark. */
+-      const int64_t default_mb = darwin_is_compositor() ? 224 : 24;
++       * non-compositor clients/extensions keep 96 MiB so two 40 MiB pooled client blocks (used by
++       * 13-16 MiB Liquid Glass clock textures across rotation & slider frames) stay warm without eviction. */
++      const int64_t default_mb = darwin_is_compositor() ? 224 : 96;
+       budget = (uint64_t)debug_get_num_option("TU_DARWIN_BO_CACHE_MB", default_mb) << 20;
+    });
+    return budget;
+@@ -878,7 +878,7 @@ darwin_cache_insert_locked(struct darwin_retire_state *retire, const struct darw
+                                            (uint64_t)(os_time_get_nano() / 1000000000), bo->mapping, bo->token, bo->read_only};
+    retire->cache_bytes += bo->size;
+    ++retire->cache_stats.inserts;
+-   const uint64_t large_evict_thresh = darwin_is_compositor() ? (16ull << 20) : (4ull << 20);
++   const uint64_t large_evict_thresh = darwin_is_compositor() ? (16ull << 20) : (48ull << 20);
+    while (retire->cache_bytes > budget && retire->cache_count) {
+       int oldest_large = -1;
+       unsigned oldest_any = 0;
+@@ -980,7 +980,7 @@ darwin_reaper_thread(void *arg)
+    struct tu_device *dev = retire->dev;
+    pthread_setname_np("tu-bo-reaper");
+    const uint64_t budget = darwin_bo_cache_budget();
+-   const uint64_t unmap_thresh = darwin_is_compositor() ? (33ull << 20) : (2ull << 20);
++   const uint64_t unmap_thresh = darwin_is_compositor() ? (33ull << 20) : (48ull << 20);
+    static constexpr unsigned kBatch = 32u;
+ 
+    pthread_mutex_lock(&retire->lock);
+@@ -1679,9 +1679,14 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+ 
+ /* ---- submissions ---- */
+ 
++struct tu_darwin_cb_start {
++   uint32_t at;
++   bool heavy;
++};
++
+ struct tu_darwin_queue_submit {
+    struct util_dynarray commands; /* NativeAdrenoAbiSubmitBuffer */
+-   struct util_dynarray starts;   /* uint32_t: where a primary command buffer begins */
++   struct util_dynarray starts;   /* tu_darwin_cb_start: where a primary command buffer begins */
+ };
+ 
+ /* Submissions that took more than one kernel submission: [0] such submissions, [1] cuts made where a command buffer begins, [2] cuts
+@@ -1713,10 +1718,13 @@ darwin_submit_finish(struct tu_device *device, void *_submit)
+ }
+ 
+ static void
+-darwin_submit_begin_command_buffer(struct tu_device *device, void *_submit)
++darwin_submit_begin_command_buffer(struct tu_device *device, void *_submit, bool heavy)
+ {
+    struct tu_darwin_queue_submit *submit = (struct tu_darwin_queue_submit *)_submit;
+-   const uint32_t at = util_dynarray_num_elements(&submit->commands, NativeAdrenoAbiSubmitBuffer);
+-   util_dynarray_append(&submit->starts, at);
++   const struct tu_darwin_cb_start start = {
++      .at = util_dynarray_num_elements(&submit->commands, NativeAdrenoAbiSubmitBuffer),
++      .heavy = heavy,
++   };
++   util_dynarray_append(&submit->starts, start);
+ }
+ 
+ static void
+@@ -2320,33 +2328,37 @@ darwin_queue_submit(struct vk_queue *vk_queue, void *_submit,
+       if (total > NativeAdrenoAbiMaxBuffers)
+          p_atomic_inc(&darwin_split_counts[0]);
+       const bool split_multi_cb = !darwin_is_compositor() &&
+-         util_dynarray_num_elements(&submit->starts, uint32_t) > 1;
++         util_dynarray_num_elements(&submit->starts, struct tu_darwin_cb_start) > 1;
+       for (unsigned at = 0, count = 0; at < total; at += count) {
+          count = MIN2(total - at, (unsigned)NativeAdrenoAbiMaxBuffers);
+          bool did_early_cut = false;
+          if (split_multi_cb) {
+-            /* Split multi-pass RB1 client submissions at primary VkCommandBuffer boundaries
+-             * (where tu_init_hw re-initializes BR/BV thread state) once a chunk holds at least
+-             * 4 KiB of PM4 commands, so Level-0 preemption can yield between heavy render passes
+-             * (e.g. cutting 46 ms 3-pass wallpaper batches into 3 independent preemptible chunks)
+-             * without fragmenting tiny barrier-only command buffers or backboardd frames. */
++            /* Split multi-pass RB1 client submissions at primary VkCommandBuffer boundaries ONLY
++             * when the accumulated chunk contains a heavy (>=4 Mpx, e.g. 1904x3040 wallpaper)
++             * primary command buffer and >=8 KiB of PM4 commands. Medium multi-pass UI effects
++             * (e.g. 1582x1148 5-pass Liquid Glass clocks) stay coalesced into a single kernel
++             * submission instead of slicing into 5 separate fences and hitting own_unfinished>=2. */
+             uint64_t chunk_bytes = 0;
+             unsigned prev = at;
+             unsigned early_cut = 0;
+-            util_dynarray_foreach (&submit->starts, uint32_t, start) {
+-               if (*start <= at)
++            bool chunk_heavy = false;
++            util_dynarray_foreach (&submit->starts, struct tu_darwin_cb_start, start) {
++               if (start->at <= at) {
++                  chunk_heavy = start->heavy;
+                   continue;
+-               if (*start > at + count)
++               }
++               if (start->at > at + count)
+                   break;
+-               while (prev < *start) {
++               while (prev < start->at) {
+                   chunk_bytes += all[prev].bytes;
+                   ++prev;
+                }
+-               if (chunk_bytes >= 4096) {
+-                  early_cut = *start;
++               if (chunk_heavy && chunk_bytes >= 8192) {
++                  early_cut = start->at;
+                   break;
+                }
++               chunk_heavy |= start->heavy;
+             }
+             if (early_cut && early_cut < total) {
+                count = early_cut - at;
+@@ -2361,9 +2373,9 @@ darwin_queue_submit(struct vk_queue *vk_queue, void *_submit,
+              * place within reach: tu_init_hw selects the threads again there, as at the start of any submission.
+              */
+             unsigned cut = 0;
+-            util_dynarray_foreach (&submit->starts, uint32_t, start) {
+-               if (*start > at && *start <= at + count)
+-                  cut = *start;
++            util_dynarray_foreach (&submit->starts, struct tu_darwin_cb_start, start) {
++               if (start->at > at && start->at <= at + count)
++                  cut = start->at;
+             }
+             if (cut) {
+                count = cut - at;

@@ -50,6 +50,7 @@ constexpr uint32_t kMaxSessionsPerClient = 8u;
 constexpr uint32_t kMaxEncSessionsPerClient = 4u;
 constexpr uint32_t kMaxPendingWaiters = 16u;
 
+constexpr int32_t kCMBaseObjectError_UnsupportedOperation = -12782;
 constexpr int32_t kVTPropertyNotSupportedErr = -12900;
 constexpr int32_t kVTCouldNotFindVideoDecoderErr = -12906;
 constexpr int32_t kVTCouldNotFindVideoEncoderErr = -12908;
@@ -79,6 +80,7 @@ constexpr uint32_t kMsgDmul = 0x646d756cu; /* 'dmul' */
 constexpr uint32_t kMsgDsav = 0x64736176u; /* 'dsav' */
 constexpr uint32_t kMsgDcan = 0x6463616eu; /* 'dcan' */
 constexpr uint32_t kMsgDsta = 0x64737461u; /* 'dsta' */
+constexpr uint32_t kMsgDsts = 0x64737473u; /* 'dsts' (tile decode start - unsupported on Iris VPU35) */
 constexpr uint32_t kMsgDfrm = 0x6466726du; /* 'dfrm' */
 constexpr uint32_t kMsgDfin = 0x6466696eu; /* 'dfin' */
 constexpr uint32_t kMsgDinv = 0x64696e76u; /* 'dinv' */
@@ -94,6 +96,7 @@ constexpr uint32_t kMsgEset = 0x65736574u; /* 'eset' */
 constexpr uint32_t kMsgEmul = 0x656d756cu; /* 'emul' */
 constexpr uint32_t kMsgEsav = 0x65736176u; /* 'esav' */
 constexpr uint32_t kMsgEsta = 0x65737461u; /* 'esta' */
+constexpr uint32_t kMsgEsts = 0x65737473u; /* 'ests' (tile encode start - unsupported on Iris VPU35) */
 constexpr uint32_t kMsgEpfr = 0x65706672u; /* 'epfr' */
 constexpr uint32_t kMsgEfrm = 0x6566726du; /* 'efrm' */
 constexpr uint32_t kMsgEcfr = 0x65636672u; /* 'ecfr' */
@@ -3434,6 +3437,24 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
         if (es) closeAndFreeEncSession(es);
         wr.begin(kMsgEinv, kFlagH2GIsReply, guestUUID, replyId);
         wr.addS32(kKeyErr, 0);
+        (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
+        return;
+    }
+
+    case kMsgEsts:
+    case kMsgDsts: {
+        /* Iris VPU35 supports full-frame H.264/HEVC only; return stock Apple PV errno -12782
+         * (kCMBaseObjectError_UnsupportedOperation) so VideoToolbox tile sessions cleanly fall
+         * through to the next codec candidate (e.g. VCPHEVC.videocodec for HEIC tile snapshots). */
+        static volatile uint32_t tileRefusals = 0u;
+        const uint32_t n = __atomic_add_fetch(&tileRefusals, 1u, __ATOMIC_RELAXED);
+        if (n <= 8u || (n & (n - 1u)) == 0u) {
+            IOLog("ELDEN-VTPV: '%s' tile unsupported -> %d proc=%s n=%u\n",
+                  (msgType == kMsgEsts) ? "ests" : "dsts",
+                  kCMBaseObjectError_UnsupportedOperation, mProcName, n);
+        }
+        wr.begin(msgType, kFlagH2GIsReply, guestUUID, replyId);
+        wr.addS32(kKeyErr, kCMBaseObjectError_UnsupportedOperation);
         (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
         return;
     }

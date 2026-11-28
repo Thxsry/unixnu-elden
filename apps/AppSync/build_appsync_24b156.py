@@ -116,10 +116,12 @@ def build(os_root: Path, output: Path):
             '-Wall', '-Wextra', '-Werror', '-framework', 'Foundation',
         ]
 
-        # 1. UniXNUAppSync.dylib (re-exporting 24B156 Foundation 300 / 5027.1.8; no BacklightMode.m)
+        # 1. UniXNUAppSync.dylib (re-exporting 24B156 Foundation 300 / 5027.1.8;
+        #    includes BacklightMode.m for backboardd physical BLControl + EldenDisplayCompat.m for SpringBoard)
         run(
             'xcrun', 'clang', *flags, '-dynamiclib',
             UPSTREAM_APPSYNC / 'AppSync.m', UPSTREAM_APPSYNC / 'Signing.m',
+            UPSTREAM_APPSYNC / 'BacklightMode.m',
             Path(__file__).resolve().parent / 'EldenDisplayCompat.m',
             '-install_name', DYLIB,
             '-Wl,-reexport_framework,Foundation',
@@ -128,6 +130,9 @@ def build(os_root: Path, output: Path):
             '-o', work / 'lib/UniXNUAppSync.dylib',
         )
         sign(work / 'lib/UniXNUAppSync.dylib', 'org.unixnu.appsync')
+        dylib_bytes = (work / 'lib/UniXNUAppSync.dylib').read_bytes()
+        assert b'initBLControl:' in dylib_bytes and b'physical brightness control selected' in dylib_bytes
+        assert b'_bypassesClassicMode' in dylib_bytes
 
         # 2. libunixnu-ldid.dylib (from cached Procursus ldid + OpenSSL + libplist)
         signing = signer.build(work / 'lib' / signer.LIBRARY)

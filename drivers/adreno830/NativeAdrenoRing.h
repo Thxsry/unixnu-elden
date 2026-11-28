@@ -113,6 +113,7 @@ enum : uint32_t {
     NativeAdrenoRingPreemptAmbleWords = 4,   /* CP_SET_AMBLE (4) on BR when preempt_enabled */
     NativeAdrenoRingPreemptMarkerWords = 2,  /* CP_SET_MARKER IB1LIST_START or IB1LIST_END (2 each) */
     NativeAdrenoRingPreemptYieldWords = 5,   /* CP_CONTEXT_SWITCH_YIELD (5) */
+    NativeAdrenoRingTimestampWords = 4,      /* CP_EVENT_WRITE7(RB_DONE_TS|EV_WRITE_ALWAYSON|WRITE_ENABLED) (4) */
     NativeAdrenoRingFenceWords = 7,          /* kernel submissions: CP_SCRATCH_GLOBAL[2] + CACHE_CLEAN|IRQ timestamp */
     NativeAdrenoRingFramedFenceWords = 31,   /* user submissions: scratch, BV timestamp, BR wait, ring timestamp */
     NativeAdrenoRingGapWords = 8,            /* never filled: a full ring is never mistaken for an empty one */
@@ -155,7 +156,7 @@ class NativeAdrenoRing final {
     uint32_t ring_id_=0;
     uint64_t preempt_record_iova_=0,preempt_postamble_iova_=0;
     uint32_t preempt_postamble_dwords_=0;
-    bool preempt_ib1_markers_=false,preempt_yield_=false,preempt_enabled_=false;
+    bool preempt_ib1_markers_=false,preempt_yield_=false,preempt_enabled_=false,timestamps_enabled_=false;
     void *preempt_flush_cookie_=nullptr;
     IOReturn (*preempt_flush_)(void *,uint32_t ring_id,uint32_t wptr,uint32_t seqno)=nullptr;
     IOReturn poison();
@@ -163,7 +164,8 @@ class NativeAdrenoRing final {
     void leave() const;
     IOReturn writeWptr(uint32_t value);
     uint32_t readShadow();
-    IOReturn emitPrologue(uint32_t at,bool reset,bool table,uint32_t *end);
+    bool timestampsActive() const;
+    IOReturn emitPrologue(uint32_t at,bool reset,bool table,uint32_t seqno,uint32_t *end);
     IOReturn emitFence(uint32_t at,uint32_t seqno,uint32_t *end);
     IOReturn emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end);
     IOReturn publish(uint32_t from,uint32_t to);
@@ -195,6 +197,8 @@ public:
         bool ib1_markers,bool yield_enabled,void *flush_cookie,IOReturn (*flush_fn)(void *,uint32_t,uint32_t,uint32_t));
     void setPreemptEnabled(bool enabled) {__atomic_store_n(&preempt_enabled_,enabled,__ATOMIC_RELEASE);}
     bool preemptEnabled() const {return __atomic_load_n(&preempt_enabled_,__ATOMIC_ACQUIRE);}
+    void setTimestampsEnabled(bool enabled) {timestamps_enabled_=enabled;}
+    bool submissionGpuUs(uint32_t seq31,uint64_t *out_us) const;
     /* Kernel command stream followed by the 7-word timestamp fence (CP_SCRATCH_GLOBAL[2], CP_EVENT_WRITE7 CACHE_CLEAN with
      * IRQ to memptrs+4), committed with one fenced WPTR update. Returns a nonzero fence on success. The words are copied.
      * kIOReturnBusy: the ring is full now (retry after a completion, see waitForSpace); kIOReturnNoResources: the stream can

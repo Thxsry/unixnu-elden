@@ -3949,10 +3949,15 @@ static void nbSampleCounters(NBEncoder *encoder,id<MTLCounterSampleBuffer> sampl
  [encoder.commandBuffer recordCounterSample:sb atIndex:sampleIndex encoderOrdinal:encoder->_encoderOrdinal
                            encoderStartWork:encoder->_encoderStartWork workBefore:encoder.commandBuffer->_totalWorkOps boundaryKind:1];
 }
-@interface NBComputeEncoder : NBEncoder
+static void nbComputeMemoryBarrierResources(NBEncoder *encoder,const id<MTLResource> __unsafe_unretained *rs,NSUInteger n);
+
+@interface NBComputeEncoder : NBEncoder {
+ @public
+ MTLDispatchType _dispatchType;
+}
 @end
 @implementation NBComputeEncoder
-- (MTLDispatchType)dispatchType {return MTLDispatchTypeSerial;}
+- (MTLDispatchType)dispatchType {return _dispatchType;}
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
  if(![(id)state isKindOfClass:[NBComputePipeline class]]){[self.commandBuffer refuse:@"foreign compute pipeline"];return;}
  ENCODE([self check:nmb_compute_set_pipeline(self.handle,[(NBComputePipeline *)state handle]) what:"setComputePipelineState"]);
@@ -4018,9 +4023,12 @@ static void nbSampleCounters(NBEncoder *encoder,id<MTLCounterSampleBuffer> sampl
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)sampleIndex withBarrier:(BOOL)barrier {
  nbSampleCounters(self,sampleBuffer,sampleIndex,barrier);
 }
-// NBComputeEncoder is always serial (computeCommandEncoderWithDispatchType: returns a serial encoder), so consecutive dispatches are already ordered.
-- (void)memoryBarrierWithScope:(MTLBarrierScope)s {(void)s;}
-- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])rs count:(NSUInteger)n {(void)rs;(void)n;}
+- (void)memoryBarrierWithScope:(MTLBarrierScope)s {
+ ENCODE([self check:nmb_compute_memory_barrier_scope(self.handle,s) what:"memoryBarrierWithScope"]);
+}
+- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])rs count:(NSUInteger)n {
+ nbComputeMemoryBarrierResources(self,rs,n);
+}
 @end
 
 @interface NBRenderEncoder : NBEncoder {
@@ -5680,15 +5688,21 @@ static char kUserDictionaryKey;
  return encoder;
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
+ NBComputeEncoder *enc=[NBComputeEncoder new];
+ enc->_dispatchType=MTLDispatchTypeSerial;
  NmbCommandBuffer *handle=_handle;
- id<MTLComputeCommandEncoder> made=[self encoder:[NBComputeEncoder new] make:^{return nmb_compute_encoder_new(handle);} what:@"computeCommandEncoder"];
+ id<MTLComputeCommandEncoder> made=[self encoder:enc make:^{return nmb_compute_encoder_new(handle);} what:@"computeCommandEncoder"];
  if(made)[self applyResidencySetsToEncoder:made];
  return made;
 }
-// A concurrent encoder runs here as a serial one: serial adds the barriers between dispatches that concurrent leaves to the app's
-// memoryBarrier calls, so every result a concurrent encoder may produce is still produced (WebGPU's compute passes are concurrent).
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)type {
- (void)type;return [self computeCommandEncoder];
+ NBComputeEncoder *enc=[NBComputeEncoder new];
+ enc->_dispatchType=(type==MTLDispatchTypeConcurrent)?MTLDispatchTypeConcurrent:MTLDispatchTypeSerial;
+ NmbCommandBuffer *handle=_handle;
+ const uint64_t rawType=(uint64_t)type;
+ id<MTLComputeCommandEncoder> made=[self encoder:enc make:^{return nmb_compute_encoder_new_with_dispatch_type(handle,rawType);} what:@"computeCommandEncoderWithDispatchType:"];
+ if(made)[self applyResidencySetsToEncoder:made];
+ return made;
 }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
  gBlits++;encodedWork.blits++;
@@ -5982,8 +5996,8 @@ static char kUserDictionaryKey;
   const uint64_t c2d=tDone>=self.committedUs?(tDone-self.committedUs):0;
   const uint64_t enc=self.committedUs>=createdUs?(self.committedUs-createdUs):0;
   if(rotSnapN>0 || c2d>=8000) {
-   kernelLine("rcb#%u p%u d%u e%u c2d%u kg%u/%u/%d",self.commitIndex,encodedWork.passes,encodedWork.draws,
-              (unsigned)enc,(unsigned)c2d,rotKGatePubUs,rotKGatePendUs,rotKGateDeclined?1:0);
+   kernelLine("rcb#%u p%u d%u c%u b%u e%u c2d%u kg%u/%u/%d",self.commitIndex,encodedWork.passes,encodedWork.draws,
+              encodedWork.dispatches,encodedWork.blits,(unsigned)enc,(unsigned)c2d,rotKGatePubUs,rotKGatePendUs,rotKGateDeclined?1:0);
    for(unsigned i=0;i<rotSnapN;i++) {
     const uint32_t sdPost=IOSurfaceGetSeed(rotSnaps[i].s);
     kernelLine("rsf#%u id=%u %ux%u f=%08x sd=%u>%u",self.commitIndex,rotSnaps[i].id,rotSnaps[i].w,rotSnaps[i].h,
@@ -8495,7 +8509,8 @@ static std::string gCacheTries;   // what each cache directory candidate came to
 extern "C" void native_bridge_metal_cache_tries(const char *text) {if(text)gCacheTries=text;}
 static void noteCacheDirectory(const std::string &root) {
  uint64_t files=0,bytes=0,builds=0;
- {
+ const bool surveyed=diagOn();
+ if(surveyed) {
   char *paths[]={const_cast<char *>(root.c_str()),nullptr};
   if(FTS *fts=fts_open(paths,FTS_PHYSICAL|FTS_NOCHDIR|FTS_XDEV,nullptr)) {
    while(FTSENT *e=fts_read(fts)) {
@@ -8515,9 +8530,13 @@ static void noteCacheDirectory(const std::string &root) {
  if(FILE *f=fopen(stamp.c_str(),"w")){wrote=fprintf(f,"%u %s\n",opens+1,boot)>0;wrote=fclose(f)==0 && wrote;}
  const char *tail=root.size()>34?root.c_str()+root.size()-34:root.c_str();
  char text[200];
- snprintf(text,sizeof text,"SD %s files %llu %lluM v1 %llu | opens %u prev %.8s %s %.8s%s",tail,(unsigned long long)files,
-  (unsigned long long)(bytes>>20),(unsigned long long)builds,opens,prev[0]?prev:"none",strncmp(prev,boot,36)?"!=":"==",boot,
-  wrote?"":" stamp-unwritten");
+ if(surveyed)
+  snprintf(text,sizeof text,"SD %s files %llu %lluM v1 %llu | opens %u prev %.8s %s %.8s%s",tail,(unsigned long long)files,
+   (unsigned long long)(bytes>>20),(unsigned long long)builds,opens,prev[0]?prev:"none",strncmp(prev,boot,36)?"!=":"==",boot,
+   wrote?"":" stamp-unwritten");
+ else
+  snprintf(text,sizeof text,"SD %s unsurveyed | opens %u prev %.8s %s %.8s%s",tail,opens,prev[0]?prev:"none",
+   strncmp(prev,boot,36)?"!=":"==",boot,wrote?"":" stamp-unwritten");
  std::lock_guard<std::mutex> lock(gCacheDirMu);
  gCacheDirReport=text;
 }
@@ -9415,6 +9434,29 @@ static void nbExecuteIcb(NBEncoder *encoder,id<MTLIndirectCommandBuffer> icb,NSR
  const NSRange r=range;
  auto run=[=]{[encoder check:nmb_encoder_execute_icb(encoder.handle,held.handle,r.location,r.length) what:"executeCommandsInBuffer"];};
  encodeLater(run,__func__,__LINE__,0);
+}
+static void nbComputeMemoryBarrierResources(NBEncoder *encoder,const id<MTLResource> __unsafe_unretained *rs,NSUInteger n) {
+ if(!rs || !n)return;
+ std::vector<uint32_t> kinds;kinds.reserve(n);
+ std::vector<void *> handles;handles.reserve(n);
+ NSMutableArray *held=[NSMutableArray arrayWithCapacity:n];
+ for(NSUInteger k=0;k<n;k++) {
+  id r=rs[k];
+  if(!r)continue;
+  if([r isKindOfClass:[NBBuffer class]]){kinds.push_back(0);handles.push_back(((NBBuffer *)r).handle);}
+  else if([r isKindOfClass:[NBTexture class]]){kinds.push_back(1);handles.push_back(((NBTexture *)r).handle);}
+  else if([r isKindOfClass:[NBIcb class]]){kinds.push_back(2);handles.push_back(((NBIcb *)r).handle);}
+  else continue;
+  [encoder.commandBuffer own:r];
+  [held addObject:r];
+ }
+ if(kinds.empty())return;
+ auto run=[encoder,held,kinds=std::move(kinds),handles=std::move(handles)]{
+  (void)held;
+  [encoder check:nmb_compute_memory_barrier_resources(encoder.handle,kinds.data(),handles.data(),kinds.size())
+            what:"memoryBarrierWithResources"];
+ };
+ encodeLater(std::move(run),__func__,__LINE__,diagOn()?encodeCommandOf(encoder):0);
 }
 static void nbRenderMemoryBarrierResources(NBEncoder *encoder,const id<MTLResource> __unsafe_unretained *rs,NSUInteger n,MTLRenderStages after,MTLRenderStages before) {
  if(!rs || !n)return;

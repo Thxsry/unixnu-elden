@@ -58,6 +58,7 @@ class NativeAdrenoSubmit final {
         uint32_t count=0;
         bool active=false;
         bool high_prio=false;
+        bool was_super_heavy=false;
         uint64_t submit_us=0;
         uint64_t start_us=0;
         uint32_t rot_idx=UINT32_MAX;
@@ -78,6 +79,7 @@ class NativeAdrenoSubmit final {
         uint8_t bus_lvl=0;
     };
     struct ClientPacing {
+        static constexpr uint32_t kRecentSamples=4u;
         uint32_t range=0;
         uint32_t context=0;
         bool valid=false;
@@ -85,11 +87,15 @@ class NativeAdrenoSubmit final {
         uint8_t wake_grace=0;
         uint8_t pending_mask=0;
         uint8_t pending_retries=0;
+        uint8_t recent_head=0;
+        uint8_t recent_count=0;
         uint32_t ema_samples=0;
+        uint32_t recent_gpu_us[kRecentSamples]{};
         uint64_t ema_gpu_us=0;
         uint64_t max_gpu_us=0;
         uint64_t submits=0;
         uint64_t last_submit_us=0;
+        uint64_t last_sample_us=0;
         uint64_t pending_enter_us=0;
         char name[16]{};
     };
@@ -110,7 +116,7 @@ class NativeAdrenoSubmit final {
     unsigned table_mode_=0;              /* 0 shared VM, 1 CPU TTBR0 switch while idle, 2 CP_SMMU_TABLE_UPDATE */
     IOReturn (*write_table_)(void *,uint64_t)=nullptr;
     void *table_cookie_=nullptr;
-    bool attached_=false,poisoned_=false,halted_=false;
+    bool attached_=false,poisoned_=false,halted_=false,hi_anim_active_=false;
     volatile uint32_t high_prio_waiters_=0;
     volatile uint32_t last_high_fence_=0;
     uint64_t last_high_submit_us_=0;
@@ -140,7 +146,9 @@ class NativeAdrenoSubmit final {
     uint32_t newestHighFenceLocked(uint32_t *unfinished_count=nullptr) const;
     uint32_t oldestHeavyRb1FenceLocked(uint32_t *unfinished_count=nullptr) const;
     bool hasUnfinishedJobLocked() const;
-    void updateClientEmaLocked(uint32_t range,uint32_t context,uint64_t dur_us);
+    bool isSuperHeavyLocked(const ClientPacing &cp,uint64_t now_us) const;
+    bool isProvenLightLocked(const ClientPacing &cp,uint64_t max_ema_us,uint64_t max_recent_us) const;
+    void updateClientEmaLocked(uint32_t range,uint32_t context,uint64_t dur_us,uint64_t now_us);
     bool vmOutstandingLocked(const NativeAdrenoVm *vm) const;
     size_t outstandingLocked() const;
     IOReturn releaseLocked(Job &);
@@ -177,11 +185,12 @@ public:
     void setClientName(uint32_t range,const char *name);
     void reportClients() const;
     void reportRotTrace() const;
-    bool clientIsSuperHeavy(uint32_t range) const {
-        const ClientPacing &cp=client_pacing_[range%NativeAdrenoSubmitRanges];
-        return cp.valid && cp.range==range && cp.has_ema &&
-            (cp.ema_gpu_us>9000u || cp.max_gpu_us>=14000u);
-    }
+    struct ClientPolicy {
+        bool super_heavy=false;
+        bool proven_light=false;
+    };
+    ClientPolicy clientPolicySnapshot(uint32_t range,uint64_t now_us=0) const;
+    bool clientIsSuperHeavy(uint32_t range) const {return clientPolicySnapshot(range).super_heavy;}
 
     IOReturn submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitBuffer *,size_t,uint32_t queue,uint32_t *fence,
         uint32_t *retry_fence=nullptr,uint32_t context=0,uint32_t source=NativeAdrenoRingSourceExternal,

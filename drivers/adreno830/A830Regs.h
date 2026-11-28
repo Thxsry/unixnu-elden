@@ -338,6 +338,7 @@
 #define A8XX_PM4_CP_SET_SECURE_MODE     0x66u
 #define A8XX_PM4_CP_CONTEXT_SWITCH_YIELD 0x6Bu
 #define A8XX_PM4_CP_MEM_TO_MEM          0x73u
+#define A8XX_EVENT_RB_DONE_TS           0x16u
 #define A8XX_EVENT_CCU_INVALIDATE_DEPTH 0x18u
 #define A8XX_EVENT_CCU_INVALIDATE_COLOR 0x19u
 #define A8XX_EVENT_LRZ_CACHE_FLUSH      0x26u          /* A5XX/A6XX 的 LRZ_FLUSH_INVALIDATE 同号 */
@@ -345,6 +346,7 @@
 #define A8XX_EVENT_CACHE_FLUSH7         0x32u
 #define A8XX_EVENT_CACHE_INVALIDATE7    0x33u
 #define A8XX_CP_EVENT_WRITE7_WRITE_SRC(v) (((uint32_t)(v) & 7u) << 20)
+#define A8XX_CP_EVENT_WRITE7_SRC_ALWAYSON 3u           /* EV_WRITE_ALWAYSON: 64b CP_ALWAYS_ON_COUNTER (19.2 MHz) */
 #define A8XX_CP_EVENT_WRITE7_WRITE_DST_ONCHIP (1u << 24)
 #define A8XX_CP_EVENT_WRITE7_WRITE_ENABLED (1u << 27)
 #define A8XX_CP_EVENT_WRITE7_IRQ        (1u << 31)
@@ -956,6 +958,9 @@
 #define A830_MEMPTRS_TTBR0_HI           0x14u
 #define A830_MEMPTRS_CONTEXT_IDR        0x18u
 #define A830_MEMPTRS_STATS              0x20u
+#define A830_MEMPTRS_TS_BASE            0x100u                 /* 64 x 16B per-submission HW Always-On start/end ticks */
+#define A830_MEMPTRS_TS_SLOTS           64u
+#define A830_MEMPTRS_TS_END             (A830_MEMPTRS_TS_BASE + A830_MEMPTRS_TS_SLOTS * 16u)
 /* 本机钉选固件的尺寸（只供校验与测试；哈希在 DEV/scripts/data/sm8750-gpu-inputs.json） */
 #define A830_FW_HEADER_BYTES            4u                     /* SQE/AQE 文件去掉首 4 字节再拷 */
 #define A830_SQE_FW_FILE_BYTES          111892u                /* gen80000_sqe.fw */

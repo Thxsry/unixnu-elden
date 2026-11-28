@@ -1,0 +1,423 @@
+diff --git a/crates/metal2vulkan-runtime/src/clear_reach.rs b/crates/metal2vulkan-runtime/src/clear_reach.rs
+index d35269e..59693d6 100644
+--- a/crates/metal2vulkan-runtime/src/clear_reach.rs
++++ b/crates/metal2vulkan-runtime/src/clear_reach.rs
+@@ -988,8 +988,17 @@ impl ReachClears {
+             let tiles = bounded
+                 .filter(|(loads, _)| loads.colors.contains(&index) && color.planes.is_none())
+                 .map(|(_, tiles)| tiles);
+-            let overreaches =
+-                stores(color.store) && own_clear_overreaches(area, color.target.extent, called);
++            let skip_mvk_overreach = color
++                .target
++                .texture
++                .generation()
++                .compile_device()
++                .policy()
++                .dont_care_colors
++                != metal2vulkan::device::DontCareColorPolicy::Kept;
++            let overreaches = !skip_mvk_overreach
++                && stores(color.store)
++                && own_clear_overreaches(area, color.target.extent, called);
+             if extent == area
+                 && !left_out.contains(&(index as u32))
+                 && tiles.is_none()
+@@ -1079,7 +1088,16 @@ impl ReachClears {
+                 ),
+                 ([forced && !depth, false], None, area),
+             ];
+-            let overreaches = own_clear_overreaches(area, ds.target.extent, called);
++            let skip_mvk_overreach = ds
++                .target
++                .texture
++                .generation()
++                .compile_device()
++                .policy()
++                .dont_care_colors
++                != metal2vulkan::device::DontCareColorPolicy::Kept;
++            let overreaches =
++                !skip_mvk_overreach && own_clear_overreaches(area, ds.target.extent, called);
+             for ([depth, stencil], tiles, extent) in parts {
+                 let reaches = extent != area || tiles.is_some() || (forced && depth) || overreaches;
+                 if !(depth || stencil) || !reaches {
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+index 9e96246..73f0b2e 100644
+--- a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+@@ -815,7 +815,11 @@ impl CommandBufferShared {
+         let hold = || crate::heap_sets::hold(device);
+         // The new textures its commands' first use writes whole before any reads them: their
+         // moves' zeros go unrecorded (`texture/first_move.rs`).
+-        let overwritten = first_overwrites(encoders, &state.ended);
++        let overwritten = first_overwrites(
++            encoders,
++            &state.ended,
++            state.reaches_unnamed || state.heaps.bound(),
++        );
+         let overwrites = |key: ResourceKey| overwritten.contains(&key);
+         // A batch of a queue made for copies takes buffers' fills alone, which its family of
+         // transfers alone records: its commands name every buffer they reach and no image, and
+@@ -2573,7 +2577,11 @@ fn batch_trail(recorded: &[Recorded]) -> Option<crate::encoder_trail::Named> {
+ /// image but its attachment's own reads after its load (a pass's; a copy into or out of an image
+ /// standing in for it, or a shadow's copy, reads it otherwise) or nothing at all (a blit's). Empty, and
+ /// nothing allocated, where no part has an overwrite.
+-fn first_overwrites(parts: &[Recorded], ended: &[EncoderRecord]) -> Vec<ResourceKey> {
++fn first_overwrites(
++    parts: &[Recorded],
++    ended: &[EncoderRecord],
++    reaches_unnamed: bool,
++) -> Vec<ResourceKey> {
+     if parts.iter().all(|part| part.overwrites.is_empty()) {
+         return Vec::new();
+     }
+@@ -2600,7 +2608,7 @@ fn first_overwrites(parts: &[Recorded], ended: &[EncoderRecord]) -> Vec<Resource
+             }
+         }
+         let blit = (ended.get(part.encoder)).is_some_and(|record| record.kind == EncoderKind::Blit);
+-        if !blit || !part.segments.is_empty() {
++        if (!blit && reaches_unnamed) || !part.segments.is_empty() {
+             break;
+         }
+         named.extend(part.summary.keys());
+diff --git a/crates/metal2vulkan-runtime/src/copied.rs b/crates/metal2vulkan-runtime/src/copied.rs
+index 4dc5ee9..aed3501 100644
+--- a/crates/metal2vulkan-runtime/src/copied.rs
++++ b/crates/metal2vulkan-runtime/src/copied.rs
+@@ -2231,7 +2231,7 @@ fn split_threads() -> usize {
+         0 => {}
+         threads => return host.min(threads),
+     }
+-    let cap = if crate::memory::is_render_server() { SPLIT_THREADS } else { 2 };
++    let cap = if crate::memory::is_render_server() { SPLIT_THREADS } else { 4 };
+     host.min(cap)
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 52ecb6a..6d99cab 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -232,15 +232,17 @@ pub(crate) fn is_render_server() -> bool {
+ }
+ 
+ /// Maximum pooled block size for this process: 32 MiB for the Apple render server (covers native
+-/// 1904x3040 surfaces without pool churn), 16 MiB for regular Apple client/extension processes
+-/// (prevents 4 pools x 32 MiB = 128 MiB of HOST_VISIBLE iokit_mapped Jetsam retention per extension).
++/// 1904x3040 surfaces without pool churn), 40 MiB for regular Apple client/extension processes
++/// (keeps 13-16 MiB UBWC BGRA10_XR Liquid Glass clock attachments <= 20 MiB half-block cutoff
++/// pooled without per-tick BoAlloc/BoFree churn while kept_empty_bytes_limit stays capped at
++/// 48 MiB / 15 s trim).
+ pub(super) fn max_pooled_block_bytes() -> u64 {
+     #[cfg(target_vendor = "apple")]
+     {
+         if is_render_server() {
+             32 << 20
+         } else {
+-            16 << 20
++            40 << 20
+         }
+     }
+     #[cfg(not(target_vendor = "apple"))]
+@@ -263,15 +265,16 @@ pub(super) fn allow_prealloc() -> bool {
+     }
+ }
+ 
+-/// Per-process cap on kept empty block bytes: 160 MiB for the Apple render server, 16 MiB for
+-/// regular Apple client/extension processes.
++/// Per-process cap on kept empty block bytes: 160 MiB for the Apple render server, 88 MiB for
++/// regular Apple client/extension processes (holds two 40 MiB pooled client blocks warm across
++/// rapid clock rotation & slider frames without 20-31 ms reallocation stalls).
+ pub(super) fn kept_empty_bytes_limit() -> u64 {
+     #[cfg(target_vendor = "apple")]
+     {
+         if is_render_server() {
+             160 << 20
+         } else {
+-            16 << 20
++            88 << 20
+         }
+     }
+     #[cfg(not(target_vendor = "apple"))]
+@@ -281,15 +284,15 @@ pub(super) fn kept_empty_bytes_limit() -> u64 {
+ }
+ 
+ /// Per-process idle duration before a kept empty block is released: 60 s for the Apple render
+-/// server (prevents cold-drain across 30-50 s UI pauses), 3 s for regular Apple clients/extensions
+-/// so background/idle poster extensions promptly return GPU RAM and iokit_mapped footprint.
++/// server (prevents cold-drain across 30-50 s UI pauses), 15 s for regular Apple clients/extensions
++/// so rotation/slider pools stay warm during interaction while still freeing idle extensions.
+ pub(super) fn kept_empty_for_process() -> Duration {
+     #[cfg(target_vendor = "apple")]
+     {
+         if is_render_server() {
+             Duration::from_secs(60)
+         } else {
+-            Duration::from_secs(3)
++            Duration::from_secs(15)
+         }
+     }
+     #[cfg(not(target_vendor = "apple"))]
+@@ -298,16 +301,12 @@ pub(super) fn kept_empty_for_process() -> Duration {
+     }
+ }
+ 
+-/// Per-pool minimum kept empty pooled blocks: 2 for the Apple render server (and non-Apple),
+-/// 1 for regular Apple processes.
++/// Per-pool minimum kept empty pooled blocks: 2 so both compositor and interactive client
++/// extensions (e.g. 2x 40 MiB clock pools) avoid block-free/alloc churn across frames.
+ pub(super) fn kept_empty_blocks_limit() -> usize {
+     #[cfg(target_vendor = "apple")]
+     {
+-        if is_render_server() {
+-            2
+-        } else {
+-            1
+-        }
++        2
+     }
+     #[cfg(not(target_vendor = "apple"))]
+     {
+diff --git a/crates/metal2vulkan-runtime/src/rebind.rs b/crates/metal2vulkan-runtime/src/rebind.rs
+index a261f31..3fa7cfb 100644
+--- a/crates/metal2vulkan-runtime/src/rebind.rs
++++ b/crates/metal2vulkan-runtime/src/rebind.rs
+@@ -370,6 +370,11 @@ impl Rebinds {
+         self.live.load(Ordering::Relaxed) > 0 && !self.refused.load(Ordering::Relaxed)
+     }
+ 
++    /// Whether rebinds have been permanently refused for this device (`Device::refuse_rebinds`).
++    pub(super) fn is_refused(&self) -> bool {
++        self.refused.load(Ordering::Relaxed)
++    }
++
+     /// Note the buffer of `key` over host pages, `cell` its hold on them.
+     pub(super) fn register(&self, key: ResourceKey, cell: &Arc<HostCell>) {
+         let entry = Entry {
+diff --git a/crates/metal2vulkan-runtime/src/recycle.rs b/crates/metal2vulkan-runtime/src/recycle.rs
+index d8dd8cb..01030a9 100644
+--- a/crates/metal2vulkan-runtime/src/recycle.rs
++++ b/crates/metal2vulkan-runtime/src/recycle.rs
+@@ -130,18 +130,20 @@ pub(crate) const BUFFERS: Bounds = Bounds {
+ };
+ 
+ /// Process-aware image recycler bounds: keep full 128 MiB / 32 images for the render server
+-/// (`backboardd`) and non-Apple hosts, but cap regular Apple client/extension processes at
+-/// 16 MiB / 8 images so 4-6 concurrent PosterBoard/wallpaper extensions never retain ~1 GiB
+-/// of parked images and trip XNU's 512 MB Jetsam watermark.
++/// (`backboardd`) and non-Apple hosts, and disable image parking (`most(0)`) for regular Apple
++/// client/extension processes on Turnip (where vkCreateImage/vkDestroyImage takes ~2 us).
++/// Parking unique-dimension clock/slider textures (e.g. 1684x886 -> 1666x886 -> 1638x886) pinned
++/// 13x their size in 40 MiB memory blocks (+817 MiB dyn-peak spike & 27-41 ms BoAlloc stalls);
++/// immediate destruction returns offsets straight to the warm 40 MiB block free list.
+ pub(crate) fn images_for_process() -> Bounds {
+     #[cfg(target_vendor = "apple")]
+     {
+         if !crate::memory::is_render_server() {
+             return Bounds {
+-                most: most(8),
+-                most_bytes: 16 << 20,
+-                most_alone: most(8),
+-                parked_for: Duration::from_secs(1),
++                most: most(0),
++                most_bytes: 0,
++                most_alone: most(0),
++                parked_for: Duration::from_secs(0),
+             };
+         }
+     }
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 7e2ee17..97cc88b 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2386,12 +2386,17 @@ impl CommandBuffer {
+             let key = ds.target.texture.bound_use(none, none).key;
+             device.shared().textures.held.holds(key)
+         });
+-        // Keep large (>=512x512) non-compositor render passes in separate primary VkCommandBuffers
+-        // so Turnip's Darwin backend can split multi-pass RB1 submissions at command-buffer
+-        // boundaries for Level-0 preemption between passes (e.g. 3x1904x3040 wallpaper batches).
++        // Keep very large (>=4 Mpx, e.g. 1904x3040 full-screen wallpaper) non-compositor render
++        // passes in separate primary VkCommandBuffers so Turnip's Darwin backend can split heavy
++        // RB1 wallpaper batches at primary boundaries for Level-0 preemption, while coalescing
++        // medium multi-pass UI effects (e.g. 1576x886 / 1536x1138 5-pass Liquid Glass clocks)
++        // into one single primary VkCommandBuffer and one kernel submission.
+         let split_heavy_client_pass = !crate::memory::is_render_server()
+-            && (layout.extent[0] as u64).saturating_mul(layout.extent[1] as u64) >= 512 * 512;
+-        let joining = (log.is_some() && rate_map.is_none() && groups == 1 && !held_attachment)
++            && (layout.extent[0] as u64).saturating_mul(layout.extent[1] as u64) >= 4_000_000;
++        let joining = ((log.is_some() || device.shared().rebinds.is_refused())
++            && rate_map.is_none()
++            && groups == 1
++            && !held_attachment)
+             .then_some(super::encoder_fold::Joining::Render {
+                 joins: !inline && !split_heavy_client_pass,
+                 continues: inline,
+@@ -5106,12 +5111,11 @@ impl RenderLowering {
+         // another image only where the pass stores the aspect, whose copy back writes it
+         // (`fresh_unwritten.rs`). Before its `DontCare` loads take clears below.
+         FreshUnwritten::cleared(core.command_buffer(), &layout, called)?;
+-        // A new `Private` texture the pass clears whole before its draws: its batch may leave
+-        // out its first move's zeros (`texture/first_move.rs`). Before its `DontCare` loads take
+-        // clears below, which may reach only some tiles.
+-        for overwrite in layout.overwrites() {
+-            core.overwrites(overwrite);
+-        }
++        // A new texture the pass clears whole before its draws: its batch may leave out its first
++        // move's zeros (`texture/first_move.rs`). Capture explicit `Clear` loads before
++        // `dont_care_loads`, and also include full-extent `DontCare`-turned-`Clear` loads below
++        // when `tiles.is_none()` (no partial-tile narrowing).
++        let pre_overwrites = layout.overwrites();
+         let count = instances.len();
+         // The tiles the pass's draws reach, as far as the host decides them, before the
+         // `DontCare` loads below become `Clear` loads (`clear_reach.rs`): where they reach the
+@@ -5213,6 +5217,14 @@ impl RenderLowering {
+             clear_reach::PassReach::Draws if dont_care.any() => drawn.tiles(&layout),
+             _ => None,
+         };
++        let overwrites = if tiles.is_none() && dont_care.any() {
++            layout.overwrites()
++        } else {
++            pre_overwrites
++        };
++        for overwrite in overwrites {
++            core.overwrites(overwrite);
++        }
+         if let Some(named) = dont_care.named.clone() {
+             device.degrade(Degradation::DontCareLoadTiles, || {
+                 (
+diff --git a/crates/metal2vulkan-runtime/src/scheduler/steps.rs b/crates/metal2vulkan-runtime/src/scheduler/steps.rs
+index c40e4d3..3d5ee84 100644
+--- a/crates/metal2vulkan-runtime/src/scheduler/steps.rs
++++ b/crates/metal2vulkan-runtime/src/scheduler/steps.rs
+@@ -72,7 +72,7 @@ pub(super) fn post(shared: &Arc<SchedulerShared>, work: Work) -> bool {
+     let (buffer, index) = &work;
+     buffer.begin_step(*index);
+     let mut state = lock(&shared.steps.state);
+-    let cap = if crate::memory::is_render_server() { THREADS } else { 2 };
++    let cap = if crate::memory::is_render_server() { THREADS } else { 4 };
+     if state.free <= state.work.len() && state.threads < cap {
+         let thread = Arc::clone(shared);
+         let first = state.threads == 0;
+diff --git a/crates/metal2vulkan-runtime/src/shader_cache/worker.rs b/crates/metal2vulkan-runtime/src/shader_cache/worker.rs
+index 98284a6..fcb7a66 100644
+--- a/crates/metal2vulkan-runtime/src/shader_cache/worker.rs
++++ b/crates/metal2vulkan-runtime/src/shader_cache/worker.rs
+@@ -220,19 +220,32 @@ pub(crate) fn drain(asked: &Asked, store: &Store) -> bool {
+     store.over_capacity()
+ }
+ 
+-/// The thread's loop: the scan at creation, then the entries it is given and the scans it is
+-/// asked for, until [`Asked::stopping`], whose entries it writes before it returns.
++/// The thread's loop: drain queued shader writes immediately without blocking cold boot on a
++/// directory sweep, deferring the initial `store.sweep()` until the worker is idle for 3 s.
+ pub(crate) fn run(asked: &Asked, store: &Store) {
+-    store.sweep(&asked.stop);
++    let mut swept = false;
+     loop {
+-        let asked_scan;
++        let mut asked_scan = false;
++        let mut run_initial_sweep = false;
+         {
+             let mut work = lock(&asked.work);
+             while !work.stopping && !work.evict && work.queued.is_empty() {
+-                work = asked
+-                    .wake
+-                    .wait(work)
+-                    .unwrap_or_else(PoisonError::into_inner);
++                if !swept {
++                    let (guard, timeout) = asked
++                        .wake
++                        .wait_timeout(work, std::time::Duration::from_secs(3))
++                        .unwrap_or_else(PoisonError::into_inner);
++                    work = guard;
++                    if timeout.timed_out() && !work.stopping && work.queued.is_empty() {
++                        run_initial_sweep = true;
++                        break;
++                    }
++                } else {
++                    work = asked
++                        .wake
++                        .wait(work)
++                        .unwrap_or_else(PoisonError::into_inner);
++                }
+             }
+             if work.stopping {
+                 drop(work);
+@@ -241,11 +254,19 @@ pub(crate) fn run(asked: &Asked, store: &Store) {
+                 drain(asked, store);
+                 break;
+             }
+-            asked_scan = work.evict;
+-            work.evict = false;
++            if !run_initial_sweep {
++                asked_scan = work.evict;
++                work.evict = false;
++            }
++        }
++        if run_initial_sweep {
++            swept = true;
++            store.sweep(&asked.stop);
++            continue;
+         }
+         let over = drain(asked, store);
+         if asked_scan || over {
++            swept = true;
+             store.evict(&asked.stop);
+         }
+     }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index d505bd8..8897a7e 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4468,7 +4468,9 @@ impl Device {
+                 Device::runtime_owner,
+             );
+         }
+-        let uncompressed = storage == StorageMode::Private && !self.metal_compresses_textures();
++        let uncompressed_private =
++            storage == StorageMode::Private && !self.metal_compresses_textures();
++        let uncompressed = !memoryless && !self.metal_compresses_textures();
+         let image = self.new_image_starting(
+             plan,
+             layout,
+@@ -4477,10 +4479,13 @@ impl Device {
+             Start::held_or_zero(memoryless),
+             Device::runtime_owner,
+         )?;
+-        if uncompressed {
++        if uncompressed_private {
+             self.shared().counts.private_texture_zero_filled();
++        }
++        if uncompressed {
+             // Its zeros stand for what no write left, which a first use that writes every texel
+-            // first never shows: a submission may leave them out (`texture/first_move.rs`).
++            // first never shows: a submission may leave them out (`texture/first_move.rs`),
++            // including Shared render targets whose host_placed_image was skipped to preserve UBWC.
+             if let Some(first) = lock(&image.first_move).as_mut() {
+                 first.mark_overwritable();
+             }
+diff --git a/crates/metal2vulkan-runtime/src/texture/host_copy.rs b/crates/metal2vulkan-runtime/src/texture/host_copy.rs
+index a3c4993..c98ccd4 100644
+--- a/crates/metal2vulkan-runtime/src/texture/host_copy.rs
++++ b/crates/metal2vulkan-runtime/src/texture/host_copy.rs
+@@ -354,7 +354,7 @@ impl Image {
+                 }
+             }
+         };
+-        let cap = if crate::memory::is_render_server() { threads } else { threads.min(2) };
++        let cap = if crate::memory::is_render_server() { threads } else { threads.min(4) };
+         std::thread::scope(|scope| {
+             for _ in 1..cap.min(copies.len()) {
+                 let builder = std::thread::Builder::new().name("metal2vulkan-twin-decode".into());
+diff --git a/crates/metal2vulkan-runtime/src/texture/twin_decode.rs b/crates/metal2vulkan-runtime/src/texture/twin_decode.rs
+index c679559..d96d821 100644
+--- a/crates/metal2vulkan-runtime/src/texture/twin_decode.rs
++++ b/crates/metal2vulkan-runtime/src/texture/twin_decode.rs
+@@ -227,7 +227,7 @@ pub(super) fn decode_band(
+     let bh = decode.block_extent()[1];
+     let row = size[0] as usize * decode.texel_bytes() as usize;
+     let host = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+-    let max_threads = if crate::memory::is_render_server() { THREADS } else { 2 };
++    let max_threads = if crate::memory::is_render_server() { THREADS } else { 4 };
+     let down = rows.div_ceil(bh) as usize;
+     let threads = host.min(max_threads).min(down / ROWS_PER_THREAD).max(1);
+     if threads == 1 {

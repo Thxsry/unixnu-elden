@@ -403,7 +403,7 @@ IOReturn NativeAdrenoUserClient::prepareBoMemory(const NativeAdrenoAbiBoAlloc *r
     auto zeroMem=[&](NativeAdrenoMemory &mem)->IOReturn {
         const bool timed=clock && clock->now_us && NativeAdrenoKoptOn(NativeAdrenoKoptMeter);
         const uint64_t began=timed?clock->now_us(clock->cookie):0;
-        const IOReturn zr=mem.finishPooled();
+        const IOReturn zr=mem.finishPooled(coherent && !wc);
         if(timed) {
             __atomic_fetch_add(&native_adreno_meter_zero[0],uint32_t(mem.bytes()>>10),__ATOMIC_RELAXED);
             __atomic_fetch_add(&native_adreno_meter_zero[1],uint32_t(clock->now_us(clock->cookie)-began),__ATOMIC_RELAXED);
@@ -413,7 +413,9 @@ IOReturn NativeAdrenoUserClient::prepareBoMemory(const NativeAdrenoAbiBoAlloc *r
     if(dyn==1 && request->contiguous==0) {
         status=out_mem->allocateSystem((size_t)request->bytes,output_bits,wc,coherent && !wc);
     } else {
-        if(wc) {
+        const bool pool_ok=(wc && NativeAdrenoMemory::poolWriteCombined()) ||
+            (coherent && !wc && !NativeAdrenoMemory::poolWriteCombined());
+        if(pool_ok) {
             /* The BO pool is shared by every connection: a pooled allocation runs under the Memory lock. A client with a pool reserve
              * (setReserve: every one but the render server) leaves keep_pool bytes of the pool free (read under the same lock, which every
              * pool allocation and release holds). */

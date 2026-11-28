@@ -605,12 +605,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // The diagnostic screenshot reads the boot memory, which the display no longer scans: draw the surface on screen into it (rows of the
     // visible width) so the picture shows what the panel shows.
     friend void elden_dpu_qseed_cmd(const char *arg);
-    bool dpuAvrActive,dpuAvrAuto,dpuAvrInited,dpuAvrPrimed,dpuAvrIdleArmed;
-    uint32_t dpuAvrTouchSeen,dpuAvrDrops,dpuAvrWakes,dpuAvrSlowStreak,dpuAvrPrimeFrame;
-    uint64_t dpuAvrLastActUs,dpuAvrLastFlipUs,dpuAvrLastTouchUs;
+    bool dpuAvrActive,dpuAvrAuto,dpuAvrInited,dpuAvrPrimed,dpuAvrIdleArmed,dpuAvrWant60;
+    uint32_t dpuAvrTouchSeen,dpuAvrDrops,dpuAvrWakes,dpuAvrSlowStreak,dpuAvrPrimeFrame,dpuAvrActiveFlag;
+    uint64_t dpuAvrLastActUs,dpuAvrLastFlipUs,dpuAvrLastTouchUs,dpuAvrLastChangeUs;
     __attribute__((noinline,minsize)) void dpuAvrPrime() {
         if(!directOn || !mdp || __atomic_load_n(&displaySleeping,__ATOMIC_ACQUIRE) ||
            __atomic_load_n(&dispHwCollapsed,__ATOMIC_ACQUIRE) || !(mdp[0x35000/4]&1u))return;
+        if(mdp[kCtlFlush/4]&((1u<<31)|0x3u))return;
+        if((mdp[0x350b0/4]&0xffffu)>=2800u)return;
         if(dispDsi0 && dispDsi1){dispDsi0[4]|=1u<<29;dispDsi1[4]|=1u<<29;}
         mdp[(0x3527cu)/4]=2883200u;mdp[(0x3627cu)/4]=2883200u;
         mdp[(0x35274u)/4]=0u;mdp[(0x36274u)/4]=0u;
@@ -621,9 +623,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         dpuAvrPrimeFrame=__atomic_load_n(&hwVsyncFrame,__ATOMIC_ACQUIRE);
         dpuAvrPrimed=true;
     }
-    __attribute__((noinline,minsize)) void dpuAvrApply(bool to60) {
+    __attribute__((noinline,minsize)) void dpuAvrApply(bool to60,bool forceNow=false) {
         if(!directOn || !mdp || __atomic_load_n(&displaySleeping,__ATOMIC_ACQUIRE) ||
            __atomic_load_n(&dispHwCollapsed,__ATOMIC_ACQUIRE) || !(mdp[0x35000/4]&1u))return;
+        const uint64_t now=nowUs();
+        if(!forceNow) {
+            /* Serialize CTL_FLUSH: never overlap a pending VIG or AVR flush, enforce 150 ms dwell,
+             * and only commit during safe active scanlines (<2800) well ahead of VFP/VSync. */
+            if(mdp[kCtlFlush/4]&((1u<<31)|0x3u))return;
+            if(dpuAvrLastChangeUs && now>=dpuAvrLastChangeUs && (now-dpuAvrLastChangeUs)<150000ull)return;
+            if((mdp[0x350b0/4]&0xffffu)>=2800u)return;
+        }
         if(to60) {
             /* Pre-latch AVR_TOTAL=2883200 on an earlier frame with AVR_CONTROL=0 so the hardware never
              * enables AVR against a stale/reset 0 total (which wraps 2^32 pixel clocks = 24.83s). */
@@ -642,9 +652,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         else if(!to60 && dpuAvrActive)++dpuAvrWakes;
         if(dpuAvrActive!=to60 && &elden_rot_diag_enabled && elden_rot_diag_enabled()) {
             IOLog("ELDEN-ROT-DISP: t=%llu avr=%u->%u slow=%u\n",
-                  (unsigned long long)nowUs(), dpuAvrActive?1u:0u, to60?1u:0u, dpuAvrSlowStreak);
+                  (unsigned long long)now, dpuAvrActive?1u:0u, to60?1u:0u, dpuAvrSlowStreak);
         }
         dpuAvrActive=to60;
+        __atomic_store_n(&dpuAvrActiveFlag,to60?1u:0u,__ATOMIC_RELEASE);
+        dpuAvrLastChangeUs=now;
     }
     __attribute__((noinline,minsize)) void dpuAvrNoteActivity() {
         const uint64_t now=nowUs();
@@ -653,10 +665,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint64_t dt=(dpuAvrLastFlipUs && now>=dpuAvrLastFlipUs)?(now-dpuAvrLastFlipUs):0ull;
         dpuAvrLastFlipUs=now;
         const bool touchRecent=(dpuAvrLastTouchUs && now>=dpuAvrLastTouchUs && (now-dpuAvrLastTouchUs)<1500000ull);
-        /* Wake 60->120 Hz on non-touch animations (key home, synthetic HID, app transition) starting from static idle:
-         * 1st frame after >=250ms idle arms dpuAvrIdleArmed (keeping 1 Hz / 10 Hz idle ticks at 60 Hz);
-         * 2nd frame within 45ms breaks idle back to 120 Hz, while steady 60 Hz video (>=30 frames at 15..18.5 ms
-         * after 1.5 s post-touch quiet) stays at 60 Hz and never drops mid-animation on transient 16-45 ms UI frames. */
+        /* Publish AVR intent only (zero CTL_FLUSH inside flip()): dpuAvrTick() on VSync workloop commits safely. */
         const bool burstFromIdle=dpuAvrIdleArmed && dt>0ull && dt<=45000ull;
         if(dt>=250000ull)dpuAvrIdleArmed=true;
         else if(burstFromIdle)dpuAvrIdleArmed=false;
@@ -665,17 +674,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(touchRecent || burstFromIdle || (dt>0ull && dt<13500ull)) {
             dpuAvrSlowStreak=0;
             dpuAvrLastActUs=now;
-            if(dpuAvrActive && dpuAvrAuto)dpuAvrApply(false);
+            dpuAvrWant60=false;
         } else if(uiAnimFrame) {
-            /* Transient slow UI animation frame (13.5..55 ms): keep 120 Hz active without counting as steady 60 Hz video. */
             dpuAvrSlowStreak=0;
             dpuAvrLastActUs=now;
-            if(dpuAvrActive && dpuAvrAuto && dt<=45000ull)dpuAvrApply(false);
+            if(dt<=45000ull)dpuAvrWant60=false;
         } else if(steady60Video) {
             if(dpuAvrSlowStreak<64u)++dpuAvrSlowStreak;
             if(dpuAvrSlowStreak<30u)dpuAvrLastActUs=now;
         } else {
-            /* >=55 ms interval (10 Hz clock tick / 1 Hz status tick): do not hold 120 Hz alive. */
             if(dpuAvrSlowStreak<64u)++dpuAvrSlowStreak;
         }
     }
@@ -683,7 +690,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!directOn || !mdp)return;
         const uint64_t now=nowUs();
         if(!dpuAvrInited) {
-            dpuAvrInited=true;unsigned en=1;PE_parse_boot_argn("dpu-avr",&en,sizeof(en));
+            dpuAvrInited=true;unsigned en=0;PE_parse_boot_argn("dpu-avr",&en,sizeof(en));
             dpuAvrAuto=en!=0;dpuAvrLastActUs=now+2000000ull;dpuAvrLastTouchUs=now;dpuAvrTouchSeen=pagani_input_touch_events;
             if(dpuAvrAuto)dpuAvrPrime();
             return;
@@ -691,21 +698,29 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!dpuAvrAuto)return;
         if(!dpuAvrPrimed){dpuAvrPrime();return;}
         const uint32_t t=pagani_input_touch_events;
-        if(t!=dpuAvrTouchSeen){dpuAvrTouchSeen=t;dpuAvrLastTouchUs=now;dpuAvrLastActUs=now;dpuAvrSlowStreak=0;if(dpuAvrActive)dpuAvrApply(false);return;}
+        if(t!=dpuAvrTouchSeen){dpuAvrTouchSeen=t;dpuAvrLastTouchUs=now;dpuAvrLastActUs=now;dpuAvrSlowStreak=0;dpuAvrWant60=false;}
+        if(dpuAvrActive && !dpuAvrWant60) {
+            if(!latchRequest && !__atomic_load_n(&dfAwait,__ATOMIC_ACQUIRE))dpuAvrApply(false);
+            return;
+        }
         const bool touchQuiet=!dpuAvrLastTouchUs || (now>=dpuAvrLastTouchUs && (now-dpuAvrLastTouchUs)>=1500000ull);
         const bool staticIdle=dpuAvrLastActUs && now>=dpuAvrLastActUs && (now-dpuAvrLastActUs)>=500000ull;
         if(!dpuAvrActive && touchQuiet && (staticIdle || dpuAvrSlowStreak>=30u) &&
-           !latchRequest && !__atomic_load_n(&dfAwait,__ATOMIC_ACQUIRE))dpuAvrApply(true);
+           !latchRequest && !__atomic_load_n(&dfAwait,__ATOMIC_ACQUIRE)) {
+            dpuAvrWant60=true;
+            dpuAvrApply(true);
+        }
     }
     __attribute__((noinline,minsize)) void dpuAvrCmd(const char *arg) {
         if(!directOn || !mdp)return;
         const bool awake=!__atomic_load_n(&displaySleeping,__ATOMIC_ACQUIRE) && (mdp[0x35000/4]&1u);
         if(arg && !strcmp(arg,"auto")){dpuAvrInited=true;dpuAvrAuto=true;dpuAvrLastActUs=nowUs();dpuAvrTouchSeen=pagani_input_touch_events;if(awake && !dpuAvrPrimed)dpuAvrPrime();}
-        else if(arg && !strcmp(arg,"off")){dpuAvrInited=true;dpuAvrAuto=false;if(awake && dpuAvrActive){dpuAvrApply(false);IOSleep(30);}}
+        else if(arg && !strcmp(arg,"off")){dpuAvrInited=true;dpuAvrAuto=false;dpuAvrWant60=false;if(awake && dpuAvrActive){dpuAvrApply(false,true);IOSleep(30);}}
         else if(awake && arg && (!strcmp(arg,"60") || !strcmp(arg,"120"))){
             dpuAvrInited=true;dpuAvrAuto=false;
             if(arg[0]=='6' && !dpuAvrPrimed){dpuAvrPrime();IOSleep(20);}
-            dpuAvrApply(arg[0]=='6');IOSleep(40);
+            dpuAvrWant60=(arg[0]=='6');
+            dpuAvrApply(arg[0]=='6',true);IOSleep(40);
         }
         IOLog("ELDEN-DPU-AVR: %s aw=%u auto=%u act=%u d=%u w=%u ctl=%#x/%#x vtot=%u vsync=%u ur=%u\n",
               (arg&&arg[0])?arg:"st",unsigned(awake),unsigned(dpuAvrAuto),unsigned(dpuAvrActive),
@@ -918,91 +933,56 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         return req.rc;
     }
     protected:
-    struct CaptureBgraReq {
+    struct CaptureBgraSnap {
         unsigned div;
-        IOMemoryDescriptor *dstMem;
         uint64_t dstCap;
         uint32_t ow,oh,w,h,fmt,kind;
+        uint64_t stride,srcPa,srcLen;
+        IOMemoryDescriptor *srcMem;
+        OSObject *srcSurf;
+        IOMemoryMap *srcMap;
         int rc;
     };
-    int captureBgra8Gated(CaptureBgraReq *req) {
+    int captureBgra8AcquireGated(CaptureBgraSnap *snap) {
         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
         if(!width || !height || width>8192 || height>8192)return -2;
-        const unsigned div=req->div<1?1:(req->div>8?8:req->div);
+        const unsigned div=snap->div<1?1:(snap->div>8?8:snap->div);
+        snap->div=div;
         const bool dispAsleep=(__atomic_load_n(&displaySleeping,__ATOMIC_ACQUIRE)!=0u)||(__atomic_load_n(&dispHwCollapsed,__ATOMIC_ACQUIRE)!=0u);
         const uint32_t activeFmt=dispAsleep?(directActiveFmt?directActiveFmt:(dflipCopyFmt?dflipCopyFmt:0x237ffu)):
             (mdp?mdp[(kVig[0]+0x30)/4]:elden_scanout_active_format());
-        const bool is10=(activeFmt==0x276ffu);
-        req->fmt=activeFmt;
-        auto packBgra=[is10](uint32_t px)->uint32_t {
-            if(is10) {
-                const uint32_t r=((px>>20)&0x3ffu)>>2,g=((px>>10)&0x3ffu)>>2,b=(px&0x3ffu)>>2;
-                return 0xff000000u|(r<<16)|(g<<8)|b;
-            }
-            return px|0xff000000u;
-        };
+        snap->fmt=activeFmt;
         if(dflipOn && !directBoot && shownSlot>=int(kDirectSlots) && unsigned(shownSlot)-kDirectSlots<dflipReservedCount) {
             const uint32_t sw=dflipCopyW,sh=dflipCopyH,sow=sw/div,soh=sh/div;
             const uint64_t outRowBytes=uint64_t(sow)*4u;
-            if(!sow || !soh || outRowBytes*soh>req->dstCap)return -3;
-            req->ow=sow;req->oh=soh;req->w=sw;req->h=sh;req->kind=1u;
-            IODeviceMemory *device=IODeviceMemory::withRange(dflipReservedPa[unsigned(shownSlot)-kDirectSlots],uint64_t(dflipCopyStride)*sh);
-            IOMemoryMap *slotMap=device?device->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
-            OSSafeReleaseNULL(device);
-            if(!slotMap || !slotMap->getVirtualAddress()){OSSafeReleaseNULL(slotMap);return -7;}
-            uint32_t *outRow=static_cast<uint32_t *>(IOMallocData(outRowBytes));
-            if(!outRow){OSSafeReleaseNULL(slotMap);return -4;}
-            const uint8_t *base=reinterpret_cast<const uint8_t *>(slotMap->getVirtualAddress());
-            int rc=0;
-            for(uint32_t y=0;y<soh;++y) {
-                const uint32_t *row=reinterpret_cast<const uint32_t *>(base+uint64_t(y*div)*dflipCopyStride);
-                for(uint32_t x=0;x<sow;++x)outRow[x]=packBgra(row[x*div]);
-                if(req->dstMem->writeBytes(uint64_t(y)*outRowBytes,outRow,outRowBytes)!=outRowBytes){rc=-12;break;}
-            }
-            IOFreeData(outRow,outRowBytes);
-            OSSafeReleaseNULL(slotMap);
-            return rc;
+            if(!sow || !soh || outRowBytes*soh>snap->dstCap)return -3;
+            snap->ow=sow;snap->oh=soh;snap->w=sw;snap->h=sh;snap->kind=1u;
+            snap->stride=dflipCopyStride;
+            snap->srcPa=dflipReservedPa[unsigned(shownSlot)-kDirectSlots];
+            snap->srcLen=uint64_t(dflipCopyStride)*sh;
+            return 0;
         }
         if(directOn && !directBoot && shownSlot>=0 && shownSlot<int(kDirectSlots) && directSlots[shownSlot].memory) {
             const bool fp16=(activeFmt==0x336ffu);
             const uint32_t bpp=fp16?8u:4u;
             const uint32_t sw=directSlots[shownSlot].width?directSlots[shownSlot].width:width;
             const uint32_t sh=directSlots[shownSlot].height?directSlots[shownSlot].height:height;
+            const uint64_t stride=directSlots[shownSlot].stride?directSlots[shownSlot].stride:shownStride;
             const uint32_t sow=sw/div,soh=sh/div;
             const uint64_t outRowBytes=uint64_t(sow)*4u;
-            if(!sow || !soh || outRowBytes*soh>req->dstCap || shownStride<uint64_t(sw)*bpp)return -3;
-            req->ow=sow;req->oh=soh;req->w=sw;req->h=sh;req->kind=2u;
+            if(!sow || !soh || outRowBytes*soh>snap->dstCap || stride<uint64_t(sw)*bpp)return -3;
             IOMemoryDescriptor *source=directSlots[shownSlot].memory;
             const uint64_t rowBytes=uint64_t(sw)*bpp;
-            const uint64_t totalSrc=uint64_t((soh-1)*div)*shownStride+rowBytes;
+            const uint64_t totalSrc=uint64_t((soh-1)*div)*stride+rowBytes;
             if(totalSrc>source->getLength())return -5;
-            const uint8_t *table=fp16?halfTable():nullptr;
-            if(fp16 && !table)return -4;
-            uint32_t *row=static_cast<uint32_t *>(IOMallocData(rowBytes));
-            uint32_t *outRow=static_cast<uint32_t *>(IOMallocData(outRowBytes));
-            if(!row || !outRow){if(row)IOFreeData(row,rowBytes);if(outRow)IOFreeData(outRow,outRowBytes);return -4;}
-            if(div==1)source->performOperation(kIOMemoryIncoherentIOFlush,0,totalSrc);
-            int rc=0;
-            for(uint32_t y=0;y<soh;++y) {
-                const uint64_t off=uint64_t(y*div)*shownStride;
-                if(div>1)source->performOperation(kIOMemoryIncoherentIOFlush,off,rowBytes);
-                if(source->readBytes(off,row,rowBytes)!=rowBytes){rc=-6;break;}
-                if(fp16) {
-                    const uint64_t *px=reinterpret_cast<const uint64_t *>(row);
-                    for(uint32_t x=0;x<sow;++x) {
-                        const uint64_t p=px[x*div];
-                        const uint32_t r=uint32_t(p)&0xffff,g=uint32_t(p>>16)&0xffff,b=uint32_t(p>>32)&0xffff;
-                        const uint32_t rv=(r&0x8000)?0:table[r],gv=(g&0x8000)?0:table[g],bv=(b&0x8000)?0:table[b];
-                        outRow[x]=0xff000000u|(rv<<16)|(gv<<8)|bv;
-                    }
-                } else {
-                    for(uint32_t x=0;x<sow;++x)outRow[x]=packBgra(row[x*div]);
-                }
-                if(req->dstMem->writeBytes(uint64_t(y)*outRowBytes,outRow,outRowBytes)!=outRowBytes){rc=-12;break;}
-            }
-            IOFreeData(outRow,outRowBytes);
-            IOFreeData(row,rowBytes);
-            return rc;
+            if(source->prepare()!=kIOReturnSuccess)return -5;
+            source->retain();
+            OSObject *surf=directSlots[shownSlot].surface;
+            if(surf)surf->retain();
+            snap->ow=sow;snap->oh=soh;snap->w=sw;snap->h=sh;snap->kind=2u;
+            snap->stride=stride;snap->srcLen=totalSrc;
+            snap->srcMem=source;snap->srcSurf=surf;
+            return 0;
         }
         if(flipQueue) {
             IOMemoryMap *slotMap=elden_scanout_map_slot(flipQueue->front());
@@ -1012,71 +992,131 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 if(!sw || !sh || sstride<sw*4u){sw=width;sh=height;sstride=width*4u;}
                 const uint32_t sow=sw/div,soh=sh/div;
                 const uint64_t outRowBytes=uint64_t(sow)*4u;
-                if(!sow || !soh || outRowBytes*soh>req->dstCap){OSSafeReleaseNULL(slotMap);return -3;}
-                req->ow=sow;req->oh=soh;req->w=sw;req->h=sh;req->kind=3u;
-                uint32_t *outRow=static_cast<uint32_t *>(IOMallocData(outRowBytes));
-                if(!outRow){OSSafeReleaseNULL(slotMap);return -4;}
-                const uint64_t stride=sstride;
-                const uint8_t *base=reinterpret_cast<const uint8_t *>(slotMap->getVirtualAddress());
-                const uint64_t len=slotMap->getLength();
-                int rc=0;
-                for(uint32_t y=0;y<soh;++y) {
-                    const uint64_t off=uint64_t(y*div)*stride;
-                    if(off+uint64_t(sw)*4u>len){rc=-7;break;}
-                    const uint32_t *row=reinterpret_cast<const uint32_t *>(base+off);
-                    for(uint32_t x=0;x<sow;++x)outRow[x]=packBgra(row[x*div]);
-                    if(req->dstMem->writeBytes(uint64_t(y)*outRowBytes,outRow,outRowBytes)!=outRowBytes){rc=-12;break;}
-                }
-                IOFreeData(outRow,outRowBytes);
-                OSSafeReleaseNULL(slotMap);
-                return rc;
+                if(!sow || !soh || outRowBytes*soh>snap->dstCap){OSSafeReleaseNULL(slotMap);return -3;}
+                snap->ow=sow;snap->oh=soh;snap->w=sw;snap->h=sh;snap->kind=3u;
+                snap->stride=sstride;snap->srcMap=slotMap;
+                return 0;
             }
             OSSafeReleaseNULL(slotMap);
         }
         if(bootMapping) {
             const uint32_t ow=width/div,oh=height/div;
             const uint64_t outRowBytes=uint64_t(ow)*4u;
-            if(!ow || !oh || outRowBytes*oh>req->dstCap)return -3;
-            req->ow=ow;req->oh=oh;req->w=width;req->h=height;req->kind=4u;
+            if(!ow || !oh || outRowBytes*oh>snap->dstCap)return -3;
             PE_Video video={};
             const uint64_t stride=(!PE_current_console(&video) && video.v_rowBytes>=uint64_t(width)*4)?video.v_rowBytes:uint64_t(width)*4;
-            const uint8_t *base=reinterpret_cast<const uint8_t *>(bootMapping->getVirtualAddress());
-            const uint64_t len=bootMapping->getLength();
-            uint32_t *outRow=static_cast<uint32_t *>(IOMallocData(outRowBytes));
-            if(!outRow)return -4;
-            int rc=0;
-            for(uint32_t y=0;y<oh;++y) {
-                const uint64_t off=uint64_t(y*div)*stride;
-                if(off+uint64_t(width)*4u>len){rc=-7;break;}
-                const uint32_t *row=reinterpret_cast<const uint32_t *>(base+off);
-                for(uint32_t x=0;x<ow;++x)outRow[x]=packBgra(row[x*div]);
-                if(req->dstMem->writeBytes(uint64_t(y)*outRowBytes,outRow,outRowBytes)!=outRowBytes){rc=-12;break;}
-            }
-            IOFreeData(outRow,outRowBytes);
-            return rc;
+            bootMapping->retain();
+            snap->ow=ow;snap->oh=oh;snap->w=width;snap->h=height;snap->kind=4u;
+            snap->stride=stride;snap->srcMap=bootMapping;
+            return 0;
         }
         return -8;
+    }
+    int captureBgra8Copy(CaptureBgraSnap *snap,IOMemoryDescriptor *dstMem) {
+        const unsigned div=snap->div;
+        const bool is10=(snap->fmt==0x276ffu);
+        const bool fp16=(snap->fmt==0x336ffu);
+        auto packBgra=[is10](uint32_t px)->uint32_t {
+            if(is10) {
+                const uint32_t r=((px>>20)&0x3ffu)>>2,g=((px>>10)&0x3ffu)>>2,b=(px&0x3ffu)>>2;
+                return 0xff000000u|(r<<16)|(g<<8)|b;
+            }
+            return px|0xff000000u;
+        };
+        const uint64_t outRowBytes=uint64_t(snap->ow)*4u;
+        uint32_t *outRow=static_cast<uint32_t *>(IOMallocData(outRowBytes));
+        if(!outRow)return -4;
+        int rc=0;
+        if(snap->kind==1u) {
+            IODeviceMemory *device=IODeviceMemory::withRange(snap->srcPa,snap->srcLen);
+            IOMemoryMap *slotMap=device?device->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
+            OSSafeReleaseNULL(device);
+            if(!slotMap || !slotMap->getVirtualAddress()){OSSafeReleaseNULL(slotMap);IOFreeData(outRow,outRowBytes);return -7;}
+            const uint8_t *base=reinterpret_cast<const uint8_t *>(slotMap->getVirtualAddress());
+            for(uint32_t y=0;y<snap->oh;++y) {
+                const uint32_t *row=reinterpret_cast<const uint32_t *>(base+uint64_t(y*div)*snap->stride);
+                for(uint32_t x=0;x<snap->ow;++x)outRow[x]=packBgra(row[x*div]);
+                if(dstMem->writeBytes(uint64_t(y)*outRowBytes,outRow,outRowBytes)!=outRowBytes){rc=-12;break;}
+            }
+            OSSafeReleaseNULL(slotMap);
+        } else if(snap->kind==2u) {
+            const uint32_t bpp=fp16?8u:4u;
+            const uint64_t rowBytes=uint64_t(snap->w)*bpp;
+            const uint8_t *table=fp16?halfTable():nullptr;
+            if(fp16 && !table){IOFreeData(outRow,outRowBytes);return -4;}
+            /* Single bulk cache invalidation + direct mapping outside Display IOWorkLoop gate:
+             * eliminates 27-82 ms slow_latch stalls caused by holding runAction() across 1,520 row reads. */
+            snap->srcMem->performOperation(kIOMemoryIncoherentIOFlush,0,snap->srcLen);
+            IOMemoryMap *srcMap=snap->srcMem->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
+            const uint8_t *mappedBase=(srcMap && srcMap->getVirtualAddress() && srcMap->getLength()>=snap->srcLen)
+                ?reinterpret_cast<const uint8_t *>(srcMap->getVirtualAddress()):nullptr;
+            uint32_t *rowBuf=mappedBase?nullptr:static_cast<uint32_t *>(IOMallocData(rowBytes));
+            if(!mappedBase && !rowBuf){OSSafeReleaseNULL(srcMap);IOFreeData(outRow,outRowBytes);return -4;}
+            for(uint32_t y=0;y<snap->oh;++y) {
+                const uint64_t off=uint64_t(y*div)*snap->stride;
+                const uint32_t *row=nullptr;
+                if(mappedBase) {
+                    row=reinterpret_cast<const uint32_t *>(mappedBase+off);
+                } else {
+                    if(snap->srcMem->readBytes(off,rowBuf,rowBytes)!=rowBytes){rc=-6;break;}
+                    row=rowBuf;
+                }
+                if(fp16) {
+                    const uint64_t *px=reinterpret_cast<const uint64_t *>(row);
+                    for(uint32_t x=0;x<snap->ow;++x) {
+                        const uint64_t p=px[x*div];
+                        const uint32_t r=uint32_t(p)&0xffff,g=uint32_t(p>>16)&0xffff,b=uint32_t(p>>32)&0xffff;
+                        const uint32_t rv=(r&0x8000)?0:table[r],gv=(g&0x8000)?0:table[g],bv=(b&0x8000)?0:table[b];
+                        outRow[x]=0xff000000u|(rv<<16)|(gv<<8)|bv;
+                    }
+                } else {
+                    for(uint32_t x=0;x<snap->ow;++x)outRow[x]=packBgra(row[x*div]);
+                }
+                if(dstMem->writeBytes(uint64_t(y)*outRowBytes,outRow,outRowBytes)!=outRowBytes){rc=-12;break;}
+            }
+            if(rowBuf)IOFreeData(rowBuf,rowBytes);
+            OSSafeReleaseNULL(srcMap);
+        } else if((snap->kind==3u || snap->kind==4u) && snap->srcMap && snap->srcMap->getVirtualAddress()) {
+            const uint8_t *base=reinterpret_cast<const uint8_t *>(snap->srcMap->getVirtualAddress());
+            const uint64_t len=snap->srcMap->getLength();
+            for(uint32_t y=0;y<snap->oh;++y) {
+                const uint64_t off=uint64_t(y*div)*snap->stride;
+                if(off+uint64_t(snap->w)*4u>len){rc=-7;break;}
+                const uint32_t *row=reinterpret_cast<const uint32_t *>(base+off);
+                for(uint32_t x=0;x<snap->ow;++x)outRow[x]=packBgra(row[x*div]);
+                if(dstMem->writeBytes(uint64_t(y)*outRowBytes,outRow,outRowBytes)!=outRowBytes){rc=-12;break;}
+            }
+        } else {
+            rc=-8;
+        }
+        IOFreeData(outRow,outRowBytes);
+        return rc;
     }
     public:
     int captureBgra8(unsigned div,IOMemoryDescriptor *dstMem,uint64_t dstCap,uint32_t *outW,uint32_t *outH,uint32_t *origW,uint32_t *origH,uint32_t *outFmt,uint32_t *outKind) {
         if(!dstMem || !dstCap)return -1;
         IOWorkLoop *loop=getWorkLoop();
         if(!loop)return -9;
-        CaptureBgraReq req={div,dstMem,dstCap,0,0,0,0,0,0,-10};
+        CaptureBgraSnap snap={div,dstCap,0,0,0,0,0,0,0,0,0,nullptr,nullptr,nullptr,-10};
         auto action=[](OSObject *owner,void *a0,void *,void *,void *)->IOReturn {
             auto *self=static_cast<NativeLegacyDisplay *>(owner);
-            auto *r=static_cast<CaptureBgraReq *>(a0);
-            r->rc=self->captureBgra8Gated(r);
+            auto *s=static_cast<CaptureBgraSnap *>(a0);
+            s->rc=self->captureBgra8AcquireGated(s);
             return kIOReturnSuccess;
         };
-        if(loop->runAction(action,this,&req)!=kIOReturnSuccess)return -11;
-        if(outW)*outW=req.ow;
-        if(outH)*outH=req.oh;
-        if(origW)*origW=req.w;
-        if(origH)*origH=req.h;
-        if(outFmt)*outFmt=req.fmt;
-        if(outKind)*outKind=req.kind;
-        return req.rc;
+        if(loop->runAction(action,this,&snap)!=kIOReturnSuccess)return -11;
+        int rc=snap.rc;
+        if(rc==0)rc=captureBgra8Copy(&snap,dstMem);
+        if(snap.srcMem){snap.srcMem->complete();snap.srcMem->release();snap.srcMem=nullptr;}
+        OSSafeReleaseNULL(snap.srcSurf);
+        OSSafeReleaseNULL(snap.srcMap);
+        if(outW)*outW=snap.ow;
+        if(outH)*outH=snap.oh;
+        if(origW)*origW=snap.w;
+        if(origH)*origH=snap.h;
+        if(outFmt)*outFmt=snap.fmt;
+        if(outKind)*outKind=snap.kind;
+        return rc;
     }
     protected:
     int tearCheck=-1;uint32_t tearFrames=0;
@@ -1841,7 +1881,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             const uint32_t frame=regs[0x350ac/4];
             const uint32_t line=regs[0x350b0/4]&0xffffu;
             const uint64_t period=self->hwVsyncPeriodTicks?self->hwVsyncPeriodTicks:self->vsyncInterval;
-            const uint64_t lineTicks=(line<3400u && period)?((uint64_t)line*period)/3400ull:0ull;
+            const uint32_t maxLines=__atomic_load_n(&self->dpuAvrActiveFlag,__ATOMIC_ACQUIRE)?6800u:3400u;
+            const uint64_t lineTicks=(line<maxLines && period)?((uint64_t)line*period)/3400ull:0ull;
             const uint64_t edgeAbs=absNow>=lineTicks?(absNow-lineTicks):absNow;
             const uint64_t edgeCont=contNow>=lineTicks?(contNow-lineTicks):contNow;
             const uint64_t prevAbs=self->hwVsyncPrevAbs;
@@ -1869,7 +1910,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                (!__atomic_load_n(&self->hwVsyncActive,__ATOMIC_RELAXED) ||
                 self->vsyncWanted() ||
                 __atomic_load_n(&self->latchRequest,__ATOMIC_RELAXED) || __atomic_load_n(&self->dfAwait,__ATOMIC_RELAXED) ||
-                (self->dpuAvrAuto && ((cnt&31u)==0u || (self->dpuAvrActive && pagani_input_touch_events!=self->dpuAvrTouchSeen))) ||
+                (self->dpuAvrAuto && ((cnt&31u)==0u || (self->dpuAvrActive && (!self->dpuAvrWant60 || pagani_input_touch_events!=self->dpuAvrTouchSeen)))) ||
                 cnt==1 || cnt==2 || cnt==120 || cnt==600 || (cnt%3600)==0)) {
                 self->vsyncIrqEvent->interruptOccurred(nullptr,nullptr,0);
             }
@@ -2175,6 +2216,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 mdp[kCtlFlush/4]=(1u<<31);
                 __asm__ volatile("dsb sy" ::: "memory");
                 dpuAvrActive=false;
+                dpuAvrWant60=false;
+                __atomic_store_n(&dpuAvrActiveFlag,0u,__ATOMIC_RELEASE);
             }
             dpuAvrPrimed=false;
             if(latchTimer)latchTimer->cancelTimeout();
@@ -3115,13 +3158,14 @@ public:
         }
         uint32_t line=0;
         bool haveLine=false;
+        const uint32_t maxLines=__atomic_load_n(&dpuAvrActiveFlag,__ATOMIC_ACQUIRE)?6800u:3400u;
         volatile uint32_t *regs=mdp?mdp:mdpIrqRegs;
         if(regs) {
             line=regs[kIntf0Line/4]&0xffffu;
-            haveLine=(line<3400u);
+            haveLine=(line<maxLines);
         } else {
             EldenBondedPhase phase{};
-            if(elden_scanout_phase(&phase) && phase.line0<3400u) {
+            if(elden_scanout_phase(&phase) && phase.line0<maxLines) {
                 line=phase.line0;
                 haveLine=true;
             }
