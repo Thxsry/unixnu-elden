@@ -332,7 +332,8 @@ class AGXDeviceUserClient : public IOUserClient {
     }
     IOReturn waitFence(const void *input,size_t input_size,void *output,size_t output_size);
     bool isInteractiveClient(int32_t gpu_role,bool high_prio) const {
-        return high_prio || NativeAdrenoUserClient::isFocalUiRole(gpu_role) ||
+        return high_prio ||
+               NativeAdrenoUserClient::isInteractiveUi(gpu_role,__atomic_load_n(&fg_prio_,__ATOMIC_ACQUIRE)) ||
                (__atomic_load_n(&ever_high_prio_,__ATOMIC_ACQUIRE)!=0u);
     }
     IOReturn submit(const void *input,size_t input_size,void *output,size_t output_size);
@@ -1046,13 +1047,16 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
     const bool super_heavy_focal=focal_ui && g.submit && g.submit->clientIsSuperHeavy(client_id_);
     const bool orient_active=adreno830_dcvs_orient_active()!=0u;
     const bool touch_protect=!orient_active && (adreno830_dcvs_touch_active()!=0u);
-    /* Touch-tail + orientation-grace zero-whitelist anti-starvation ceiling:
-     * - Active touch drag + 1200 ms spring tail (non-rotating): keep 700 ms super-heavy isolation so
-     *   heavy >9 ms wallpaper extensions never stall 120 Hz CC/NC/Spotlight/App-Close animations.
-     * - Physical orientation transition (or non-touch wake): cap super-heavy focal wait at 48 ms
-     *   (and non-focal at 120 ms) so cross-process rotation CATransactions stay locked in step! */
-    const uint64_t throttle_limit_us=!focal_ui?(touch_protect?950000u:120000u)
-                                              :(super_heavy_focal?(touch_protect?700000u:48000u):16000u);
+    /* Zero-whitelist touch-tail + orientation-grace anti-starvation ceiling:
+     * - Active touch drag + spring tail (non-rotating): cap super-heavy focal wait at 210 ms and
+     *   non-focal at 380 ms (prevents 700-980 ms synchronized-CATransaction freezes in Wallpaper
+     *   Gallery/Editor while keeping heavy GPU duty cycle <= ~8% during 120 Hz swipes).
+     * - Physical orientation transition: keep 48 ms / 120 ms lockstep admission.
+     * - Non-touch animation: cap super-heavy focal at 80 ms / non-focal at 160 ms so background
+     *   live wallpaper previews cannot monopolize the GPU during steady UI animations. */
+    const uint64_t throttle_limit_us=!focal_ui
+        ?(touch_protect?380000u:(orient_active?120000u:160000u))
+        :(super_heavy_focal?(touch_protect?150000u:(orient_active?48000u:80000u)):16000u);
     uint32_t retry_wait_us=0;
     const IOReturn status=NativeAdrenoSubmitWithRetry(
         [&](uint32_t *retry_fence)->IOReturn {

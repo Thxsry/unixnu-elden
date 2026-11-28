@@ -1,0 +1,147 @@
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -705,7 +705,10 @@
+    static uint64_t budget;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, [] {
+-      const int64_t default_mb = darwin_is_compositor() ? 320 : 96;
++      /* Compositor keeps 224 MiB to stay warm across wallpaper/UI browsing without VA bloat;
++       * non-compositor clients/extensions cap at 24 MiB so 4-6 concurrent PosterBoard extensions
++       * never cross XNU's 512 MB Jetsam high watermark. */
++      const int64_t default_mb = darwin_is_compositor() ? 224 : 24;
+       budget = (uint64_t)debug_get_num_option("TU_DARWIN_BO_CACHE_MB", default_mb) << 20;
+    });
+    return budget;
+@@ -743,7 +746,8 @@
+ {
+    if (p_atomic_cmpxchg(&darwin_idle_armed, 0, 1) != 0)
+       return;
+-   dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5LL * (int64_t)NSEC_PER_SEC),
++   const int64_t delay_s = darwin_is_compositor() ? 5LL : 2LL;
++   dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, delay_s * (int64_t)NSEC_PER_SEC),
+                     dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                     NULL, darwin_idle_trim_cb);
+ }
+@@ -833,10 +837,11 @@
+    const uint64_t budget = darwin_bo_cache_budget();
+    if (bo->size > budget)
+       return false;
+-   /* Unmap very large BOs (>= 16 MiB) before caching so giant idle surfaces do not hold CPU VA or
+-    * XNU task_ledgers.iokit_mapped footprint, while keeping <=16 MiB render/CS BOs mapped for instant
+-    * cache hits on need_mapping allocations (lifts TUC hit rate from ~32% to >80%). */
+-   if (bo->size >= (16ull << 20) && bo->token) {
++   /* Compositor keeps <=32 MiB pooled blocks CPU-mapped (matches m2v 32 MiB pool blocks, eliminating
++    * ELDEN-METAL-VIEW kernel descriptor churn on reuse); non-compositor clients/extensions unmap
++    * cached BOs >= 2 MiB immediately so idle cached BOs are never billed to XNU iokit_mapped Jetsam. */
++   const uint64_t unmap_thresh = darwin_is_compositor() ? (33ull << 20) : (2ull << 20);
++   if (bo->size >= unmap_thresh && bo->token) {
+       if (darwin_unmap_cpu_locked(dev, retire, bo->handle, &bo->mapping, &bo->token) != VK_SUCCESS)
+          return false;
+    }
+@@ -851,19 +856,17 @@
+    retire->cache[retire->cache_count++] = {bo->handle, bo->iova, bo->size, ++retire->cache_stamp,
+                                            (uint64_t)(os_time_get_nano() / 1000000000), bo->mapping, bo->token, bo->read_only};
+    retire->cache_bytes += bo->size;
+-   if (retire->cache_bytes > retire->cache_stats.bytes_peak)
+-      retire->cache_stats.bytes_peak = retire->cache_bytes;
+    ++retire->cache_stats.inserts;
+-   /* Keep cached bytes within TU_DARWIN_BO_CACHE_MB (default 192 MiB compositor, 96 MiB clients).
+-    * Prefer evicting oldest large BOs (>= 4 MiB) first so transient 32-48 MiB images never
+-    * massacre hot small (< 4 MiB) command-stream / descriptor BOs. */
++   /* Keep cached bytes within TU_DARWIN_BO_CACHE_MB (default 224 MiB compositor, 24 MiB clients).
++    * Prefer evicting oldest large BOs first so transient big images never massacre hot small CS/desc BOs. */
++   const uint64_t large_evict_thresh = darwin_is_compositor() ? (16ull << 20) : (4ull << 20);
+    while (retire->cache_bytes > budget && retire->cache_count) {
+       int oldest_large = -1;
+       unsigned oldest_any = 0;
+       for (unsigned i = 0; i < retire->cache_count; ++i) {
+          if (retire->cache[i].stamp < retire->cache[oldest_any].stamp)
+             oldest_any = i;
+-         if (retire->cache[i].size >= (16ull << 20) &&
++         if (retire->cache[i].size >= large_evict_thresh &&
+              (oldest_large < 0 || retire->cache[i].stamp < retire->cache[oldest_large].stamp))
+             oldest_large = (int)i;
+       }
+@@ -871,6 +874,8 @@
+       if (darwin_cache_evict(dev, retire, victim) != VK_SUCCESS)
+          break;
+    }
++   if (retire->cache_bytes > retire->cache_stats.bytes_peak)
++      retire->cache_stats.bytes_peak = retire->cache_bytes;
+    if (retire->cache_count)
+       darwin_arm_idle_trim();
+    return true;
+@@ -969,7 +974,7 @@
+    if (now == retire->cache_cleaned_s)
+       return;
+    retire->cache_cleaned_s = now;
+-   const uint64_t ttl = darwin_is_compositor() ? 30u : 10u;
++   const uint64_t ttl = darwin_is_compositor() ? 120u : 3u;
+    for (unsigned i = retire->cache_count; i-- > 0;)
+       if (now - retire->cache[i].freed_s > ttl)
+          darwin_cache_evict(dev, retire, i);
+@@ -1176,6 +1181,8 @@
+        */
+       pthread_mutex_lock(&retire->lock);
+       VkResult swept = retire->failure;
++      if (swept == VK_SUCCESS && retire->cache_count)
++         darwin_cache_trim(dev, retire);
+       reused = swept == VK_SUCCESS &&
+                darwin_cache_get(retire, alloc_size, read_only, want_mapping, true, &hit);
+       if (swept == VK_SUCCESS && !reused && retire->count) {
+@@ -1488,7 +1495,11 @@
+     * the VMA mutex for the same reason. */
+    const struct tu_bo gone = *bo;
+    memset(bo, 0, sizeof(*bo));
+-   darwin_reap_locked(dev, retire);
++   /* Only reap synchronously in darwin_bo_finish when the retired ring grows large (>= 64);
++    * normal reaping runs on cache miss, OOM relief, and the idle trim timer, eliminating
++    * O(N) mutex-held kernel BoFree/unmap stalls on every BO destruction. */
++   if (retire->count >= 64)
++      darwin_reap_locked(dev, retire);
+    if (retire->count == retire->capacity && retire->failure == VK_SUCCESS) {
+       /* The ring grows, its records in order from the head. */
+       const unsigned capacity = retire->capacity ? retire->capacity * 2 : 64;
+@@ -2163,9 +2174,41 @@
+          p_atomic_set(&darwin_split_counts[3], total);
+       if (total > NativeAdrenoAbiMaxBuffers)
+          p_atomic_inc(&darwin_split_counts[0]);
++      const bool split_multi_cb = !darwin_is_compositor() &&
++         util_dynarray_num_elements(&submit->starts, uint32_t) > 1;
+       for (unsigned at = 0, count = 0; at < total; at += count) {
+          count = MIN2(total - at, (unsigned)NativeAdrenoAbiMaxBuffers);
+-         if (at + count < total) {
++         bool did_early_cut = false;
++         if (split_multi_cb) {
++            /* Split multi-pass RB1 client submissions at primary VkCommandBuffer boundaries
++             * (where tu_init_hw re-initializes BR/BV thread state) once a chunk holds at least
++             * 4 KiB of PM4 commands, so Level-0 preemption can yield between heavy render passes
++             * (e.g. cutting 46 ms 3-pass wallpaper batches into 3 independent preemptible chunks)
++             * without fragmenting tiny barrier-only command buffers or backboardd frames. */
++            uint64_t chunk_bytes = 0;
++            unsigned prev = at;
++            unsigned early_cut = 0;
++            util_dynarray_foreach (&submit->starts, uint32_t, start) {
++               if (*start <= at)
++                  continue;
++               if (*start > at + count)
++                  break;
++               while (prev < *start) {
++                  chunk_bytes += all[prev].bytes;
++                  ++prev;
++               }
++               if (chunk_bytes >= 4096) {
++                  early_cut = *start;
++                  break;
++               }
++            }
++            if (early_cut && early_cut < total) {
++               count = early_cut - at;
++               did_early_cut = true;
++               p_atomic_inc(&darwin_split_counts[1]);
++            }
++         }
++         if (at + count < total && !did_early_cut) {
+             /* The kernel ends every submission with both threads selected and concurrent binning on, and starts the next one with a
+              * thread synchronization (NativeAdrenoRing's a7xx_submit framing). A command stream cut in two would run its second
+              * half in that state instead of the one its first half set (BR alone with concurrent binning off, or BV in a visibility

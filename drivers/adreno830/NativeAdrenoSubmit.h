@@ -85,6 +85,7 @@ class NativeAdrenoSubmit final {
         uint8_t wake_grace=0;
         uint8_t pending_mask=0;
         uint8_t pending_retries=0;
+        uint32_t ema_samples=0;
         uint64_t ema_gpu_us=0;
         uint64_t max_gpu_us=0;
         uint64_t submits=0;
@@ -114,6 +115,7 @@ class NativeAdrenoSubmit final {
     volatile uint32_t last_high_fence_=0;
     uint64_t last_high_submit_us_=0;
     uint64_t last_high_gap_us_=0;
+    uint64_t ema_high_gap_us_=0;
     uint64_t last_high_complete_us_=0;
     uint64_t last_job_complete_us_=0;
     uint64_t last_super_heavy_submit_us_=0;
@@ -136,6 +138,7 @@ class NativeAdrenoSubmit final {
     bool rangeOutstandingLocked(uint32_t first,uint32_t count) const;
     uint32_t oldestRangeFenceLocked(uint32_t range,uint32_t *unfinished_count=nullptr) const;
     uint32_t newestHighFenceLocked(uint32_t *unfinished_count=nullptr) const;
+    uint32_t oldestHeavyRb1FenceLocked(uint32_t *unfinished_count=nullptr) const;
     bool hasUnfinishedJobLocked() const;
     void updateClientEmaLocked(uint32_t range,uint32_t context,uint64_t dur_us);
     bool vmOutstandingLocked(const NativeAdrenoVm *vm) const;
@@ -176,7 +179,8 @@ public:
     void reportRotTrace() const;
     bool clientIsSuperHeavy(uint32_t range) const {
         const ClientPacing &cp=client_pacing_[range%NativeAdrenoSubmitRanges];
-        return cp.valid && cp.range==range && cp.has_ema && cp.ema_gpu_us>9000u;
+        return cp.valid && cp.range==range && cp.has_ema &&
+            (cp.ema_gpu_us>9000u || cp.max_gpu_us>=14000u);
     }
 
     IOReturn submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitBuffer *,size_t,uint32_t queue,uint32_t *fence,

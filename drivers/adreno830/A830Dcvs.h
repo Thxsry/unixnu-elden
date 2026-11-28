@@ -255,8 +255,8 @@ private:
     uint64_t lastSubmitNs_=0,lastVsyncNs_=0,lastWindow_=0;
     uint32_t seenSeqno_=0,hookedSubmits_=0;   /* ring seqno seen, hook count at that time (submissions without the hook) */
     uint32_t touchSeen_=0,touchHook_=0,touchHookSeen_=0,parked_=0;
-    uint32_t touchActiveSeen_=0;
-    uint64_t touchActiveNs_=0,touchUntilAtomic_=0,orientUntilNs_=0;
+    uint32_t touchActiveSeen_=0,touchBurstEvents_=0;
+    uint64_t touchActiveNs_=0,touchUntilAtomic_=0,touchProtectUntil_=0,orientUntilNs_=0;
     bool touchPrimed_=false;
     /* periodic */
     uint64_t nextStatus_=0,nextWatchdog_=0,residencyStart_=0,statusStart_=0,statusBusyNs_=0,statusNs_=0,lastAccount_=0;

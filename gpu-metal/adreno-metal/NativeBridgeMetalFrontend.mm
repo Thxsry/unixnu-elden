@@ -347,8 +347,9 @@ static void startPassTrace() {
                  (unsigned long long)m1,(unsigned long long)(ns1/1000000),(unsigned long long)m2,(unsigned long long)(ns2/1000000));
       for(size_t i=0;i<top.size() && i<3;i++) {
        const PassShapeKey &k=top[i].first;const PassShapeCost &c=top[i].second;
-       kernelLine("rpt%zu m%u %ux%u f%u c%u fl%x n%llu a%llu x%llu",i,(unsigned)k.mode,(unsigned)k.width,(unsigned)k.height,
-                  (unsigned)k.format,(unsigned)k.colors,(unsigned)k.flags,(unsigned long long)c.passes,
+       kernelLine("rpt%zu m%u %ux%u f%u c%u s%u d%llu fl%x n%llu a%llu x%llu",i,(unsigned)k.mode,(unsigned)k.width,(unsigned)k.height,
+                  (unsigned)k.format,(unsigned)k.colors,(unsigned)k.samples,(unsigned long long)(c.passes?c.draws/c.passes:0),
+                  (unsigned)k.flags,(unsigned long long)c.passes,
                   (unsigned long long)(c.passes?c.gpuNs/c.passes/1000:0),(unsigned long long)(c.maxNs/1000));
        if(i==0)
         kernelLine("rsh0 i%u t%u sy%u ss%u w%d r%d bw%u",(unsigned)c.fsInstrs,(unsigned)c.fsTex,(unsigned)c.fsSy,
@@ -1527,9 +1528,9 @@ static bool querySurfaceVmKey(void *base,size_t bytes,NBSurfVmKey &out) {
 // Returns true if any caller-dropped entry remains in the 1 s idle grace window so the caller can arm a one-shot idle trim.
 static bool pruneHeldImports(bool all,std::vector<NBBuffer *> &gone) {
  const bool rs=isRenderServer();
- const size_t kMaxIdleEntries=rs?192:32;
- const uint64_t kMaxIdleBytes=rs?(256ull<<20):(64ull<<20);
- const uint64_t kIdleTtlUs=rs?120000000ull:15000000ull; // 120 s (rs) / 15 s (apps); pressure & purge still evict immediately
+ const size_t kMaxIdleEntries=rs?192:12;
+ const uint64_t kMaxIdleBytes=rs?(384ull<<20):(16ull<<20);
+ const uint64_t kIdleTtlUs=rs?30000000ull:3000000ull; // 30 s (rs, holds ~16 wallpaper surfaces) / 3 s (apps/extensions)
  if(all) {
   while(!gImportCache.lru.empty()) {
    gImportCache.eraseLocked(std::prev(gImportCache.lru.end()),gone);
@@ -6383,6 +6384,23 @@ static void completed(void *context) {
   }
  }
  [commandBuffer finish];
+ // Self-monitored per-process Jetsam guard for non-render-server clients/extensions:
+ // On a 16 GiB tablet, system-wide MEMORYPRESSURE never fires before a single 512 MiB extension
+ // crosses its per-process Jetsam watermark. Check phys_footprint at most once per second and
+ // flush idle caches proactively above 288 MiB.
+ if(!isRenderServer()) {
+  static std::atomic<uint64_t> lastCheckUs{0};
+  const uint64_t now=nowUs();
+  uint64_t prev=lastCheckUs.load(std::memory_order_relaxed);
+  if(now>=prev+1000000ull && lastCheckUs.compare_exchange_strong(prev,now,std::memory_order_relaxed)) {
+   task_vm_info_data_t vmInfo{};
+   mach_msg_type_number_t count=TASK_VM_INFO_COUNT;
+   if(task_info(mach_task_self(),TASK_VM_INFO,(task_info_t)&vmInfo,&count)==KERN_SUCCESS &&
+      vmInfo.phys_footprint>=(288ull<<20)) {
+    native_bridge_metal_relieve_memory();
+   }
+  }
+ }
 }
 
 @implementation NBQueue

@@ -1,0 +1,42 @@
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -108,6 +108,8 @@
+                        sizeof(device->enable_texel_buffer_emulation));
+    _mesa_blake3_update(&ctx, &device->enable_ssbo_emulation,
+                        sizeof(device->enable_ssbo_emulation));
++   static const char elden_codegen_tag[] = "r32k-v2d-fp16-d362";
++   _mesa_blake3_update(&ctx, elden_codegen_tag, sizeof(elden_codegen_tag));
+    _mesa_blake3_final(&ctx, blake3);
+ 
+    memcpy(uuid, blake3, VK_UUID_SIZE);
+@@ -1007,13 +1009,12 @@
+    p->roundingModeIndependence =
+       VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL;
+ 
+-   if (pdevice->info->chip >= A8XX) {
+-      p->shaderDenormFlushToZeroFloat16      = false;
+-      p->shaderDenormPreserveFloat16         = true;
+-   } else {
+-      p->shaderDenormFlushToZeroFloat16      = true;
+-      p->shaderDenormPreserveFloat16         = false;
+-   }
++   /* Match A7xx FP16 float-control capabilities (FTZ=true, Preserve=false) on A8xx as well:
++    * advertising shaderDenormPreserveFloat16=true forces Metal translators into strict
++    * RoundingModeRTE16 + NoContraction cov barriers that prevent nir_opt_16bit_tex_image
++    * (sam.f16) and force half transcendentals/FMAs into FP32 + cov pairs. */
++   p->shaderDenormFlushToZeroFloat16      = true;
++   p->shaderDenormPreserveFloat16         = false;
+ 
+    p->shaderRoundingModeRTEFloat16           = true;
+    p->shaderRoundingModeRTZFloat16           = false;
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -182,6 +182,8 @@
+ 
+       case nir_intrinsic_load_ssbo:
+       case nir_intrinsic_load_ssbo_ir3:
++      case nir_intrinsic_load_global:
++      case nir_intrinsic_load_global_ir3:
+       case nir_intrinsic_get_ssbo_size:
+       case nir_intrinsic_image_load:
+       case nir_intrinsic_bindless_image_load:

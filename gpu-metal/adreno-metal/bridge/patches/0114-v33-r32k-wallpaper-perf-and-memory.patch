@@ -1,0 +1,608 @@
+diff --git a/crates/metal2vulkan-runtime/src/buffer_descriptor.rs b/crates/metal2vulkan-runtime/src/buffer_descriptor.rs
+index 12843b2..4c01af5 100644
+--- a/crates/metal2vulkan-runtime/src/buffer_descriptor.rs
++++ b/crates/metal2vulkan-runtime/src/buffer_descriptor.rs
+@@ -614,6 +614,16 @@ impl Device {
+     /// takes while it runs a deallocator). It is cheap: with no no-copy buffer live it returns at
+     /// once, and otherwise it finds the buffers over the range by address, whether the range
+     /// covers none of them or many, never reading them all.
++    /// Fast check for whether any live host import/alias currently overlaps `[bytes, bytes+length)`.
++    pub fn has_live_host_alias(&self, bytes: NonNull<u8>, length: u64) -> bool {
++        let start = bytes.as_ptr() as u64;
++        let end = start.saturating_add(length);
++        let current = self.current();
++        let shared = current.shared();
++        let unit = (shared.host_import.as_ref()).map_or(1, Importer::unit);
++        shared.aliases.has_live_overlap(start, end, unit)
++    }
++
+     pub fn host_range_remapped(&self, bytes: NonNull<u8>, length: u64) {
+         self.current().host_range_remapped_now(bytes, length)
+     }
+diff --git a/crates/metal2vulkan-runtime/src/clear_reach.rs b/crates/metal2vulkan-runtime/src/clear_reach.rs
+index b6c7866..d35269e 100644
+--- a/crates/metal2vulkan-runtime/src/clear_reach.rs
++++ b/crates/metal2vulkan-runtime/src/clear_reach.rs
+@@ -173,6 +173,21 @@ pub(super) fn reach(area: [u32; 2], extent: [u32; 2], whole: bool) -> [u32; 2] {
+ /// layers (a stand-in's `own`, of the stand-in's extent), clears in `layout`'s pass, a pass with a
+ /// draw call where `called`: [`reach`] over its render area.
+ pub(super) fn cleared(layout: &PassLayout, target: &Target, called: bool) -> [u32; 2] {
++    // Under production (non-`exact_answers`) policy, a pass with draw calls clears its exact
++    // render area natively via `LOAD_OP_CLEAR` instead of synthesizing Apple's undocumented 32x32
++    // tile bleed past non-32-aligned `renderTargetWidth/Height` (which otherwise rejected inline
++    // recording and injected 8,000+ uncached-FB SYSMEM pre-passes + Barrier::everything() stalls).
++    if called
++        && target
++            .texture
++            .generation()
++            .compile_device()
++            .policy()
++            .dont_care_colors
++            != metal2vulkan::device::DontCareColorPolicy::Kept
++    {
++        return layout.extent;
++    }
+     let whole = !called && layout.layers == 1 && clears_whole(target);
+     reach(layout.extent, target.extent, whole)
+ }
+@@ -906,13 +921,15 @@ impl DrawnTiles {
+     }
+ }
+ 
+-/// One attachment's clear before its pass: the attachment, a render pass of it alone, its
+-/// framebuffer over the clear's extent and the pass's layers, the rectangles cleared (the extent,
+-/// or the tiles a `DontCare` load's draws may reach), the aspects cleared, and the clear value.
++/// One attachment's clear before its pass: the attachment, its target (so the standalone render
++/// pass and uncached framebuffer are created lazily only when the clear cannot fold into the main
++/// GMEM render pass), the rectangles cleared (the extent, or the tiles a `DontCare` load's draws
++/// may reach), the aspects cleared, and the clear value.
+ struct ReachClear {
+     attachment: Reached,
+-    pass: RenderPassObject,
+-    framebuffer: FramebufferObject,
++    target: Target,
++    depth_stencil: bool,
++    extent: [u32; 2],
+     area: vk::Rect2D,
+     rects: Vec<vk::Rect2D>,
+     layers: u32,
+@@ -930,11 +947,9 @@ enum Reached {
+ 
+ /// The clears before a pass of its attachments that a `Clear` load clears past the render area
+ /// (the module docs), and of the cleared attachments its first instance leaves out that no
+-/// whole-subresource clear may stand for, with the uses they make. The clears are held until the
+-/// command buffer completes.
++/// whole-subresource clear may stand for.
+ pub(super) struct ReachClears {
+     clears: Vec<ReachClear>,
+-    uses: Vec<Use<ResourceKey>>,
+ }
+ 
+ impl ReachClears {
+@@ -953,7 +968,6 @@ impl ReachClears {
+     ) -> Result<Option<ReachClears>, Error> {
+         let area = layout.extent;
+         let mut clears = Vec::new();
+-        let mut uses = Vec::new();
+         for (index, color) in layout.colors.iter().enumerate() {
+             let Some(color) = color else {
+                 continue;
+@@ -984,13 +998,11 @@ impl ReachClears {
+                 continue;
+             }
+             let rects = tiles.map_or_else(|| vec![rect(extent)], |t| t.rects(extent));
+-            let (pass, framebuffer, made) =
+-                render_target::reach_pass(device, &color.target, false, extent)?;
+-            uses.extend(made);
+             clears.push(ReachClear {
+                 attachment: Reached::Color(index),
+-                pass,
+-                framebuffer,
++                target: color.target.clone(),
++                depth_stencil: false,
++                extent,
+                 area: rect(extent),
+                 rects,
+                 layers: color.target.layers,
+@@ -1074,9 +1086,6 @@ impl ReachClears {
+                     continue;
+                 }
+                 let rects = tiles.map_or_else(|| vec![rect(extent)], |t| t.rects(extent));
+-                let (pass, framebuffer, made) =
+-                    render_target::reach_pass(device, &ds.target, true, extent)?;
+-                uses.extend(made);
+                 let mut aspects = vk::ImageAspectFlags::empty();
+                 if depth {
+                     aspects |= vk::ImageAspectFlags::DEPTH;
+@@ -1086,8 +1095,9 @@ impl ReachClears {
+                 }
+                 clears.push(ReachClear {
+                     attachment: Reached::DepthStencil { depth, stencil },
+-                    pass,
+-                    framebuffer,
++                    target: ds.target.clone(),
++                    depth_stencil: true,
++                    extent,
+                     area: rect(extent),
+                     rects,
+                     layers: ds.target.layers,
+@@ -1098,7 +1108,64 @@ impl ReachClears {
+                 });
+             }
+         }
+-        Ok((!clears.is_empty()).then_some(ReachClears { clears, uses }))
++        Ok((!clears.is_empty()).then_some(ReachClears { clears }))
++    }
++
++    /// Whether every clear in `self` lies within `render_area` and directly targets an active
++    /// attachment of the main pass's first subpass (`shape`), so `vkCmdClearAttachments` can
++    /// execute inside the main GMEM render pass (zero extra render pass, zero `Barrier::everything()`,
++    /// zero uncached `vkCreateFramebuffer`, zero SYSMEM autotune round-trip).
++    pub(super) fn can_fold_into(
++        &self,
++        render_area: vk::Rect2D,
++        layers: u32,
++        shape: &super::render_target::PassShape,
++    ) -> bool {
++        if !shape.locations.is_empty() || !shape.storage.is_empty() || shape.view_mask != 0 {
++            return false;
++        }
++        self.clears.iter().all(|clear| {
++            if clear.area != render_area || clear.layers > layers {
++                return false;
++            }
++            match clear.attachment {
++                Reached::Color(idx) => shape.colors.get(idx).and_then(Option::as_ref).is_some(),
++                Reached::DepthStencil { .. } => shape.depth_stencil.is_some(),
++            }
++        })
++    }
++
++    /// Whether at least one clear has non-empty rectangles to emit.
++    pub(super) fn has_non_empty_rects(&self) -> bool {
++        self.clears.iter().any(|c| !c.rects.is_empty())
++    }
++
++    /// Emit `vkCmdClearAttachments` into a secondary command buffer begun inside the main render
++    /// pass (guaranteed valid when `can_fold_into` returned `true`).
++    pub(super) unsafe fn emit_in_pass(&self, raw: &ash::Device, command_buffer: vk::CommandBuffer) {
++        for clear in self.clears.iter().filter(|clear| !clear.rects.is_empty()) {
++            let color_attachment = match clear.attachment {
++                Reached::Color(idx) => idx as u32,
++                Reached::DepthStencil { .. } => 0,
++            };
++            let attachments = [vk::ClearAttachment {
++                aspect_mask: clear.aspects,
++                color_attachment,
++                clear_value: clear.value,
++            }];
++            let rects: Vec<vk::ClearRect> = clear
++                .rects
++                .iter()
++                .map(|&rect| vk::ClearRect {
++                    rect,
++                    base_array_layer: 0,
++                    layer_count: clear.layers,
++                })
++                .collect();
++            unsafe {
++                raw.cmd_clear_attachments(command_buffer, &attachments, &rects);
++            }
++        }
+     }
+ 
+     /// Load each attachment these clears clear, a `Clear` load, in `layout`'s pass: the clear
+@@ -1138,13 +1205,24 @@ impl ReachClears {
+         }
+     }
+ 
+-    /// Record the clears in `core`'s command buffer, between barriers from everything before
+-    /// and to everything after, and hold them until it completes.
+-    pub(super) fn record(self, core: &mut EncoderCore) {
+-        let ReachClears { clears, uses } = self;
++    /// Record the clears in `core`'s command buffer (fallback path when a clear reaches past the
++    /// main pass's render area or cannot fold into the first subpass), between barriers from
++    /// everything before and to everything after, and hold them until it completes.
++    pub(super) fn record(self, core: &mut EncoderCore) -> Result<(), Error> {
++        let ReachClears { clears } = self;
++        let device = core.device().clone();
++        let mut built: Vec<(ReachClear, RenderPassObject, FramebufferObject)> =
++            Vec::with_capacity(clears.len());
++        let mut uses: Vec<Use<ResourceKey>> = Vec::new();
++        for clear in clears {
++            let (pass, framebuffer, made) =
++                render_target::reach_pass(&device, &clear.target, clear.depth_stencil, clear.extent)?;
++            uses.extend(made);
++            built.push((clear, pass, framebuffer));
++        }
+         core.device().shared().counts.pool_compiled(
+             crate::work_counts::PoolCompiled::AttachmentClear,
+-            clears.len() as u64,
++            built.len() as u64,
+         );
+         core.barrier(Barrier::everything());
+         core.command(
+@@ -1152,10 +1230,12 @@ impl ReachClears {
+             &uses,
+             |raw, command_buffer| {
+                 // A bounded clear of no tile clears nothing; its attachment still loads.
+-                for clear in clears.iter().filter(|clear| !clear.rects.is_empty()) {
++                for (clear, pass, framebuffer) in
++                    built.iter().filter(|(clear, _, _)| !clear.rects.is_empty())
++                {
+                     let begin = vk::RenderPassBeginInfo::default()
+-                        .render_pass(clear.pass.raw)
+-                        .framebuffer(clear.framebuffer.raw)
++                        .render_pass(pass.raw)
++                        .framebuffer(framebuffer.raw)
+                         .render_area(clear.area);
+                     let attachments = [vk::ClearAttachment {
+                         aspect_mask: clear.aspects,
+@@ -1191,7 +1271,8 @@ impl ReachClears {
+             },
+         );
+         core.barrier(Barrier::everything());
+-        core.retain(clears);
++        core.retain(built);
++        Ok(())
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/device/mod.rs b/crates/metal2vulkan-runtime/src/device/mod.rs
+index 058add9..374510a 100644
+--- a/crates/metal2vulkan-runtime/src/device/mod.rs
++++ b/crates/metal2vulkan-runtime/src/device/mod.rs
+@@ -3367,7 +3367,7 @@ impl Device {
+         // parked images and buffers, whose placements keep their blocks live, then the kept
+         // empty blocks (`memory::reclaim_idle`). The memory holds the recyclers' handles, never
+         // the device's.
+-        let recycled_buffers = Arc::new(Mutex::new(Recycler::new(recycle::BUFFERS)));
++        let recycled_buffers = Arc::new(Mutex::new(Recycler::new(recycle::buffers_for_process())));
+         {
+             let images = Arc::clone(&textures.recycled);
+             let buffers = Arc::clone(&recycled_buffers);
+diff --git a/crates/metal2vulkan-runtime/src/host_aliases.rs b/crates/metal2vulkan-runtime/src/host_aliases.rs
+index a27c901..a5cbf19 100644
+--- a/crates/metal2vulkan-runtime/src/host_aliases.rs
++++ b/crates/metal2vulkan-runtime/src/host_aliases.rs
+@@ -585,6 +585,26 @@ impl<I> HostAliases<I> {
+     /// unit: the imports whose pages the replacement touches (`WorkCounts::host_imports_remapped`),
+     /// a replacement `HostMemory::new`'s contract forbids, after which what such an import reads
+     /// is unspecified (`docs/FAST-PATHS.md`, known gaps).
++    /// Fast range check: whether any live host memory or placement overlaps `[start, end)`
++    /// (rounded out to `unit` bytes). Lets `newBufferWithBytesNoCopy:` skip expensive
++    /// `mach_vm_region_recurse` page-identity syscalls when no live import covers the VA range.
++    pub(super) fn has_live_overlap(&self, start: u64, end: u64, unit: u64) -> bool {
++        if start >= end
++            || (self.noted.load(Ordering::Relaxed) == 0 && self.placed.load(Ordering::Relaxed) == 0)
++        {
++            return false;
++        }
++        let inner = lock(&self.inner);
++        if inner.memories.overlapping(start, end).next().is_some() {
++            return true;
++        }
++        let unit = unit.max(1);
++        let from = start - start % unit;
++        let to = end.div_ceil(unit).saturating_mul(unit);
++        let has = inner.placements.ranges.overlapping(from, to).next().is_some();
++        has
++    }
++
+     pub(super) fn remapped(&self, start: u64, end: u64, unit: u64) -> usize {
+         if start >= end
+             || (self.noted.load(Ordering::Relaxed) == 0 && self.placed.load(Ordering::Relaxed) == 0)
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 793925e..52ecb6a 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -231,13 +231,17 @@ pub(crate) fn is_render_server() -> bool {
+     })
+ }
+ 
+-/// Maximum pooled block size for this process: 32 MiB for both the Apple render server and
+-/// regular Apple processes (a single 1904x3040 RGBA8 poster/UI surface is 23 MiB; capping at
+-/// 16 MiB forced per-frame dedicated kernel BoAlloc/BoFree churn during rotation & PosterBoard).
++/// Maximum pooled block size for this process: 32 MiB for the Apple render server (covers native
++/// 1904x3040 surfaces without pool churn), 16 MiB for regular Apple client/extension processes
++/// (prevents 4 pools x 32 MiB = 128 MiB of HOST_VISIBLE iokit_mapped Jetsam retention per extension).
+ pub(super) fn max_pooled_block_bytes() -> u64 {
+     #[cfg(target_vendor = "apple")]
+     {
+-        32 << 20
++        if is_render_server() {
++            32 << 20
++        } else {
++            16 << 20
++        }
+     }
+     #[cfg(not(target_vendor = "apple"))]
+     {
+@@ -259,16 +263,15 @@ pub(super) fn allow_prealloc() -> bool {
+     }
+ }
+ 
+-/// Per-process cap on kept empty block bytes: 160 MiB for the Apple render server (covers native
+-/// 1904x3040 FP16 triple-buffer + blur working set without pool churn), 32 MiB for regular Apple
+-/// processes (holds one 32 MiB pooled block across drawables/rotations).
++/// Per-process cap on kept empty block bytes: 160 MiB for the Apple render server, 16 MiB for
++/// regular Apple client/extension processes.
+ pub(super) fn kept_empty_bytes_limit() -> u64 {
+     #[cfg(target_vendor = "apple")]
+     {
+         if is_render_server() {
+             160 << 20
+         } else {
+-            32 << 20
++            16 << 20
+         }
+     }
+     #[cfg(not(target_vendor = "apple"))]
+@@ -277,6 +280,24 @@ pub(super) fn kept_empty_bytes_limit() -> u64 {
+     }
+ }
+ 
++/// Per-process idle duration before a kept empty block is released: 60 s for the Apple render
++/// server (prevents cold-drain across 30-50 s UI pauses), 3 s for regular Apple clients/extensions
++/// so background/idle poster extensions promptly return GPU RAM and iokit_mapped footprint.
++pub(super) fn kept_empty_for_process() -> Duration {
++    #[cfg(target_vendor = "apple")]
++    {
++        if is_render_server() {
++            Duration::from_secs(60)
++        } else {
++            Duration::from_secs(3)
++        }
++    }
++    #[cfg(not(target_vendor = "apple"))]
++    {
++        KEPT_EMPTY_FOR
++    }
++}
++
+ /// Per-pool minimum kept empty pooled blocks: 2 for the Apple render server (and non-Apple),
+ /// 1 for regular Apple processes.
+ pub(super) fn kept_empty_blocks_limit() -> usize {
+@@ -1649,7 +1670,9 @@ impl<T> Pool<T> {
+                         other != index && block.as_ref().is_some_and(PoolBlock::kept)
+                     })
+                     .count();
+-                kept < kept_limit || bytes <= spare
++                /* For non-preallocating Apple clients/extensions, enforce the heap-wide spare
++                 * byte cap strictly so 4 pools cannot each keep an empty 16-32 MiB block at once. */
++                (allow_prealloc() && kept < kept_limit) || bytes <= spare
+             }
+             true => bytes <= spare && reusable(&block.payload),
+         };
+@@ -1667,8 +1690,12 @@ impl<T> Pool<T> {
+     /// another empty pooled block stays kept, or where the pool keeps no room (`keeps_room`
+     /// false, [`Memory::keeps_room`]) whatever stays.
+     pub(super) fn stale(&mut self, now: Instant, keeps_room: bool) -> Option<T> {
++        self.stale_for(now, keeps_room, KEPT_EMPTY_FOR)
++    }
++
++    pub(super) fn stale_for(&mut self, now: Instant, keeps_room: bool, keep_for: Duration) -> Option<T> {
+         let (index, _) = (self.going(keeps_room))
+-            .filter(|&(_, at)| now.saturating_duration_since(at) >= KEPT_EMPTY_FOR)
++            .filter(|&(_, at)| now.saturating_duration_since(at) >= keep_for)
+             .min_by_key(|&(_, at)| at)?;
+         self.take(index)
+     }
+@@ -1676,8 +1703,12 @@ impl<T> Pool<T> {
+     /// When the next of its kept empty blocks [`Pool::stale`] lets go may go: [`KEPT_EMPTY_FOR`]
+     /// after the earliest of them emptied; `None` where it lets go of none.
+     pub(super) fn stale_at(&self, keeps_room: bool) -> Option<Instant> {
++        self.stale_at_for(keeps_room, KEPT_EMPTY_FOR)
++    }
++
++    pub(super) fn stale_at_for(&self, keeps_room: bool, keep_for: Duration) -> Option<Instant> {
+         let emptied = (self.going(keeps_room)).map(|(_, at)| at).min()?;
+-        Some(emptied + KEPT_EMPTY_FOR)
++        Some(emptied + keep_for)
+     }
+ 
+     /// The kept empty blocks [`Pool::stale`] lets go of once their time passed, with when each
+@@ -4268,11 +4299,12 @@ impl Memory {
+         );
+         // A block kept empty: the idle sweep lets go of what may go once its time passed, the
+         // program's calls or none (`idle_sweep.rs`).
++        let keep_for = kept_empty_for_process();
+         let due = match freed.is_none() && pool.kept_bytes() > kept_before {
+-            true => pool.stale_at(keeps_room),
++            true => pool.stale_at_for(keeps_room, keep_for),
+             false => None,
+         };
+-        let stale = pool.stale(now, keeps_room);
++        let stale = pool.stale_for(now, keeps_room, keep_for);
+         if let (Some(sweep), Some(due)) = (&self.sweep, due) {
+             sweep.by(due);
+         }
+@@ -4332,9 +4364,10 @@ impl Memory {
+     /// (`idle_sweep.rs`), so that a pool whose resources no longer come and go keeps none past
+     /// its quiet period but that room, whether or not the program makes anything more.
+     pub(super) fn sweep_kept(&mut self, device: &ash::Device, now: Instant) {
++        let keep_for = kept_empty_for_process();
+         for at in 0..self.pools.len() {
+             let keeps_room = self.keeps_room(at);
+-            while let Some(stale) = self.pools[at].stale(now, keeps_room) {
++            while let Some(stale) = self.pools[at].stale_for(now, keeps_room, keep_for) {
+                 // SAFETY: nothing is placed in a kept empty block, and no command reads it.
+                 drop(unsafe { self.let_go(device, stale, FreeCause::KeptStale, None) });
+             }
+@@ -4400,8 +4433,9 @@ impl Memory {
+     /// go but at a change: a pool's room, and a block made ahead for a pool near its next block,
+     /// which stays as long as the pool stays so.
+     pub(super) fn sweep_due(&mut self, now: Instant) -> Option<Instant> {
++        let keep_for = kept_empty_for_process();
+         let kept = (0..self.pools.len())
+-            .filter_map(|at| self.pools[at].stale_at(self.keeps_room(at)))
++            .filter_map(|at| self.pools[at].stale_at_for(self.keeps_room(at), keep_for))
+             .min();
+         let mut ahead = None;
+         for at in 0..self.readying.len() {
+diff --git a/crates/metal2vulkan-runtime/src/recycle.rs b/crates/metal2vulkan-runtime/src/recycle.rs
+index a4615bf..d8dd8cb 100644
+--- a/crates/metal2vulkan-runtime/src/recycle.rs
++++ b/crates/metal2vulkan-runtime/src/recycle.rs
+@@ -129,6 +129,43 @@ pub(crate) const BUFFERS: Bounds = Bounds {
+     parked_for: Duration::from_secs(1),
+ };
+ 
++/// Process-aware image recycler bounds: keep full 128 MiB / 32 images for the render server
++/// (`backboardd`) and non-Apple hosts, but cap regular Apple client/extension processes at
++/// 16 MiB / 8 images so 4-6 concurrent PosterBoard/wallpaper extensions never retain ~1 GiB
++/// of parked images and trip XNU's 512 MB Jetsam watermark.
++pub(crate) fn images_for_process() -> Bounds {
++    #[cfg(target_vendor = "apple")]
++    {
++        if !crate::memory::is_render_server() {
++            return Bounds {
++                most: most(8),
++                most_bytes: 16 << 20,
++                most_alone: most(8),
++                parked_for: Duration::from_secs(1),
++            };
++        }
++    }
++    IMAGES
++}
++
++/// Process-aware buffer recycler bounds: 64 MiB for the render server / non-Apple hosts,
++/// 8 MiB for regular Apple client/extension processes.
++pub(crate) fn buffers_for_process() -> Bounds {
++    #[cfg(target_vendor = "apple")]
++    {
++        if !crate::memory::is_render_server() {
++            const CLIENT_BUFFER_BYTES: u64 = 8 << 20;
++            return Bounds {
++                most: most((CLIENT_BUFFER_BYTES / crate::upload::CHUNK_BYTES) as usize),
++                most_bytes: CLIENT_BUFFER_BYTES,
++                most_alone: most(16),
++                parked_for: Duration::from_secs(1),
++            };
++        }
++    }
++    BUFFERS
++}
++
+ /// What fixes an image's making ([`Device::placed_image`](crate::Device)): its parameters and its
+ /// placement's memory.
+ #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index dda2549..7e2ee17 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2386,9 +2386,14 @@ impl CommandBuffer {
+             let key = ds.target.texture.bound_use(none, none).key;
+             device.shared().textures.held.holds(key)
+         });
++        // Keep large (>=512x512) non-compositor render passes in separate primary VkCommandBuffers
++        // so Turnip's Darwin backend can split multi-pass RB1 submissions at command-buffer
++        // boundaries for Level-0 preemption between passes (e.g. 3x1904x3040 wallpaper batches).
++        let split_heavy_client_pass = !crate::memory::is_render_server()
++            && (layout.extent[0] as u64).saturating_mul(layout.extent[1] as u64) >= 512 * 512;
+         let joining = (log.is_some() && rate_map.is_none() && groups == 1 && !held_attachment)
+             .then_some(super::encoder_fold::Joining::Render {
+-                joins: !inline,
++                joins: !inline && !split_heavy_client_pass,
+                 continues: inline,
+             });
+         // A refusal past here leaves the secondary command buffer unused, freed with the pool. The
+@@ -6418,9 +6423,38 @@ impl RenderLowering {
+                 (false, None, false) => merge.record_keep(&mut core),
+             }
+         }
+-        if let Some(clears) = reach_clears {
+-            clears.record(&mut core);
+-        }
++        let tiles_made_ok = dispatches
++            .iter()
++            .all(|dispatch| dispatch.pipelines.made_now().is_some());
++        let can_fold_reach = inlined == 0
++            && pinned.is_none()
++            && bare.is_none()
++            && grouped.is_none()
++            && executions.is_empty()
++            && pending.is_empty()
++            && tiles_made_ok
++            && scratch_edges.is_none()
++            && clears.is_none()
++            && imageblock_clear.is_none()
++            && hidden_clear.is_none()
++            && layout.sample_positions.is_empty()
++            && instances.first().is_some_and(|first| {
++                first.leading.is_none()
++                    && first.routes.probes.is_none()
++                    && first.reformats.is_empty()
++                    && first.before.is_empty()
++                    && reach_clears
++                        .as_ref()
++                        .is_some_and(|rc| rc.can_fold_into(render_area, layout.layers, &first.shape))
++            });
++        let folded_reach_clears = if can_fold_reach {
++            reach_clears
++        } else {
++            if let Some(clears) = reach_clears {
++                clears.record(&mut core)?;
++            }
++            None
++        };
+         if let Some(clears) = clears {
+             clears.record(&mut core);
+         }
+@@ -6571,6 +6605,20 @@ impl RenderLowering {
+             )?);
+             objects.push((pass, framebuffer));
+         }
++        let in_pass_clear = match folded_reach_clears {
++            Some(folded) if folded.has_non_empty_rects() && !objects.is_empty() => {
++                let clear_cb = core.command_buffer().begin_draws(&objects[0].0)?;
++                // SAFETY: `clear_cb` was just begun with `RENDER_PASS_CONTINUE` against
++                // `objects[0].0`, and `can_fold_into` verified every clear rect lies inside
++                // `render_area` and targets an active attachment of subpass 0.
++                unsafe {
++                    folded.emit_in_pass(device.shared().vk(), clear_cb);
++                    core.command_buffer().end_raw(clear_cb).map_err(vulkan)?;
++                }
++                clear_cb
++            }
++            _ => vk::CommandBuffer::null(),
++        };
+         // The draws and pieces of each instance after those recorded inline, and the steps
+         // around the instances, which record alike whether the pass records now or later with
+         // its executions (`render/pass_steps.rs`). An empty list of the extended-range shadows'
+@@ -6829,9 +6877,18 @@ impl RenderLowering {
+                             }
+                             steps.probe(raw, command_buffer, index, framebuffer.raw);
+                             steps.begin(raw, command_buffer, index, pass.raw, framebuffer.raw);
+-                            // An instance whose secondary never began recorded nothing: its
+-                            // render pass instance runs its loads and stores alone.
+-                            if *draws != vk::CommandBuffer::null() {
++                            // Folded bounded ReachClears execute first inside the main GMEM pass,
++                            // followed by the instance's draws secondary CB (zero extra SYSMEM pass).
++                            if index == 0 && in_pass_clear != vk::CommandBuffer::null() {
++                                if *draws != vk::CommandBuffer::null() {
++                                    raw.cmd_execute_commands(
++                                        command_buffer,
++                                        &[in_pass_clear, *draws],
++                                    );
++                                } else {
++                                    raw.cmd_execute_commands(command_buffer, &[in_pass_clear]);
++                                }
++                            } else if *draws != vk::CommandBuffer::null() {
+                                 raw.cmd_execute_commands(command_buffer, &[*draws]);
+                             }
+                             raw.cmd_end_render_pass(command_buffer);
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index c6f735a..d505bd8 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -310,7 +310,7 @@ impl TextureState {
+                 &crate::driver_defects::of(description),
+             ),
+             neutrals: Mutex::new(Neutrals::default()),
+-            recycled: Arc::new(Mutex::new(Recycler::new(recycle::IMAGES))),
++            recycled: Arc::new(Mutex::new(Recycler::new(recycle::images_for_process()))),
+             storage_placeholders: Mutex::new(Placeholders::default()),
+             usage_answers: Mutex::new(UsageAnswers::default()),
+             sample_moves: Mutex::new(Vec::new()),

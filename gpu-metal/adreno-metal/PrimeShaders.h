@@ -450,7 +450,11 @@ static std::string library(id<MTLDevice> device, const std::string &path, const 
                 native_prime_functions_refused = earlierRefusals + refused;
                 report(path, name.UTF8String);
                 error = nil;
-                // Low priority already; a short pause between pipelines keeps the render server's own work ahead.
+                // Low priority already; pause while the render server is actively committing frames
+                // so background shader priming never competes for device pipeline locks during UI gestures.
+                while (native_bridge_metal_recent_commits(500000) > 0) {
+                    usleep(100000);
+                }
                 usleep(20000);
             }
         }

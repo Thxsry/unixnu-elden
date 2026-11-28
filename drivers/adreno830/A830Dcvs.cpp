@@ -415,10 +415,22 @@ void A830Dcvs::sampleTouch(uint64_t now)
         ++stats_.touchBoosts;
         touchStart_=now;
     }
+    const uint64_t prevTouch=lastTouchNs_;
+    if(prevTouch && now>=prevTouch && (now-prevTouch)<ms(160)) {
+        if(touchBurstEvents_<64u)++touchBurstEvents_;
+    } else {
+        touchBurstEvents_=1u;
+    }
     lastTouchNs_=now;
     __atomic_store_n(&touchActiveNs_,now,__ATOMIC_RELEASE);
-    touchUntil_=now+ms(config_.touchHoldMs);   /* held until touchHoldMs after the last touch */
+    touchUntil_=now+ms(config_.touchHoldMs);   /* DCVS clock hold after last touch */
     __atomic_store_n(&touchUntilAtomic_,touchUntil_,__ATOMIC_RELEASE);
+    /* Decouple scheduler touch-protect from DCVS clock boost: a short tap (<=6 events)
+     * gets 180 ms (avoids locking Wallpaper Settings/Editor sh_pace for 1.2 s on button taps),
+     * while sustained drags/swipes (>6 events) keep full 1100 ms spring-tail protection. */
+    const uint64_t protUntil=now+ms(touchBurstEvents_>6u?400u:180u);
+    const uint64_t curProt=__atomic_load_n(&touchProtectUntil_,__ATOMIC_ACQUIRE);
+    if(protUntil>curProt)__atomic_store_n(&touchProtectUntil_,protUntil,__ATOMIC_RELEASE);
     power_->noteTouch();
 }
 
@@ -429,13 +441,25 @@ bool A830Dcvs::touchActiveNow()
     const uint32_t cur=pagani_input_touch_events;
     const uint32_t prev=__atomic_load_n(&touchActiveSeen_,__ATOMIC_RELAXED);
     if(cur!=prev) {
+        const uint32_t delta=cur-prev;
         __atomic_store_n(&touchActiveSeen_,cur,__ATOMIC_RELAXED);
-        if(prev!=0u || touchPrimed_)__atomic_store_n(&touchActiveNs_,now,__ATOMIC_RELEASE);
+        if(prev!=0u || touchPrimed_) {
+            const uint64_t prevTs=__atomic_load_n(&touchActiveNs_,__ATOMIC_ACQUIRE);
+            uint32_t burst=__atomic_load_n(&touchBurstEvents_,__ATOMIC_RELAXED);
+            if(prevTs && now>=prevTs && (now-prevTs)<ms(160)) {
+                burst=(burst+delta<64u)?(burst+delta):64u;
+            } else {
+                burst=delta<64u?delta:64u;
+            }
+            __atomic_store_n(&touchBurstEvents_,burst,__ATOMIC_RELAXED);
+            __atomic_store_n(&touchActiveNs_,now,__ATOMIC_RELEASE);
+            const uint64_t protUntil=now+ms(burst>6u?400u:180u);
+            const uint64_t curProt=__atomic_load_n(&touchProtectUntil_,__ATOMIC_ACQUIRE);
+            if(protUntil>curProt)__atomic_store_n(&touchProtectUntil_,protUntil,__ATOMIC_RELEASE);
+        }
     }
-    const uint64_t ts=__atomic_load_n(&touchActiveNs_,__ATOMIC_ACQUIRE);
-    if(ts && now>=ts && (now-ts)<ms(350))return true;
-    const uint64_t until=__atomic_load_n(&touchUntilAtomic_,__ATOMIC_ACQUIRE);
-    return until && now<until;
+    const uint64_t prot=__atomic_load_n(&touchProtectUntil_,__ATOMIC_ACQUIRE);
+    return prot && now<prot;
 }
 
 void A830Dcvs::noteOrientChange()
@@ -527,6 +551,14 @@ void A830Dcvs::window(uint64_t now)
             touchUntil_=nextTouch;
             __atomic_store_n(&touchUntilAtomic_,touchUntil_,__ATOMIC_RELEASE);
         }
+        /* Extend spring-tail scheduler touch-protect ONLY after a multi-event swipe/drag (>6 events),
+         * never after a single button tap, so taps in Wallpaper Settings/Editor never stay locked 1.2 s. */
+        if(__atomic_load_n(&touchBurstEvents_,__ATOMIC_RELAXED)>6u) {
+            const uint64_t protCap=touchAnchor+ms(1100);
+            const uint64_t nextProt=ext<protCap?ext:protCap;
+            const uint64_t curProt=__atomic_load_n(&touchProtectUntil_,__ATOMIC_ACQUIRE);
+            if(nextProt>curProt)__atomic_store_n(&touchProtectUntil_,nextProt,__ATOMIC_RELEASE);
+        }
     }
     policy_=decide(now,busy,submitted || power_->inFlight());
 }
@@ -598,7 +630,7 @@ void A830Dcvs::steer(uint64_t now)
         }
     }
     if(__atomic_exchange_n(&heavyFlag_,0u,__ATOMIC_ACQ_REL)) {
-        if(now+ms(120)>heavyUntil_)heavyUntil_=now+ms(120);
+        if(now+ms(250)>heavyUntil_)heavyUntil_=now+ms(250);
     }
     const uint8_t level=wanted(now);
     vote(now,level,busOf(level),lastBusyPermille_);

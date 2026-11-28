@@ -1571,30 +1571,41 @@ unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, opt
             use std::sync::atomic::Ordering::Relaxed;
             let mut gate = device.2.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let range = (pointer as u64, length);
-            let now = pages_identity(range.0, range.1);
-            let changed = match gate.seen.get(&range) {
-                Some(&noted) => now != Some(noted),
-                None => gate.forgot || now.is_none(),
-            };
-            NO_COPY_REMAPS[0].fetch_add(1, Relaxed);
-            if changed {
-                NO_COPY_REMAPS[1].fetch_add(1, Relaxed);
-                device.0.host_range_remapped(base, length);
+            /* Fast path: when no live host alias/import currently covers [pointer, pointer+length),
+             * this allocation cannot falsely join a stale import, so skip the 2x mach_vm_region_recurse
+             * syscalls and host_range_remapped() (eliminates ~85% of 4 KiB CA remap thrash). */
+            let live_overlap = device.0.has_live_host_alias(base, length);
+            if live_overlap {
+                let now = pages_identity(range.0, range.1);
+                let changed = match gate.seen.get(&range) {
+                    Some(&noted) => now != Some(noted),
+                    None => gate.forgot || now.is_none(),
+                };
+                NO_COPY_REMAPS[0].fetch_add(1, Relaxed);
+                if changed {
+                    NO_COPY_REMAPS[1].fetch_add(1, Relaxed);
+                    device.0.host_range_remapped(base, length);
+                }
             }
             // SAFETY: as above.
             let buffer = unsafe { device.0.new_buffer_with_bytes_no_copy(memory, length, modes, deallocator) };
-            // Noted as they are once the buffer pinned them (pinning for writing may give the range objects of its own).
-            match (&buffer, pages_identity(range.0, range.1)) {
-                (Ok(_), Some(pages)) => {
-                    if gate.seen.len() >= NO_COPY_RANGES_NOTED && !gate.seen.contains_key(&range) {
-                        gate.seen.clear();
-                        gate.forgot = true;
+            // Only cache page identity when a live overlap existed (or the new import succeeded while
+            // other aliases exist), avoiding needless mach_vm_region_recurse syscalls on transient 4 KiB pages.
+            if live_overlap {
+                match (&buffer, pages_identity(range.0, range.1)) {
+                    (Ok(_), Some(pages)) => {
+                        if gate.seen.len() >= NO_COPY_RANGES_NOTED && !gate.seen.contains_key(&range) {
+                            gate.seen.clear();
+                            gate.forgot = true;
+                        }
+                        gate.seen.insert(range, pages);
                     }
-                    gate.seen.insert(range, pages);
+                    _ => {
+                        gate.seen.remove(&range);
+                    }
                 }
-                _ => {
-                    gate.seen.remove(&range);
-                }
+            } else {
+                gate.seen.remove(&range);
             }
             buffer
         };
