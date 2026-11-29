@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Host ASan/UBSan test runner + arm64e XNU 24B156 cross-compile & Mach-O footprint auditor
-for TB322FC Dual Camera Phase 2 (artifacts/24b156/camera-p2/).
+for TB322FC Dual Camera Phase 2 (drivers/camera-p2/).
 
-Strictly READ-ONLY against all live build stages (.24b156-home-direct.v3/, camera/, backlight/, etc.).
+Strictly READ-ONLY against all live build stages.
 Writes temporary build outputs only under /tmp/elden-cam-p2-check/.
 """
 import os
@@ -14,9 +15,9 @@ import subprocess
 from pathlib import Path
 
 P2_DIR = Path(__file__).resolve().parent
-P3_DIR = Path('<ELDEN_REPO>/drivers/camera-p3')
-P1_DIR = Path('<ELDEN_REPO>/drivers/camera')
-BL_DIR = Path(os.environ.get('ELDEN_BACKLIGHT_DIR', str(Path(__file__).resolve().parents[1] / 'backlight-lcd/backlight')))
+P3_DIR = Path(os.environ.get('ELDEN_CAM_P3_DIR', str(P2_DIR.parent / 'camera-p3')))
+P1_DIR = Path(os.environ.get('ELDEN_CAM_P1_DIR', str(P2_DIR.parent / 'camera')))
+BL_DIR = Path(os.environ.get('ELDEN_BACKLIGHT_DIR', str(P2_DIR.parent / 'backlight-lcd/backlight')))
 STAGE = Path(os.environ.get('ELDEN_STAGE_DIR', './build/stage'))
 TREE = STAGE / 'out/elden/ipados-27.2.1-24B156/elden-ufs_ipados27_display/tree'
 
@@ -94,7 +95,7 @@ INCLUDES = [
     '-I', P2_DIR,
     '-I', P1_DIR,
     '-I', BL_DIR,
-    '-I', os.environ.get('ELDEN_SM8750_PLAT_INC', './soc/sm8750/include'),
+    '-I', os.environ.get('ELDEN_SM8750_PLAT_INC', str(P2_DIR.parents[1] / 'soc/sm8750/include')),
     '-I', XNU_OSFMK,
     '-I', XNU_BSD,
     '-I', XNU_LIBKERN,

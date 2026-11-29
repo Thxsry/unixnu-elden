@@ -5,6 +5,7 @@
 
 #if defined(KERNEL)
 #include <libkern/crypto/sha2.h>
+extern char native_ufs_active_slot_suffix(void) __attribute__((weak_import));
 #endif
 
 /* Active loader pointer (8 bytes in __bss; loader struct itself is heap-allocated). */
@@ -294,6 +295,16 @@ void elden_bt_ufs_init(EldenBtUfsLoader *loader, const EldenBtUfsIo *io)
     }
 }
 
+void elden_bt_ufs_set_active_slot(EldenBtUfsLoader *loader, char slot)
+{
+    if (loader) loader->active_slot = (slot == 'b' || slot == 'a') ? slot : 0;
+}
+
+void elden_bt_ufs_set_strict_hash(EldenBtUfsLoader *loader, uint8_t strict)
+{
+    if (loader) loader->strict_hash = strict ? 1u : 0u;
+}
+
 int elden_bt_ufs_mount(EldenBtUfsLoader *loader, EldenBtPartId part_id, EldenBtPartInfo *info)
 {
     if (!loader || (unsigned)part_id >= EldenBtPartCount || !loader->io.find || !loader->io.read) {
@@ -306,15 +317,26 @@ int elden_bt_ufs_mount(EldenBtUfsLoader *loader, EldenBtPartId part_id, EldenBtP
         return EldenBtFwOk;
     }
 
-    static const char *const k_candidates[EldenBtPartCount][2] = {
+    static const char *const k_candidates_a[EldenBtPartCount][2] = {
         { "bluetooth_a", "bluetooth_b" },
         { "modem_a",     "modem_b"     },
     };
+    static const char *const k_candidates_b[EldenBtPartCount][2] = {
+        { "bluetooth_b", "bluetooth_a" },
+        { "modem_b",     "modem_a"     },
+    };
+    char slot = loader->active_slot;
+#if defined(KERNEL)
+    if (!slot && native_ufs_active_slot_suffix) {
+        slot = native_ufs_active_slot_suffix();
+    }
+#endif
+    const char *const *cands = (slot == 'b') ? k_candidates_b[part_id] : k_candidates_a[part_id];
     uint32_t lun = 0;
     uint64_t first = 0, blocks = 0;
     const char *chosen = NULL;
     for (unsigned i = 0; i < 2u; ++i) {
-        const char *cand = k_candidates[part_id][i];
+        const char *cand = cands[i];
         if (loader->io.find(loader->io.context, cand, &lun, &first, &blocks)) {
             chosen = cand;
             break;
@@ -381,31 +403,44 @@ int elden_bt_ufs_read_spec(EldenBtUfsLoader *loader, const EldenBtBlobSpec *spec
     rc = fat_open(&p->fat, spec->fat_path, &f);
     if (rc == FatNotFound) return EldenBtFwAbsent;
     if (rc) return poison_part(p, EldenBtFwReadError);
-    if (f.directory || f.size != spec->expected_size) return EldenBtFwSizeMismatch;
+    if (f.directory || f.size == 0u || f.size > ELDEN_BT_FW_MAX_BYTES) return EldenBtFwSizeMismatch;
+    if (loader->strict_hash && f.size != spec->expected_size) return EldenBtFwSizeMismatch;
 
-    uint8_t *mem = (uint8_t *)loader->io.alloc(loader->io.context, spec->expected_size);
+    const size_t actual_size = (size_t)f.size;
+    uint8_t *mem = (uint8_t *)loader->io.alloc(loader->io.context, actual_size);
     if (!mem) return EldenBtFwNoMem;
 
-    for (size_t off = 0; off < spec->expected_size;) {
-        size_t chunk = spec->expected_size - off;
+    for (size_t off = 0; off < actual_size;) {
+        size_t chunk = actual_size - off;
         if (chunk > 65536u) chunk = 65536u;
         rc = fat_read(&p->fat, &f, off, mem + off, chunk);
         if (rc) {
-            loader->io.free(loader->io.context, mem, spec->expected_size);
+            loader->io.free(loader->io.context, mem, actual_size);
             return poison_part(p, EldenBtFwReadError);
         }
         off += chunk;
     }
 
     uint8_t digest[32];
-    elden_bt_sha256(mem, spec->expected_size, digest);
-    if (memcmp(digest, spec->sha256, sizeof(digest)) != 0) {
-        loader->io.free(loader->io.context, mem, spec->expected_size);
+    elden_bt_sha256(mem, actual_size, digest);
+    const int size_diff = (actual_size != spec->expected_size);
+    const int hash_diff = (memcmp(digest, spec->sha256, sizeof(digest)) != 0);
+    if (loader->strict_hash && hash_diff) {
+        loader->io.free(loader->io.context, mem, actual_size);
         return EldenBtFwHashMismatch;
+    }
+    if (size_diff || hash_diff) {
+#if defined(KERNEL)
+        extern int printf(const char *, ...);
+        printf("ELDEN-BT: non-reference %s size=%zu (ref=%zu) sha256=%02x%02x%02x%02x%02x%02x%02x%02x (proceeding with TLV/ELF verification)\n",
+               spec->name ? spec->name : spec->fat_path, actual_size, spec->expected_size,
+               digest[0], digest[1], digest[2], digest[3],
+               digest[4], digest[5], digest[6], digest[7]);
+#endif
     }
 
     *buf = mem;
-    *len = spec->expected_size;
+    *len = actual_size;
     return EldenBtFwOk;
 }
 

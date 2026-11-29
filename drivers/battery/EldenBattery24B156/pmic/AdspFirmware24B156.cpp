@@ -15,6 +15,8 @@ int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void sheng_fw_close(void *handle);
 
 extern int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks) __attribute__((weak_import));
+extern int native_ufs_part_find_ab(const char *baseName, uint32_t *lun, uint64_t *first, uint64_t *blocks) __attribute__((weak_import));
+extern char native_ufs_active_slot_suffix(void) __attribute__((weak_import));
 extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst) __attribute__((weak_import));
 }
 
@@ -63,7 +65,7 @@ int partitionRead(void *context, uint64_t offset, void *to, size_t length)
 int mountPartition()
 {
     if (gVolume) return 0;
-    if (!native_ufs_part_find || !native_ufs_part_read) return ENXIO;
+    if ((!native_ufs_part_find_ab && !native_ufs_part_find) || !native_ufs_part_read) return ENXIO;
     auto *p = static_cast<ModemPartition *>(IOMallocData(sizeof(ModemPartition)));
     auto *v = static_cast<FatVolume *>(IOMallocData(sizeof(FatVolume)));
     if (!p || !v) {
@@ -75,7 +77,17 @@ int mountPartition()
     bzero(v, sizeof(*v));
     uint64_t blocks = 0;
     int rc = ENOENT;
-    if (!native_ufs_part_find("modem_a", &p->lun, &p->first, &blocks)) {
+    int found = 0;
+    if (native_ufs_part_find_ab) {
+        found = native_ufs_part_find_ab("modem", &p->lun, &p->first, &blocks);
+    } else {
+        const char slot = native_ufs_active_slot_suffix ? native_ufs_active_slot_suffix() : 'a';
+        const char *firstName  = (slot == 'b') ? "modem_b" : "modem_a";
+        const char *secondName = (slot == 'b') ? "modem_a" : "modem_b";
+        found = native_ufs_part_find(firstName, &p->lun, &p->first, &blocks) ||
+                native_ufs_part_find(secondName, &p->lun, &p->first, &blocks);
+    }
+    if (!found) {
         rc = ENXIO;
     } else if (!blocks || blocks > UINT64_MAX / 4096ull || p->lun != 4u) {
         rc = EFTYPE;

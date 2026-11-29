@@ -26,6 +26,9 @@ int elden_wifi_file_path_allowed(const char *path) {
 void elden_wifi_files_init(EldenWifiFiles *f,const EldenWifiFileIo *io) {
     memset(f,0,sizeof(*f));if(io)f->io=*io;f->cached=UINT64_MAX;
 }
+void elden_wifi_files_set_active_slot(EldenWifiFiles *f,char slot) {
+    if(f)f->active_slot=slot;
+}
 static int poison(EldenWifiFiles *f,int rc) {
     f->poisoned=1;f->cached=UINT64_MAX;f->fat.cached_sector=UINT64_MAX;
     f->last_error=rc;return rc;
@@ -60,7 +63,16 @@ int elden_wifi_files_mount(EldenWifiFiles *f) {
     if(f->poisoned)return EldenWifiFilePoisoned;
     if(f->mounted)return 0;
     uint32_t lun=0;uint64_t first=0,blocks=0;
-    if(!f->io.find(f->io.context,"modem_a",&lun,&first,&blocks))return EldenWifiFileNotReady;
+    const char *cands[2]={"modem_a","modem_b"};
+    if(f->active_slot=='b'){cands[0]="modem_b";cands[1]="modem_a";}
+    int found=0;
+    for(unsigned i=0;i<2u;++i) {
+        if(f->io.find(f->io.context,cands[i],&lun,&first,&blocks)) {
+            found=1;
+            break;
+        }
+    }
+    if(!found)return EldenWifiFileNotReady;
     if(lun!=4 || first!=f->io.expected_first || blocks!=f->io.expected_blocks ||
         blocks>UINT64_MAX/4096 || first>UINT64_MAX-blocks)return EldenWifiFileIdentity;
     f->lun=lun;f->first=first;f->blocks=blocks;

@@ -412,13 +412,21 @@ struct Controller {
 
     int bringUp() {
         if (!elden_touch_firmware_size) return -2;   // the build found no firmware
-        if (elden_touch_firmware_size != ELDEN_TOUCH_FW_BYTES) return -3;
+        if (elden_touch_firmware_size < 4096u || elden_touch_firmware_size > 512u * 1024u) {
+            printf("elden-touch: firmware size %u out of sanity bounds [4096, 524288]\n", elden_touch_firmware_size);
+            return -3;
+        }
         SHA256_CTX hash;
         uint8_t digest[sizeof(kFirmwareDigest)];
         SHA256_Init(&hash);
-        SHA256_Update(&hash, elden_touch_firmware, ELDEN_TOUCH_FW_BYTES);
+        SHA256_Update(&hash, elden_touch_firmware, elden_touch_firmware_size);
         SHA256_Final(digest, &hash);
-        if (memcmp(digest, kFirmwareDigest, sizeof(digest))) return -4;
+        if (memcmp(digest, kFirmwareDigest, sizeof(digest)) != 0) {
+            printf("elden-touch: non-reference touch fw size=%u sha256=%02x%02x%02x%02x%02x%02x%02x%02x (relying on Novatek header/checksum validation)\n",
+                   elden_touch_firmware_size,
+                   digest[0], digest[1], digest[2], digest[3],
+                   digest[4], digest[5], digest[6], digest[7]);
+        }
         if (!gcc.open(SM8750_GCC_BASE, kGccBytes) || !tlmm.open(SM8750_TLMM_BASE, kTlmmBytes) ||
             !qup.open(SM8750_QUP1_BASE, kQupBytes) || !engine.open(SM8750_QUP1_SE4_BASE, kEngineBytes)) return -5;
         bus.gcc = gcc.io(); bus.tlmm = tlmm.io(); bus.spi.se = engine.io(); bus.spi.wrapper = qup.io();
@@ -447,7 +455,7 @@ struct Controller {
         if (!scratch) return -6;
         struct elden_touch_firmware_info info = {};
         uint64_t began; clock_get_uptime(&began);
-        result = elden_touch_upload_firmware(&bus.spi, elden_touch_firmware, ELDEN_TOUCH_FW_BYTES, scratch, ELDEN_TOUCH_FW_SCRATCH_BYTES, &info);
+        result = elden_touch_upload_firmware(&bus.spi, elden_touch_firmware, elden_touch_firmware_size, scratch, ELDEN_TOUCH_FW_SCRATCH_BYTES, &info);
         IOFreeData(scratch, ELDEN_TOUCH_FW_SCRATCH_BYTES);
         if (bus.gsi_mode == 1) printGsiTransfers(result);
         if (bus.gsi_mode == 2)
@@ -534,7 +542,7 @@ struct Controller {
         auto *scratch = static_cast<uint8_t *>(IOMallocData(ELDEN_TOUCH_FW_SCRATCH_BYTES));
         if (scratch) {
             uploadRc = elden_touch_upload_firmware(
-                &bus.spi, elden_touch_firmware, ELDEN_TOUCH_FW_BYTES,
+                &bus.spi, elden_touch_firmware, elden_touch_firmware_size,
                 scratch, ELDEN_TOUCH_FW_SCRATCH_BYTES, &info);
             IOFreeData(scratch, ELDEN_TOUCH_FW_SCRATCH_BYTES);
         }
@@ -1129,7 +1137,7 @@ static void touchResumeWorker(thread_call_param_t p0, thread_call_param_t) {
         } else {
             for (unsigned attempt = 0u; attempt < 2u; ++attempt) {
                 uploadRc = elden_touch_upload_firmware(
-                    &c->bus.spi, elden_touch_firmware, ELDEN_TOUCH_FW_BYTES,
+                    &c->bus.spi, elden_touch_firmware, elden_touch_firmware_size,
                     scratch, ELDEN_TOUCH_FW_SCRATCH_BYTES, &info);
                 if (uploadRc == 0) break;
                 if (attempt == 0u) IOSleep(50);

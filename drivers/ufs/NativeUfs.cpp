@@ -3,6 +3,7 @@
 // native-ufs-probe=1 is present. This is a register probe, not a storage driver.
 #include "EldenBuildConfig.h"
 #include "EldenDataWindow.h"
+#include "EldenSlotAb.h"
 #include <IOKit/IOService.h>
 #include "EldenUfsIdentity.h"
 #include <libkern/c++/OSSymbol.h>
@@ -1650,44 +1651,52 @@ static unsigned storeMode (void)
 }
 
 #if defined(ELDEN_UFS_DATA_TAIL) && ELDEN_UFS_DATA_TAIL
-// Pinned stock GPT blocks and the installed 24B156 SHNGROOT manifest block.
-// Read both GPT copies before any Data writes become reachable.
-static bool eldenStoreIdentity (void)
+// Dynamic multi-unit Dual-GPT + partition entry + SHNGROOT verification on LUN 0.
+// Reads both primary and backup GPT headers/entry arrays and the SHNGROOT manifest
+// block before any Data tail writes become reachable.
+static bool eldenStoreIdentity (const char **why = nullptr)
 {
-  if (gRootLun != 0 || gRootLunLast != 248838143 || gStoreGeometry.first != kEldenUserdataFirst ||
-      gStoreGeometry.last + 1 != kEldenUserdataEnd || gStoreGeometry.imageBytes != kEldenRootImageBytes) return false;
-  static constexpr struct { uint64_t lba; uint8_t sha256[32]; } checks[] = {
-    {1, {0xe2,0x67,0x46,0x4d,0x8e,0x6b,0xdb,0xb7,0x37,0x55,0xad,0x13,0x27,0xae,0x5c,0xa4,
-         0xd3,0xe6,0xaf,0x8b,0x35,0x7b,0xa6,0x3a,0x8a,0xa4,0xdd,0x14,0xd7,0x9e,0x24,0x60}},
-    {2, {0x89,0xcd,0x88,0xbf,0x5d,0x29,0x4d,0x5c,0xe1,0x15,0x08,0x36,0xf6,0xe7,0x24,0x89,
-         0xb9,0xd5,0xb4,0x3e,0xef,0x3d,0x84,0x2d,0xf8,0xda,0x32,0xcc,0x35,0x8d,0x54,0x08}},
-    {248838139, {0x89,0xcd,0x88,0xbf,0x5d,0x29,0x4d,0x5c,0xe1,0x15,0x08,0x36,0xf6,0xe7,0x24,0x89,
-         0xb9,0xd5,0xb4,0x3e,0xef,0x3d,0x84,0x2d,0xf8,0xda,0x32,0xcc,0x35,0x8d,0x54,0x08}},
-    {248838143, {0xef,0xf0,0xce,0xbb,0x61,0xaf,0x2e,0x30,0x76,0xb7,0x32,0xe8,0x0e,0x99,0x24,0xf6,
-         0xf1,0x3c,0x7f,0x35,0x65,0x3c,0xce,0xce,0x8e,0xdb,0x34,0x1e,0x83,0x48,0x19,0xac}},
-    {kEldenUserdataFirst, {0x54,0xfe,0x3a,0x90,0xc9,0x13,0xe3,0x02,0x48,0x62,0xf0,0x2c,0x97,0x52,0x5f,0xac,
-         0xd1,0x57,0xd9,0x44,0x59,0x24,0xe0,0x10,0xdc,0xa1,0x3e,0xfb,0x9c,0x0e,0x61,0xe2}},
-  };
-  auto *block = static_cast<uint8_t *>(IOMalloc (4096));
-  if (!block) return false;
-  bool verified = true;
-  for (const auto &check : checks) {
-    uint8_t digest[32];
-    SHA256_CTX context;
-    if (hostRead4k (0, check.lba, 1, block) != kIOReturnSuccess) {
-      verified = false;
-      break;
-    }
-    SHA256_Init (&context);
-    SHA256_Update (&context, block, 4096);
-    SHA256_Final (digest, &context);
-    if (memcmp (digest, check.sha256, sizeof (digest))) {
-      IOLog ("NativeUfs: Elden Data identity mismatch at LBA %llu\n", check.lba);
-      verified = false;
-      break;
-    }
+  if (!gStoreGeometry.valid || !gHost.ready) {
+    if (why) *why = "no root layout";
+    return false;
   }
-  IOFree (block, 4096);
+  uint8_t *scratch = static_cast<uint8_t *> (IOMallocData (kEldenVerifyScratchBytes));
+  if (!scratch) {
+    if (why) *why = "scratch alloc";
+    return false;
+  }
+  const EldenStoreIdentitySpec spec = {
+    gRootLun,
+    gRootLunLast,
+    gStoreGeometry.first,
+    gStoreGeometry.last,
+    gStoreGeometry.imageBytes,
+    gStoreGeometry.entriesLba,
+    gStoreGeometry.headerCrc,
+    gStoreGeometry.entriesCrc,
+    gStoreGeometry.entryCount,
+    UFS_ROOT_PARTITION,
+  };
+  auto readBlocks = [] (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst) -> bool {
+    return hostRead4k (lun, lba, blocks, dst) == kIOReturnSuccess;
+  };
+  auto hashSha256 = [] (const void *data, size_t bytes, uint8_t digest[32]) {
+    SHA256_CTX context;
+    SHA256_Init (&context);
+    SHA256_Update (&context, data, bytes);
+    SHA256_Final (digest, &context);
+  };
+  const char *detail = "";
+  const bool verified = eldenVerifyStoreIdentity (spec, readBlocks, hashSha256, scratch,
+                                                  kEldenVerifyScratchBytes, &detail);
+  IOFreeData (scratch, kEldenVerifyScratchBytes);
+  if (!verified) {
+    IOLog ("NativeUfs: Elden Data identity rejected: %s (lun=%u last=%llu userdata=%llu..%llu)\n",
+           detail, gRootLun, static_cast<unsigned long long> (gRootLunLast),
+           static_cast<unsigned long long> (gStoreGeometry.first),
+           static_cast<unsigned long long> (gStoreGeometry.last));
+  }
+  if (why) *why = detail;
   return verified;
 }
 #endif
@@ -1704,30 +1713,40 @@ extern "C" int native_ufs_store_open (uint64_t blocks, uint64_t *firstLba, const
   else if (!gStoreGeometry.valid || !gHost.ready) reason = "no root layout";
   else if (gStoreRegionBlocks) reason = "already open";
   else {
-    uint64_t partition = gStoreGeometry.last - gStoreGeometry.first + 1;
-    uint64_t imageBlocks = (gStoreGeometry.imageBytes + 4095) / 4096;
+    // The reserve at the end of the partition belongs to the diagnostic log (its last 32 MiB, with the export region below them);
+    // the store ends just below it.
     const uint64_t reserve = reserveBlocks ();
-    if (!blocks || reserve >= partition || blocks > partition - reserve) reason = "size";
-    else if (partition - blocks - reserve < imageBlocks + 1024) reason = "overlaps the root image";
-    else {
-      // The reserve at the end of the partition belongs to the diagnostic log (its last 32 MiB, with the export region below them);
-      // the store ends just below it.
-      uint64_t first = gStoreGeometry.last + 1 - reserve - blocks;
+    EldenDataWindow window = { false, 0, 0 };
+    if (eldenComputeDataWindow (gStoreGeometry.first, gStoreGeometry.last, gStoreGeometry.imageBytes,
+                                reserve, blocks, &window, &reason)) {
+      const uint64_t first = window.first;
 #if defined(ELDEN_UFS_DATA_TAIL) && ELDEN_UFS_DATA_TAIL
-      if (!eldenDataRegionMatches (first, blocks)) reason = "Elden Data requires the pinned 911 GiB window";
-      else if (!eldenStoreIdentity ()) reason = "Elden Data GPT or root identity changed";
-      else
-#endif
+      const char *idReason = "";
+      if (!eldenStoreIdentity (&idReason)) {
+        reason = idReason && *idReason ? idReason : "Elden Data GPT or root identity rejected";
+      } else {
+        window.verified = true;
+        if (storeMode () == 2 && (!hostStoreAuthorize (window) || !hostStoreOpen (first, blocks))) {
+          reason = "window refused";
+        } else {
+          gStoreRegionFirst = first;
+          gStoreRegionBlocks = blocks;
+          if (firstLba) *firstLba = first;
+          ok = 1;
+          IOLog ("NativeUfs: Elden Data tail verified mode=%u lba=%llu blocks=%llu lun_last=%llu\n",
+                 storeMode (), static_cast<unsigned long long> (first),
+                 static_cast<unsigned long long> (blocks), static_cast<unsigned long long> (gRootLunLast));
+        }
+      }
+#else
       if (storeMode () == 2 && !hostStoreOpen (first, blocks)) reason = "window refused";
       else {
         gStoreRegionFirst = first;
         gStoreRegionBlocks = blocks;
         if (firstLba) *firstLba = first;
         ok = 1;
-#if defined(ELDEN_UFS_DATA_TAIL) && ELDEN_UFS_DATA_TAIL
-        IOLog ("NativeUfs: Elden Data tail verified mode=%u lba=%llu blocks=%llu\n", storeMode (), first, blocks);
-#endif
       }
+#endif
     }
   }
   if (why) *why = reason;
@@ -1891,6 +1910,49 @@ extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *
     }
   }
   IOFree (buffer, 4096);
+  return found;
+}
+
+static volatile uint32_t gActiveSlotSuffix = 0;
+
+extern "C" char native_ufs_active_slot_suffix (void)
+{
+  const uint32_t cached = __atomic_load_n (&gActiveSlotSuffix, __ATOMIC_ACQUIRE);
+  if (cached == 'a' || cached == 'b') return static_cast<char> (cached);
+  if (!gHost.ready) return 'a';
+  uint8_t *buffer = static_cast<uint8_t *> (IOMalloc (4096));
+  if (!buffer) return 'a';
+  const char slot = eldenDetectActiveSlotFromGpt (
+      [](uint8_t lun, uint64_t lba, uint32_t blocks, void *dst) {
+        return hostRead4k (lun, lba, blocks, dst) == kIOReturnSuccess;
+      },
+      buffer);
+  IOFree (buffer, 4096);
+  uint32_t expected = 0;
+  if (__atomic_compare_exchange_n (&gActiveSlotSuffix, &expected, static_cast<uint32_t> (slot),
+                                   false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+    printf ("ELDEN-UFS: active_slot=_%c\n", slot);
+    return slot;
+  }
+  return (expected == 'a' || expected == 'b') ? static_cast<char> (expected) : slot;
+}
+
+extern "C" int native_ufs_part_find_ab (const char *baseName, uint32_t *lun, uint64_t *first, uint64_t *blocks)
+{
+  if (!gHost.ready || !baseName || !lun || !first || !blocks) return 0;
+  const char active = native_ufs_active_slot_suffix ();
+  char chosen = 0;
+  const int found = eldenFindAbPartition (
+      baseName, active,
+      [](const char *name, uint32_t *l, uint64_t *f, uint64_t *b) {
+        return native_ufs_part_find (name, l, f, b);
+      },
+      lun, first, blocks, &chosen);
+  if (found) {
+    printf ("ELDEN-UFS: part_ab %s -> %s_%c (active=_%c lun=%u first=%llu blocks=%llu)\n",
+            baseName, baseName, chosen, active, *lun,
+            static_cast<unsigned long long> (*first), static_cast<unsigned long long> (*blocks));
+  }
   return found;
 }
 
@@ -3280,9 +3342,21 @@ bool NativeUfs::startRoot (IOService *provider)
   unsigned auditData = 0;
   (void) PE_parse_boot_argn ("elden-data-audit", &auditData, sizeof (auditData));
   if (auditData == 1) {
-    const bool identity = eldenStoreIdentity ();
-    printf ("ELDEN_DATA_AUDIT identity=%s first=%llu end=%llu logical_bytes=%llu\n",
-           identity ? "verified" : "rejected", kEldenDataFirst, kEldenUserdataEnd, kEldenDataPages * 4096);
+    const char *auditWhy = "";
+    const bool identity = eldenStoreIdentity (&auditWhy);
+    const uint64_t userdataEnd = gStoreGeometry.last + 1;
+    const uint64_t imageBlocks = (gStoreGeometry.imageBytes + 4095) / 4096;
+    const uint64_t reserve = reserveBlocks ();
+    const uint64_t minFirst = gStoreGeometry.first + imageBlocks + kEldenDataRootGuardBlocks;
+    const uint64_t tailEnd = userdataEnd > reserve ? userdataEnd - reserve : 0;
+    const uint64_t availBlocks = tailEnd > minFirst ? tailEnd - minFirst : 0;
+    printf ("ELDEN_DATA_AUDIT identity=%s why=%s lun_last=%llu userdata=%llu..%llu avail_blocks=%llu avail_bytes=%llu\n",
+           identity ? "verified" : "rejected", auditWhy && *auditWhy ? auditWhy : "ok",
+           static_cast<unsigned long long> (gRootLunLast),
+           static_cast<unsigned long long> (gStoreGeometry.first),
+           static_cast<unsigned long long> (userdataEnd),
+           static_cast<unsigned long long> (availBlocks),
+           static_cast<unsigned long long> (availBlocks * kEldenDataBlockBytes));
   }
 #endif
   gRootObjects = layout->objects;

@@ -27,9 +27,11 @@ typedef struct {
     uint64_t first,blocks,cached;
     uint8_t block[ELDEN_WIFI_BLOCK_BYTES];
     int mounted,poisoned,last_error;
+    char active_slot;
 } EldenWifiFiles;
 typedef struct {EldenWifiFiles *owner;FatFile file;} EldenWifiFile;
 void elden_wifi_files_init(EldenWifiFiles *,const EldenWifiFileIo *);
+void elden_wifi_files_set_active_slot(EldenWifiFiles *,char);
 int elden_wifi_files_mount(EldenWifiFiles *);
 int elden_wifi_file_open(EldenWifiFiles *,const char *,EldenWifiFile *);
 int elden_wifi_file_read(EldenWifiFile *,uint64_t,void *,size_t);

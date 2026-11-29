@@ -13,6 +13,8 @@ constexpr IOReturn kIOReturnSuccess=0;
 constexpr unsigned kDataMax=131072;
 static UfsRootDiagnostics gRootDiagnostic;
 static unsigned gRootLun;
+static uint8_t scratchBuf[kDataMax];
+static void *IOMallocData(size_t n) { assert(n <= sizeof(scratchBuf)); return scratchBuf; }
 static uint8_t header[4096],entries[16384],manifest[4096];
 static uint64_t userdata=8;
 static unsigned reads;

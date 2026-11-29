@@ -78,6 +78,8 @@ struct Adreno830Device {
     Sm8750SocInfo soc;
     uint32_t speed_bin;                 /* A830VotesNoFuse when the fuse read failed */
     Sm8750GpuLevelTable levels;
+    uint8_t perf_level,max_level;       /* clamped to [1, levels.count] (max_level 0 stays 0) */
+    bool acd_enabled;                   /* re-evaluated after speed-bin OPP clamping */
     A830VoteTables votes;
     A830GmuBlocks gmu_blocks;
     /* S1/S2 */
@@ -1142,13 +1144,28 @@ IOReturn stageInputs(Adreno830Device *d,Adreno830Failure *f)
                                                              &d->levels);
     if(selected!=Sm8750SocInfoOk || !d->levels.count || d->levels.count<b->common_level_count)
         return refuse(f,A830S0StepLevelTable,A830ReasonArgument,count,selected,b->common_level_count);
-    if(b->knobs.perf>d->levels.count)
-        return refuse(f,A830S0StepLevelTable,A830ReasonArgument,Adreno830KnobPerf,b->knobs.perf,d->levels.count);
+    uint32_t effPerf=b->knobs.perf;
+    if(effPerf>d->levels.count) {
+        const uint32_t reqPerf=effPerf;
+        effPerf=d->levels.count;
+#ifndef ADRENO830_HOST_TEST
+        printf("ELDEN-A830: clamped perf opp %u -> %u for speed bin 0x%x\n",reqPerf,effPerf,d->speed_bin);
+#else
+        (void)reqPerf;
+#endif
+    }
+    if(effPerf<1u)effPerf=1u;
+    d->perf_level=uint8_t(effPerf);
+    uint32_t effMax=b->knobs.maxlevel;
+    if(effMax>d->levels.count)effMax=d->levels.count;
+    d->max_level=uint8_t(effMax);
+    if(d->max_level!=b->knobs.maxlevel)adreno830_status_knobs(d->max_level,b->knobs.irq);
+    d->acd_enabled=b->knobs.acd!=0 && !(b->knobs.perf>d->levels.count && d->perf_level<10u);
     /* The GX/CX/dependency votes, the GMU bandwidth table and the ACD table, kept for every later GMU boot (4.7.7).
      * pagani-gpu-maxlevel: the annibale profile keeps the whole selected table too (A830VotesFullTable). */
     adreno830_status_step(A830S0StepVotes);
     const uint32_t options=((b->knobs.hfi&1u)?uint32_t(A830VotesLinuxDependency):0u)|
-                           (b->knobs.maxlevel?uint32_t(A830VotesFullTable):0u);
+                           (d->max_level?uint32_t(A830VotesFullTable):0u);
     if((r=A830Votes::build(d->rpmh,*b,d->levels,options,&d->votes))!=kIOReturnSuccess)
         return refuse(f,A830S0StepVotes,A830ReasonCmdDb,d->votes.error_resource,
                       uint64_t(d->votes.error_step)<<16|(d->votes.error_value&0xffff),0,r);
@@ -1215,7 +1232,7 @@ IOReturn stagePower(Adreno830Device *d,Adreno830Failure *f)
      * pagani-gpu-qmp=1 the message is val 0 (ACD off); pagani-gpu-acd=1 sends val 1 and enables ACD (HFI M3 in S5) only
      * once the AOP took it. The result is recorded; it never fails the stage. */
     d->acd_ready=false;
-    if((b->knobs.qmp || b->knobs.acd) && b->aoss_msgram.phys && b->ipcc.phys) {
+    if((b->knobs.qmp || d->acd_enabled) && b->aoss_msgram.phys && b->ipcc.phys) {
         adreno830_status_step(A830S1StepQmp);
         Adreno830Failure ignored={};
         if(mapWindow(A830WinAossMsgram,b->aoss_msgram,&ignored,0)==kIOReturnSuccess &&
@@ -1230,13 +1247,13 @@ IOReturn stagePower(Adreno830Device *d,Adreno830Failure *f)
                 qmpLocked=__atomic_compare_exchange_n(&sm8750_aoss_qmp_owner,&expected,uint32_t(Sm8750RpmhLockOwnerGpu),false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED);
                 if(!qmpLocked)qmpDelay(nullptr,1000);
             }
-            const int rc=Sm8750AossQmpSendAcdState(&d->qmp,b->knobs.acd?1:0);
+            const int rc=Sm8750AossQmpSendAcdState(&d->qmp,d->acd_enabled?1:0);
             if(qmpLocked) {
                 uint32_t expected=uint32_t(Sm8750RpmhLockOwnerGpu);
                 __atomic_compare_exchange_n(&sm8750_aoss_qmp_owner,&expected,0u,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
             }
             s.qmp=uint8_t(Sm8750AossQmpStatusCode(rc));
-            d->acd_ready=b->knobs.acd && rc==Sm8750AossQmpOk;
+            d->acd_ready=d->acd_enabled && rc==Sm8750AossQmpOk;
         } else s.qmp=A830QmpRefused;
     }
     IOReturn r=mapPowerWindows(d,f);
@@ -2624,9 +2641,9 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     config.governor=b->knobs.dcvs!=0;
     config.minMhz=b->knobs.dcvs_min_mhz;config.maxMhz=b->knobs.dcvs_max_mhz;
     config.maxGiven=(b->flags&(1u<<Adreno830KnobDcvsMax))!=0;
-    config.maxLevel=uint8_t(b->knobs.maxlevel);   /* pagani-gpu-maxlevel: the ceiling level (S0 checked <= 16) */
+    config.maxLevel=d->max_level;                 /* pagani-gpu-maxlevel: clamped to levels.count (0 = default) */
     config.thermalTargetDeci=int32_t(b->knobs.ttarget)*10;   /* pagani-gpu-ttarget (S0 checked 50..100 C) */
-    config.fixedLevel=uint8_t(b->knobs.perf);
+    config.fixedLevel=d->perf_level;
     config.acd=d->acd_running;   /* P3 (pagani-gpu-acd=1): the AOP took val 1 and the GMU acknowledged the ACD table */
     config.abVote=d->hfi.abSupported();
     config.initialLevel=d->level;config.initialBus=d->bus;
@@ -2641,7 +2658,7 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     /* pagani-gpu-dcvs=0: one GX_BW_PERF_VOTE {perf, bus} and the level stays; =1: the governor. The service thread starts
      * in both modes (recovery, watchdog, fault polls, the status rows). */
     if((r=d->dcvs.start())!=kIOReturnSuccess)
-        return refuse(f,A830S10StepDcvs,A830ReasonHfiStatus,b->knobs.perf,r,busOfLevel(uint8_t(b->knobs.perf)),r);
+        return refuse(f,A830S10StepDcvs,A830ReasonHfiStatus,d->perf_level,r,busOfLevel(d->perf_level),r);
     samplePwrXoclk(nullptr,nullptr);
     return kIOReturnSuccess;
 }

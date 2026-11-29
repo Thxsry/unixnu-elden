@@ -67,6 +67,19 @@ index 2e87000..a0f0f9b 100644
      if stub_names:
          (output / 'native-stubs.c').write_text(''.join(f'long {name[1:]};\n' for name in stub_names))   # the linker names carry the leading underscore
          iphoneos = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+diff --git a/scripts/build-sheng-source-storage.py b/scripts/build-sheng-source-storage.py
+--- a/scripts/build-sheng-source-storage.py
++++ b/scripts/build-sheng-source-storage.py
+@@ -236,6 +236,8 @@ def main():
+         output = out / (source.stem + '.o')
+         command = build.compile_command(record, source, output, includes, flags)
+         if source == base:
+             command.append('-Wno-error')
++        if source.name == 'NativeUfs.cpp':
++            command.append('-Oz')
+         result = subprocess.run(command, cwd=record['directory'], text=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+         (out / (source.stem + '.command.json')).write_text(json.dumps(command, indent=2) + '\n')
 diff --git a/scripts/build-xnu-4k-baseline.sh b/scripts/build-xnu-4k-baseline.sh
 index 394299b..25f6dd4 100755
 --- a/scripts/build-xnu-4k-baseline.sh

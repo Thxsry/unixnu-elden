@@ -140,6 +140,8 @@ constexpr uint32_t kSmmuCbTcr                  = 0x030u;
 constexpr uint32_t kSmmuCbMair0                = 0x038u;
 constexpr uint32_t kSmmuCbMair1                = 0x03cu;
 constexpr uint32_t kSmmuCbFsr                  = 0x058u;
+constexpr uint32_t kSmmuCbFar                  = 0x060u;
+constexpr uint32_t kSmmuCbFsynr0               = 0x068u;
 constexpr uint32_t kSmmuCbTlbiasid             = 0x610u;
 constexpr uint32_t kSmmuCbTlbsync              = 0x7f0u;
 constexpr uint32_t kSmmuCbTlbstatus            = 0x7f4u;
@@ -149,6 +151,18 @@ constexpr uint32_t kSmmuMinCb                  = 9u;  /* Leave CB0..8 for Boot/W
 constexpr uint32_t kSmmuPrefCbHi               = 78u; /* Leave CB79..82 for Sensors */
 constexpr uint32_t kSmmuPrefAsid               = 4u;  /* Unused (WiFi=1, Iris=2, Sensors=3) */
 constexpr uint32_t kSmmuFaultMask              = 0xc00001feu;
+
+/* Strict 4 KiB Stage-1 L1->L2->L3 SMMU isolation layout for CAMSS SID 0x1c00:
+ *   - 3 DMA slots at 32-bit IOVAs 0x1000_0000, 0x1200_0000, 0x1400_0000 (all under L1[0]).
+ *   - Each slot maps ONLY its exact 4 KiB pages (3828 pages = 15,679,488 B) followed by >17 MiB
+ *     of unmapped L3+L2 guard space; ALL other IOVAs (including kernel/zone/pmap) are unmapped.
+ *   - Total table footprint: 1 L1 + 1 L2 + (3 * 8) L3 = 26 pages (104 KiB), non-contiguous 4 KiB! */
+constexpr uint64_t kCamSmmuIovaBase            = 0x10000000ULL;
+constexpr uint64_t kCamSmmuSlotStride          = 0x02000000ULL; /* 32 MiB/slot */
+constexpr uint32_t kCamSmmuL3PerSlot           = 8u;            /* 8 * 2 MiB = 16 MiB >= 15,679,488 B */
+constexpr uint32_t kCamSmmuTotalPtPages        = 2u + ELDEN_CAM_DMA_POOL_SLOTS * kCamSmmuL3PerSlot;
+constexpr uint64_t kSmmuL3LeafAttr             = (3ULL << 53) | (1ULL << 11) | (1ULL << 10) |
+                                                 (3ULL << 8)  | (1ULL << 6)  | 3ULL;
 
 /* Verified CAM_BIST_MCLK_CC registers (cambistmclkcc-sm8750.c). */
 constexpr uint32_t kCamBistMclk3CmdRcgr        = 0x4054u;
@@ -256,7 +270,6 @@ struct P2ProbeState {
         uint32_t cbOff;
         uint32_t asid;
         uint64_t ptPa;
-        IOBufferMemoryDescriptor *ptDesc;
     } smmu;
 
     GeniI2c geni;
@@ -1190,11 +1203,28 @@ static int smmuSyncTlbAsid(const P2ProbeState *st, uint32_t cbOff, uint32_t asid
     return -110;
 }
 
+static int camSmmuGetRootPa(uint64_t *ptPaOut);
+
+static void camSmmuCheckFault(P2ProbeState *st, const char *where)
+{
+    if (!st || !st->smmu.active) return;
+    const uint32_t fsr = mmioRd(st, P2WinAppsSmmu, st->smmu.cbOff + kSmmuCbFsr);
+    if (fsr != UINT32_MAX && (fsr & kSmmuFaultMask) != 0u) {
+        const uint64_t far = mmioRd64(st, P2WinAppsSmmu, st->smmu.cbOff + kSmmuCbFar);
+        const uint32_t fsynr0 = mmioRd(st, P2WinAppsSmmu, st->smmu.cbOff + kSmmuCbFsynr0);
+        printf("ELDEN-CAM-P2: smmu FAULT (%s) cb=%u fsr=%#x far=%#llx fsynr0=%#x\n",
+               where, st->smmu.cb, fsr, static_cast<unsigned long long>(far), fsynr0);
+        mmioWr(st, P2WinAppsSmmu, st->smmu.cbOff + kSmmuCbFsr, fsr);
+    }
+}
+
 static int camssSmmuSetup(P2ProbeState *st)
 {
-    /* Match hardware-proven SM8750 APPS SMMU 1:1 identity pattern (EldenUsbXhciSmmu + EldenSensorsSmmu):
-     *   - SID 0x1c00 (sm8750.dtsi camss iommus = <&apps_smmu 0x1c00 0x00>; dma-coherent).
-     *   - 1-page L1 1 GiB block table covering PA 2 GiB..64 GiB (36-bit VA/PA, WB-WA Inner-Shareable). */
+    /* SM8750 APPS SMMUv2 Stage-1 4 KiB strict-isolated table (SID 0x1c00, dma-coherent):
+     *   - Maps ONLY the 3 persistent DMA pool slots at 32-bit IOVAs 0x1000_0000 / 0x1200_0000 /
+     *     0x1400_0000 with >17 MiB unmapped guard holes after each slot.
+     *   - Zero kernel/zone/pmap physical memory is mapped into CB78: out-of-bounds DMA is blocked
+     *     in hardware by apps_smmu with CB78 FSR/FAR instead of ever corrupting DRAM. */
     constexpr uint32_t kCbarS1BypassS2    = 0x0001f300u;
     constexpr uint32_t kCba2rVa64         = 0x00000001u;
     constexpr uint32_t kTcrIdentity36b    = 28u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23);
@@ -1226,6 +1256,13 @@ static int camssSmmuSetup(P2ProbeState *st)
     }
     const uint32_t cb0Off = pages * stride;
 
+    /* Ensure the persistent 26-page L1->L2->L3 table is allocated & clean to PoC. */
+    uint64_t ptPa = 0ULL;
+    int rc = camSmmuGetRootPa(&ptPa);
+    if (rc != 0 || !ptPa || (ptPa & 4095ULL) || ptPa >= (1ULL << 36)) {
+        return rc ? rc : -12;
+    }
+
     /* Phase 1 (zero writes): assert no existing SMR overlaps SID 0x1c00, pick free slot >= 20. */
     uint32_t chosenSlot = UINT32_MAX;
     for (uint32_t slot = 0u; slot < numSmrg; ++slot) {
@@ -1241,10 +1278,16 @@ static int camssSmmuSetup(P2ProbeState *st)
                     (s2cr & 0x30000u) == 0u && cb >= kSmmuMinCb && cb < numCb) {
                     const uint32_t off = cb0Off + cb * stride;
                     if (mmioRd(st, P2WinAppsSmmu, off + kSmmuCbSctlr) & 1u) {
+                        const uint64_t ttbr0 = mmioRd64(st, P2WinAppsSmmu, off + kSmmuCbTtbr0);
+                        const uint32_t asid = static_cast<uint32_t>((ttbr0 >> 48) & 0xffffu);
                         st->smmu.active = true;
                         st->smmu.slot   = slot;
                         st->smmu.cb     = cb;
                         st->smmu.cbOff  = off;
+                        st->smmu.asid   = asid;
+                        st->smmu.ptPa   = ptPa;
+                        camSmmuCheckFault(st, "reopen");
+                        if (asid != 0u) (void)smmuSyncTlbAsid(st, off, asid);
                         return 0;
                     }
                 }
@@ -1299,36 +1342,10 @@ static int camssSmmuSetup(P2ProbeState *st)
     }
     if (chosenAsid == 0u) return -28;
 
-    /* Allocate 1 contiguous 4 KB page (< 64 GiB) for 1:1 1 GiB block L1 identity table (PA 2..64 GiB). */
-    const IOOptionBits ptOpts = static_cast<IOOptionBits>(kIODirectionInOut) |
-                                static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
-    IOBufferMemoryDescriptor *ptDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task, ptOpts, 4096u, 0x0000000ffffff000ULL);
-    if (!ptDesc || ptDesc->prepare(kIODirectionInOut) != kIOReturnSuccess) {
-        OSSafeReleaseNULL(ptDesc);
-        return -12;
-    }
-    IOByteCount segLen = 0;
-    const addr64_t ptPa = ptDesc->getPhysicalSegment(0, &segLen, 0);
-    auto *ptVa = static_cast<uint64_t *>(ptDesc->getBytesNoCopy());
-    if (!ptPa || !ptVa || segLen < 4096u || (ptPa & 4095ULL) || ptPa >= (1ULL << 36)) {
-        ptDesc->complete(kIODirectionInOut);
-        OSSafeReleaseNULL(ptDesc);
-        return -12;
-    }
-
-    memset(ptVa, 0, 4096u);
-    /* Entries 2..63 map 1 GiB blocks PA 2 GiB..64 GiB:
-     *   PXN|UXN(3<<53) | nG(1<<11) | AF(1<<10) | SH_IS(3<<8) | AP_RW(1<<6) | AttrIdx0(WB) | Block(1). */
-    for (uint64_t i = 2ULL; i < 64ULL; ++i) {
-        ptVa[i] = (i << 30) | (3ULL << 53) | (1ULL << 11) | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 1ULL;
-    }
-    cleanDcacheRange(ptVa, 4096u);
-
     const uint32_t cbOff = cb0Off + chosenCb * stride;
     const uint32_t pasize = (oasCode < iasCode) ? oasCode : iasCode;
     const uint32_t wantTcr2 = (7u << 15) | (1u << 4) | pasize;
-    const uint64_t wantTtbr0 = (static_cast<uint64_t>(chosenAsid) << 48) | static_cast<uint64_t>(ptPa);
+    const uint64_t wantTtbr0 = (static_cast<uint64_t>(chosenAsid) << 48) | ptPa;
     const uint64_t wantTtbr1 = (static_cast<uint64_t>(chosenAsid) << 48);
 
     mmioWr(st, P2WinAppsSmmu, cbOff + kSmmuCbSctlr, 0u);
@@ -1342,7 +1359,7 @@ static int camssSmmuSetup(P2ProbeState *st)
     mmioWr(st, P2WinAppsSmmu, cbOff + kSmmuCbMair1, 0u);
     mmioWr(st, P2WinAppsSmmu, cbOff + kSmmuCbFsr, 0xffffffffu);
 
-    int rc = smmuSyncTlbAsid(st, cbOff, chosenAsid);
+    rc = smmuSyncTlbAsid(st, cbOff, chosenAsid);
     if (rc == 0) {
         if (mmioRd(st, P2WinAppsSmmu, kSmmuGr1Cba2rBase + 4u * chosenCb) != kCba2rVa64 ||
             mmioRd(st, P2WinAppsSmmu, kSmmuGr1CbarBase + 4u * chosenCb) != kCbarS1BypassS2 ||
@@ -1384,8 +1401,6 @@ static int camssSmmuSetup(P2ProbeState *st)
         (void)smmuSyncTlbAsid(st, cbOff, chosenAsid);
         mmioWr(st, P2WinAppsSmmu, kSmmuGr1Cba2rBase + 4u * chosenCb, 0u);
         mmioWr(st, P2WinAppsSmmu, kSmmuGr1CbarBase + 4u * chosenCb, 0u);
-        ptDesc->complete(kIODirectionInOut);
-        OSSafeReleaseNULL(ptDesc);
         printf("ELDEN-CAM-P2: smmu setup fail rc=%d slot=%u cb=%u asid=%u\n",
                rc, chosenSlot, chosenCb, chosenAsid);
         return rc;
@@ -1396,9 +1411,8 @@ static int camssSmmuSetup(P2ProbeState *st)
     st->smmu.cb     = chosenCb;
     st->smmu.cbOff  = cbOff;
     st->smmu.asid   = chosenAsid;
-    st->smmu.ptPa   = static_cast<uint64_t>(ptPa);
-    st->smmu.ptDesc = ptDesc;
-    printf("ELDEN-CAM-P2: smmu OK sid=0x%04x slot=%u cb=%u asid=%u pt=%#llx idr0=%#x idr2=%#x\n",
+    st->smmu.ptPa   = ptPa;
+    printf("ELDEN-CAM-P2: smmu OK sid=0x%04x slot=%u cb=%u asid=%u pt=%#llx mode=4k-iso idr0=%#x idr2=%#x\n",
            ELDEN_CAMSS_SMMU_SID, chosenSlot, chosenCb, chosenAsid,
            static_cast<unsigned long long>(ptPa), idr0, idr2);
     return 0;
@@ -1489,8 +1503,8 @@ struct CamActiveStream {
     uint32_t frameBytes;
     uint16_t chipId;
     EldenCamDmaLease dmaLease;
-    EldenCamDmaBuf dmaBuf[ELDEN_CAM_INIT_BUF_COUNT];
-    uint8_t *dmaVirt[ELDEN_CAM_INIT_BUF_COUNT];
+    EldenCamDmaBuf dmaBuf[ELDEN_CAM_DMA_POOL_SLOTS];
+    uint8_t *dmaVirt[ELDEN_CAM_DMA_POOL_SLOTS];
     bool sensorPowered;
     bool phyEnabled;
     bool ifeStarted;
@@ -1503,8 +1517,9 @@ static void camStreamHwStop(P2ProbeState *st, CamActiveStream *a)
     if (a->ifeStarted) (void)elden_cam_ife_stop(&st->ife);
     if (a->phyEnabled) (void)elden_csiphy_disable(&st->csiphy);
     if (a->sensorPowered) (void)elden_cam_sensor_power_off(a->sensor);
+    camSmmuCheckFault(st, "stop");
     camDmaPoolReleaseLease(&a->dmaLease);
-    for (uint32_t i = 0u; i < ELDEN_CAM_INIT_BUF_COUNT; ++i) {
+    for (uint32_t i = 0u; i < ELDEN_CAM_DMA_POOL_SLOTS; ++i) {
         a->dmaVirt[i] = nullptr;
     }
     a->sensorStreaming = a->ifeStarted = a->phyEnabled = a->sensorPowered = false;
@@ -1526,7 +1541,10 @@ static int camStreamHwStart(P2ProbeState *st, EldenCamSensor *sensor, EldenCamCc
     do {
         rc = camDmaPoolAcquireLease(a->frameBytes, &a->dmaLease);
         if (rc != 0) break;
-        for (uint32_t i = 0u; i < ELDEN_CAM_INIT_BUF_COUNT; ++i) {
+        if (st->smmu.active && st->smmu.asid != 0u) {
+            (void)smmuSyncTlbAsid(st, st->smmu.cbOff, st->smmu.asid);
+        }
+        for (uint32_t i = 0u; i < a->dmaLease.count && i < ELDEN_CAM_DMA_POOL_SLOTS; ++i) {
             a->dmaVirt[i] = a->dmaLease.virt[i];
             a->dmaBuf[i] = a->dmaLease.buf[i];
         }
@@ -1563,7 +1581,7 @@ static int camStreamHwStart(P2ProbeState *st, EldenCamSensor *sensor, EldenCamCc
         const EldenCamIfeIo ifeIo = { st, ifeCsidRd, ifeCsidWr, ifeVfeRd, ifeVfeWr, delayUs };
         rc = elden_cam_ife_init(&st->ife, false, &ifeIo);
         if (rc != 0) break;
-        for (uint32_t i = 0u; i < ELDEN_CAM_INIT_BUF_COUNT; ++i) {
+        for (uint32_t i = 0u; i < a->dmaLease.count && i < ELDEN_CAM_DMA_POOL_SLOTS; ++i) {
             rc = elden_cam_ife_queue_buf(&st->ife, &a->dmaBuf[i]);
             if (rc != 0) break;
         }
@@ -1619,13 +1637,11 @@ static void runBoundedCaptureTest(P2ProbeState *st, EldenCamSensor *sensor, Elde
         }
         EldenCamFrameDone done;
         while (elden_cam_ife_dequeue_frame(&st->ife, &done) == 0) {
-            if (!done.error && done.buf.cookie < ELDEN_CAM_INIT_BUF_COUNT) {
+            if (!done.error && done.buf.cookie < ELDEN_CAM_DMA_POOL_SLOTS) {
                 captured++;
                 lastBufIdx = done.buf.cookie;
             }
-            if (captured < ELDEN_CAM_P2_CAPTURE_FRAMES) {
-                (void)elden_cam_ife_queue_buf(&st->ife, &done.buf);
-            }
+            (void)elden_cam_ife_queue_buf(&st->ife, &done.buf);
         }
         IOSleep(1);
     }
@@ -1768,6 +1784,12 @@ struct CamP3Runtime {
     P2ProbeState hw;
     EldenCamDmaPool dmaPool;
     IOBufferMemoryDescriptor *smmuPtDesc;
+    uint8_t *smmuPtVa;
+    uint64_t smmuPtPa[kCamSmmuTotalPtPages];
+    uint64_t slotPhys0[ELDEN_CAM_DMA_POOL_SLOTS];
+    uint32_t slotSegLen0[ELDEN_CAM_DMA_POOL_SLOTS];
+    uint32_t slotSegCount[ELDEN_CAM_DMA_POOL_SLOTS];
+    bool     smmuTablesReady;
 
     volatile uint32_t stopReq;
     volatile uint32_t workerRunning;
@@ -1871,37 +1893,211 @@ static CamP3Runtime *camP3GetRuntime(bool create)
     return nullptr;
 }
 
-static int camDmaPoolAllocContig(void *, uint32_t bytes, void **handleOut,
-                                 uint8_t **virtOut, uint64_t *iovaOut)
+static int camSmmuEnsureTablesLocked(CamP3Runtime *rt)
 {
-    if (!handleOut || !virtOut || !iovaOut || bytes == 0u) return -22;
+    if (!rt) return -22;
+    if (rt->smmuTablesReady) return 0;
+
+    constexpr uint32_t kPtBytes = kCamSmmuTotalPtPages * 4096u;
+    const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
+                              static_cast<IOOptionBits>(kIOMemoryMapperNone);
+    /* Non-contiguous 4 KiB wired pages: zero vm_page_find_contiguous pressure! */
+    IOBufferMemoryDescriptor *ptDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, opts, kPtBytes, 0x0000000ffffff000ULL);
+    if (!ptDesc) return -12;
+    if (ptDesc->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        OSSafeReleaseNULL(ptDesc);
+        return -12;
+    }
+    auto *ptVa = static_cast<uint8_t *>(ptDesc->getBytesNoCopy());
+    if (!ptVa || (reinterpret_cast<uintptr_t>(ptVa) & 4095u) != 0u) {
+        ptDesc->complete(kIODirectionInOut);
+        OSSafeReleaseNULL(ptDesc);
+        return -12;
+    }
+
+    uint64_t pagePa[kCamSmmuTotalPtPages];
+    for (uint32_t p = 0u; p < kCamSmmuTotalPtPages; ++p) {
+        IOByteCount segLen = 0;
+        const addr64_t pa = ptDesc->getPhysicalSegment(static_cast<IOByteCount>(p) * 4096u,
+                                                       &segLen, kIOMemoryMapperNone);
+        if (!pa || segLen < 4096u || (pa & 4095ULL) != 0ULL ||
+            pa < (2ULL << 30) || pa + 4096ULL > (1ULL << 36)) {
+            ptDesc->complete(kIODirectionInOut);
+            OSSafeReleaseNULL(ptDesc);
+            return -12;
+        }
+        pagePa[p] = static_cast<uint64_t>(pa);
+    }
+
+    memset(ptVa, 0, kPtBytes);
+    auto *l1 = reinterpret_cast<uint64_t *>(ptVa);
+    /* Only L1[0] (0..1 GiB) is populated -> points to L2 table (page 1); L1[1..63] unmapped. */
+    l1[0] = pagePa[1] | 3ULL;
+    cleanDcacheRange(ptVa, kPtBytes);
+
+    rt->smmuPtDesc = ptDesc;
+    rt->smmuPtVa = ptVa;
+    for (uint32_t p = 0u; p < kCamSmmuTotalPtPages; ++p) {
+        rt->smmuPtPa[p] = pagePa[p];
+    }
+    rt->smmuTablesReady = true;
+    return 0;
+}
+
+static int camSmmuGetRootPa(uint64_t *ptPaOut)
+{
+    if (!ptPaOut) return -22;
+    CamP3Runtime *rt = camP3GetRuntime(true);
+    if (!rt) return -12;
+    IOLockLock(rt->poolLock);
+    const int rc = camSmmuEnsureTablesLocked(rt);
+    if (rc == 0) {
+        cleanDcacheRange(rt->smmuPtVa, kCamSmmuTotalPtPages * 4096u);
+        *ptPaOut = rt->smmuPtPa[0];
+    }
+    IOLockUnlock(rt->poolLock);
+    return rc;
+}
+
+static void camSmmuUnmapSlotLocked(CamP3Runtime *rt, uint32_t slotIdx)
+{
+    if (!rt || !rt->smmuTablesReady || slotIdx >= ELDEN_CAM_DMA_POOL_SLOTS) return;
+    const uint64_t slotIova = kCamSmmuIovaBase + static_cast<uint64_t>(slotIdx) * kCamSmmuSlotStride;
+    const uint32_t l2Base = static_cast<uint32_t>((slotIova >> 21) & 511u);
+    auto *l2 = reinterpret_cast<uint64_t *>(rt->smmuPtVa + 4096u);
+    for (uint32_t k = 0u; k < kCamSmmuL3PerSlot; ++k) {
+        l2[l2Base + k] = 0ULL;
+        uint8_t *l3Page = rt->smmuPtVa + static_cast<size_t>(2u + slotIdx * kCamSmmuL3PerSlot + k) * 4096u;
+        memset(l3Page, 0, 4096u);
+        cleanDcacheRange(l3Page, 4096u);
+    }
+    cleanDcacheRange(l2, 4096u);
+    rt->slotPhys0[slotIdx] = 0ULL;
+    rt->slotSegLen0[slotIdx] = 0u;
+    rt->slotSegCount[slotIdx] = 0u;
+}
+
+static int camSmmuMapSlotLocked(CamP3Runtime *rt, uint32_t slotIdx,
+                                IOBufferMemoryDescriptor *desc, uint32_t bytes,
+                                uint64_t *iovaOut)
+{
+    if (!rt || !desc || !iovaOut || slotIdx >= ELDEN_CAM_DMA_POOL_SLOTS || bytes == 0u) return -22;
+    const uint32_t numPages = (bytes + 4095u) >> 12;
+    if (numPages == 0u || numPages > kCamSmmuL3PerSlot * 512u) return -22;
+
+    int rc = camSmmuEnsureTablesLocked(rt);
+    if (rc != 0) return rc;
+
+    const uint64_t slotIova = kCamSmmuIovaBase + static_cast<uint64_t>(slotIdx) * kCamSmmuSlotStride;
+    const uint32_t l2Base = static_cast<uint32_t>((slotIova >> 21) & 511u);
+    const uint32_t l3StartPage = 2u + slotIdx * kCamSmmuL3PerSlot;
+    auto *l2 = reinterpret_cast<uint64_t *>(rt->smmuPtVa + 4096u);
+
+    for (uint32_t k = 0u; k < kCamSmmuL3PerSlot; ++k) {
+        memset(rt->smmuPtVa + static_cast<size_t>(l3StartPage + k) * 4096u, 0, 4096u);
+    }
+
+    uint64_t firstPa = 0ULL;
+    uint32_t firstSegLen = 0u;
+    uint32_t segCount = 0u;
+    uint32_t pageIdx = 0u;
+    IOByteCount off = 0;
+    while (off < bytes) {
+        IOByteCount segLen = 0;
+        const addr64_t segPa = desc->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
+        if (!segPa || segLen < 4096u || (segPa & 4095ULL) != 0ULL ||
+            segPa < (2ULL << 30) || segPa + segLen > (1ULL << 36)) {
+            camSmmuUnmapSlotLocked(rt, slotIdx);
+            return -12;
+        }
+        if (segCount == 0u) {
+            firstPa = static_cast<uint64_t>(segPa);
+            firstSegLen = (segLen > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(segLen);
+        }
+        segCount++;
+
+        const IOByteCount rem = bytes - off;
+        const IOByteCount useLen = (segLen < rem) ? segLen : rem;
+        const uint32_t segPages = static_cast<uint32_t>((useLen + 4095u) >> 12);
+        for (uint32_t p = 0u; p < segPages && pageIdx < numPages; ++p, ++pageIdx) {
+            const uint32_t l3Idx = pageIdx >> 9;
+            const uint32_t entryIdx = pageIdx & 511u;
+            auto *l3 = reinterpret_cast<uint64_t *>(
+                rt->smmuPtVa + static_cast<size_t>(l3StartPage + l3Idx) * 4096u);
+            l3[entryIdx] = (static_cast<uint64_t>(segPa) + static_cast<uint64_t>(p) * 4096ULL) |
+                           kSmmuL3LeafAttr;
+        }
+        off += useLen;
+    }
+    if (pageIdx != numPages) {
+        camSmmuUnmapSlotLocked(rt, slotIdx);
+        return -12;
+    }
+
+    const uint32_t usedL3 = (numPages + 511u) >> 9;
+    for (uint32_t k = 0u; k < kCamSmmuL3PerSlot; ++k) {
+        cleanDcacheRange(rt->smmuPtVa + static_cast<size_t>(l3StartPage + k) * 4096u, 4096u);
+        l2[l2Base + k] = (k < usedL3) ? (rt->smmuPtPa[l3StartPage + k] | 3ULL) : 0ULL;
+    }
+    cleanDcacheRange(l2, 4096u);
+
+    rt->slotPhys0[slotIdx] = firstPa;
+    rt->slotSegLen0[slotIdx] = firstSegLen;
+    rt->slotSegCount[slotIdx] = segCount;
+    *iovaOut = slotIova;
+    return 0;
+}
+
+static int camDmaPoolAllocSlot(void *ctx, uint32_t slotIdx, uint32_t bytes, void **handleOut,
+                               uint8_t **virtOut, uint64_t *iovaOut)
+{
+    auto *rt = static_cast<CamP3Runtime *>(ctx);
+    if (!rt || !handleOut || !virtOut || !iovaOut || bytes == 0u ||
+        slotIdx >= ELDEN_CAM_DMA_POOL_SLOTS) {
+        return -22;
+    }
+    /* Regular non-contiguous 4 KiB wired pages (NO kIOMemoryPhysicallyContiguous):
+     *   - Zero vm_page_find_contiguous(3828) scans or fragmentation stalls!
+     *   - Mapped contiguously into isolated 32-bit SMMU IOVA with >17 MiB guard holes. */
+    const uint32_t allocBytes = (bytes + 4095u) & ~4095u;
+    if (allocBytes < bytes) return -22;
     const IOOptionBits dmaOpts = static_cast<IOOptionBits>(kIODirectionInOut) |
-                                 static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
+                                 static_cast<IOOptionBits>(kIOMemoryMapperNone);
     IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task, dmaOpts, bytes, 0x0000000fffffff00ULL);
+        kernel_task, dmaOpts, allocBytes, 0x0000000ffffff000ULL);
     if (!desc) return -12;
     if (desc->prepare(kIODirectionInOut) != kIOReturnSuccess) {
         OSSafeReleaseNULL(desc);
         return -12;
     }
-    IOByteCount segLen = 0;
-    const addr64_t phys = desc->getPhysicalSegment(0, &segLen, 0);
     auto *virt = static_cast<uint8_t *>(desc->getBytesNoCopy());
-    if (!phys || !virt || segLen < bytes ||
-        (phys & (ELDEN_CAM_DMA_ALIGN_BYTES - 1u)) != 0u ||
-        phys < (2ULL << 30) || phys + bytes > (64ULL << 30)) {
+    if (!virt || (reinterpret_cast<uintptr_t>(virt) & 4095u) != 0u) {
         desc->complete(kIODirectionInOut);
         OSSafeReleaseNULL(desc);
         return -12;
     }
+
+    uint64_t iova = 0ULL;
+    const int mapRc = camSmmuMapSlotLocked(rt, slotIdx, desc, allocBytes, &iova);
+    if (mapRc != 0) {
+        desc->complete(kIODirectionInOut);
+        OSSafeReleaseNULL(desc);
+        return mapRc;
+    }
+
     *handleOut = desc;
     *virtOut = virt;
-    *iovaOut = static_cast<uint64_t>(phys);
+    *iovaOut = iova;
     return 0;
 }
 
-static void camDmaPoolFreeContig(void *, void *handle)
+static void camDmaPoolFreeSlot(void *ctx, uint32_t slotIdx, void *handle)
 {
+    auto *rt = static_cast<CamP3Runtime *>(ctx);
+    if (rt && slotIdx < ELDEN_CAM_DMA_POOL_SLOTS) {
+        camSmmuUnmapSlotLocked(rt, slotIdx);
+    }
     auto *desc = static_cast<IOBufferMemoryDescriptor *>(handle);
     if (!desc) return;
     desc->complete(kIODirectionInOut);
@@ -1920,7 +2116,7 @@ static int camDmaPoolAcquireLease(uint32_t frameBytes, EldenCamDmaLease *leaseOu
     CamP3Runtime *rt = camP3GetRuntime(true);
     if (!rt) return -12;
     const EldenCamDmaPoolOps ops = {
-        nullptr, camDmaPoolAllocContig, camDmaPoolFreeContig, camDmaPoolZeroClean,
+        rt, camDmaPoolAllocSlot, camDmaPoolFreeSlot, camDmaPoolZeroClean,
     };
     IOLockLock(rt->poolLock);
     const int rc = elden_cam_dma_pool_acquire(&rt->dmaPool, &ops, frameBytes, leaseOut);
@@ -1934,7 +2130,7 @@ static void camDmaPoolReleaseLease(EldenCamDmaLease *lease)
     CamP3Runtime *rt = camP3GetRuntime(false);
     if (!rt) return;
     const EldenCamDmaPoolOps ops = {
-        nullptr, camDmaPoolAllocContig, camDmaPoolFreeContig, camDmaPoolZeroClean,
+        rt, camDmaPoolAllocSlot, camDmaPoolFreeSlot, camDmaPoolZeroClean,
     };
     IOLockLock(rt->poolLock);
     elden_cam_dma_pool_release(&rt->dmaPool, &ops, lease);
@@ -1949,25 +2145,41 @@ static void camP3ReserveDmaPoolBoot(void)
         return;
     }
     const EldenCamDmaPoolOps ops = {
-        nullptr, camDmaPoolAllocContig, camDmaPoolFreeContig, camDmaPoolZeroClean,
+        rt, camDmaPoolAllocSlot, camDmaPoolFreeSlot, camDmaPoolZeroClean,
     };
     IOLockLock(rt->poolLock);
     const int rc = elden_cam_dma_pool_reserve(&rt->dmaPool, &ops);
     uint32_t readySlots = 0u;
     uint32_t totalBytes = 0u;
-    for (uint32_t i = 0u; i < ELDEN_CAM_INIT_BUF_COUNT; ++i) {
+    uint64_t iova[ELDEN_CAM_DMA_POOL_SLOTS] = {};
+    uint64_t pa0[ELDEN_CAM_DMA_POOL_SLOTS] = {};
+    uint32_t seg0[ELDEN_CAM_DMA_POOL_SLOTS] = {};
+    uint32_t nseg[ELDEN_CAM_DMA_POOL_SLOTS] = {};
+    for (uint32_t i = 0u; i < ELDEN_CAM_DMA_POOL_SLOTS; ++i) {
         if (rt->dmaPool.slots[i].valid) {
             readySlots++;
             totalBytes += rt->dmaPool.slots[i].capacity;
+            iova[i] = rt->dmaPool.slots[i].iova;
+            pa0[i] = rt->slotPhys0[i];
+            seg0[i] = rt->slotSegLen0[i];
+            nseg[i] = rt->slotSegCount[i];
         }
     }
+    const uint64_t ptPa = rt->smmuTablesReady ? rt->smmuPtPa[0] : 0ULL;
     IOLockUnlock(rt->poolLock);
-    printf("ELDEN-CAM-P3: boot DMA pool slots=%u/%u total=%u B (%u KiB) rc=%d\n",
-           readySlots, static_cast<unsigned>(ELDEN_CAM_INIT_BUF_COUNT),
-           totalBytes, totalBytes >> 10, rc);
+    printf("ELDEN-CAM-P3: boot DMA pool slots=%u/%u total=%u B (%u KiB) pt=%#llx "
+           "s0(iova=%#llx pa0=%#llx seg=%#x nseg=%u) "
+           "s1(iova=%#llx pa0=%#llx seg=%#x nseg=%u) "
+           "s2(iova=%#llx pa0=%#llx seg=%#x nseg=%u) rc=%d\n",
+           readySlots, static_cast<unsigned>(ELDEN_CAM_DMA_POOL_SLOTS),
+           totalBytes, totalBytes >> 10, static_cast<unsigned long long>(ptPa),
+           static_cast<unsigned long long>(iova[0]), static_cast<unsigned long long>(pa0[0]), seg0[0], nseg[0],
+           static_cast<unsigned long long>(iova[1]), static_cast<unsigned long long>(pa0[1]), seg0[1], nseg[1],
+           static_cast<unsigned long long>(iova[2]), static_cast<unsigned long long>(pa0[2]), seg0[2], nseg[2],
+           rc);
 }
 
-static inline void unpackRaw10Group4(const uint8_t *p, uint32_t *evenSum, uint32_t *oddSum)
+static __attribute__((always_inline)) inline void unpackRaw10Group4(const uint8_t *p, uint32_t *evenSum, uint32_t *oddSum)
 {
     const uint32_t lsb = p[4];
     const uint32_t p0 = (static_cast<uint32_t>(p[0]) << 2) | (lsb & 3u);
@@ -2113,7 +2325,6 @@ static void camP3WorkerThread(void *arg, wait_result_t)
         enum EldenCciClkProfile clkProf = EldenCciClk37p5MHz;
         rc = camHwPowerUp(st, &clkProf);
         if (rc != 0) break;
-        if (st->smmu.ptDesc && !rt->smmuPtDesc) rt->smmuPtDesc = st->smmu.ptDesc;
         hwUp = true;
 
         const EldenCciIo cciIo = { isRear ? &st->cci0Ctx : &st->cci1Ctx, winMmioRd, winMmioWr, delayUs };
@@ -2141,11 +2352,24 @@ static void camP3WorkerThread(void *arg, wait_result_t)
         IOLockLock(rt->poolLock);
         const uint32_t poolHits = rt->dmaPool.reuse_hits;
         const uint32_t poolAllocs = rt->dmaPool.alloc_calls;
+        uint64_t pa0[ELDEN_CAM_DMA_POOL_SLOTS] = {};
+        uint32_t seg0[ELDEN_CAM_DMA_POOL_SLOTS] = {};
+        for (uint32_t i = 0u; i < ELDEN_CAM_DMA_POOL_SLOTS; ++i) {
+            const uint8_t sidx = act.dmaLease.slot_index[i];
+            if (sidx < ELDEN_CAM_DMA_POOL_SLOTS) {
+                pa0[i] = rt->slotPhys0[sidx];
+                seg0[i] = rt->slotSegLen0[sidx];
+            }
+        }
         IOLockUnlock(rt->poolLock);
 
-        printf("ELDEN-CAM-P3: stream ON sensor=%s id=0x%04x out=%ux%u target=%u pool_hits=%u pool_allocs=%u\n",
+        printf("ELDEN-CAM-P3: stream ON sensor=%s id=0x%04x out=%ux%u target=%u pool_hits=%u pool_allocs=%u "
+               "s0=%#llx(pa0=%#llx/seg=%#x) s1=%#llx(pa0=%#llx/seg=%#x) s2=%#llx(pa0=%#llx/seg=%#x)\n",
                isRear ? "rear" : "front", static_cast<unsigned>(act.chipId), outW, outH, rt->targetFrames,
-               poolHits, poolAllocs);
+               poolHits, poolAllocs,
+               static_cast<unsigned long long>(act.dmaBuf[0].iova), static_cast<unsigned long long>(pa0[0]), seg0[0],
+               static_cast<unsigned long long>(act.dmaBuf[1].iova), static_cast<unsigned long long>(pa0[1]), seg0[1],
+               static_cast<unsigned long long>(act.dmaBuf[2].iova), static_cast<unsigned long long>(pa0[2]), seg0[2]);
 
         while (!__atomic_load_n(&rt->stopReq, __ATOMIC_ACQUIRE)) {
             const uint64_t now = camP3NowNs();
@@ -2179,7 +2403,7 @@ static void camP3WorkerThread(void *arg, wait_result_t)
             bool gotAny = false;
             EldenCamFrameDone done;
             while (elden_cam_ife_dequeue_frame(&st->ife, &done) == 0) {
-                if (!done.error && done.buf.cookie < ELDEN_CAM_INIT_BUF_COUNT) {
+                if (!done.error && done.buf.cookie < ELDEN_CAM_DMA_POOL_SLOTS) {
                     gotAny = true;
                     stallMs = 0u;
                     localFrames++;
@@ -2239,9 +2463,8 @@ static void camP3WorkerThread(void *arg, wait_result_t)
                         camP3RunAe(cci, mode, bMean, &curExp, &curGain);
                     }
                 }
-                if (rt->targetFrames == 0u || localFrames < rt->targetFrames) {
-                    (void)elden_cam_ife_queue_buf(&st->ife, &done.buf);
-                }
+                /* Always return buffer to IFE ring while streaming so WM23 never starves before stop. */
+                (void)elden_cam_ife_queue_buf(&st->ife, &done.buf);
             }
 
             if (rt->targetFrames > 0u && localFrames >= rt->targetFrames) {
@@ -2262,9 +2485,9 @@ static void camP3WorkerThread(void *arg, wait_result_t)
     rt->activeSensor = ELDEN_CAM_SENSOR_NONE;
     rt->lastRc = rc;
     IOLockUnlock(rt->frameLock);
-    printf("ELDEN-CAM-P3: stream OFF sensor=%s rc=%d seq=%u exp=%u gain=%u mean=%u min=%u max=%u\n",
+    printf("ELDEN-CAM-P3: stream OFF sensor=%s rc=%d seq=%u exp=%u gain=%u mean=%u min=%u max=%u underruns=%u\n",
            isRear ? "rear" : "front", rc, rt->seq, rt->curExp, rt->curGain,
-           rt->bayerMean, rt->bayerMin, rt->bayerMax);
+           rt->bayerMean, rt->bayerMin, rt->bayerMax, st->ife.underruns);
 
     __atomic_store_n(&rt->workerRunning, 0u, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
@@ -2465,8 +2688,8 @@ SYSCTL_PROC(_kern, OID_AUTO, elden_cam_frame,
 
 extern "C" void elden_cam_p2_probe(void)
 {
-    /* Pre-reserve 2 x 15 MiB physically contiguous RDI0 DMA slots early at boot while RAM
-     * is unfragmented. Pure RAM allocation only: zero hardware/clock/PMIC/GPIO power draw. */
+    /* Pre-reserve 3 x 15 MiB SMMU-isolated RDI0 DMA slots (regular 4 KiB wired pages mapped
+     * into strict 4 KiB L1->L2->L3 CB78 tables): zero vm_page_find_contiguous, 0 mW idle HW. */
     camP3ReserveDmaPoolBoot();
 
     const unsigned mode = readConfigU32("elden-cam", 0u);

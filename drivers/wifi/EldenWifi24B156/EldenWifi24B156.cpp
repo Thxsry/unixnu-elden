@@ -73,6 +73,8 @@ extern void _enable_preemption(void);
 extern volatile int native_owner_data_status;
 __attribute__((weak)) volatile int32_t native_adsp_stats[16];
 extern int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks) __attribute__((weak_import));
+extern int native_ufs_part_find_ab(const char *baseName, uint32_t *lun, uint64_t *first, uint64_t *blocks) __attribute__((weak_import));
+extern char native_ufs_active_slot_suffix(void) __attribute__((weak_import));
 extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst) __attribute__((weak_import));
 extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *ctx, uint32_t *flags, uint64_t *router) __attribute__((weak_import));
 extern IOReturn armcpu_spi_share(uint32_t intid, void (*handler)(void *), void *ctx) __attribute__((weak_import));
@@ -2170,14 +2172,25 @@ void runPhase1(unsigned mode)
         return;
     }
 
-    /* Step 1: Verify LUN 4 modem_a Peach HW2.0 firmware files (read-only). */
+    /* Step 1: Verify LUN 4 active-slot modem (modem_a/modem_b) Peach HW2.0 firmware files (read-only). */
     uint32_t mLun = 0;
     uint64_t mFirst = 0, mBlocks = 0;
     unsigned fwFound = 0;
     uint64_t fwTotalBytes = 0;
-    if (native_ufs_part_find && native_ufs_part_find("modem_a", &mLun, &mFirst, &mBlocks) && mLun == 4u) {
+    const char activeSlot = native_ufs_active_slot_suffix ? native_ufs_active_slot_suffix() : 'a';
+    const char *firstModem = (activeSlot == 'b') ? "modem_b" : "modem_a";
+    const char *altModem   = (activeSlot == 'b') ? "modem_a" : "modem_b";
+    bool modemFound = false;
+    if (native_ufs_part_find_ab) {
+        modemFound = native_ufs_part_find_ab("modem", &mLun, &mFirst, &mBlocks) != 0;
+    } else if (native_ufs_part_find) {
+        modemFound = native_ufs_part_find(firstModem, &mLun, &mFirst, &mBlocks) != 0 ||
+                     native_ufs_part_find(altModem, &mLun, &mFirst, &mBlocks) != 0;
+    }
+    if (modemFound && mLun == 4u) {
         EldenWifiFileIo fio = { p, ufsFindCb, ufsReadCb, mFirst, mBlocks };
         elden_wifi_files_init(&p->modemFiles, &fio);
+        elden_wifi_files_set_active_slot(&p->modemFiles, activeSlot);
         int mrc = elden_wifi_files_mount(&p->modemFiles);
         static const char *const kBlobs[] = {
             "image/peach/amss20.bin", "image/peach/bdwlan.elf", "image/peach/regdb.bin",
@@ -2195,10 +2208,10 @@ void runPhase1(unsigned mode)
                 }
             }
         }
-        printf("ELDEN-WIFI-P1: modem_a lun=%u first=%llu blocks=%llu mount=%d blobs=%u/8 total=%lluB\n",
-               mLun, (unsigned long long)mFirst, (unsigned long long)mBlocks, mrc, fwFound, (unsigned long long)fwTotalBytes);
+        printf("ELDEN-WIFI-P1: modem(slot=_%c) lun=%u first=%llu blocks=%llu mount=%d blobs=%u/8 total=%lluB\n",
+               activeSlot, mLun, (unsigned long long)mFirst, (unsigned long long)mBlocks, mrc, fwFound, (unsigned long long)fwTotalBytes);
     } else {
-        printf("ELDEN-WIFI-P1: modem_a not found on lun 4\n");
+        printf("ELDEN-WIFI-P1: modem(slot=_%c) not found on lun 4\n", activeSlot);
     }
 
     /* Step 2: APPS SMMU SID 0x1401 Stage-1 + 128 MiB NC/WC DMA Arena. */

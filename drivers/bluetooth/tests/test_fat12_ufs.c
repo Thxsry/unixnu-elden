@@ -532,8 +532,24 @@ static void test_ufs_loader_round(uint32_t bt_bps, uint32_t bt_spc, uint32_t bt_
     }
     CHECK(u.allocs == 5u && u.frees == 5u && u.live_bytes == 0u);
 
-    /* 2. Production manifest check rejects synthetic payload with EldenBtFwHashMismatch (zero leaks!). */
+    /* 2. Default OTA-compatible mode (strict_hash=0) accepts non-reference SHA-256 and non-reference size (zero leaks!). */
     elden_bt_fw_bind(loader);
+    uint8_t *ota_buf = NULL;
+    size_t ota_len = 0;
+    CHECK(elden_bt_fw_read("qca/brhperifw20.tlv", &ota_buf, &ota_len) == EldenBtFwOk);
+    CHECK(ota_buf != NULL && ota_len == sizes[0] && memcmp(ota_buf, blobs[0], sizes[0]) == 0);
+    elden_bt_fw_release(ota_buf, ota_len);
+    EldenBtBlobSpec ota_diff_size = specs[0];
+    ota_diff_size.expected_size -= 1u;
+    CHECK(elden_bt_ufs_read_spec(loader, &ota_diff_size, &ota_buf, &ota_len) == EldenBtFwOk);
+    CHECK(ota_buf != NULL && ota_len == sizes[0] && memcmp(ota_buf, blobs[0], sizes[0]) == 0);
+    elden_bt_ufs_release(loader, ota_buf, ota_len);
+    EldenBtVerifyReport ota_rep;
+    CHECK(elden_bt_ufs_verify_all(loader, &ota_rep) == EldenBtFwOk);
+    CHECK(ota_rep.verified_count == 5u && ota_rep.part_ok[0] == 1u && ota_rep.part_ok[1] == 1u && u.live_bytes == 0u);
+
+    /* 3. Strict mode (strict_hash=1) rejects non-reference payload with EldenBtFwHashMismatch (zero leaks!). */
+    elden_bt_ufs_set_strict_hash(loader, 1u);
     uint8_t *prod_buf = (uint8_t *)0x1;
     size_t prod_len = 999u;
     CHECK(elden_bt_fw_read("qca/brhperifw20.tlv", &prod_buf, &prod_len) == EldenBtFwHashMismatch);
@@ -546,7 +562,7 @@ static void test_ufs_loader_round(uint32_t bt_bps, uint32_t bt_spc, uint32_t bt_
     for (unsigned i = 0; i < 5u; ++i) CHECK(rep.blob_rc[i] == EldenBtFwHashMismatch);
     elden_bt_fw_bind(NULL);
 
-    /* 3. Tamper 1 bit in EVERY blob -> MUST reject with EldenBtFwHashMismatch & free memory! */
+    /* 4. Strict mode: tamper 1 bit in EVERY blob -> MUST reject with EldenBtFwHashMismatch & free memory! */
     for (unsigned i = 0; i < 5u; ++i) {
         SynthFat *target = (specs[i].part == EldenBtPartBluetooth) ? &bt : &modem;
         uint8_t *p = synth_cluster_ptr(target, first_clus[i]);
@@ -563,7 +579,7 @@ static void test_ufs_loader_round(uint32_t bt_bps, uint32_t bt_spc, uint32_t bt_
         elden_bt_ufs_release(loader, out, out_len);
     }
 
-    /* 4. Wrong expected size -> EldenBtFwSizeMismatch BEFORE allocating! */
+    /* 5. Strict mode: wrong expected size -> EldenBtFwSizeMismatch BEFORE allocating! */
     EldenBtBlobSpec bad_size = specs[0];
     bad_size.expected_size -= 1u;
     unsigned allocs_before = u.allocs;
@@ -571,7 +587,7 @@ static void test_ufs_loader_round(uint32_t bt_bps, uint32_t bt_spc, uint32_t bt_
     CHECK(elden_bt_ufs_read_spec(loader, &bad_size, &out, &out_len) == EldenBtFwSizeMismatch);
     CHECK(u.allocs == allocs_before && out == NULL && out_len == 0u);
 
-    /* 5. Wrong LUN (!= 4) must fail with EldenBtFwIdentity. */
+    /* 6. Wrong LUN (!= 4) must fail with EldenBtFwIdentity. */
     u.bt_lun = 0u;
     elden_bt_ufs_init(loader, &io);
     CHECK(elden_bt_ufs_mount(loader, EldenBtPartBluetooth, NULL) == EldenBtFwIdentity);
@@ -605,6 +621,125 @@ static void test_resolve_and_manifest(void)
     }
 }
 
+typedef struct {
+    SynthFat *bt_a;
+    SynthFat *bt_b;
+    SynthFat *modem_a;
+    SynthFat *modem_b;
+    unsigned  allocs;
+    unsigned  frees;
+    size_t    live_bytes;
+} MockDualSlotUfs;
+
+static int mock_dual_find(void *ctx, const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks)
+{
+    MockDualSlotUfs *u = (MockDualSlotUfs *)ctx;
+    if (u->bt_a && strcmp(name, "bluetooth_a") == 0)    { *lun = 4u; *first = 1000u;   *blocks = u->bt_a->size / 4096u;    return 1; }
+    if (u->bt_b && strcmp(name, "bluetooth_b") == 0)    { *lun = 4u; *first = 20000u;  *blocks = u->bt_b->size / 4096u;    return 1; }
+    if (u->modem_a && strcmp(name, "modem_a") == 0)     { *lun = 4u; *first = 50000u;  *blocks = u->modem_a->size / 4096u; return 1; }
+    if (u->modem_b && strcmp(name, "modem_b") == 0)     { *lun = 4u; *first = 120000u; *blocks = u->modem_b->size / 4096u; return 1; }
+    return 0;
+}
+
+static int mock_dual_read(void *ctx, uint32_t lun, uint64_t lba, uint32_t blocks, void *dst)
+{
+    MockDualSlotUfs *u = (MockDualSlotUfs *)ctx;
+    if (lun != 4u) return 0;
+    if (u->bt_a && lba >= 1000u && lba + blocks <= 1000u + u->bt_a->size / 4096u) {
+        memcpy(dst, u->bt_a->img + (lba - 1000u) * 4096u, (size_t)blocks * 4096u); return 1;
+    }
+    if (u->bt_b && lba >= 20000u && lba + blocks <= 20000u + u->bt_b->size / 4096u) {
+        memcpy(dst, u->bt_b->img + (lba - 20000u) * 4096u, (size_t)blocks * 4096u); return 1;
+    }
+    if (u->modem_a && lba >= 50000u && lba + blocks <= 50000u + u->modem_a->size / 4096u) {
+        memcpy(dst, u->modem_a->img + (lba - 50000u) * 4096u, (size_t)blocks * 4096u); return 1;
+    }
+    if (u->modem_b && lba >= 120000u && lba + blocks <= 120000u + u->modem_b->size / 4096u) {
+        memcpy(dst, u->modem_b->img + (lba - 120000u) * 4096u, (size_t)blocks * 4096u); return 1;
+    }
+    return 0;
+}
+
+static void *mock_dual_alloc(void *ctx, size_t bytes)
+{
+    MockDualSlotUfs *u = (MockDualSlotUfs *)ctx;
+    void *p = malloc(bytes);
+    if (p) { ++u->allocs; u->live_bytes += bytes; }
+    return p;
+}
+
+static void mock_dual_free(void *ctx, void *ptr, size_t bytes)
+{
+    MockDualSlotUfs *u = (MockDualSlotUfs *)ctx;
+    if (ptr) { ++u->frees; u->live_bytes -= bytes; free(ptr); }
+}
+
+static void test_ab_slot_and_ota_bounds(void)
+{
+    SynthFat bt_a, bt_b, modem_a, modem_b;
+    uint8_t *ba[5] = {0}, *bb[5] = {0};
+    size_t sa[5] = {0}, sb[5] = {0};
+    uint32_t ca[5] = {0}, cb[5] = {0};
+    build_bt_and_modem_partitions(&bt_a, &modem_a, 4096u, 1u, 2u, 12u, ba, sa, ca);
+    build_bt_and_modem_partitions(&bt_b, &modem_b, 4096u, 1u, 2u, 12u, bb, sb, cb);
+
+    /* Add an empty file and an oversized (> ELDEN_BT_FW_MAX_BYTES) file to bt_b to test OTA refusal bounds. */
+    uint8_t *imgdir = synth_cluster_ptr(&bt_b, 2u);
+    size_t empty_off = 4u * 32u * 3u; /* after existing 4 LFN+short entries */
+    /* Find free directory slot cleanly */
+    size_t pos = 0;
+    while (pos + 64u <= bt_b.cluster_bytes && imgdir[pos] != 0u) pos += 32u;
+    empty_off = synth_write_dirent(imgdir, bt_b.cluster_bytes, pos, "empty.tlv",
+                                   (const uint8_t *)"EMPTY   TLV", 0x20u, 0u, 0u);
+    synth_write_dirent(imgdir, bt_b.cluster_bytes, empty_off, "huge.tlv",
+                       (const uint8_t *)"HUGE    TLV", 0x20u, 10u, ELDEN_BT_FW_MAX_BYTES + 1u);
+
+    MockDualSlotUfs u = { &bt_a, &bt_b, &modem_a, &modem_b, 0, 0, 0 };
+    EldenBtUfsIo io = { &u, mock_dual_find, mock_dual_read, mock_dual_alloc, mock_dual_free };
+    EldenBtUfsLoader *loader = calloc(1, sizeof(*loader));
+    CHECK(loader != NULL);
+
+    /* 1. Active slot _b picks bluetooth_b + modem_b when both slots exist. */
+    elden_bt_ufs_init(loader, &io);
+    elden_bt_ufs_set_active_slot(loader, 'b');
+    EldenBtPartInfo bti, mdi;
+    CHECK(elden_bt_ufs_mount(loader, EldenBtPartBluetooth, &bti) == EldenBtFwOk);
+    CHECK(strcmp(bti.part_name, "bluetooth_b") == 0 && bti.first_lba == 20000u);
+    CHECK(elden_bt_ufs_mount(loader, EldenBtPartModem, &mdi) == EldenBtFwOk);
+    CHECK(strcmp(mdi.part_name, "modem_b") == 0 && mdi.first_lba == 120000u);
+
+    /* 2. Even in OTA mode (strict_hash=0), empty (0 B) and oversized (> 1 MiB) blobs fail BEFORE allocating! */
+    EldenBtBlobSpec empty_spec = { EldenBtPartBluetooth, "image/empty.tlv", "empty.tlv", 100u, {0} };
+    EldenBtBlobSpec huge_spec  = { EldenBtPartBluetooth, "image/huge.tlv",  "huge.tlv",  100u, {0} };
+    unsigned allocs_before = u.allocs;
+    uint8_t *out = NULL; size_t out_len = 0;
+    CHECK(elden_bt_ufs_read_spec(loader, &empty_spec, &out, &out_len) == EldenBtFwSizeMismatch);
+    CHECK(elden_bt_ufs_read_spec(loader, &huge_spec,  &out, &out_len) == EldenBtFwSizeMismatch);
+    CHECK(u.allocs == allocs_before && out == NULL && out_len == 0u);
+
+    /* 3. Active slot _a picks bluetooth_a + modem_a when both slots exist. */
+    elden_bt_ufs_init(loader, &io);
+    elden_bt_ufs_set_active_slot(loader, 'a');
+    CHECK(elden_bt_ufs_mount(loader, EldenBtPartBluetooth, &bti) == EldenBtFwOk);
+    CHECK(strcmp(bti.part_name, "bluetooth_a") == 0 && bti.first_lba == 1000u);
+    CHECK(elden_bt_ufs_mount(loader, EldenBtPartModem, &mdi) == EldenBtFwOk);
+    CHECK(strcmp(mdi.part_name, "modem_a") == 0 && mdi.first_lba == 50000u);
+
+    /* 4. Active slot _b falls back to _a when _b partitions are missing. */
+    u.bt_b = NULL; u.modem_b = NULL;
+    elden_bt_ufs_init(loader, &io);
+    elden_bt_ufs_set_active_slot(loader, 'b');
+    CHECK(elden_bt_ufs_mount(loader, EldenBtPartBluetooth, &bti) == EldenBtFwOk);
+    CHECK(strcmp(bti.part_name, "bluetooth_a") == 0 && bti.first_lba == 1000u);
+    CHECK(elden_bt_ufs_mount(loader, EldenBtPartModem, &mdi) == EldenBtFwOk);
+    CHECK(strcmp(mdi.part_name, "modem_a") == 0 && mdi.first_lba == 50000u);
+
+    CHECK(u.allocs == u.frees && u.live_bytes == 0u);
+    for (unsigned i = 0; i < 5u; ++i) { free(ba[i]); free(bb[i]); }
+    free(loader);
+    free(bt_a.img); free(bt_b.img); free(modem_a.img); free(modem_b.img);
+}
+
 int main(void)
 {
     test_sha256_vectors();
@@ -617,6 +752,8 @@ int main(void)
     test_ufs_loader_round(512u, 1u, 64u, 16u, "bluetooth_b", "modem_b");
     /* bluetooth_a as 8 MiB FAT12 (512 B sectors, 4 KiB clusters) */
     test_ufs_loader_round(512u, 8u, 7u, 12u, "bluetooth_a", "modem_a");
+    /* Active A/B slot ordering + fallback + OTA size bounds */
+    test_ab_slot_and_ota_bounds();
 
     printf("PASS: %u FAT12/FAT16/FAT32 + SHA-256 + EldenBtUfsFirmware assertions\n", g_checks);
     return 0;

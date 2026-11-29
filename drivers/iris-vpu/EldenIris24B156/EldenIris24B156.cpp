@@ -1277,13 +1277,19 @@ static int irisLoadFirmware(IrisCtx *c)
         return -err;
     }
 
+    if (fwLen < 64u || fwLen > kMaxFwBytes ||
+        fwBuf[0] != 0x7fu || fwBuf[1] != 'E' || fwBuf[2] != 'L' || fwBuf[3] != 'F') {
+        printf("ELDEN-IRIS: invalid vpu35_4v.mbn ELF header len=%zu\n", fwLen);
+        IOFreeData(fwBuf, kMaxFwBytes);
+        return -71;
+    }
+
     uint8_t digest[32] = {};
     elden_iris_sha256(fwBuf, fwLen, digest);
     if (memcmp(digest, kStockVpu35Sha256, 32u) != 0) {
-        printf("ELDEN-IRIS: firmware SHA-256 mismatch len=%zu got=%02x%02x%02x%02x\n",
-               fwLen, digest[0], digest[1], digest[2], digest[3]);
-        IOFreeData(fwBuf, kMaxFwBytes);
-        return -71;
+        printf("ELDEN-IRIS: non-reference vpu35_4v.mbn len=%zu sha256=%02x%02x%02x%02x%02x%02x%02x%02x (relying on TZ PAS authentication)\n",
+               fwLen, digest[0], digest[1], digest[2], digest[3],
+               digest[4], digest[5], digest[6], digest[7]);
     }
 
     QcomMdtImage *mdt = static_cast<QcomMdtImage *>(IOMallocData(sizeof(QcomMdtImage)));

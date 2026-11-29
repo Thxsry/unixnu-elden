@@ -234,6 +234,25 @@ static void complete_active_frame(EldenCamIfeRdi *ife, uint64_t sof_ts, uint64_t
         return;
     }
 
+    /* Pull next queued buffer BEFORE delivering active[0] to ready[].
+     * CRITICAL HARDWARE SAFETY (SM8750 VFE-gen4 WM_CFG_MODE + VFEG4_WM_FRAME_INCR):
+     * Never leave Write Master without a fresh IMAGE_ADDR + AUP on a frame boundary,
+     * otherwise VFE-gen4 auto-advances DMA by +WM_FRAME_INCR past the end of the buffer.
+     * On underrun (pending empty), recycle active[0] cleanly into the hardware shadow slot
+     * and trigger AUP instead of releasing active[0] to CPU (zero overrun, zero CPU/DMA race). */
+    EldenCamDmaBuf next_buf;
+    if (!pending_pop(ife, &next_buf)) {
+        ife->underruns++;
+        const EldenCamDmaBuf recycle = ife->active[0];
+        if (ife->active_count == 2u) {
+            ife->active[0] = ife->active[1];
+            ife->active[1] = recycle;
+        }
+        vfe_wm_program_addr(ife, ife->cfg.rdi_index, recycle.iova);
+        csid_trigger_aup(ife, ife->cfg.rdi_index);
+        return;
+    }
+
     EldenCamFrameDone done;
     done.buf = ife->active[0];
     done.sequence = (ife->sequence > 0u) ? (ife->sequence - 1u) : 0u;
@@ -245,24 +264,16 @@ static void complete_active_frame(EldenCamIfeRdi *ife, uint64_t sof_ts, uint64_t
     else ife->frames_done++;
     ready_push(ife, &done);
 
-    /* Shift shadow slot active[1] -> active[0]. */
+    /* Shift shadow slot active[1] -> active[0], load next_buf into shadow slot & arm AUP. */
     if (ife->active_count == 2u) {
         ife->active[0] = ife->active[1];
+        ife->active[1] = next_buf;
+    } else {
+        ife->active[0] = next_buf;
         ife->active_count = 1u;
-    } else {
-        ife->active_count = 0u;
     }
-
-    /* Pull next queued buffer into shadow slot active[1] and arm AUP. */
-    EldenCamDmaBuf next_buf;
-    if (pending_pop(ife, &next_buf)) {
-        ife->active[ife->active_count] = next_buf;
-        ife->active_count++;
-        vfe_wm_program_addr(ife, ife->cfg.rdi_index, next_buf.iova);
-        csid_trigger_aup(ife, ife->cfg.rdi_index);
-    } else {
-        ife->underruns++;
-    }
+    vfe_wm_program_addr(ife, ife->cfg.rdi_index, next_buf.iova);
+    csid_trigger_aup(ife, ife->cfg.rdi_index);
 }
 
 /* ==================== Public CSID/IFE RDI API ==================== */
@@ -911,7 +922,7 @@ void elden_cam_dma_pool_init(EldenCamDmaPool *pool, uint32_t slot_target_bytes)
 
 int elden_cam_dma_pool_reserve(EldenCamDmaPool *pool, const EldenCamDmaPoolOps *ops)
 {
-    if (!pool || !ops || !ops->alloc_contig || !ops->free_contig) return -22;
+    if (!pool || !ops || !ops->alloc_slot || !ops->free_slot) return -22;
     if (!pool->initialized) elden_cam_dma_pool_init(pool, 0u);
     if (pool->slot_target_bytes == 0u ||
         (pool->slot_target_bytes & (ELDEN_CAM_DMA_ALIGN_BYTES - 1u)) != 0u) {
@@ -919,7 +930,7 @@ int elden_cam_dma_pool_reserve(EldenCamDmaPool *pool, const EldenCamDmaPoolOps *
     }
 
     int first_err = 0;
-    for (uint32_t i = 0u; i < ELDEN_CAM_INIT_BUF_COUNT; ++i) {
+    for (uint32_t i = 0u; i < ELDEN_CAM_DMA_POOL_SLOTS; ++i) {
         EldenCamDmaPoolSlot *s = &pool->slots[i];
         if (s->valid && s->capacity >= pool->slot_target_bytes) continue;
         if (s->in_use) {
@@ -930,15 +941,15 @@ int elden_cam_dma_pool_reserve(EldenCamDmaPool *pool, const EldenCamDmaPoolOps *
         void *h = NULL;
         uint8_t *v = NULL;
         uint64_t iova = 0ULL;
-        const int rc = ops->alloc_contig(ops->ctx, pool->slot_target_bytes, &h, &v, &iova);
+        const int rc = ops->alloc_slot(ops->ctx, i, pool->slot_target_bytes, &h, &v, &iova);
         if (rc != 0 || !h || !v || !dma_pool_iova_valid(iova)) {
-            if (h) ops->free_contig(ops->ctx, h);
+            if (h) ops->free_slot(ops->ctx, i, h);
             if (first_err == 0) first_err = (rc != 0) ? rc : -12;
             continue;
         }
 
         if (s->valid && s->handle) {
-            ops->free_contig(ops->ctx, s->handle);
+            ops->free_slot(ops->ctx, i, s->handle);
         }
         s->handle = h;
         s->virt = v;
@@ -954,20 +965,20 @@ int elden_cam_dma_pool_reserve(EldenCamDmaPool *pool, const EldenCamDmaPoolOps *
 int elden_cam_dma_pool_acquire(EldenCamDmaPool *pool, const EldenCamDmaPoolOps *ops,
                                uint32_t frame_bytes, EldenCamDmaLease *lease_out)
 {
-    if (!pool || !ops || !ops->alloc_contig || !ops->free_contig || !lease_out) return -22;
+    if (!pool || !ops || !ops->alloc_slot || !ops->free_slot || !lease_out) return -22;
     if (frame_bytes == 0u || (frame_bytes & (ELDEN_CAM_DMA_ALIGN_BYTES - 1u)) != 0u) return -22;
     if (!pool->initialized) elden_cam_dma_pool_init(pool, 0u);
 
     dma_pool_zero_bytes(lease_out, sizeof(*lease_out));
 
-    for (uint32_t i = 0u; i < ELDEN_CAM_INIT_BUF_COUNT; ++i) {
+    for (uint32_t i = 0u; i < ELDEN_CAM_DMA_POOL_SLOTS; ++i) {
         /* 1. Fast path: reuse an idle boot-reserved (or previously promoted) persistent slot. */
         int found = -1;
         if (pool->slots[i].valid && !pool->slots[i].in_use &&
             pool->slots[i].capacity >= frame_bytes) {
             found = (int)i;
         } else {
-            for (uint32_t j = 0u; j < ELDEN_CAM_INIT_BUF_COUNT; ++j) {
+            for (uint32_t j = 0u; j < ELDEN_CAM_DMA_POOL_SLOTS; ++j) {
                 if (pool->slots[j].valid && !pool->slots[j].in_use &&
                     pool->slots[j].capacity >= frame_bytes) {
                     found = (int)j;
@@ -1000,7 +1011,7 @@ int elden_cam_dma_pool_acquire(EldenCamDmaPool *pool, const EldenCamDmaPoolOps *
         if (!pool->slots[i].valid && !pool->slots[i].in_use) {
             empty_idx = (int)i;
         } else {
-            for (uint32_t j = 0u; j < ELDEN_CAM_INIT_BUF_COUNT; ++j) {
+            for (uint32_t j = 0u; j < ELDEN_CAM_DMA_POOL_SLOTS; ++j) {
                 if (!pool->slots[j].valid && !pool->slots[j].in_use) {
                     empty_idx = (int)j;
                     break;
@@ -1018,7 +1029,7 @@ int elden_cam_dma_pool_acquire(EldenCamDmaPool *pool, const EldenCamDmaPoolOps *
             uint8_t *v = NULL;
             uint64_t iova = 0ULL;
             if (promote_bytes == frame_bytes) tried_exact = true;
-            const int rc = ops->alloc_contig(ops->ctx, promote_bytes, &h, &v, &iova);
+            const int rc = ops->alloc_slot(ops->ctx, (uint32_t)empty_idx, promote_bytes, &h, &v, &iova);
             if (rc == 0 && h && v && dma_pool_iova_valid(iova)) {
                 EldenCamDmaPoolSlot *s = &pool->slots[empty_idx];
                 s->handle = h;
@@ -1042,7 +1053,7 @@ int elden_cam_dma_pool_acquire(EldenCamDmaPool *pool, const EldenCamDmaPoolOps *
                 lease_out->count = (uint8_t)(i + 1u);
                 promoted = true;
             } else if (h) {
-                ops->free_contig(ops->ctx, h);
+                ops->free_slot(ops->ctx, (uint32_t)empty_idx, h);
             }
         }
         if (promoted) continue;
@@ -1053,7 +1064,8 @@ int elden_cam_dma_pool_acquire(EldenCamDmaPool *pool, const EldenCamDmaPoolOps *
             void *h = NULL;
             uint8_t *v = NULL;
             uint64_t iova = 0ULL;
-            const int rc = ops->alloc_contig(ops->ctx, frame_bytes, &h, &v, &iova);
+            const uint32_t eph_slot = (empty_idx >= 0) ? (uint32_t)empty_idx : 0xffu;
+            const int rc = ops->alloc_slot(ops->ctx, eph_slot, frame_bytes, &h, &v, &iova);
             if (rc == 0 && h && v && dma_pool_iova_valid(iova)) {
                 pool->alloc_calls++;
                 pool->fallback_allocs++;
@@ -1066,11 +1078,11 @@ int elden_cam_dma_pool_acquire(EldenCamDmaPool *pool, const EldenCamDmaPoolOps *
                 lease_out->buf[i].size = frame_bytes;
                 lease_out->buf[i].cookie = i;
                 lease_out->ephemeral[i] = true;
-                lease_out->slot_index[i] = 0xffu;
+                lease_out->slot_index[i] = (uint8_t)eph_slot;
                 lease_out->count = (uint8_t)(i + 1u);
                 continue;
             }
-            if (h) ops->free_contig(ops->ctx, h);
+            if (h) ops->free_slot(ops->ctx, eph_slot, h);
         }
 
         /* Allocation failed: cleanly unwind any slots already acquired for this lease. */
@@ -1088,16 +1100,16 @@ void elden_cam_dma_pool_release(EldenCamDmaPool *pool, const EldenCamDmaPoolOps 
 {
     if (!pool || !lease || !lease->active) return;
 
-    const uint8_t n = (lease->count <= ELDEN_CAM_INIT_BUF_COUNT)
+    const uint8_t n = (lease->count <= ELDEN_CAM_DMA_POOL_SLOTS)
                           ? lease->count
-                          : (uint8_t)ELDEN_CAM_INIT_BUF_COUNT;
+                          : (uint8_t)ELDEN_CAM_DMA_POOL_SLOTS;
     for (uint8_t i = 0u; i < n; ++i) {
         if (lease->ephemeral[i]) {
-            if (lease->handle[i] && ops && ops->free_contig) {
-                ops->free_contig(ops->ctx, lease->handle[i]);
+            if (lease->handle[i] && ops && ops->free_slot) {
+                ops->free_slot(ops->ctx, lease->slot_index[i], lease->handle[i]);
                 pool->fallback_frees++;
             }
-        } else if (lease->slot_index[i] < ELDEN_CAM_INIT_BUF_COUNT) {
+        } else if (lease->slot_index[i] < ELDEN_CAM_DMA_POOL_SLOTS) {
             pool->slots[lease->slot_index[i]].in_use = false;
         }
     }
@@ -1107,9 +1119,9 @@ void elden_cam_dma_pool_release(EldenCamDmaPool *pool, const EldenCamDmaPoolOps 
 void elden_cam_dma_pool_destroy(EldenCamDmaPool *pool, const EldenCamDmaPoolOps *ops)
 {
     if (!pool) return;
-    for (uint32_t i = 0u; i < ELDEN_CAM_INIT_BUF_COUNT; ++i) {
-        if (pool->slots[i].valid && pool->slots[i].handle && ops && ops->free_contig) {
-            ops->free_contig(ops->ctx, pool->slots[i].handle);
+    for (uint32_t i = 0u; i < ELDEN_CAM_DMA_POOL_SLOTS; ++i) {
+        if (pool->slots[i].valid && pool->slots[i].handle && ops && ops->free_slot) {
+            ops->free_slot(ops->ctx, i, pool->slots[i].handle);
         }
         dma_pool_zero_bytes(&pool->slots[i], sizeof(pool->slots[i]));
     }

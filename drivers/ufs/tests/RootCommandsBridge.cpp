@@ -62,6 +62,9 @@ void ufs_test_reset(Callback cb, uint64_t physical) {
   callback=cb; memset(memory,0,sizeof(memory));
   gHost={memory,physical,true,false,0,nullptr}; gRootDiagnostic=UfsRootDiagnostics{};
   gStoreOpen=gLogOpen=false; gStoreFirst=gStoreBlocks=gLogFirst=gLogBlocks=0;
+#if defined(ELDEN_UFS_DATA_TAIL) && ELDEN_UFS_DATA_TAIL
+  gEldenDataWindow={false,0,0};
+#endif
   hostSlotGeometryRegionA(kRegionSlots); hostSlotsInit(kRegionSlots,nullptr); gHostPanic=false; gOutstanding=0;
 }
 void ufs_test_slots(unsigned count) { hostSlotGeometryRegionA(count); hostSlotsInit(count,nullptr); }
@@ -82,6 +85,12 @@ uint32_t ufs_test_scsi(uint8_t lun,const uint8_t *cdb,unsigned length,bool read,
   return hostScsi(lun,cdb,length,read,bytes,200000,scsi);
 }
 uint32_t ufs_test_read(uint8_t lun,uint64_t lba,uint32_t blocks,void *out) { return hostRead4k(lun,lba,blocks,out); }
+#if defined(ELDEN_UFS_DATA_TAIL) && ELDEN_UFS_DATA_TAIL
+uint32_t ufs_test_store_authorize(uint64_t first,uint64_t blocks,bool verified) {
+  const EldenDataWindow w={verified,first,blocks};
+  return hostStoreAuthorize(w) ? 1 : 0;
+}
+#endif
 uint32_t ufs_test_store_open(uint64_t first,uint64_t blocks) { return hostStoreOpen(first,blocks) ? 1 : 0; }
 uint32_t ufs_test_log_open(uint64_t first,uint64_t blocks) { return hostLogOpen(first,blocks) ? 1 : 0; }
 uint32_t ufs_test_write(uint8_t lun,uint64_t lba,uint32_t blocks,const void *src) {

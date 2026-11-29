@@ -588,10 +588,22 @@ static bool gStoreOpen = false, gLogOpen = false;
 static uint64_t gStoreFirst = 0, gStoreBlocks = 0, gLogFirst = 0, gLogBlocks = 0;
 
 #if defined(ELDEN_UFS_DATA_TAIL) && ELDEN_UFS_DATA_TAIL
+static EldenDataWindow gEldenDataWindow = { false, 0, 0 };
+
+static bool hostStoreAuthorize (const EldenDataWindow &window)
+{
+  if (gStoreOpen || gEldenDataWindow.verified || !window.verified || !window.blocks ||
+      window.first > 0xffffffffULL || window.blocks > 0xffffffffULL - window.first)
+    return false;
+  gEldenDataWindow = window;
+  return true;
+}
+
 static bool hostEldenDataCommand (uint8_t lun, const uint8_t *cdb, unsigned length, unsigned direction, uint32_t bytes)
 {
-  return eldenDataWriteCommand (gStoreOpen && eldenDataRegionMatches (gStoreFirst, gStoreBlocks), lun, cdb, length,
-                               direction, bytes);
+  return eldenDataWriteCommand (
+      gStoreOpen && eldenDataWindowMatches (gEldenDataWindow, gStoreFirst, gStoreBlocks),
+      gStoreFirst, gStoreBlocks, lun, cdb, length, direction, bytes);
 }
 #endif
 
@@ -618,7 +630,7 @@ static bool hostStoreOpen (uint64_t first, uint64_t blocks)
 {
 #if defined(NATIVE_UFS_READ_ONLY) && NATIVE_UFS_READ_ONLY
 #if defined(ELDEN_UFS_DATA_TAIL) && ELDEN_UFS_DATA_TAIL
-  if (!eldenDataRegionMatches (first, blocks)) return false;
+  if (!eldenDataWindowMatches (gEldenDataWindow, first, blocks)) return false;
 #else
   return false;
 #endif

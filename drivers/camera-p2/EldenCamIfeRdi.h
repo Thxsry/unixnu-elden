@@ -164,6 +164,7 @@ extern "C" {
 #define VFEG4_WM_MMU_PREFETCH_MAX(lite, wm) (VFEG4_WM_BASE((lite), (wm)) + 0x64u)
 
 #define ELDEN_CAM_INIT_BUF_COUNT            2u
+#define ELDEN_CAM_DMA_POOL_SLOTS            3u /* 2 active HW ping-pong + 1 spare for CPU decode */
 #define ELDEN_CAM_DMA_QUEUE_CAP             8u
 #define ELDEN_CAM_DMA_ALIGN_BYTES           256u /* VFE-gen4 addr >> 8 / frame_incr >> 8 */
 #define ELDEN_CAM_RAW10_STRIDE_ALIGN        16u  /* CAMSS_8750 vfe_bpl_align_rdi() = 16 */
@@ -300,15 +301,15 @@ typedef struct {
     uint64_t variance_q8;   /* Variance * 256 (pure integer, 0 iff completely flat) */
 } EldenCamBayerStats;
 
-/* Persistent physically-contiguous RDI0 ping-pong DMA pool.
- * Pre-allocated once at boot (when physical RAM is unfragmented) and retained/reused
- * across sensor open/close cycles to eliminate runtime vm_page_find_contiguous stalls
- * on 15 MiB RAW10 buffers while keeping idle camera hardware powered completely OFF. */
+/* Persistent SMMU-isolated RDI0 DMA pool (3 slots: 2 active HW ping-pong + 1 CPU decode).
+ * Pre-allocated once at boot using regular 4 KiB wired pages mapped contiguously into isolated
+ * 32-bit SMMU IOVAs (zero vm_page_find_contiguous calls, 17 MiB unmapped guard holes after each
+ * slot, zero idle camera hardware power draw). */
 typedef struct {
     void *ctx;
-    int (*alloc_contig)(void *ctx, uint32_t bytes, void **handle_out,
-                        uint8_t **virt_out, uint64_t *iova_out);
-    void (*free_contig)(void *ctx, void *handle);
+    int (*alloc_slot)(void *ctx, uint32_t slot_index, uint32_t bytes, void **handle_out,
+                      uint8_t **virt_out, uint64_t *iova_out);
+    void (*free_slot)(void *ctx, uint32_t slot_index, void *handle);
     void (*prepare_zero_clean)(void *ctx, uint8_t *virt, uint32_t bytes);
 } EldenCamDmaPoolOps;
 
@@ -322,7 +323,7 @@ typedef struct {
 } EldenCamDmaPoolSlot;
 
 typedef struct {
-    EldenCamDmaPoolSlot slots[ELDEN_CAM_INIT_BUF_COUNT];
+    EldenCamDmaPoolSlot slots[ELDEN_CAM_DMA_POOL_SLOTS];
     uint32_t slot_target_bytes;
     uint32_t alloc_calls;
     uint32_t reuse_hits;
@@ -332,11 +333,11 @@ typedef struct {
 } EldenCamDmaPool;
 
 typedef struct {
-    void *handle[ELDEN_CAM_INIT_BUF_COUNT];
-    uint8_t *virt[ELDEN_CAM_INIT_BUF_COUNT];
-    EldenCamDmaBuf buf[ELDEN_CAM_INIT_BUF_COUNT];
-    bool ephemeral[ELDEN_CAM_INIT_BUF_COUNT];
-    uint8_t slot_index[ELDEN_CAM_INIT_BUF_COUNT];
+    void *handle[ELDEN_CAM_DMA_POOL_SLOTS];
+    uint8_t *virt[ELDEN_CAM_DMA_POOL_SLOTS];
+    EldenCamDmaBuf buf[ELDEN_CAM_DMA_POOL_SLOTS];
+    bool ephemeral[ELDEN_CAM_DMA_POOL_SLOTS];
+    uint8_t slot_index[ELDEN_CAM_DMA_POOL_SLOTS];
     uint8_t count;
     bool active;
 } EldenCamDmaLease;

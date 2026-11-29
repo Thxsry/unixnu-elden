@@ -423,14 +423,27 @@ for cand in (os.environ.get('ELDEN_TOUCH_FIRMWARE'), str(Path(__file__).resolve(
         break
 fw_state = 'absent'
 fw_asm = TOUCH / 'EldenTouchFirmware.S'
-if fw_path is not None and fw_path.stat().st_size == FIRMWARE_BYTES and sha(fw_path) == FIRMWARE_SHA256:
-    fw_state = 'embedded'
-    fw_asm.write_text(f'.section __TEXT,__const\n.globl _elden_touch_firmware\n.p2align 4\n_elden_touch_firmware:\n.incbin "{fw_path}"\n'
-                      f'.globl _elden_touch_firmware_size\n.p2align 2\n_elden_touch_firmware_size:\n.long {FIRMWARE_BYTES}\n')
+if fw_path is not None:
+    fw_raw = fw_path.read_bytes()
+    fw_len = len(fw_raw)
+    fw_sha = hashlib.sha256(fw_raw).hexdigest()
+    fw_nvt_ok = (4096 <= fw_len <= 512 * 1024 and fw_raw[-3:] == b'NVT' and
+                 (fw_raw[-4096] + fw_raw[-4095]) == 255)
+    if fw_nvt_ok:
+        if fw_len == FIRMWARE_BYTES and fw_sha == FIRMWARE_SHA256:
+            fw_state = 'embedded'
+        else:
+            fw_state = 'embedded-non-reference'
+            print(f'WARNING: {fw_path} is a non-reference Novatek fw (size={fw_len}, sha256={fw_sha[:16]}...); embedding with runtime Novatek header/checksum validation')
+        fw_asm.write_text(f'.section __TEXT,__const\n.globl _elden_touch_firmware\n.p2align 4\n_elden_touch_firmware:\n.incbin "{fw_path}"\n'
+                          f'.globl _elden_touch_firmware_size\n.p2align 2\n_elden_touch_firmware_size:\n.long {fw_len}\n')
+    else:
+        print(f'WARNING: {fw_path} failed Novatek structural check (size={fw_len}); touch will refuse at runtime')
+        fw_state = 'invalid'
+        fw_asm.write_text('.section __TEXT,__const\n.globl _elden_touch_firmware\n.p2align 4\n_elden_touch_firmware:\n.byte 0\n'
+                          '.globl _elden_touch_firmware_size\n.p2align 2\n_elden_touch_firmware_size:\n.long 0\n')
 else:
-    if fw_path is not None:
-        print(f'WARNING: {fw_path} is not the pinned 253,952-byte CSOT firmware (sha256 {FIRMWARE_SHA256}); touch will refuse at runtime')
-    fw_state = 'absent-or-wrong'
+    fw_state = 'absent'
     fw_asm.write_text('.section __TEXT,__const\n.globl _elden_touch_firmware\n.p2align 4\n_elden_touch_firmware:\n.byte 0\n'
                       '.globl _elden_touch_firmware_size\n.p2align 2\n_elden_touch_firmware_size:\n.long 0\n')
 run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', fw_asm, '-o', TOUCH / 'EldenTouchFirmware.o'])

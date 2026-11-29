@@ -20,6 +20,7 @@ extern "C" {
 #define ELDEN_BT_UFS_BLOCK_BYTES 4096u
 #define ELDEN_BT_UFS_RUN_BLOCKS  256u
 #define ELDEN_BT_UFS_LUN         4u
+#define ELDEN_BT_FW_MAX_BYTES    (1024u * 1024u)
 
 enum {
     EldenBtFwOk           =  0,
@@ -98,6 +99,8 @@ typedef struct {
 typedef struct EldenBtUfsLoader {
     EldenBtUfsIo        io;
     EldenBtUfsPartition parts[EldenBtPartCount];
+    char                active_slot; /* 0 = auto (native_ufs_active_slot_suffix in kernel, 'a' on host); 'a' or 'b' */
+    uint8_t             strict_hash; /* 0 = OTA-compatible warn-only on non-reference size/SHA-256; 1 = strict refuse */
 } EldenBtUfsLoader;
 
 typedef struct {
@@ -122,6 +125,12 @@ int elden_bt_blob_resolve(const char *name, EldenBtBlobId *out_id);
 
 /* Initializes a caller-allocated (heap!) loader instance. */
 void elden_bt_ufs_init(EldenBtUfsLoader *loader, const EldenBtUfsIo *io);
+
+/* Configures A/B slot preference ('a' or 'b'; 0 = auto). */
+void elden_bt_ufs_set_active_slot(EldenBtUfsLoader *loader, char slot);
+
+/* Configures stock-073 SHA-256/size strictness (0 = warn & proceed for OTA FW; 1 = hard refuse). */
+void elden_bt_ufs_set_strict_hash(EldenBtUfsLoader *loader, uint8_t strict);
 
 /* Mounts one LUN 4 partition read-only (`EldenBtPartBluetooth` or `EldenBtPartModem`). */
 int elden_bt_ufs_mount(EldenBtUfsLoader *loader, EldenBtPartId part_id, EldenBtPartInfo *info);

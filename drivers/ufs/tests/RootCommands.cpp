@@ -157,8 +157,14 @@ int main()
   assert(ufs_test_free_slots()==(1U<<(kRegionSlots-1))-1-3);                                    // given back after the command
   ufs_test_slot_give(0); ufs_test_slot_give(1);
 #if defined(ELDEN_UFS_DATA_TAIL) && ELDEN_UFS_DATA_TAIL
-  constexpr uint64_t storeFirst=kEldenDataFirst, storeBlocks=kEldenDataBlocks;
+  constexpr uint64_t storeFirst=10017666, storeBlocks=238820473;
   assert(ufs_test_store_open(100,64)==0);
+  assert(ufs_test_store_open(storeFirst,storeBlocks)==0);        // refused before verified authorization
+  assert(ufs_test_store_authorize(storeFirst,storeBlocks,false)==0);
+  assert(ufs_test_store_authorize(storeFirst,storeBlocks,true)==1);
+  assert(ufs_test_store_authorize(storeFirst,storeBlocks,true)==0); // write-once
+  assert(ufs_test_store_open(100,64)==0);
+  assert(ufs_test_store_open(storeFirst,storeBlocks-1)==0);
   assert(ufs_test_log_open(storeFirst,storeBlocks)==0);
   assert(ufs_test_sync()!=0);
 #else
@@ -182,8 +188,25 @@ int main()
   assert(!dataAcquired);
   assert(ufs_test_sync()==0 && ufs_test_free_slots()==(1U<<(kRegionSlots-1))-1);
   reset(Fault::Busy); busyLeft=3; assert(ufs_test_read(0,1,1,out.data())==0 && !gHost.poisoned && gBusyRetries==3);
-  reset(Fault::TaskSetFull); busyLeft=5; assert(ufs_test_store_open(storeFirst,storeBlocks)==1);
+  reset(Fault::TaskSetFull); busyLeft=5;
+#if defined(ELDEN_UFS_DATA_TAIL) && ELDEN_UFS_DATA_TAIL
+  // Verify runtime enforcement also works for a non-1TB (256 GB) verified window.
+  constexpr uint64_t altFirst=12812634, altBlocks=47187361;
+  assert(ufs_test_store_authorize(altFirst,altBlocks,true)==1);
+  assert(ufs_test_store_open(storeFirst,storeBlocks)==0);
+  assert(ufs_test_store_open(altFirst,altBlocks)==1);
+  {
+    std::vector<uint8_t> data(4096,0x66);
+    assert(ufs_test_write_mode(0,storeFirst,1,data.data())==kIOReturnBadArgument); // old 1TB start rejected on 256GB!
+    assert(ufs_test_write_mode(0,altFirst-1,1,data.data())==kIOReturnBadArgument);
+    assert(ufs_test_write_mode(0,altFirst+altBlocks,1,data.data())==kIOReturnBadArgument);
+    assert(ufs_test_write_mode(0,altFirst,1,data.data())==0 && written==data);
+    assert(ufs_test_write_mode(0,altFirst+altBlocks-1,1,data.data())==0 && written==data);
+  }
+#else
+  assert(ufs_test_store_open(storeFirst,storeBlocks)==1);
   { std::vector<uint8_t> data(4096,0x66); assert(ufs_test_write_mode(0,storeFirst,1,data.data())==0 && written==data); }
+#endif
   reset(Fault::Busy); busyLeft=1000; assert(ufs_test_read(0,1,1,out.data())==kIOReturnNotReady && !gHost.poisoned);
   assert(ufs_test_free_slots()==(1U<<(kRegionSlots-1))-1);                                      // a failed command gives its slot back
   reset(); ufs_test_panic(); assert(ufs_test_read(0,1,1,out.data())==0 && lastSlot==kRegionSlots-1);

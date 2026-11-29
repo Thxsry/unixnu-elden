@@ -34,14 +34,14 @@ UFS LUN 0 Logical Block Size: **`4096` bytes**
    - Enable *Developer Options → OEM Unlocking* and *USB Debugging* in stock ZUXOS Android.
    - Reboot into bootloader (`adb reboot bootloader`) and complete Lenovo's official unlock flow (`fastboot flashing unlock`).
    - **Warning:** Unlocking the bootloader performs a factory wipe of Android `userdata`. Back up personal Android files first.
-2. **Active A/B Slot Warning (`_a` vs. `_b`):**
+2. **Active A/B Slot Support (`_a` / `_b`) & ZUXOS OTA Tolerance:**
    - Check your active Android slot in fastboot:
      ```bash
      fastboot getvar current-slot
      ```
-   - The on-device read-only XNU firmware loaders (`EldenWifi24B156`, `EldenBtUfsFirmware`, `AdspFirmware24B156`) currently look up `modem_a` and `bluetooth_a` on UFS LUN 4 by exact partition name (`native_ufs_part_find("modem_a", ...)` and `"bluetooth_a"`).
-   - If a stock Android OTA moved your tablet onto slot `b`, slot `a` (`modem_a`, `bluetooth_a`, `uefi_a`) may contain an older ZUXOS build whose LUN 4 firmware hashes do not match `manifests/firmware-hashes.json`.
-   - **Action:** Back up **both** `_a` and `_b` slots in Step 0, confirm `modem_a` and `bluetooth_a` carry stock ZUXOS `1.5.10.259` firmware, and keep slot `a` active (`fastboot set_active a`) before testing or flashing `boot_a`.
+   - `NativeUfs` (`drivers/ufs/EldenSlotAb.h`) automatically inspects the LUN 4 GPT active attribute bit on `boot_a` / `boot_b` (`ELDEN-UFS: active_slot=_a` or `_b`) and resolves `modem` / `bluetooth` via `native_ufs_part_find_ab()` (preferring the active slot and falling back to the inactive slot if absent).
+   - The on-device loaders (`EldenWifi24B156`, `EldenBtUfsFirmware`, `AdspFirmware24B156`) and build-time/runtime loaders (`Adreno830Start`, `EldenIris24B156`, `EldenTouchProbe`) also tolerate non-reference ZUXOS OTA firmware revisions while preserving structural/ELF/Novatek checksum checks and Qualcomm TZ PAS authentication.
+   - **Action:** Still back up **both** `_a` and `_b` slots in Step 0, and always confirm `fastboot getvar current-slot` before permanently flashing `boot_<slot>`.
 3. **Host Tools:**
    - **macOS** (required for APFS `hdiutil`/`diskutil` seed creation, `aea` IPSW decryption, and Xcode/LLVM kernel builds), Android `platform-tools` (`adb`, `fastboot`), `python3` (3.11+), `sgdisk` (on-device recovery or host), and `mtools`.
 
@@ -132,7 +132,7 @@ python3 tools/gen-firmware-headers.py \
 ```
 
 - Extract `PmicDxeLA.efi` (`uefi_pmic_dxe`) PE32 section from your Step 0 `uefi_a.img` Firmware Volume (using UEFITool or `uefi-firmware-parser`), verify it against `manifests/firmware-hashes.json`, and stage it into `Platforms/PakalaPkg/Device/lenovo-y700g4/PatchedBinaries/PmicDxeLA.efi` when building `SILICIUM_UEFI-release-v2.fd`.
-- **No extraction needed for Wi-Fi 7 / Bluetooth / ADSP:** At XNU boot time, `NativeUfs` reads `image/peach/*`, `image/brh*`, `image/tmel_peach_20.elf`, and `image/adsp*.bNN` strictly **read-only** from your tablet's own UFS LUN 4 `modem_a` / `bluetooth_a` partitions and verifies every file by SHA-256.
+- **No extraction needed for Wi-Fi 7 / Bluetooth / ADSP:** At XNU boot time, `NativeUfs` detects the active Android A/B slot (`EldenSlotAb.h`) and reads `image/peach/*`, `image/brh*`, `image/tmel_peach_20.elf`, and `image/adsp*.bNN` strictly **read-only** from your tablet's active-slot UFS LUN 4 `modem_{a,b}` / `bluetooth_{a,b}` partitions (with inactive-slot fallback and ZUXOS OTA revision tolerance).
 
 ### 1.2 Unit-Specific Sensor Calibration (`pack-sensors-sscpack.py`)
 
@@ -417,9 +417,11 @@ python3 tools/elden-usb-control.py capture --out ./first-boot-usb.log
 
 Confirm these key boot checkpoints in `first-boot-usb.log`:
 - `NativeUfs: Elden Data tail verified mode=2 lba=<EXPECTED_LBA> blocks=<EXPECTED_BLOCKS>` (matching `tools/calc_sku_layout.py`!)
+- `ELDEN-UFS: active_slot=_a` (or `_b`) and `ELDEN-UFS: part_ab modem -> modem_<slot>`
 - `ELDEN_APPOS: stage=6 status=0 rollback=0`
 - `ELDEN_AES: start=1 kat=1 interface=1`
 - `ELDEN-BT-P2: READY`
+- 3-slot 4 KiB strict-SMMU-isolated Camera DMA pool (`0x10000000` / `0x12000000` / `0x14000000`, `pool_allocs=3`, zero `vm_page_find_contiguous` failures)
 - iPadOS Lock Screen / Home Screen renders at 120 Hz on the CSOT 1904×3040 panel with responsive touch, Wi-Fi 7, audio, and sensors.
 
 ### 5.2 Automated End-to-End Hardware Audit (`tools/daily_driver_audit.py`)

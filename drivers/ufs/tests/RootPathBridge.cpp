@@ -8,6 +8,9 @@
 #include "verified_root.h"
 #include "RootCommandsBridge.cpp"
 constexpr IOReturn kIOReturnNotPrivileged=0xe00002c1;
+static unsigned gRootLun = 0;
+static uint8_t scratchBuf[kDataMax];
+static void *IOMallocData(size_t n) { assert(n <= sizeof(scratchBuf)); return scratchBuf; }
 #include "../RootLayout.h"
 #include "../RootWindowRead.h"
 extern "C" int vr_host_open(const uint8_t *,size_t,const uint8_t *,uint64_t,vr_view *);
