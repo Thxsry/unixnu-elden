@@ -640,7 +640,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
      * reads), while freshly spawned or heavy wallpaper extensions stay isolated on RB1. */
     const bool hw_preempt=(ring1_!=nullptr) && (table_mode_!=1) && a830_preempt_active();
     const uint32_t hw_level=hw_preempt?a830_preempt_level():0u;
-    const bool light_interactive=!high_prio && !allow_heavy_pace && pacing &&
+    const bool light_interactive=!high_prio && !allow_heavy_pace && !hi_anim_active_ && !touchProtectNow() && pacing &&
         isProvenLightLocked(*pacing,5000u,8500u);
     const uint32_t ring_id=(!hw_preempt || high_prio || light_interactive ||
         source==NativeAdrenoRingSourceRender || source==NativeAdrenoRingSourceKernel)?0u:1u;
@@ -783,16 +783,18 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                     const bool outside_post_hi_window=!last_high_complete_us_ || eff_now_us<last_high_complete_us_ ||
                         (eff_now_us-last_high_complete_us_)>NativeAdrenoSubmitPostHighWindowUs;
                     /* Zero-whitelist Level-0 isolation:
-                     * - Touch drag + spring tail OR active orientation transition: 120 ms pacing +
-                     *   <=2.5 ms post-hi launch slot so unpreemptible 20+ ms RB1 wallpaper batches
-                     *   never starve interactive sliders or Lock Screen rotation clock animations.
-                     * - Other non-touch animations: 64 ms pacing + <=2.5 ms post-hi launch slot
-                     *   (proven-light UI already runs on RB0). */
-                    const uint64_t sh_pace_us=(touch_protect || orient_active)?120000u:64000u;
+                     * - Active orientation transition: 120 ms pacing + <=2.5 ms post-hi slot so
+                     *   lock-screen rotation keeps smooth wallpaper/clock lockstep.
+                     * - All other active 120 Hz animations (Notification Center / Spotlight / CC /
+                     *   App gestures): defer unpreemptible >14 ms L0 RB1 jobs up to 450 ms so
+                     *   17 ms indivisible wallpaper draws never inject paired 21-29 ms spikes into
+                     *   120 Hz compositor swipes; resumes immediately (~120 ms) when motion stops. */
+                    const uint64_t sh_pace_us=orient_active?120000u:550000u;
                     const bool within_sh_pace=last_super_heavy_submit_us_ && eff_now_us>=last_super_heavy_submit_us_ &&
                         (eff_now_us-last_super_heavy_submit_us_)<sh_pace_us;
-                    const bool gate_hit=within_sh_pace || outside_post_hi_window;
-                    if(hi_animating && gate_hit) {
+                    const bool active_gesture=hi_animating || (!orient_active && touch_protect);
+                    const bool gate_hit=within_sh_pace || outside_post_hi_window || (!orient_active && touch_protect);
+                    if(active_gesture && gate_hit) {
                         if(!within_sh_pace && hi_unfinished>0) {
                             if(retry_fence)*retry_fence=hi_newest;
                         } else {

@@ -441,7 +441,7 @@ void note_packet(void *context, size_t length, nw_packet_reader reader, bool out
     uint8_t frame[2000]; if (!reader(context, 0, frame, length)) note_frame(frame, length, out);
   } else note_frame(header, peek, out);
 }
-void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
+void on_rx_packet_csum(void *context, size_t length, nw_packet_reader reader, uint32_t rx_csum_flags) {
 #if SHENG_WIFI_ETHERNET
   if (!gIf) gIf = sheng_ethernet_ifnet();
 #endif
@@ -475,6 +475,9 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
   const uint8_t *frame = static_cast<const uint8_t *>(mbuf_data(m)); const size_t held = mbuf_len(m);
   note_frame(frame, held, false);
   if (gRxProfile) note_order(frame, held);
+  uint32_t csumVal = 0;
+  const uint32_t csumDid = sheng_wifi_rx_csum_performed(frame, held, rx_csum_flags, &csumVal);
+  if (csumDid) mbuf_set_csum_performed(m, static_cast<mbuf_csum_performed_flags_t>(csumDid), csumVal);
   mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);
   // XNU's ifnet_input() does not tap BPF for raw ifnet drivers; deliver full L2 frames so
   // IPConfiguration's ARPClient (router reachability & ACD) and DHCPClient receive replies on /dev/bpf*.
@@ -485,9 +488,10 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
   gRxTail = m; gRxPendingPackets++; gRxPendingBytes += static_cast<uint32_t>(length);
   if (gRxPendingPackets >= 64) flush_rx();
 }
+void on_rx_packet(void *context, size_t length, nw_packet_reader reader) { on_rx_packet_csum(context, length, reader, 0u); }
 int flat_read(void *context, size_t offset, void *destination, size_t length) { memcpy(destination, static_cast<uint8_t *>(context) + offset, length); return 0; }
 void on_rx(const uint8_t *eth, size_t length) { on_rx_packet(const_cast<uint8_t *>(eth), length, flat_read); }
-const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx, flush_rx, on_rx_packet, on_link_update };
+const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx, flush_rx, on_rx_packet, on_link_update, on_rx_packet_csum };
 
 // ---- the interface ----
 int mbuf_read(void *context, size_t offset, void *destination, size_t length) { return mbuf_copydata(static_cast<mbuf_t>(context), offset, length, destination); }
@@ -525,9 +529,16 @@ void if_start(ifnet_t) {
 void if_event_stub(ifnet_t, const struct kev_msg *) {}
 
 // ---- Apple80211 ----
-void fill_channel(channel &c, uint32_t mhz) {
+void fill_channel(channel &c, uint32_t mhz, uint32_t nw_flags = 0u) {
   c.version = 1;
-  if (mhz >= 4900) { c.channel = (mhz - 5000) / 5; c.flags = 0x2 | 0x10; } else { c.channel = mhz == 2484 ? 14 : (mhz - 2407) / 5; c.flags = 0x2 | 0x8; }
+  uint32_t ch = 0, fl = 0;
+  if (sheng_wifi_mhz_to_channel(mhz, nw_flags, &ch, &fl) == 0) {
+    c.channel = ch;
+    c.flags = fl;
+  } else {
+    c.channel = 0;
+    c.flags = 0;
+  }
 }
 // The time the network was heard goes out with the record: now on the clock that counts sleep, less the age (WifiScanResult.h).
 void fill_result(scan_result &r, const nw_bss_info &b, uint32_t requestBytes) {
@@ -762,7 +773,7 @@ int apple80211(bool set, apple80211req &rq) {
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
   case kPowerSave: return answer_value(rq, gPowerSave);
   case kCardCaps: sheng_wifi_caps_fill(out.raw); return answer_bytes(rq, out.raw, SHENG_WIFI_CAPS_BYTES);   // WifiScan.h
-  case kPhyMode: w[0] = 1; w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40; w[2] = st.state == NW_STA_UP ? 0x8 : 0; return copy_out(rq, w, 12);
+  case kPhyMode: w[0] = 1; w[1] = SHENG_WIFI_PHY_SUPPORTED_MASK; w[2] = st.state == NW_STA_UP ? sheng_wifi_apple_phymode(st.phy_mode, st.freq_mhz) : 0; return copy_out(rq, w, 12);
   case kSsid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.ssid, st.ssid_len);
   case kBssid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.bssid, 6);
   case kChannel: if (st.state < NW_STA_AUTH) return ENOENT; w[0] = 1; fill_channel(*reinterpret_cast<channel *>(out.raw + 4), st.freq_mhz); return copy_out(rq, w, 16);
@@ -775,13 +786,36 @@ int apple80211(bool set, apple80211req &rq) {
     return copy_out(rq, bounds, sizeof bounds); }
   case kRate: return answer_value(rq, st.state == NW_STA_UP ? st.tx_rate_100kbps / 10 : 0);
   case kTxPower: return answer_value(rq, 15);
-  case kDriverVersion: case kHardwareVersion: { const char *v = type == kDriverVersion ? "nativewifi 1" : "WCN7850"; strlcpy(reinterpret_cast<char *>(out.raw), v, 256); return copy_out(rq, out.raw, 256); }
+  case kDriverVersion: case kHardwareVersion: { const char *v = type == kDriverVersion ? "nativewifi 1" : "WCN7861"; strlcpy(reinterpret_cast<char *>(out.raw), v, 256); return copy_out(rq, out.raw, 256); }
   case kCountryCode: { char cc[3]; country(cc); return answer_bytes(rq, cc, 3); }   // the two letters and a NUL (the daemon asks with a 3-byte buffer)
   case kAssociateResult: return answer_value(rq, static_cast<uint32_t>(gAssocResult));
   case kSupportedChannels: case kHwSupportedChannels: {
     out.chans.version = 1; unsigned n = 0;
-    static const uint16_t known[] = { 2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825 };
-    for (uint16_t f : known) { fill_channel(*reinterpret_cast<channel *>(&out.chans.list[n]), f); out.chans.list[n].flags |= 0x80; n++; }
+    nw_channel_info live[256];
+    const int liveCount = nw_wifi_supported_channels(live, sizeof(live) / sizeof(live[0]));
+    if (liveCount > 0) {
+      for (int i = 0; i < liveCount && n < 401u; ++i) {
+        channel c{};
+        fill_channel(c, live[i].freq_mhz, live[i].flags);
+        if (c.channel) out.chans.list[n++] = c;
+      }
+    } else {
+      /* Fallback before wiphy finishes init: 2.4 GHz (1..13), 5 GHz (36..165 incl. DFS 52..144),
+       * and 6 GHz PSC channels (5..229). */
+      static const uint16_t fallback[] = {
+        2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
+        5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320,
+        5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5720,
+        5745, 5765, 5785, 5805, 5825,
+        5975, 6055, 6135, 6215, 6295, 6375, 6455, 6535, 6615, 6695, 6775, 6855, 6935, 7015, 7095
+      };
+      for (uint16_t f : fallback) {
+        if (n >= 401u) break;
+        channel c{};
+        fill_channel(c, f, 0u);
+        if (c.channel) out.chans.list[n++] = c;
+      }
+    }
     out.chans.count = n; return copy_out(rq, &out.chans, sizeof out.chans); }
   case kScanResult: {
     // A held network that has not been heard for a minute is passed over (WifiScanPolicy.h).
@@ -1169,8 +1203,12 @@ extern "C" bool sheng_wifi_net_pull_tx(void) {
       bpf_tap_out(gIf, DLT_EN10MB, m, nullptr, 0);
       if (mbuf_len(m) >= length) note_frame(static_cast<const uint8_t *>(mbuf_data(m)), length, true);
       else note_packet(m, length, mbuf_read, true);
+      mbuf_csum_request_flags_t csumReq = 0;
+      u_int32_t csumVal = 0;
+      (void)mbuf_get_csum_requested(m, &csumReq, &csumVal);
+      const uint32_t nwCsum = sheng_wifi_tx_csum_flags(static_cast<uint32_t>(csumReq));
       __atomic_add_fetch(&gTxInFlight, 1u, __ATOMIC_ACQ_REL);
-      if (nw_wifi_tx_packet(m, length, mbuf_read, mbuf_release) == 0) {
+      if (nw_wifi_tx_packet_csum(m, length, mbuf_read, mbuf_release, nwCsum) == 0) {
         ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0);
         queued = true;
         continue;
@@ -1248,8 +1286,12 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   // interface's own input thread.
   ifnet_t ifp = nullptr; errno_t e = ifnet_allocate_extended(&p, &ifp);
   if (e || !ifp) { log(3, "wifi-net: ifnet allocation failed: %d", e); return; }
-  ifnet_set_mtu(ifp, 1500); ifnet_set_flags(ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff); ifnet_set_baudrate(ifp, 1200000000ULL);
+  ifnet_set_mtu(ifp, 1500); ifnet_set_flags(ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff); ifnet_set_baudrate(ifp, 2400000000ULL);
   ifnet_set_hdrlen(ifp, 14); ifnet_set_addrlen(ifp, 6);
+  const ifnet_offload_t offload = static_cast<ifnet_offload_t>(
+      IFNET_CSUM_IP | IFNET_CSUM_TCP | IFNET_CSUM_UDP | IFNET_CSUM_TCPIPV6 | IFNET_CSUM_UDPIPV6);
+  e = ifnet_set_offload(ifp, offload);
+  if (e) log(4, "wifi-net: ifnet_set_offload(0x%x) failed: %d", static_cast<unsigned>(offload), e);
   e = ifnet_attach(ifp, nullptr);
   if (e) { log(3, "wifi-net: ifnet attach failed: %d", e); ifnet_release(ifp); return; }
   ifnet_set_lladdr(ifp, mac, 6);

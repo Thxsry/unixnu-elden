@@ -1205,7 +1205,7 @@ def build_kernel_runtime(module: Path, out: Path) -> Path:
         '_nw_wifi_connect', '_nw_wifi_disconnect', '_nw_wifi_tx', '_nw_wifi_status_get', '_nw_wifi_where',
         '_nw_wifi_power', '_nw_wifi_set_power_save', '_nw_wifi_set_screen_off', '_nw_wifi_pm_stats',
         '_nw_wifi_set_ipv4', '_nw_wifi_pm_config', '_nw_wifi_pm_suspend', '_nw_wifi_pm_resume',
-        '_nw_wifi_tx_packet', '_nw_wifi_link_state', '_nw_wifi_tx_reasons',
+        '_nw_wifi_tx_packet', '_nw_wifi_tx_packet_csum', '_nw_wifi_supported_channels', '_nw_wifi_link_state', '_nw_wifi_tx_reasons',
         '_nw_wifi_buffer_stats_get', '_nw_wifi_buffer_pool_configure', '_nw_wifi_buffer_pool_trim',
         '_nw_wifi_irq_mode', '_nw_wifi_irq_pending', '_nw_wifi_wait_ms', '_nw_wifi_poll',
         '_nw_wifi_control_transport_set', '_nw_wifi_control_attach', '_nw_wifi_control_detach',

@@ -7,6 +7,7 @@ int nw_mainline_init(void);
 void nw_mainline_run(void);
 void nw_mainline_poll(void);
 void nw_mainline_rate_update(const unsigned char *bssid, unsigned rate);
+void nw_mainline_phy_update(const unsigned char *bssid, unsigned phy_mode, unsigned bw_mhz);
 void nw_mainline_signal_update(const unsigned char *bssid, int signal);
 void nw_mainline_shutdown(void);
 int nw_mainline_pending(void);

@@ -13,6 +13,7 @@
 #include "nw_events.h"
 #include "nw_control_endpoint.h"
 #include "pci.h"
+#include "wow.h"
 #include "dp_cmn.h"
 #include <linux/mhi.h>
 
@@ -42,6 +43,132 @@ void nw_wifi_pm_stats(char *text, int size) {
   } else {
     snprintf(text, size, "mhi=none ps=%d/%dms", ps_on, dyn_to);
   }
+}
+static volatile uint32_t g_wifi_ipv4_be;
+static volatile int g_wifi_pm_suspended;
+volatile uint32_t elden_wow_enable_flags = 0x2u; /* WMI_WOW_FLAG_SEND_PM_PME */
+volatile uint32_t elden_wow_extra_events = 0u;
+static volatile uint32_t g_wifi_wow_pat_mask = 0x7u; /* bit0=dst_mac(6B), bit1=ipv4_dst(nonQoS+QoS), bit2=magic_pkt */
+void cfg80211_report_wowlan_wakeup(struct wireless_dev *wdev, struct cfg80211_wowlan_wakeup *wakeup, gfp_t gfp) {
+  (void)wdev; (void)wakeup; (void)gfp;
+}
+void nw_wifi_set_ipv4(uint32_t ipv4_be) { __atomic_store_n(&g_wifi_ipv4_be, ipv4_be, __ATOMIC_RELEASE); }
+void nw_wifi_pm_config(uint32_t wow_flags, uint32_t extra_events, uint32_t pat_mask) {
+  __atomic_store_n(&elden_wow_enable_flags, wow_flags, __ATOMIC_RELEASE);
+  __atomic_store_n(&elden_wow_extra_events, extra_events, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_wifi_wow_pat_mask, pat_mask, __ATOMIC_RELEASE);
+  lx_log(6, "wifi: pm config flags=0x%x ev=0x%x pat=0x%x", wow_flags, extra_events, pat_mask);
+}
+int nw_wifi_pm_suspend(int enable_wow_wake) {
+  if (__atomic_load_n(&g_wifi_pm_suspended, __ATOMIC_ACQUIRE)) return 0;
+  if (!g_hw || nw_wifi_stats.stage < 4) return -ENODEV;
+  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0);
+  if (!ar || !ar->ab || !ar->wmi || !ar->wmi->wmi_ab) return -ENODEV;
+  if (!test_bit(WMI_TLV_SERVICE_WOW, ar->wmi->wmi_ab->svc_map)) {
+    lx_log(4, "wifi: pm suspend skipped (WMI_TLV_SERVICE_WOW not set)");
+    return -EOPNOTSUPP;
+  }
+  struct cfg80211_wowlan wowlan;
+  memset(&wowlan, 0, sizeof(wowlan));
+  wowlan.disconnect = true;
+  uint8_t pat_mac[6] = {};
+  uint8_t pat_mac_mask[1] = { 0x3fu };
+  uint8_t pat_ip4[4] = {};
+  uint8_t pat_ip4_mask[1] = { 0x0fu };
+  struct cfg80211_pkt_pattern pats[3];
+  memset(pats, 0, sizeof(pats));
+  uint32_t ip4 = __atomic_load_n(&g_wifi_ipv4_be, __ATOMIC_ACQUIRE);
+  uint32_t pmask = __atomic_load_n(&g_wifi_wow_pat_mask, __ATOMIC_ACQUIRE);
+  bool have_sta = false;
+  wiphy_lock(g_hw->wiphy);
+  struct ath12k_link_vif *arvif;
+  list_for_each_entry(arvif, &ar->arvifs, list) {
+    if (arvif != &arvif->ahvif->deflink) continue;
+    if (arvif->ahvif->vdev_type != WMI_VDEV_TYPE_STA || !arvif->is_up) continue;
+    struct ieee80211_vif *vif = arvif->ahvif->vif;
+    if (vif) {
+      if (ip4) {
+        vif->cfg.arp_addr_list[0] = ip4;
+        vif->cfg.arp_addr_cnt = 1;
+      } else {
+        vif->cfg.arp_addr_cnt = 0;
+      }
+      memcpy(pat_mac, vif->addr, 6);
+      have_sta = true;
+    }
+  }
+  int npat = 0;
+  if (enable_wow_wake && have_sta) {
+    if (pmask & 1u) {
+      pats[npat].pattern = pat_mac;
+      pats[npat].mask = pat_mac_mask;
+      pats[npat].pattern_len = 6;
+      pats[npat].pkt_offset = 0;
+      npat++;
+    }
+    if ((pmask & 2u) && ip4) {
+      memcpy(pat_ip4, &ip4, 4);
+      /* IPv4 dst IP in 802.3 = offset 30 -> non-QoS 802.11 offset 48, QoS 802.11 offset 50 */
+      pats[npat].pattern = pat_ip4;
+      pats[npat].mask = pat_ip4_mask;
+      pats[npat].pattern_len = 4;
+      pats[npat].pkt_offset = 30;
+      npat++;
+      pats[npat].pattern = pat_ip4;
+      pats[npat].mask = pat_ip4_mask;
+      pats[npat].pattern_len = 4;
+      pats[npat].pkt_offset = 32;
+      npat++;
+    }
+    if (pmask & 4u) {
+      wowlan.magic_pkt = true;
+    }
+    if (npat > 0) {
+      wowlan.patterns = pats;
+      wowlan.n_patterns = npat;
+    }
+  }
+  int rc = ath12k_wow_op_suspend(g_hw, &wowlan);
+  wiphy_unlock(g_hw->wiphy);
+  if (rc == 0) __atomic_store_n(&g_wifi_pm_suspended, 1, __ATOMIC_RELEASE);
+  struct mhi_controller *mc = ath12k_pci_priv(ar->ab)->mhi_ctrl;
+  lx_log(6, "wifi: pm suspend rc=%d sta=%d wow_pat=%d magic=%d ip4=%08x flg=0x%x ev=0x%x mhi_st=%d M0=%u M2=%u M3=%u wake=%d",
+         rc, have_sta ? 1 : 0, wowlan.n_patterns, wowlan.magic_pkt ? 1 : 0, ip4,
+         __atomic_load_n(&elden_wow_enable_flags, __ATOMIC_ACQUIRE),
+         __atomic_load_n(&elden_wow_extra_events, __ATOMIC_ACQUIRE),
+         mc ? (int)mc->dev_state : -1, mc ? mc->M0 : 0u, mc ? mc->M2 : 0u, mc ? mc->M3 : 0u,
+         mc ? atomic_read(&mc->dev_wake) : -1);
+  return rc;
+}
+int nw_wifi_pm_resume(void) {
+  if (!__atomic_load_n(&g_wifi_pm_suspended, __ATOMIC_ACQUIRE)) return 0;
+  if (!g_hw || nw_wifi_stats.stage < 4) return -ENODEV;
+  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0);
+  int ps_resync = 0;
+  wiphy_lock(g_hw->wiphy);
+  int rc = ath12k_wow_op_resume(g_hw);
+  if (rc == 0 && ar && __atomic_load_n(&elden_ath12k_ps_active, __ATOMIC_ACQUIRE)) {
+    /* Round 24C4: Bounce STA PS (DISABLED -> ENABLED) right after WoW resume so Peach sends
+     * a fresh PM=0/PM=1 NULL sync to the AP and never stalls broadcast ARP after long sleep. */
+    struct ath12k_link_vif *arvif;
+    list_for_each_entry(arvif, &ar->arvifs, list) {
+      if (arvif != &arvif->ahvif->deflink) continue;
+      if (arvif->ahvif->vdev_type != WMI_VDEV_TYPE_STA || !arvif->is_up) continue;
+      if (ath12k_wmi_pdev_set_ps_mode(ar, arvif->vdev_id, WMI_STA_PS_MODE_DISABLED) == 0) {
+        lx_pump();
+        (void)ath12k_wmi_pdev_set_ps_mode(ar, arvif->vdev_id, WMI_STA_PS_MODE_ENABLED);
+        ps_resync++;
+      }
+    }
+  }
+  wiphy_unlock(g_hw->wiphy);
+  __atomic_store_n(&g_wifi_pm_suspended, 0, __ATOMIC_RELEASE);
+  struct mhi_controller *mc = (ar && ar->ab) ? ath12k_pci_priv(ar->ab)->mhi_ctrl : NULL;
+  lx_log(6, "wifi: pm resume rc=%d ps_sync=%d mhi_st=%d M0=%u M2=%u M3=%u wake=%d",
+         rc, ps_resync, mc ? (int)mc->dev_state : -1, mc ? mc->M0 : 0u, mc ? mc->M2 : 0u, mc ? mc->M3 : 0u,
+         mc ? atomic_read(&mc->dev_wake) : -1);
+  lx_pump();
+  return rc;
 }
 int lx_init_cfg80211_init(void);
 int lx_init_ieee80211_init(void);
@@ -147,6 +274,16 @@ void nw_wifi_link_state(char *text, int size) {
   ath12k_dp_link_peer_get_sta_rate_info_stats(ath12k_ab_to_dp(ar->ab), state.bssid, &info);
   u32 rate = cfg80211_calculate_bitrate(&info.txrate);
   nw_mainline_rate_update(state.bssid, rate);
+  unsigned phy = NW_PHY_UNKNOWN;
+  if (info.txrate.flags & RATE_INFO_FLAGS_EHT_MCS) phy = NW_PHY_11BE;
+  else if (info.txrate.flags & RATE_INFO_FLAGS_HE_MCS) phy = NW_PHY_11AX;
+  else if (info.txrate.flags & RATE_INFO_FLAGS_VHT_MCS) phy = NW_PHY_11AC;
+  else if (info.txrate.flags & RATE_INFO_FLAGS_MCS) phy = NW_PHY_11N;
+  else if (state.freq_mhz >= 4900u) phy = NW_PHY_11A;
+  else if (state.freq_mhz > 0u) phy = NW_PHY_11G;
+  static const unsigned kBwMhz[] = { 20u, 5u, 10u, 40u, 80u, 160u, 20u, 320u };
+  unsigned bw = (info.txrate.bw < sizeof(kBwMhz) / sizeof(kBwMhz[0])) ? kBwMhz[info.txrate.bw] : 20u;
+  nw_mainline_phy_update(state.bssid, phy, bw);
   if (info.rssi_comb) {
     int signal = (s8)info.rssi_comb;
     if (!test_bit(WMI_TLV_SERVICE_HW_DB2DBM_CONVERSION_SUPPORT, ar->ab->wmi_ab.svc_map))

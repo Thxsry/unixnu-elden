@@ -123,10 +123,18 @@ static int scan(struct cfg80211_registered_device *rdev, const struct nw_control
     if (!supported) continue;
     request->req.rates[band] = (1U << supported->n_bitrates) - 1;
     if (explicit_chans) continue;
-    if (band == NL80211_BAND_6GHZ) continue;
-    for (unsigned i = 0; i < supported->n_channels; i++)
-      if (!(supported->channels[i].flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ | IEEE80211_CHAN_RADAR)))
-        request->req.channels[request->req.n_channels++] = &supported->channels[i];
+    for (unsigned i = 0; i < supported->n_channels; i++) {
+      struct ieee80211_channel *ch = &supported->channels[i];
+      if (ch->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ)) continue;
+      /* On 6 GHz wildcard scans, prioritize the 15 IEEE 802.11ax/be PSC channels (5975 + 80*k)
+       * to keep full-band scan dwell well under airportd's 12 s timeout while still discovering
+       * 6 GHz APs; explicit frequency scans above allow any non-disabled 6 GHz channel.
+       * 5 GHz DFS channels (IEEE80211_CHAN_RADAR) are retained for passive scanning. */
+      if (band == NL80211_BAND_6GHZ) {
+        if (ch->center_freq < 5975u || ((ch->center_freq - 5975u) % 80u) != 0u) continue;
+      }
+      request->req.channels[request->req.n_channels++] = ch;
+    }
   }
   if (!request->req.n_channels) { kfree(request); return -EINVAL; }
   request->req.ie = (u8 *)request + ie_offset; request->req.ie_len = ie_bytes;

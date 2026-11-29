@@ -1834,7 +1834,7 @@ void runPhase2(WifiPlatform *p, unsigned mode)
     board.diagnostics = 0;
 
     static const struct nw_wifi_events events = {
-        rtOnScanDone, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
+        rtOnScanDone, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
     };
 
     nw_wifi_set_platform(&plat);
@@ -1982,9 +1982,10 @@ void runPhase2(WifiPlatform *p, unsigned mode)
                 lastScreenOff = screenOff;
                 nw_wifi_set_screen_off(screenOff ? 1 : 0);
                 if (scanTriggered && (p->wifiPmMask & 1u)) {
-                    /* Dynamic 802.11 STA PS: 100 ms inactivity screen-off, 80 ms screen-on (0 ms active TX/RX burst latency,
-                     * auto-sleeps on static reading/buffered video; WMI_STA_PS_RX_WAKE_POLICY_WAKE preserves inbound TCP/SSH). */
-                    nw_wifi_set_power_save(1, screenOff ? 100 : 80);
+                    /* Disable 802.11 STA PS while screen is ON (eliminates 100-405 ms DTIM wake
+                     * latency spikes during scrolling/image loads); keep 100 ms PS while screen OFF
+                     * so dark standby stays at 0.248 W with WoWLAN/MHI M3. */
+                    nw_wifi_set_power_save(screenOff ? 1 : 0, 100);
                 }
             }
 
@@ -1997,7 +1998,7 @@ void runPhase2(WifiPlatform *p, unsigned mode)
                        st.channels, p->pcieMsi.irq_count);
                 logWifiDiag(p, "ready4", false);
                 if (p->wifiPmMask & 2u) (void)setPcieAspmL1(p, true, true);
-                if (p->wifiPmMask & 1u) nw_wifi_set_power_save(1, screenOff ? 100 : 80);
+                if (p->wifiPmMask & 1u) nw_wifi_set_power_save(screenOff ? 1 : 0, 100);
                 if (mode >= 3u) {
                     netStart();
                 } else {
@@ -2080,7 +2081,7 @@ void runPhase2(WifiPlatform *p, unsigned mode)
                         netIdleSince = now;
                     }
                     const bool wantDarkLow = (screenOff && p->l1ssEnabled && stNow.state == 6u);
-                    const bool wantScreenIdleLow = (!screenOff && stNow.state == 6u && netIdleSince && (now - netIdleSince) >= 2500ull);
+                    const bool wantScreenIdleLow = (!screenOff && stNow.state == 6u && netIdleSince && (now - netIdleSince) >= 60000ull);
                     if (wantDarkLow) {
                         if (!darkFloorSince) darkFloorSince = now;
                         if (p->pcieFloorCur != 1u && (now - darkFloorSince) >= 1000ull)
@@ -2135,7 +2136,7 @@ void runPhase2(WifiPlatform *p, unsigned mode)
                 busyStreak = 0;
                 const unsigned waitMs = nw_wifi_wait_ms(screenOff ? 1000u : 200u);
                 if (waitMs) rtMsiWait(p, waitMs);
-            } else if ((++busyStreak & 7u) == 0u) {
+            } else if ((++busyStreak & 63u) == 0u) {
                 thread_yield_to_preemption();
             }
         }

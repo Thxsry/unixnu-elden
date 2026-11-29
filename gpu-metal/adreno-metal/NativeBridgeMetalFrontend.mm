@@ -4080,12 +4080,14 @@ static uint32_t scanoutCoverKey(IOSurfaceRef surface) {
 // their seed when composited into Notification Center / lock-screen transitions.
 static bool scanoutSeedBumpOn() {static const bool on=getenv("NATIVE_METAL_SCANOUT_SEED_BUMP")!=nullptr;return on;}
 static std::atomic<uint64_t> gSeedBumps{0},gSeedBumpUs{0},gSeedBumpMaxUs{0},gSeedBumpFails{0};
+static std::atomic<uint64_t> gStandingSeedInv{0},gStandingSeedReset{0},gStandingSeedCasFail{0};
 static void nbVerifyStanding(NBTexture *texture) {
  if(!texture || !texture->_externalStanding || !texture.surface)return;
  std::lock_guard<std::mutex> guard(gStandingSeedLock);
  const uint32_t seed=IOSurfaceGetSeed(texture.surface);
  const uint64_t want=(1ull<<32)|seed;
  if(texture->_standingState.load(std::memory_order_acquire)!=want) {
+  gStandingSeedInv++;
   nmb_texture_invalidate_standing(texture.handle);
   texture->_standingState.store(want,std::memory_order_release);
  }
@@ -4105,8 +4107,9 @@ static void scanoutSeedBump(NSSet *surfaces) {
    const uint32_t seedPost=IOSurfaceGetSeed(surface);
    if(seedPost==seedPre+1u) {
     uint64_t expected=(1ull<<32)|seedPre;
-    texture->_standingState.compare_exchange_strong(expected,(1ull<<32)|seedPost,std::memory_order_acq_rel);
+    if(!texture->_standingState.compare_exchange_strong(expected,(1ull<<32)|seedPost,std::memory_order_acq_rel))gStandingSeedCasFail++;
    } else if(seedPost!=seedPre) {
+    gStandingSeedReset++;
     texture->_standingState.store(0,std::memory_order_release);
    }
   } else {
@@ -9157,8 +9160,9 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
   if(nmb_device_pass_run_counts(prc)) {
    row("Lr rot %llu/%llu/%llu cmp %llu/%llu rej %llx pl %llu/%llu",(ull)prc[0],(ull)prc[1],(ull)prc[2],
     (ull)prc[3],(ull)prc[4],(ull)prc[5],(ull)prc[6],(ull)prc[7]);
-   row("Lrb end %llu/%llu/%llu/%llu m%llx stp %llu ut %llu in %llu rr %llu",(ull)prc[8],(ull)prc[9],(ull)prc[10],
-    (ull)prc[11],(ull)prc[12],(ull)prc[13],(ull)prc[14],(ull)prc[15],(ull)prc[16]);
+   row("Lrb end %llu/%llu/%llu/%llu m%llx stp %llu ut %llu in %llu rr %llu si %llu/%llu/%llu",(ull)prc[8],(ull)prc[9],(ull)prc[10],
+    (ull)prc[11],(ull)prc[12],(ull)prc[13],(ull)prc[14],(ull)prc[15],(ull)prc[16],
+    (ull)gStandingSeedInv.load(),(ull)gStandingSeedCasFail.load(),(ull)gStandingSeedReset.load());
   }
   // Textures over host pages at rows or offsets this GPU's linear images cannot take: how many, MiB, the largest and who made it.
   {

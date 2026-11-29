@@ -1,0 +1,165 @@
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+index 73f0b2e..1f342d5 100644
+--- a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+@@ -1693,11 +1693,14 @@ impl CommandBufferShared {
+             && state.faulted.is_empty()
+             && state.hang.is_none()
+             && !rebound;
+-        let ends = last && start < end && end == state.recorded.len() && clean && !unnamed;
++        let ends_base = last && start < end && end == state.recorded.len() && clean;
++        let ends = ends_base && !unnamed;
+         // Each shadow the end carries that it leaves no standing notes why
+-        // (`shadow_standing::Missed`).
++        // (`shadow_standing::Missed`). ExternalGuarded rotated scanout shadows are
++        // unheaped framebuffer-only IOSurfaces never bound by GPU address, so unnamed
++        // shader accesses elsewhere in the frame do not invalidate their standing.
+         let held = match (last, &state.shadow_carry) {
+-            (true, Some(carry)) => carry.standing_at_end(ends),
++            (true, Some(carry)) => carry.standing_at_end(ends, ends_base),
+             _ => Vec::new(),
+         };
+         let summaries = (state.recorded[start..end].iter()).map(|recorded| &recorded.summary);
+@@ -2212,7 +2215,8 @@ impl CommandBufferShared {
+         let wrote =
+             (state.recorded[..encoder].iter()).any(|recorded| recorded.summary.writes_any(&keys));
+         let standing = self.device.shared().standings.standing(copies);
+-        match (state.reaches_unnamed || wrote, standing) {
++        let blocked_unnamed = state.reaches_unnamed && !copies.standing.externally_guarded();
++        match (blocked_unnamed || wrote, standing) {
+             (false, Ok(stale)) => Ok(stale),
+             (true, standing) => Err((Unskipped::CommandBuffer, standing.err(), missed)),
+             (false, Err(let_go)) => Err((Unskipped::LetGo, Some(let_go), missed)),
+diff --git a/crates/metal2vulkan-runtime/src/encoder_fold.rs b/crates/metal2vulkan-runtime/src/encoder_fold.rs
+index 8feeb2b..f9cc46c 100644
+--- a/crates/metal2vulkan-runtime/src/encoder_fold.rs
++++ b/crates/metal2vulkan-runtime/src/encoder_fold.rs
+@@ -512,26 +512,70 @@ impl<K: Copy + Eq + Hash> FoldOrder<K> {
+     /// fenced writes, to every later access: what a recording that bypasses the per-command order
+     /// records first. `None` where none is left to order.
+     pub(crate) fn everything(&self) -> Option<Barrier> {
+-        let all = vk::PipelineStageFlags2::ALL_COMMANDS;
+         let mut src = Access::NONE;
+-        if self.fenced_open() {
++        let mut has_byte_write = self.fenced_open();
++        if has_byte_write {
+             src = src.union(self.fenced);
+         }
+         for prior in self.priors.values().flatten() {
+-            if !prior.write.is_empty() && !prior.visible.covers(Barrier::everything().dst) {
++            if !prior.write.is_empty() && matches!(prior.range, UseRange::Bytes(_)) {
++                has_byte_write = true;
++            }
++        }
++        let dst = if has_byte_write {
++            Barrier::everything().dst
++        } else {
++            // Every prior write in the folded group targeted a VkImage (never a buffer), and no
++            // fence is open. Images can never be read by DRAW_INDIRECT, CONDITIONAL_RENDERING,
++            // VERTEX_INPUT/INDEX_INPUT, or UNIFORM_READ, so omitting ALL_COMMANDS / ALL_GRAPHICS /
++            // DRAW_INDIRECT avoids Turnip's TU_STAGE_BV_CP (CP_WAIT_FOR_ME) stall and
++            // TU_ACCESS_CCHE_READ invalidation on A830.
++            image_only_dst()
++        };
++        let dst_stages = dst.stages;
++        for prior in self.priors.values().flatten() {
++            if !prior.write.is_empty() && !prior.visible.covers(dst) {
+                 src = src.union(prior.write);
+             }
+-            if !prior.reads.is_empty() && !prior.after_reads.contains(all) {
++            if !prior.reads.is_empty() && !prior.after_reads.contains(dst_stages) {
+                 src = src.union(Access::new(prior.reads, vk::AccessFlags2::NONE));
+             }
+         }
+-        (!src.is_empty()).then_some(Barrier {
+-            src,
+-            dst: Barrier::everything().dst,
+-        })
++        (!src.is_empty()).then_some(Barrier { src, dst })
+     }
+ }
+ 
++/// Destination access covering every Vulkan stage and access type that can legally read or write a
++/// `VkImage` (or write a buffer after an earlier read), intentionally excluding `ALL_COMMANDS`,
++/// `ALL_GRAPHICS`, `DRAW_INDIRECT`, `INDEX_INPUT`, `VERTEX_ATTRIBUTE_INPUT`, and `UNIFORM_READ`.
++#[inline]
++fn image_only_dst() -> Access {
++    Access::new(
++        vk::PipelineStageFlags2::VERTEX_SHADER
++            | vk::PipelineStageFlags2::TESSELLATION_CONTROL_SHADER
++            | vk::PipelineStageFlags2::TESSELLATION_EVALUATION_SHADER
++            | vk::PipelineStageFlags2::GEOMETRY_SHADER
++            | vk::PipelineStageFlags2::FRAGMENT_SHADER
++            | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
++            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
++            | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
++            | vk::PipelineStageFlags2::COMPUTE_SHADER
++            | vk::PipelineStageFlags2::ALL_TRANSFER
++            | vk::PipelineStageFlags2::TASK_SHADER_EXT
++            | vk::PipelineStageFlags2::MESH_SHADER_EXT,
++        vk::AccessFlags2::SHADER_SAMPLED_READ
++            | vk::AccessFlags2::SHADER_STORAGE_READ
++            | vk::AccessFlags2::SHADER_STORAGE_WRITE
++            | vk::AccessFlags2::COLOR_ATTACHMENT_READ
++            | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
++            | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
++            | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
++            | vk::AccessFlags2::INPUT_ATTACHMENT_READ
++            | vk::AccessFlags2::TRANSFER_READ
++            | vk::AccessFlags2::TRANSFER_WRITE,
++    )
++}
++
+ /// The stages of shaders: their storage and sampled accesses reach memory no use names (an
+ /// argument buffer's, a device address's).
+ const SHADER_STAGES: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::from_raw(
+diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
+index 8fbbe87..4797d0b 100644
+--- a/crates/metal2vulkan-runtime/src/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/shadow.rs
+@@ -4165,11 +4165,20 @@ impl ShadowCarry {
+     /// the next copy in that the standing serves moves alone; each other one noted as held in
+     /// part; else none, each noted as met by an end that records no standing
+     /// (`shadow_standing::Missed`).
+-    pub(super) fn standing_at_end(&self, ends: bool) -> Vec<(Arc<ShadowCopies>, Option<[u32; 4]>)> {
++    pub(super) fn standing_at_end(
++        &self,
++        ends: bool,
++        ends_external_guarded: bool,
++    ) -> Vec<(Arc<ShadowCopies>, Option<[u32; 4]>)> {
+         let mut held = Vec::new();
+         for carried in &self.entries {
+             let whole = carried.copies.covers(carried.held);
+-            match (ends, whole) {
++            let can_end = if carried.copies.standing.externally_guarded() {
++                ends_external_guarded
++            } else {
++                ends
++            };
++            match (can_end, whole) {
+                 (true, true) => held.push((Arc::clone(&carried.copies), carried.stale)),
+                 (true, false) => carried.copies.standing.missed(Missed::Partial),
+                 (false, _) => carried.copies.standing.missed(Missed::End),
+diff --git a/crates/metal2vulkan-runtime/src/shadow_standing.rs b/crates/metal2vulkan-runtime/src/shadow_standing.rs
+index 7769cc8..09d4d3b 100644
+--- a/crates/metal2vulkan-runtime/src/shadow_standing.rs
++++ b/crates/metal2vulkan-runtime/src/shadow_standing.rs
+@@ -322,7 +322,7 @@ impl Standings {
+         let Some(stood) = stood.as_ref() else {
+             return Err(LetGo::NeverStood);
+         };
+-        if stood.unnamed != watched.unnamed {
++        if !copies.standing.externally_guarded() && stood.unnamed != watched.unnamed {
+             return Err(LetGo::UnnamedSince);
+         }
+         let written = (stood.written.iter()).find(|(key, written)| {
+@@ -354,6 +354,9 @@ impl Standings {
+         let mut watched = self.watched();
+         if !watched.keys.is_empty() {
+             watched.unnamed += 1;
++            for known in watched.keys.values_mut() {
++                known.written += 1;
++            }
+         }
+     }
+ 

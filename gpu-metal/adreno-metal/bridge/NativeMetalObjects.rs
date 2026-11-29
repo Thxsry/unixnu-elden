@@ -379,6 +379,16 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         // Render imported surfaces and padded buffers directly under the board policy.
         options.policy.host_page_textures = metal2vulkan::device::HostPageTexturePolicy::InPlaceWrites;
         options.policy.pipeline_waits = metal2vulkan::device::PipelineWaitPolicy::Exact;
+        // Apple's trusted system render server (backboardd) runs QuartzCore Liquid Glass compute
+        // blur/imageblock shaders 8-20x per 120 Hz frame. Under UNTRUSTED policy, metal2vulkan
+        // injects software bounds-check CFG branches around every threadgroup/imageblock/BDA
+        // access (+64 SPIR-V words/store), costing 2.5-4.0 ms/frame on A830. Disable software
+        // guest containment/isolation for the trusted compositor alone while keeping hardware
+        // RobustImageAccess/RobustImageAccess2 enabled and third-party apps strictly UNTRUSTED.
+        if render_server && std::env::var("NATIVE_METAL_UNTRUSTED_COMPOSITOR").as_deref() != Ok("1") {
+            options.policy.containment = metal2vulkan::device::ContainmentPolicy::UnsafeOff;
+            options.policy.isolation = metal2vulkan::device::GuestIsolation::Off;
+        }
         // Render encoder calls are checked at the call and lowered on the device's lowering thread, so the program's thread does not
         // pay for them (the render server's main thread spent most of the plugin's CPU time lowering). A refusal only the lowering
         // finds fails the command buffer, naming the call. `metal-flow=` without bit 1 keeps the lowering at the call.

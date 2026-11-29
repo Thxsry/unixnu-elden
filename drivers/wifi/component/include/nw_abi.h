@@ -54,7 +54,37 @@ struct nw_bss_info {
 };
 enum { NW_STA_OFF, NW_STA_IDLE, NW_STA_SCANNING, NW_STA_AUTH, NW_STA_ASSOC, NW_STA_KEYS, NW_STA_UP };
 enum { NW_RES_OK = 0, NW_RES_NOT_FOUND = 1, NW_RES_TIMEOUT = 2, NW_RES_REJECTED = 3, NW_RES_BAD_KEY = 4, NW_RES_UNSUPPORTED = 5, NW_RES_FAILED = 6 };
-struct nw_wifi_status { uint32_t state; int32_t result; uint8_t bssid[6]; uint8_t ssid_len; uint8_t ssid[32]; uint32_t freq_mhz; int8_t signal_dbm; uint8_t mac[6]; uint32_t channels, tx_rate_100kbps; };
+enum {
+  NW_PHY_UNKNOWN = 0,
+  NW_PHY_11A     = 1,
+  NW_PHY_11B     = 2,
+  NW_PHY_11G     = 3,
+  NW_PHY_11N     = 4,
+  NW_PHY_11AC    = 5,
+  NW_PHY_11AX    = 6,
+  NW_PHY_11BE    = 7,
+};
+enum {
+  NW_CHAN_FLAG_DISABLED = 1u << 0,
+  NW_CHAN_FLAG_RADAR    = 1u << 1,
+  NW_CHAN_FLAG_NO_IR    = 1u << 2,
+  NW_CHAN_FLAG_PSC      = 1u << 3,
+};
+enum {
+  NW_CSUM_TX_IPV4     = 1u << 0,
+  NW_CSUM_TX_TCP4     = 1u << 1,
+  NW_CSUM_TX_UDP4     = 1u << 2,
+  NW_CSUM_TX_TCP6     = 1u << 3,
+  NW_CSUM_TX_UDP6     = 1u << 4,
+  NW_CSUM_RX_VERIFIED = 1u << 0,
+};
+struct nw_channel_info {
+  uint32_t freq_mhz;
+  uint32_t flags;      /* NW_CHAN_FLAG_* */
+  int32_t  max_power;
+  uint32_t band;       /* 0=2.4GHz, 1=5GHz, 3=6GHz (nl80211_band) */
+};
+struct nw_wifi_status { uint32_t state; int32_t result; uint8_t bssid[6]; uint8_t ssid_len; uint8_t ssid[32]; uint32_t freq_mhz; int8_t signal_dbm; uint8_t mac[6]; uint32_t channels, tx_rate_100kbps; uint32_t phy_mode, bw_mhz; };
 typedef int (*nw_packet_reader)(void *context, size_t offset, void *destination, size_t length);
 struct nw_wifi_events {
   void (*scan_done)(void);
@@ -64,11 +94,13 @@ struct nw_wifi_events {
   void (*rx_flush)(void);                          /* end of a bounded receive batch */
   void (*rx_packet)(void *context, size_t length, nw_packet_reader reader); /* synchronous borrowed fragments */
   void (*link_update)(const struct nw_wifi_status *status); /* cached peer signal changed */
+  void (*rx_packet_csum)(void *context, size_t length, nw_packet_reader reader, uint32_t csum_flags); /* optional HW csum status */
 };
 void nw_wifi_set_events(const struct nw_wifi_events *ev);
 int nw_wifi_scan(const uint8_t *ssid, size_t len);                       /* ssid may be NULL (all networks) */
 int nw_wifi_scan_frequencies(const uint8_t *ssid, size_t len, const uint32_t *freqs, size_t count);
 void nw_wifi_abort_scan(void);
+int nw_wifi_supported_channels(struct nw_channel_info *out, size_t max_count); /* non-disabled channels across 2.4/5/6 GHz */
 int nw_wifi_bss_count(void);
 int nw_wifi_bss_get(int i, struct nw_bss_info *out);                     /* 0 on success */
 int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen);   /* pass NULL: open network */
@@ -77,10 +109,15 @@ void nw_wifi_power(int enabled);                  /* queue radio on/off on the w
 void nw_wifi_set_power_save(int enabled, int timeout_ms); /* queue 802.11 STA PS on the wireless worker */
 void nw_wifi_set_screen_off(int screen_off);              /* throttle idle link polling while display is off */
 void nw_wifi_pm_stats(char *text, int size);              /* MHI M0/M2/M3 and STA PS snapshot */
+void nw_wifi_set_ipv4(uint32_t ipv4_be);                  /* supply en0 IPv4 addr (network order) for WoW ARP offload */
+void nw_wifi_pm_config(uint32_t wow_flags, uint32_t extra_events, uint32_t pat_mask);
+int nw_wifi_pm_suspend(int enable_wow_wake);              /* worker-only: enter WoWLAN + MHI M3 (0 on success) */
+int nw_wifi_pm_resume(void);                              /* worker-only: exit MHI M3 + WoWLAN (0 on success) */
 int nw_wifi_tx(const uint8_t *eth, size_t len);                          /* 0 queued */
 /* A successful queue takes ownership; release runs once on the wireless worker.
  * A rejected queue leaves ownership with the caller. No payload copy here. */
 int nw_wifi_tx_packet(void *context, size_t length, nw_packet_reader reader, void (*release)(void *));
+int nw_wifi_tx_packet_csum(void *context, size_t length, nw_packet_reader reader, void (*release)(void *), uint32_t csum_flags);
 void nw_wifi_status_get(struct nw_wifi_status *st);
 void nw_wifi_tx_reasons(char *text, int size);                          /* the driver's transmit completion counts, as text */
 void nw_wifi_link_state(char *text, int size); /* worker only; reads cached peer rates, no firmware request */

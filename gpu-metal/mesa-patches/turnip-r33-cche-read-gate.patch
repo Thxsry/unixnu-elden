@@ -1,0 +1,30 @@
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 60ad3a8..79f92aa 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -5845,7 +6206,24 @@ vk2tu_access(VkAccessFlags2 flags, VkAccessFlags3KHR flags2,
+          mask |= TU_ACCESS_UCHE_INCOHERENT_READ;
+       else
+          mask |= TU_ACCESS_UCHE_READ;
+-      mask |= TU_ACCESS_CCHE_READ;
++      /* Only invalidate CCHE when constant/uniform/legacy/input/vertex reads are requested;
++       * pure sampled/storage shader reads (compute blur chains) go through UCHE alone. */
++      if (gfx_read_access(flags, stages,
++                          VK_ACCESS_2_INDEX_READ_BIT |
++                          VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
++                          VK_ACCESS_2_UNIFORM_READ_BIT |
++                          VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
++                          VK_ACCESS_2_SHADER_READ_BIT |
++                          VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR |
++                          VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,
++                          VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
++                          VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
++                          VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
++                          VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
++                          VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR |
++                          SHADER_STAGES)) {
++         mask |= TU_ACCESS_CCHE_READ;
++      }
+    }
+ 
+    if (gfx_read_access(flags, stages,

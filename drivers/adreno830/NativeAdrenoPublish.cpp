@@ -1054,7 +1054,7 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
     const bool touch_protect=!orient_active && (adreno830_dcvs_touch_active()!=0u);
     const uint64_t throttle_limit_us=!focal_ui
         ?(light_non_focal?8000u:(touch_protect?380000u:(orient_active?120000u:160000u)))
-        :(super_heavy_focal?((touch_protect || orient_active)?150000u:80000u):16000u);
+        :(super_heavy_focal?(orient_active?150000u:550000u):16000u);
     uint32_t retry_wait_us=0;
     const IOReturn status=NativeAdrenoSubmitWithRetry(
         [&](uint32_t *retry_fence)->IOReturn {

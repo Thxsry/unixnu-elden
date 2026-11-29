@@ -86,9 +86,13 @@ static void do_scan(const u8 *ssid, u8 len) {
   struct ieee80211_scan_request *rq = lx_alloc(sizeof *rq + sizeof(struct ieee80211_channel *) * n + 2 * sizeof(struct cfg80211_ssid), 1); if (!rq) return;
   struct cfg80211_ssid *ss = (struct cfg80211_ssid *)((u8 *)rq + sizeof *rq + sizeof(struct ieee80211_channel *) * n);
   int k = 0;
-  /* 6 GHz is left out: the system is never offered its channels, and its 59 passive channels were most of an 11 s scan */
-  for (int b = 0; b < NUM_NL80211_BANDS; b++) { struct ieee80211_supported_band *sb = g_hw->wiphy->bands[b]; if (!sb || b == NL80211_BAND_6GHZ) continue;
-    for (int i = 0; i < sb->n_channels; i++) if (!(sb->channels[i].flags & IEEE80211_CHAN_DISABLED)) rq->req.channels[k++] = &sb->channels[i]; }
+  /* Include 2.4 GHz, 5 GHz (including DFS), and 6 GHz PSC channels (5975 + 80*k). */
+  for (int b = 0; b < NUM_NL80211_BANDS; b++) { struct ieee80211_supported_band *sb = g_hw->wiphy->bands[b]; if (!sb) continue;
+    for (int i = 0; i < sb->n_channels; i++) {
+      if (sb->channels[i].flags & IEEE80211_CHAN_DISABLED) continue;
+      if (b == NL80211_BAND_6GHZ && (sb->channels[i].center_freq < 5975u || ((sb->channels[i].center_freq - 5975u) % 80u) != 0u)) continue;
+      rq->req.channels[k++] = &sb->channels[i];
+    } }
   rq->req.n_channels = k; rq->req.wiphy = g_hw->wiphy; rq->req.flags = 0;
   rq->req.n_ssids = 0; ss[rq->req.n_ssids].ssid_len = 0; rq->req.n_ssids++;      /* the wildcard: every network answers */
   if (len) { memcpy(ss[1].ssid, ssid, len); ss[1].ssid_len = len; rq->req.n_ssids++; }

@@ -228,7 +228,7 @@
 -				else if (max_pct0 >= 55u || b0_heavy >= 1u || (now < wi_until && b0 >= 2u)) { want0 = 9u; } /* 2227 MHz */
 -				else if (max_pct0 >= 35u || b0 >= 2u || (now < wi_until && (b0 >= 1u || now < flip_until))) { want0 = 7u; } /* 1786 MHz */
 +				else if (max_pct0 >= 55u || b0_heavy >= 1u) { want0 = 9u; }       /* 2227 MHz */
-+				else if (max_pct0 >= 35u || b0 >= 2u || (now < flip_until && (b0 >= 1u || max_pct0 >= 20u))) { want0 = 8u; } /* 1997 MHz */
++				else if (max_pct0 >= 35u || b0 >= 2u || now < flip_until) { want0 = (b0 >= 1u || max_pct0 >= 20u) ? 9u : 7u; } /* 1786-2227 MHz active flip floor */
  				else if (max_pct0 >= 20u || now < act0_until) { want0 = 5u; }     /* 1382 MHz */
 +				else if (now >= flip_until + 1000ull && max_pct0 < 10u) { want0 = 2u; } /* 768 MHz static reading */
  				else { want0 = 3u; }                                              /*  960 MHz floor */
@@ -246,7 +246,7 @@
  			else if (now < act1_until) { want1 = 4u; }        /* 1958 MHz efficient Prime step */
  			else if (now < boot_until && b1 > 0u) { want1 = 5u; } /* 2246 MHz early boot only when Prime busy */
 -			else if (now < flip_until && b1 > 0u) { want1 = (b1_heavy > 0u) ? 8u : 4u; } /* 1958-2842 MHz only when Prime busy */
-+			else if (now < flip_until && b1 > 0u) { want1 = (b1_heavy > 0u) ? 9u : 6u; } /* 2438-3072 MHz when Prime busy on flips */
++			else if (now < flip_until && !cur_scr_off) { want1 = (b1_heavy > 0u || max_pct1 >= 35u) ? 10u : ((b1 > 0u || max_pct1 >= 10u) ? 8u : 6u); } /* 2438-3283 MHz active 120 Hz Prime floor */
  		} else {
  			if (now < touch_until) { want0 = boost0; want1 = boost1; }
  			else if (now < boot_until) { want0 = boot0; want1 = boot1; }

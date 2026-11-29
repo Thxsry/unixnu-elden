@@ -1,0 +1,74 @@
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+index be4c5d6..d0fdd76 100644
+--- a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+@@ -2453,7 +2453,7 @@ impl State {
+     pub(super) fn shadows_to_carry(&mut self) -> ShadowCarry {
+         let mut carry = self.shadow_carry.take().unwrap_or_default();
+         if self.batches.all().len() != self.carry_batches || self.batches.signals_pending() {
+-            carry.clear();
++            carry.clear_unguarded();
+         }
+         carry
+     }
+@@ -2483,7 +2483,7 @@ impl State {
+     /// (`shadow::ShadowCarry`).
+     pub(super) fn shadows_not_carried(&mut self) {
+         if let Some(carry) = &mut self.shadow_carry {
+-            carry.clear();
++            carry.clear_unguarded();
+         }
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+index 1f342d5..956576e 100644
+--- a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+@@ -1695,12 +1695,14 @@ impl CommandBufferShared {
+             && !rebound;
+         let ends_base = last && start < end && end == state.recorded.len() && clean;
+         let ends = ends_base && !unnamed;
++        let ends_external_guarded = last && end > 0 && end == state.recorded.len() && clean;
+         // Each shadow the end carries that it leaves no standing notes why
+         // (`shadow_standing::Missed`). ExternalGuarded rotated scanout shadows are
+         // unheaped framebuffer-only IOSurfaces never bound by GPU address, so unnamed
+-        // shader accesses elsewhere in the frame do not invalidate their standing.
++        // shader accesses elsewhere in the frame do not invalidate their standing, and
++        // trailing signal/wait-only batches do not drop standing from earlier encoders.
+         let held = match (last, &state.shadow_carry) {
+-            (true, Some(carry)) => carry.standing_at_end(ends, ends_base),
++            (true, Some(carry)) => carry.standing_at_end(ends, ends_external_guarded),
+             _ => Vec::new(),
+         };
+         let summaries = (state.recorded[start..end].iter()).map(|recorded| &recorded.summary);
+diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
+index 4797d0b..38f7f26 100644
+--- a/crates/metal2vulkan-runtime/src/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/shadow.rs
+@@ -3981,9 +3981,11 @@ impl<M> ShadowSync<M> {
+     /// commands from here on read another writer's bytes, which each texture copies in again to
+     /// hold, and its later encoders take none of the images this one leaves (`ShadowCarry`).
+     pub(super) fn not_carried(&mut self) {
+-        self.carry.clear();
++        self.carry.clear_unguarded();
+         for entry in &mut self.entries {
+-            entry.lose(Lost::Written);
++            if !entry.copies.standing.externally_guarded() {
++                entry.lose(Lost::Written);
++            }
+         }
+     }
+ 
+@@ -4139,6 +4141,12 @@ impl ShadowCarry {
+         self.drop_where(|_| true);
+     }
+ 
++    /// Carry no unguarded shadow on, preserving externally guarded shadows (rotated scanout
++    /// framebuffers whose external writers are checked via IOSurface seed at submit).
++    pub(super) fn clear_unguarded(&mut self) {
++        self.drop_where(|carried| !carried.copies.standing.externally_guarded());
++    }
++
+     /// Carry no further the images of `copies` (`texture/faces.rs`: a texture's turn to its other
+     /// face moves its truth).
+     pub(super) fn drop_copies(&mut self, copies: &[Arc<ShadowCopies>]) {

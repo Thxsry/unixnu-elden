@@ -8,10 +8,13 @@
 #include "nw_events.h"
 
 #define UI_BSS_MAX 128
+#define UI_CHAN_MAX 256
 static spinlock_t boundary_lock;
 static struct nw_wifi_status status;
 static struct nw_bss_info *bsses;
 static unsigned bss_count, rx_drops;
+static struct nw_channel_info supported_chans[UI_CHAN_MAX];
+static unsigned supported_chan_count;
 struct ui_request { unsigned operation, frequency; u32 scan_freqs[32]; u8 scan_freq_count; u8 ssid[32], ssid_length, bssid[6], has_bssid; char password[64]; u8 password_length, enabled; };
 static struct ui_request ui;
 static struct { bool pending, enabled; unsigned revision; } radio;
@@ -20,7 +23,7 @@ static u64 scan_deadline;
 static bool scan_waiting;
 static u64 join_deadline;
 static bool join_waiting;
-struct tx_packet { struct tx_packet *next; unsigned length, epoch; void *context; nw_packet_reader reader; void (*release)(void *); u8 bytes[]; };
+struct tx_packet { struct tx_packet *next; unsigned length, epoch; uint32_t csum_flags; void *context; nw_packet_reader reader; void (*release)(void *); u8 bytes[]; };
 static struct tx_packet *tx_head, *tx_tail;
 static unsigned tx_count, tx_bytes, epoch;
 static bool stopping;
@@ -73,7 +76,12 @@ static int input(struct net_device *dev, struct sk_buff *packet) {
   (void)dev;
   if (!skb_mac_header_was_set(packet) || skb_headroom(packet) < ETH_HLEN ||
       skb_mac_header(packet) != packet->data - ETH_HLEN) { rx_drops++; kfree_skb(packet); return -EINVAL; }
+  const uint32_t csum_flags = (packet->ip_summed == CHECKSUM_UNNECESSARY) ? NW_CSUM_RX_VERIFIED : 0u;
   skb_push(packet, ETH_HLEN);
+  if (nw_events.rx_packet_csum) {
+    nw_wifi_stats.frames++; nw_events.rx_packet_csum(packet, packet->len, packet_read, csum_flags);
+    kfree_skb(packet); return 0;
+  }
   if (nw_events.rx_packet) {
     nw_wifi_stats.frames++; nw_events.rx_packet(packet, packet->len, packet_read);
     kfree_skb(packet); return 0;
@@ -86,15 +94,36 @@ static int input(struct net_device *dev, struct sk_buff *packet) {
 static void input_flush(struct net_device *dev) { (void)dev; if (nw_events.rx_flush) nw_events.rx_flush(); }
 static void ready(struct net_device *dev) {
   dev->input = input; dev->input_flush = input_flush;
+  struct wiphy *wiphy = dev->ieee80211_ptr->wiphy;
   lx_shared_spin_lock(&boundary_lock);
   memcpy(status.mac, dev->dev_addr, ETH_ALEN); status.state = NW_STA_IDLE;
-  status.channels = ieee80211_get_num_supported_channels(dev->ieee80211_ptr->wiphy);
+  status.channels = ieee80211_get_num_supported_channels(wiphy);
+  supported_chan_count = 0;
+  for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {
+    struct ieee80211_supported_band *sb = wiphy->bands[band];
+    if (!sb) continue;
+    for (unsigned i = 0; i < sb->n_channels && supported_chan_count < UI_CHAN_MAX; i++) {
+      struct ieee80211_channel *ch = &sb->channels[i];
+      if (ch->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ)) continue;
+      struct nw_channel_info *dst = &supported_chans[supported_chan_count++];
+      dst->freq_mhz = ch->center_freq;
+      dst->max_power = ch->max_power;
+      dst->band = band;
+      dst->flags = 0u;
+      if (ch->flags & IEEE80211_CHAN_RADAR) dst->flags |= NW_CHAN_FLAG_RADAR;
+      if (ch->flags & IEEE80211_CHAN_NO_IR) dst->flags |= NW_CHAN_FLAG_NO_IR;
+      if (band == NL80211_BAND_6GHZ && ch->center_freq >= 5975u && ((ch->center_freq - 5975u) % 80u) == 0u)
+        dst->flags |= NW_CHAN_FLAG_PSC;
+    }
+  }
   lx_shared_spin_unlock(&boundary_lock);
-  nw_wifi_hw_ready(wiphy_to_ieee80211_hw(dev->ieee80211_ptr->wiphy));
+  nw_wifi_hw_ready(wiphy_to_ieee80211_hw(wiphy));
   nw_wifi_stats.stage = 4;
 }
 static void clear_connection(unsigned state) {
   status.tx_rate_100kbps = 0;
+  status.phy_mode = NW_PHY_UNKNOWN;
+  status.bw_mhz = 0;
   status.state = state; memset(status.bssid, 0, sizeof(status.bssid));
   status.ssid_len = 0; memset(status.ssid, 0, sizeof(status.ssid)); status.freq_mhz = 0; status.signal_dbm = 0;
 }
@@ -267,6 +296,17 @@ void nw_wifi_power(int enabled) {
   if (scan_waiting) { scan_waiting = false; scan_ack_pending = true; }
   clear_connection(enabled ? NW_STA_IDLE : NW_STA_OFF); epoch++; lx_shared_spin_unlock(&boundary_lock);
 }
+int nw_wifi_supported_channels(struct nw_channel_info *out, size_t max_count) {
+  lx_shared_spin_lock(&boundary_lock);
+  unsigned count = supported_chan_count;
+  if (out && max_count > 0) {
+    unsigned copy = count < max_count ? count : (unsigned)max_count;
+    memcpy(out, supported_chans, copy * sizeof(*out));
+    count = copy;
+  }
+  lx_shared_spin_unlock(&boundary_lock);
+  return (int)count;
+}
 int nw_wifi_bss_count(void) { lx_shared_spin_lock(&boundary_lock); unsigned count = bss_count; lx_shared_spin_unlock(&boundary_lock); return count; }
 int nw_wifi_bss_get(int index, struct nw_bss_info *out) {
   if (!out) return -EINVAL; lx_shared_spin_lock(&boundary_lock);
@@ -277,6 +317,14 @@ void nw_wifi_status_get(struct nw_wifi_status *out) { lx_shared_spin_lock(&bound
 void nw_mainline_rate_update(const u8 *bssid, unsigned rate) {
   lx_shared_spin_lock(&boundary_lock);
   if (status.state == NW_STA_UP && ether_addr_equal(status.bssid, bssid)) status.tx_rate_100kbps = rate;
+  lx_shared_spin_unlock(&boundary_lock);
+}
+void nw_mainline_phy_update(const u8 *bssid, unsigned phy_mode, unsigned bw_mhz) {
+  lx_shared_spin_lock(&boundary_lock);
+  if (status.state == NW_STA_UP && ether_addr_equal(status.bssid, bssid)) {
+    status.phy_mode = phy_mode;
+    status.bw_mhz = bw_mhz;
+  }
   lx_shared_spin_unlock(&boundary_lock);
 }
 void nw_mainline_signal_update(const u8 *bssid, int signal) {
@@ -306,12 +354,64 @@ int nw_wifi_tx(const u8 *bytes, size_t length) {
   if (!packet) return -ENOMEM;
   packet->length = length; memcpy(packet->bytes, bytes, length); return queue_packet(packet);
 }
-int nw_wifi_tx_packet(void *context, size_t length, nw_packet_reader reader, void (*release)(void *)) {
+int nw_wifi_tx_packet_csum(void *context, size_t length, nw_packet_reader reader, void (*release)(void *), uint32_t csum_flags) {
   if (!context || !reader || !release || length < ETH_HLEN || length > 2000) return -EINVAL;
   struct tx_packet *packet = lx_alloc(sizeof(*packet), 1);
   if (!packet) return -ENOMEM;
-  packet->length = length; packet->context = context; packet->reader = reader; packet->release = release;
+  packet->length = length; packet->csum_flags = csum_flags; packet->context = context; packet->reader = reader; packet->release = release;
   return queue_packet(packet);
+}
+int nw_wifi_tx_packet(void *context, size_t length, nw_packet_reader reader, void (*release)(void *)) {
+  return nw_wifi_tx_packet_csum(context, length, reader, release, 0u);
+}
+static u16 ipv4_hdr_csum(const u8 *ip, unsigned ihl) {
+  u32 sum = 0;
+  for (unsigned i = 0; i < ihl; i += 2u) {
+    if (i == 10u) continue;
+    sum += ((u32)ip[i] << 8) | (u32)ip[i + 1u];
+  }
+  while (sum >> 16) sum = (sum & 0xffffu) + (sum >> 16);
+  return (u16)(~sum & 0xffffu);
+}
+static void apply_tx_csum_offload(struct sk_buff *packet, uint32_t csum_flags) {
+  packet->ip_summed = CHECKSUM_NONE;
+  if (!csum_flags || packet->len < ETH_HLEN + 20u) return;
+  u8 *eth = packet->data;
+  const u16 ethertype = ((u16)eth[12] << 8) | (u16)eth[13];
+  if (ethertype == 0x0800u && (csum_flags & (NW_CSUM_TX_IPV4 | NW_CSUM_TX_TCP4 | NW_CSUM_TX_UDP4))) {
+    u8 *ip = eth + ETH_HLEN;
+    const unsigned ihl = (unsigned)(ip[0] & 0x0fu) * 4u;
+    if ((ip[0] >> 4) != 4u || ihl < 20u || ETH_HLEN + ihl > packet->len) return;
+    const u16 frag = ((u16)ip[6] << 8) | (u16)ip[7];
+    const u8 proto = ip[9];
+    const unsigned l4_off = ETH_HLEN + ihl;
+    if (!(frag & 0x3fffu) &&
+        ((proto == 6u && (csum_flags & NW_CSUM_TX_TCP4) && l4_off + 20u <= packet->len) ||
+         (proto == 17u && (csum_flags & NW_CSUM_TX_UDP4) && l4_off + 8u <= packet->len))) {
+      skb_set_transport_header(packet, (int)l4_off);
+      packet->csum_start = (u16)l4_off;
+      packet->csum_offset = (proto == 6u) ? 16u : 6u;
+      packet->ip_summed = CHECKSUM_PARTIAL;
+    } else if (csum_flags & NW_CSUM_TX_IPV4) {
+      /* Fallback for ICMP/GRE/fragmented IPv4 when XNU left ip_sum zero for IFNET_CSUM_IP. */
+      const u16 csum = ipv4_hdr_csum(ip, ihl);
+      ip[10] = (u8)(csum >> 8);
+      ip[11] = (u8)(csum & 0xffu);
+    }
+  } else if (ethertype == 0x86ddu && (csum_flags & (NW_CSUM_TX_TCP6 | NW_CSUM_TX_UDP6)) &&
+             packet->len >= ETH_HLEN + 40u) {
+    const u8 *ip6 = eth + ETH_HLEN;
+    if ((ip6[0] >> 4) != 6u) return;
+    const u8 nxt = ip6[6];
+    const unsigned l4_off = ETH_HLEN + 40u;
+    if ((nxt == 6u && (csum_flags & NW_CSUM_TX_TCP6) && l4_off + 20u <= packet->len) ||
+        (nxt == 17u && (csum_flags & NW_CSUM_TX_UDP6) && l4_off + 8u <= packet->len)) {
+      skb_set_transport_header(packet, (int)l4_off);
+      packet->csum_start = (u16)l4_off;
+      packet->csum_offset = (nxt == 6u) ? 16u : 6u;
+      packet->ip_summed = CHECKSUM_PARTIAL;
+    }
+  }
 }
 static void transmit(void) {
   u64 started = lx_now_ns();
@@ -332,7 +432,8 @@ static void transmit(void) {
       }
       if (packet) {
         packet->dev = dev; packet->protocol = get_unaligned((__be16 *)(packet->data + 12));
-        skb_reset_mac_header(packet); skb_set_network_header(packet, ETH_HLEN); packet->ip_summed = CHECKSUM_NONE;
+        skb_reset_mac_header(packet); skb_set_network_header(packet, ETH_HLEN);
+        apply_tx_csum_offload(packet, item->csum_flags);
         dev_queue_xmit(packet);
       }
     }
