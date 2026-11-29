@@ -32,6 +32,7 @@ namespace {
 
 static constexpr uint32_t kHapticsAbiVersion = 2u;
 static constexpr char kHapticsEntitlement[] = "com.elden.haptics.control";
+static constexpr char kAudiomxdEntitlement[] = "com.apple.private.audio.driver-host";
 
 struct HapticsP2State {
     IOLock              *qLock;
@@ -78,7 +79,9 @@ static bool callerAuthorized(void)
     if (kauth_cred_issuser(kauth_cred_get())) {
         return true;
     }
-    return IOTaskHasEntitlement(current_task(), kHapticsEntitlement) != FALSE;
+    task_t task = current_task();
+    return IOTaskHasEntitlement(task, kHapticsEntitlement) != FALSE ||
+           IOTaskHasEntitlement(task, kAudiomxdEntitlement) != FALSE;
 }
 
 static void publishIoService(HapticsP2State *p2)
