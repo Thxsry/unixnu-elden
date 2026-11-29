@@ -21,6 +21,10 @@
 #   ELDEN_GPUADDON         Path to assembled system.gpuaddon (matching kernel SHA-256 pin)
 #   ELDEN_PHASE2_SCRIPTS   Directory containing build_phase2_image.py & verify_phase2_artifact.py
 #   ELDEN_DATA_UUID        Your TB322FC APFS Data volume UUID (never commit real UUIDs)
+#   ELDEN_UNIQUE_CHIP_ID   Per-unit 64-bit hex /chosen/unique-chip-id (unique MAC/BD_ADDR/UDID/AES keys)
+#   ELDEN_SKU_RAM_GB       Physical RAM SKU: 12 (memory-class=7) or 16 (memory-class=8, default)
+#   ELDEN_BASE_PAYLOAD     Optional base FAT32 payload.img template for pack_elden_system_gpu.py
+#   STRICT_FW_HASHES       Set to 1 to enforce bit-exact ZUXOS 1.5.10.259 firmware hashes (default: 0)
 #   ELDEN_OUT_DIR          Output directory for payload.img and ram.img
 #   ELDEN_CLANG            LLVM 20 clang binary for BootShim assembly
 #
@@ -38,7 +42,7 @@ for arg in "$@"; do
     --dry-run) DRY_RUN=1 ;;
     --skip-kernel) SKIP_KERNEL=1 ;;
     -h|--help)
-      sed -n '2,25p' "$0"
+      sed -n '2,30p' "$0"
       exit 0
       ;;
     *)
@@ -60,11 +64,14 @@ mapping = {
     'ELDEN_IPSW_DIR': paths.get('ipsw_dir'),
     'ELDEN_FW_DIR': paths.get('firmware_dir'),
     'ELDEN_OUT_DIR': paths.get('out_dir'),
+    'ELDEN_BASE_PAYLOAD': paths.get('base_payload'),
     'ELDEN_CLANG': paths.get('llvm_clang'),
     'ELDEN_DATA_UUID': dev.get('data_volume_uuid'),
+    'ELDEN_UNIQUE_CHIP_ID': dev.get('unique_chip_id'),
+    'ELDEN_SKU_RAM_GB': dev.get('sku_ram_gb'),
 }
 for k, v in mapping.items():
-    if v:
+    if v is not None and str(v) != '':
         print(f': "${{{k}:={shlex.quote(str(v))}}}"')
 PY
   )"
@@ -88,14 +95,30 @@ DONOR="${IPSW_DIR}/decompressed/kernelcache.im4p.decompressed"
 KWORK="${STAGE}/out/elden/ipados-27.2.1-24B156/elden-ufs_ipados27_display"
 BOOT_LIMIT=100663296
 
+STRICT_FW_HASHES="${STRICT_FW_HASHES:-0}"
+SKU_RAM_GB="${ELDEN_SKU_RAM_GB:-16}"
+case "$SKU_RAM_GB" in
+  12) MEM_CLASS=7 ;;
+  16) MEM_CLASS=8 ;;
+  *)
+    echo "ERROR: unsupported ELDEN_SKU_RAM_GB=${SKU_RAM_GB} (expected 12 or 16)" >&2
+    exit 2
+    ;;
+esac
+
 mkdir -p "$CANDIDATE" "$STAGE"
 
 echo "=== 0. Verify vendor firmware & generate build-time Adreno 830 firmware header ==="
-python3 "${REPO_ROOT}/tools/gen-firmware-headers.py" \
-  --fw-dir "$FW_DIR" \
-  --manifest "${REPO_ROOT}/manifests/firmware-hashes.json" \
-  --out "${REPO_ROOT}/drivers/adreno830/EldenAdreno830MetalFirmware.h" \
+FW_GEN_ARGS=(
+  --fw-dir "$FW_DIR"
+  --manifest "${REPO_ROOT}/manifests/firmware-hashes.json"
+  --out "${REPO_ROOT}/drivers/adreno830/EldenAdreno830MetalFirmware.h"
   --check-vendor
+)
+if [ "$STRICT_FW_HASHES" = "1" ]; then
+  FW_GEN_ARGS+=(--strict-hashes)
+fi
+python3 "${REPO_ROOT}/tools/gen-firmware-headers.py" "${FW_GEN_ARGS[@]}"
 
 for req in "$DONOR" "$UEFI_FD" "${PLUGIN}/libvulkan_freedreno.dylib"; do
   if [ ! -f "$req" ]; then
@@ -140,7 +163,9 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "  DONOR:       $DONOR"
   echo "  UEFI_FD:     $UEFI_FD"
   echo "  PLUGIN:      $PLUGIN"
-  echo "  CANDIDATE:   $CANDIDATE (boot_a limit: ${BOOT_LIMIT} B / 96 MiB)"
+  echo "  SKU_RAM_GB:  ${SKU_RAM_GB} GB (device-perf-memory-class=${MEM_CLASS})"
+  echo "  CHIP_ID:     ${ELDEN_UNIQUE_CHIP_ID:-<base-payload default; set ELDEN_UNIQUE_CHIP_ID per unit>}"
+  echo "  CANDIDATE:   $CANDIDATE (boot_a/boot_b active-slot limit: ${BOOT_LIMIT} B / 96 MiB)"
   exit 0
 fi
 
@@ -206,9 +231,10 @@ while IFS= read -r line; do
 done < <(python3 -c 'import json,sys; [print(f["dt_entry"]) for f in json.load(open(sys.argv[1]))["fixups"]]' \
   "${REPO_ROOT}/drivers/bluetooth-p2/bluetoothd-fixups-24b156.json")
 
-# Round 37: 33/64 text-fixups (6 base + 20 bluetoothd + 7 UX), native stock HEIC wallpapers
-# (--no-wallpaper-png), native ADT product-description, 55-kext prelink (+FairPlayIOKit),
+# Round 37+: 35/64 text-fixups (6 base + 20 bluetoothd + 7 UX + 2 Camera P1 DSC), native stock HEIC
+# wallpapers (--no-wallpaper-png), native ADT product-description, 55-kext prelink (+FairPlayIOKit),
 # SoftwareAES 0x899/0x89c/0x8a4 + native_aes_format_diag (elden-software-aes=1), ADT /chosen/vmm-hide,
+# multi-SKU RAM memory-class (12 GB -> 7, 16 GB -> 8), per-unit /chosen/unique-chip-id,
 # authenticated GET /fairplay (v37 AppSync), and USE_GPU_V2=0 production v35b-bundle default.
 PACK_ARGS=(
   --wallpaper-class-d --wide-gpu --display-profile gpu-120 --reserve-dpu-buffer --reserve-audio-dma --gpu-opp 7
@@ -235,9 +261,9 @@ PACK_ARGS=(
   --chosen-u32 "elden-sd=${SD_MODE}"
   --chosen-str "vmm-hide=${VMM_HIDE_LIST}"
   --chosen-hex housing-color=0200000000000000010000002e2c2e00
+  --memory-class "${MEM_CLASS}"
   --product-u32 udid-version=2
   --product-u32 device-color-policy=0
-  --product-u32 device-perf-memory-class=8
   --product-u32 ui-background-quality=100
   --product-u32 ui-weather-quality=100
   --product-u32 medusa-overlay-app-capability=1
@@ -267,8 +293,17 @@ PACK_ARGS=(
   --text-fixup dyld_shared_cache_arm64e.44,6613ca4,67b55794,1f2003d5
   --text-fixup dyld_shared_cache_arm64e.11,2c72c,3f000094,c0038052
   --text-fixup dyld_shared_cache_arm64e.38,463fd54,082141f9,081541f9
+  # Camera P1 (24B156 DSC 4-byte verified text-fixups for AVFoundation/CMIO camera metadata & routing):
+  --text-fixup dyld_shared_cache_arm64e.13,1e8fe4,00014739,00008052
+  --text-fixup dyld_shared_cache_arm64e.13,57facc,73e21c91,73421d91
 )
 
+[ -n "${ELDEN_BASE_PAYLOAD:-}" ] && PACK_ARGS+=(--base-payload "$ELDEN_BASE_PAYLOAD")
+if [ -n "${ELDEN_UNIQUE_CHIP_ID:-}" ]; then
+  PACK_ARGS+=(--unique-chip-id "$ELDEN_UNIQUE_CHIP_ID")
+else
+  echo "WARN: ELDEN_UNIQUE_CHIP_ID is unset; set a per-unit 64-bit hex ID in local.toml to avoid shared MAC/BD_ADDR/UDID/AES keys." >&2
+fi
 [ "$NO_WALLPAPER_PNG" = "1" ] && PACK_ARGS+=(--no-wallpaper-png)
 if [ "$NO_ABOUT_OVERLAY" = "1" ]; then
   PACK_ARGS+=(--product-str "product-description=iPad Pro 13-inch (M5)")
@@ -285,16 +320,16 @@ python3 -B "${REPO_ROOT}/tools/pack_elden_system_gpu.py" "$CANDIDATE" "${KWORK}/
 cp -f "${REPO_ROOT}/configs/unixnu.toml.release.example" "${CANDIDATE}/unixnu.toml"
 mcopy -o -i "${CANDIDATE}/payload.img" "${CANDIDATE}/unixnu.toml" ::EFI/UniXNU/unixnu.toml
 
-echo "=== 5. Assemble Android boot v4 ram.img & enforce <= 96 MiB boot_a limit ==="
+echo "=== 5. Assemble Android boot v4 ram.img & enforce <= 96 MiB boot_a/boot_b (active slot) limit ==="
 PHASE2_SCRIPTS="${ELDEN_PHASE2_SCRIPTS:?Set ELDEN_PHASE2_SCRIPTS to directory containing build_phase2_image.py}"
 python3 -B "${PHASE2_SCRIPTS}/build_phase2_image.py" --kind boot --embed-payload --header-version 4 \
   --fd "$UEFI_FD" --payload "${CANDIDATE}/payload.img" --work "$CANDIDATE" \
   --clang "$CLANG_BIN" --output "${CANDIDATE}/ram.img"
 
 RAM_BYTES="$(wc -c < "${CANDIDATE}/ram.img" | tr -d ' ')"
-echo "ram.img: ${RAM_BYTES} bytes (boot_a limit: ${BOOT_LIMIT} bytes, headroom: $((BOOT_LIMIT - RAM_BYTES)) bytes)"
+echo "ram.img: ${RAM_BYTES} bytes (boot_a/boot_b active-slot limit: ${BOOT_LIMIT} bytes, headroom: $((BOOT_LIMIT - RAM_BYTES)) bytes)"
 if [ "$RAM_BYTES" -gt "$BOOT_LIMIT" ]; then
-  echo "ERROR: ram.img (${RAM_BYTES} B) exceeds 96 MiB boot_a limit (${BOOT_LIMIT} B)!" >&2
+  echo "ERROR: ram.img (${RAM_BYTES} B) exceeds 96 MiB boot_a/boot_b (active slot) limit (${BOOT_LIMIT} B)!" >&2
   exit 1
 fi
 shasum -a 256 "${CANDIDATE}/ram.img"

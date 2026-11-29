@@ -2,8 +2,14 @@
 # Elden TB322FC (24B156) delta on top of upstream UniXNU/DarwinBoot (5243c68):
 #   - Memory ledger bounds guard + outside-window handling
 #   - Cryptex1,AppOS SHA-384-pinned 16 MiB loader & /chosen/memory-map/AppOS wiring
+#   - WindowSize.h raised to 16 GiB bound (0x400000000ULL) for high DRAM window
+#   - Multi-SKU 12 GB RAM top-of-RAM trimming: clamps WindowSize (Args->MemorySize)
+#     2 MiB-aligned to UEFI usable RAM top and updates /chosen/dram-size when smaller
+#     (prevents mapping unpopulated [0xb00000000, 0xc00000000) on 12 GB TB322FC while
+#     keeping 16 GB units at the exact 0x37fe00000 window)
 #
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index f0f7650..71c8b8d 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
 @@ -11,6 +11,8 @@
@@ -15,7 +21,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
  #include <Protocol/LoadedImage.h>
  #include <Protocol/GraphicsOutput.h>
  #include <Protocol/SimpleFileSystem.h>
-@@ -52,6 +54,7 @@
+@@ -52,6 +54,7 @@ typedef struct {
    UINT64  TrustCache;
    UINT64  Addon;
    UINT64  Policy;
@@ -23,7 +29,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
    UINT64  Used;
  } LAYOUT;
  
-@@ -286,7 +289,7 @@
+@@ -286,7 +289,7 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
  
  STATIC
  BOOLEAN
@@ -32,7 +38,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
  {
    UINT32 Properties;
    UINT32 Children;
-@@ -297,6 +300,7 @@
+@@ -297,6 +300,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
    UINTN  TrustCandidate;
    UINTN  AddonCandidate;
    UINTN  PolicyCandidate;
@@ -40,7 +46,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
    UINTN  MemoryCandidate;
    UINTN  ExcludedCandidate;
    UINTN  ExcludedLength;
-@@ -310,6 +314,7 @@
+@@ -310,6 +314,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
    TrustCandidate = MAX_UINTN;
    AddonCandidate = MAX_UINTN;
    PolicyCandidate = MAX_UINTN;
@@ -48,7 +54,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
    MemoryCandidate = MAX_UINTN;
    ExcludedCandidate = MAX_UINTN;
    ExcludedLength = 0;
-@@ -351,6 +356,12 @@
+@@ -351,6 +356,12 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
        if ((PolicyCandidate != MAX_UINTN) || (Length != 16)) { return FALSE; }
        PolicyCandidate = *Offset;
      }
@@ -61,7 +67,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
      if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "darwinboot-memory-size") == 0) {
        if ((MemoryCandidate != MAX_UINTN) || (Length != 8)) { return FALSE; }
        MemoryCandidate = *Offset;
-@@ -392,6 +403,10 @@
+@@ -392,6 +403,10 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
      if ((Path != 2) || (*PolicyOffset != MAX_UINTN)) { return FALSE; }
      *PolicyOffset = PolicyCandidate;
    }
@@ -72,7 +78,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
    if (MemoryCandidate != MAX_UINTN) {
      if ((Path != 1) || (*WindowSize != 0)) { return FALSE; }
      *WindowSize = U64 (Data + MemoryCandidate);
-@@ -408,13 +423,41 @@
+@@ -408,11 +423,39 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
    }
    if (Children > (Size - *Offset) / 8) { return FALSE; }
    for (Index = 0; Index < Children; Index++) {
@@ -83,8 +89,8 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
  }
  
 +// Pin the unpersonalized Cryptex1,AppOS digest from the Elden 24B156 BuildManifest.
- STATIC
- BOOLEAN
++STATIC
++BOOLEAN
 +ValidAppOs (CONST VOID *Data, UINTN Size)
 +{
 +  STATIC CONST UINT8  Expected[48] = {
@@ -110,12 +116,54 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
 +         (CompareMem (Digest, Expected, sizeof (Expected)) == 0);
 +}
 +
-+STATIC
-+BOOLEAN
+ STATIC
+ BOOLEAN
  ValidTrustCaches (CONST UINT8 *Data, UINTN Size)
+@@ -596,9 +639,29 @@ AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address
+ // The window of a kernel that accepts excluded ranges (MemoryWindow.h): the start with the most usable memory
+ // inside WindowSize bytes. Only the head is allocated. The rest of the window is whatever the final memory map
+ // leaves usable, so the firmware keeps the memory it needs until ExitBootServices.
++// Highest exclusive physical address covered by usable RAM in the UEFI memory map.
++STATIC
++UINT64
++UsableRamTop (CONST VOID *Map, UINTN MapSize, UINTN Stride)
++{
++  UINTN   Offset;
++  UINT64  Start;
++  UINT64  End;
++  UINT64  Top;
++
++  Top = 0;
++  for (Offset = 0; Offset + Stride <= MapSize; Offset += Stride) {
++    if (DarwinDescriptorRange ((CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Offset), FALSE, &Start, &End) &&
++        (End > Top)) {
++      Top = End;
++    }
++  }
++  return Top;
++}
++
+ STATIC
+ EFI_STATUS
+-AllocateSpan (KERNEL *Kernel, UINT64 WindowSize, UINT64 HeadSize, EFI_PHYSICAL_ADDRESS *Address)
++AllocateSpan (KERNEL *Kernel, UINT64 WindowSize, UINT64 HeadSize, EFI_PHYSICAL_ADDRESS *Address, UINT64 *TopRam)
  {
-   UINTN Count;
-@@ -636,7 +679,7 @@
+   EFI_MEMORY_DESCRIPTOR *Map;
+   EFI_STATUS            Status;
+@@ -613,10 +676,12 @@ AllocateSpan (KERNEL *Kernel, UINT64 WindowSize, UINT64 HeadSize, EFI_PHYSICAL_A
+   CHAR16                Line[96];
+ 
+   *Address = 0;
++  if (TopRam != NULL) { *TopRam = 0; }
+   Map = NULL;
+   Capacity = 0;
+   Status = GetMap (&Map, &Capacity, &Size, &Key, &Stride);
+   if (EFI_ERROR (Status)) { if (Map != NULL) { FreePool (Map); } return Status; }
++  if (TopRam != NULL) { *TopRam = UsableRamTop (Map, Size, Stride); }
+   SkipUsable = MAX_UINT64;
+   SkipAddress = 0;
+   for (;;) {
+@@ -636,7 +701,7 @@ AllocateSpan (KERNEL *Kernel, UINT64 WindowSize, UINT64 HeadSize, EFI_PHYSICAL_A
    return Status;
  }
  
@@ -124,7 +172,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
  // Every boundary is aligned to at most 16 KiB, so the bytes used are the same at every address that has the
  // kernel's offset inside a 2 MiB block.
  STATIC
-@@ -649,6 +692,7 @@
+@@ -649,6 +714,7 @@ PlaceImage (
    UINTN         TrustCacheSize,
    UINTN         AddonSize,
    UINTN         PolicySize,
@@ -132,7 +180,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
    LAYOUT        *Layout
    )
  {
-@@ -658,7 +702,8 @@
+@@ -658,7 +724,8 @@ PlaceImage (
    Layout->TrustCache = Layout->Ramdisk + RamdiskBytes;
    Layout->Addon = ALIGN_VALUE (Layout->TrustCache + TrustCacheSize, SIZE_16KB);
    Layout->Policy = ALIGN_VALUE (Layout->Addon + AddonSize, SIZE_16KB);
@@ -142,12 +190,103 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
  }
  
  // The table for free memory outside the window (MemoryWindow.h DarwinOutsideRanges): the property
-@@ -719,7 +764,46 @@
+@@ -684,6 +751,90 @@ FindOutsideTable (CONST UINT8 *Tree, UINTN TreeSize, UINTN *TableOffset, UINTN *
+   return FALSE;
+ }
+ 
++// Locate /chosen/dram-base (value) and /chosen/dram-size (value offset) in the flattened ADT so
++// Boot() can clamp /chosen/dram-size down when a smaller-RAM SKU (e.g. 12 GB vs 16 GB) ends lower.
++STATIC
++BOOLEAN
++FindChosenDramNode (
++  CONST UINT8  *Data,
++  UINTN        Size,
++  UINTN        *Offset,
++  UINTN        Depth,
++  UINTN        ParentPath,
++  UINT64       *DramBase,
++  BOOLEAN      *HasDramBase,
++  UINTN        *DramSizeOffset
++  )
++{
++  UINT32       Properties;
++  UINT32       Children;
++  UINT32       Length;
++  UINTN        Index;
++  UINTN        Path;
++  CONST UINT8  *Name;
++  UINTN        NameLength;
++  UINTN        BaseCandidate;
++  UINTN        SizeCandidate;
++
++  Name = NULL;
++  NameLength = 0;
++  BaseCandidate = MAX_UINTN;
++  SizeCandidate = MAX_UINTN;
++  if ((Depth > 64) || (Size - *Offset < 8)) { return FALSE; }
++  Properties = U32 (Data + *Offset);
++  Children = U32 (Data + *Offset + 4);
++  *Offset += 8;
++  if (Properties > (Size - *Offset) / 36) { return FALSE; }
++  for (Index = 0; Index < Properties; Index++) {
++    if (Size - *Offset < 36) { return FALSE; }
++    if (ScanMem8 (Data + *Offset, 32, 0) == NULL) { return FALSE; }
++    Length = U32 (Data + *Offset + 32);
++    *Offset += 36;
++    if (Length > Size - *Offset) { return FALSE; }
++    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "name") == 0) {
++      Name = Data + *Offset;
++      NameLength = Length;
++    } else if ((Length == 8) && (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "dram-base") == 0)) {
++      BaseCandidate = *Offset;
++    } else if ((Length == 8) && (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "dram-size") == 0)) {
++      SizeCandidate = *Offset;
++    }
++    *Offset += Length;
++    if (ALIGN_VALUE (*Offset, 4) > Size) { return FALSE; }
++    *Offset = ALIGN_VALUE (*Offset, 4);
++  }
++  Path = 3;
++  if (Depth == 0) { Path = 0; }
++  if ((Depth == 1) && (ParentPath == 0) && (NameLength == 7) && (CompareMem (Name, "chosen", 7) == 0)) { Path = 1; }
++  if (Path == 1) {
++    if (BaseCandidate != MAX_UINTN) { *DramBase = U64 (Data + BaseCandidate); *HasDramBase = TRUE; }
++    if (SizeCandidate != MAX_UINTN) { *DramSizeOffset = SizeCandidate; }
++  }
++  if (Children > (Size - *Offset) / 8) { return FALSE; }
++  for (Index = 0; Index < Children; Index++) {
++    if (!FindChosenDramNode (Data, Size, Offset, Depth + 1, Path, DramBase, HasDramBase, DramSizeOffset)) { return FALSE; }
++  }
++  return TRUE;
++}
++
++STATIC
++VOID
++FindChosenDram (CONST UINT8 *Tree, UINTN TreeSize, UINT64 *DramBase, BOOLEAN *HasDramBase, UINTN *DramSizeOffset)
++{
++  UINTN  Offset;
++
++  Offset = 0;
++  *DramBase = 0;
++  *HasDramBase = FALSE;
++  *DramSizeOffset = MAX_UINTN;
++  if (!FindChosenDramNode (Tree, TreeSize, &Offset, 0, 3, DramBase, HasDramBase, DramSizeOffset) ||
++      (Offset != TreeSize)) {
++    *DramBase = 0;
++    *HasDramBase = FALSE;
++    *DramSizeOffset = MAX_UINTN;
++  }
++}
++
+ // Fill the device tree's table from a memory map and report the usable bytes as the memory size. FALSE when the
+ // head is no longer whole, which the head allocation rules out.
+ STATIC
+@@ -719,6 +870,45 @@ STATIC CONST EFI_GUID mEntryArgumentHobGuid = {
  // the range the first-stage loader's device tree names, rounded up to whole sectors as the firmware's block
  // device publishes it; it counts as verified when the boot volume's block device has exactly that size and
  // reads its first and last sector from that memory, which is touched only once the size matches.
 +
- STATIC
++STATIC
 +BOOLEAN
 +LocateEldenPayloadDisk (EFI_HANDLE Volume, UINT64 *Start, UINT64 *Size)
 +{
@@ -185,11 +324,10 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
 +  return TRUE;
 +}
 +
-+STATIC
+ STATIC
  VOID
  LocateInputs (CONST UNIXNU_LOADER_BOOT_REQUEST *Request, DARWIN_LOADER_INPUT *Inputs)
- {
-@@ -738,14 +822,16 @@
+@@ -738,14 +928,16 @@ LocateInputs (CONST UNIXNU_LOADER_BOOT_REQUEST *Request, DARWIN_LOADER_INPUT *In
      Inputs[DARWIN_INPUT_INITRD].Size = Request->RamdiskSize;
      Inputs[DARWIN_INPUT_INITRD].State = DARWIN_INPUT_LOCATED | DARWIN_INPUT_VERIFIED;
    }
@@ -214,7 +352,18 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
    Inputs[DARWIN_INPUT_PAYLOAD_DISK].Base = Start;
    Inputs[DARWIN_INPUT_PAYLOAD_DISK].Size = Size;
    Inputs[DARWIN_INPUT_PAYLOAD_DISK].State = DARWIN_INPUT_LOCATED;
-@@ -802,6 +888,10 @@
+@@ -788,6 +980,10 @@ Boot (
+   UINT64                          TreeAddress;
+   UINT64                          Used;
+   UINT64                          WindowSize;
++  UINT64                          TopRam;
++  UINT64                          DramBase;
++  BOOLEAN                         HasDramBase;
++  UINTN                           DramSizeOffset;
+   UINT64                          RamdiskAddress;
+   UINTN                           RamdiskOffset;
+   UINTN                           RamdiskBytes;
+@@ -802,6 +998,10 @@ Boot (
    UINTN                           PolicySize;
    UINTN                           PolicyOffset;
    UINT64                          PolicyAddress;
@@ -225,7 +374,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
    DARWIN_BOOT_ARGS                *Args;
    EFI_MEMORY_DESCRIPTOR           *Map;
    UINTN                           Capacity;
-@@ -856,6 +946,8 @@
+@@ -856,6 +1056,8 @@ Boot (
    AddonSize = 0;
    Policies = NULL;
    PolicySize = 0;
@@ -234,7 +383,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
    TreePath = NULL;
    Map = NULL;
    Address = 0;
-@@ -884,6 +976,7 @@
+@@ -884,6 +1086,7 @@ Boot (
    TrustCacheOffset = MAX_UINTN;
    AddonOffset = MAX_UINTN;
    PolicyOffset = MAX_UINTN;
@@ -242,16 +391,17 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
    WindowSize = 0;
    KeepPacked = FALSE;
    ExcludedOffset = MAX_UINTN;
-@@ -892,7 +985,7 @@
+@@ -892,7 +1095,8 @@ Boot (
    OutsideOffset = MAX_UINTN;
    OutsideCapacity = 0;
    if (!FindOutsideTable (Tree, TreeSize, &OutsideOffset, &OutsideCapacity)) { OutsideOffset = MAX_UINTN; }
 -  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
 +  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &AppOsOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
++  FindChosenDram (Tree, TreeSize, &DramBase, &HasDramBase, &DramSizeOffset);
    if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
    if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
    if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
-@@ -954,6 +1047,20 @@
+@@ -954,26 +1158,51 @@ Boot (
      Status = EFI_COMPROMISED_DATA;
      goto Fail;
    }
@@ -272,15 +422,26 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
    Status = ReadBootVideo (Video);
    if (EFI_ERROR (Status)) { goto Fail; }
    RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, EFI_PAGE_SIZE);
-@@ -961,19 +1068,20 @@
++  TopRam = 0;
+   if (ExcludedOffset == MAX_UINTN) {
      Status = AllocateWindow (&Kernel, WindowSize, &Address);
      Allocated = WindowSize;
    } else {
 -    PlaceImage (BLOCK_SIZE + (Kernel.Base & (BLOCK_SIZE - 1)), &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, &Layout);
 +    PlaceImage (BLOCK_SIZE + (Kernel.Base & (BLOCK_SIZE - 1)), &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, AppOsSize, &Layout);
      HeadSize = ALIGN_VALUE (Layout.Used + DARWIN_WINDOW_RESERVE (WindowSize), EFI_PAGE_SIZE);
-     Status = AllocateSpan (&Kernel, WindowSize, HeadSize, &Address);
+-    Status = AllocateSpan (&Kernel, WindowSize, HeadSize, &Address);
++    Status = AllocateSpan (&Kernel, WindowSize, HeadSize, &Address, &TopRam);
      Allocated = HeadSize;
++    if (!EFI_ERROR (Status) && (TopRam > Address)) {
++      UINT64  MaxWindow;
++      MaxWindow = (TopRam - Address) & ~(UINT64)(BLOCK_SIZE - 1);
++      if ((MaxWindow < WindowSize) && (MaxWindow >= HeadSize) && DarwinWindowSizeValid (MaxWindow)) {
++        Print (L"DARWINBOOT: trimming window 0x%lx -> 0x%lx (top of RAM 0x%lx)\n",
++               WindowSize, MaxWindow, TopRam);
++        WindowSize = MaxWindow;
++      }
++    }
    }
    if (EFI_ERROR (Status)) { goto Fail; }
 -  PlaceImage (Address, &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, &Layout);
@@ -295,7 +456,29 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
    Used = Layout.Used;
    if (Used > WindowSize - BLOCK_SIZE) {
      Print (L"DARWINBOOT: used %lu window %lu kernel %lu ramdisk %lu\n", (UINT64)Used, (UINT64)WindowSize, (UINT64)(Kernel.End - Kernel.Base), (UINT64)RamdiskBytes);
-@@ -1022,6 +1130,14 @@
+@@ -998,6 +1227,21 @@ Boot (
+   Args->DeviceTreeLength = (UINT32)TreeSize;
+   CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
+   CopyMem ((VOID *)(UINTN)TreeAddress, Tree, TreeSize);
++  if (HasDramBase && (DramSizeOffset != MAX_UINTN) && (TopRam > DramBase)) {
++    UINT64  TopRamAligned;
++    UINT64  StaticDramSize;
++    UINT64  ActualDramSize;
++    TopRamAligned = TopRam & ~(UINT64)(BLOCK_SIZE - 1);
++    if (TopRamAligned > DramBase) {
++      StaticDramSize = U64 ((UINT8 *)(UINTN)(TreeAddress + DramSizeOffset));
++      ActualDramSize = TopRamAligned - DramBase;
++      if (ActualDramSize < StaticDramSize) {
++        WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + DramSizeOffset), ActualDramSize);
++        Print (L"DARWINBOOT: trimming /chosen/dram-size 0x%lx -> 0x%lx\n",
++               StaticDramSize, ActualDramSize);
++      }
++    }
++  }
+   if (Request->Ramdisk != NULL) {
+     if (KeepPacked) { CopyMem ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize); }
+     else { CopyRamdisk ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize, RamdiskPacked); }
+@@ -1022,6 +1266,14 @@ Boot (
      WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + PolicyOffset + 8), PolicySize);
      FreePool (Policies); Policies = NULL;
    }
@@ -310,7 +493,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
    FreePool (Image); Image = NULL;
    FreePool (Tree); Tree = NULL;
    FreePool (TreePath); TreePath = NULL;
-@@ -1152,6 +1268,7 @@
+@@ -1152,6 +1404,7 @@ Fail:
    if (TrustCaches != NULL) { FreePool (TrustCaches); }
    if (Addon != NULL) { FreePool (Addon); }
    if (Policies != NULL) { FreePool (Policies); }
@@ -319,6 +502,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot
    if (Map != NULL) { FreePool (Map); }
    if (Address != 0) { gBS->FreePages (Address, EFI_SIZE_TO_PAGES (Allocated)); }
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.inf b/DarwinBootPkg/Driver/DarwinBoot.inf
+index 3a199d4..cb82e50 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.inf
 +++ b/DarwinBootPkg/Driver/DarwinBoot.inf
 @@ -19,6 +19,7 @@
@@ -343,6 +527,7 @@ diff --git a/DarwinBootPkg/Driver/DarwinBoot.inf b/DarwinBootPkg/Driver/DarwinBo
  [Guids]
    gEfiFileInfoGuid
 diff --git a/DarwinBootPkg/Driver/WindowSize.h b/DarwinBootPkg/Driver/WindowSize.h
+index 055549a..11aa3fc 100644
 --- a/DarwinBootPkg/Driver/WindowSize.h
 +++ b/DarwinBootPkg/Driver/WindowSize.h
 @@ -3,7 +3,8 @@
@@ -356,9 +541,10 @@ diff --git a/DarwinBootPkg/Driver/WindowSize.h b/DarwinBootPkg/Driver/WindowSize
  }
  #endif
 diff --git a/Test/test-adt-window.py b/Test/test-adt-window.py
+index 3ea5bc6..f6b6fb7 100644
 --- a/Test/test-adt-window.py
 +++ b/Test/test-adt-window.py
-@@ -8,7 +8,7 @@
+@@ -8,7 +8,7 @@ import tempfile
  
  driver = Path(__file__).resolve().parents[1] / 'DarwinBootPkg/Driver'
  source = (driver / 'DarwinBoot.c').read_text()
@@ -367,7 +553,7 @@ diff --git a/Test/test-adt-window.py b/Test/test-adt-window.py
  preamble = '''
  #include <stdint.h>
  #include <stddef.h>
-@@ -33,10 +33,10 @@
+@@ -33,10 +33,10 @@ static UINT64 U64(const void *p) { UINT64 v; memcpy(&v, p, 8); return v; }
  '''
  entry = '''
  int parse(const UINT8 *tree, UINTN size, UINT64 *window, UINTN *excluded, UINTN *capacity, UINTN *inputs) {
@@ -380,7 +566,7 @@ diff --git a/Test/test-adt-window.py b/Test/test-adt-window.py
  }
  '''
  
-@@ -117,3 +117,18 @@
+@@ -117,3 +117,18 @@ with tempfile.TemporaryDirectory(prefix='darwinboot-adt-') as temporary:
      assert not parse_all(node('device-tree', children=[node('chosen', [size], [node('memory-map', [record])])]))[0], 'record in memory-map'
      print(f'PASS: window size, excluded-range table and loader input record of /chosen, '
            f'{len(refused) + 4 + len(refused_records) + 3} refusal cases')

@@ -2,9 +2,20 @@
 // TB322FC Dual Camera iPadOS 27.2.1 (24B156) CoreMediaIO CMIOExtension LaunchDaemon.
 // Modeled 1:1 on Apple's stock /usr/libexec/UVCAssistant LaunchDaemon contract:
 //   - Subscribes to com.apple.cmio.registerassistantservice.system-extensions.matching
-//   - Publishes Rear Samsung S5KJNS (1020x768 NV12 @ 30fps) & Front GalaxyCore GC08A8 (816x612 NV12 @ 30fps)
+//   - Publishes Rear Samsung S5KJNS (1020x768 NV12 @ 30fps, position=Back) &
+//     Front GalaxyCore GC08A8 (816x612 NV12 @ 30fps, position=Front) with distinct UUIDs/names
 //   - Streams live hardware DMA frames from kern.elden_cam_{ctl,frame} through EldenCamIsp.h -> IOSurface CVPixelBuffer
 //   - Zero idle power draw: opens hardware ONLY on startStreamAndReturnError:, closes on stopStreamAndReturnError:.
+//
+// 24B156 CMCapture / AVFCapture metadata contract:
+//   When cameracaptured sees kern.hv_vmm_present==1 (required by BWFigCaptureDeviceVendor init
+//   when no Apple ISP driver is present), CMCapture _FigCaptureExternalCameraReplacesBuiltIn
+//   returns 1 with *outIsFront=0, collapsing ALL CMIOExtension devices onto built-in_video:0 /
+//   "Back Camera" / position=1. Disabling _FigCaptureExternalCameraReplacesBuiltIn via boot
+//   text-fixup (CMCapture 0x1b05e8fe4) lets CMCapture honor CMIOExtensionPropertyStreamPosition
+//   (1=Back, 2=Front) and per-device uniqueID/localizedName; pairing with the DeviceType=@2 fixup
+//   (CMCapture 0x1b097facc) keeps AVCaptureDeviceTypeBuiltInWideAngleCamera so AVFCapture
+//   -[AVCaptureFigVideoDevice _initWithFigCaptureSource:] preserves position=1/2 instead of zeroing it.
 #import <Foundation/Foundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -321,8 +332,8 @@ static dispatch_queue_t camHwQueue(void)
                     forProperty:CMIOExtensionPropertyStreamPosition];
     }
     if ([properties containsObject:CMIOExtensionPropertyStreamDeviceHasWideCamera]) {
-        NSNumber *hasWide = [self.sensorKey isEqualToString:@"front"] ? @NO : @YES;
-        [props setPropertyState:[CMIOExtensionPropertyState propertyStateWithValue:hasWide
+        // Both Rear S5KJNS and Front GC08A8 are wide-angle sensors.
+        [props setPropertyState:[CMIOExtensionPropertyState propertyStateWithValue:@YES
                                                                         attributes:CMIOExtensionPropertyAttributes.readOnlyPropertyAttribute]
                     forProperty:CMIOExtensionPropertyStreamDeviceHasWideCamera];
     }
@@ -488,6 +499,7 @@ static dispatch_queue_t camHwQueue(void)
 
 // --- Device Source ---
 @interface EldenCamDeviceSource : NSObject <CMIOExtensionDeviceSource>
+@property (nonatomic, copy) NSString *deviceName;
 @property (nonatomic, copy) NSString *modelName;
 @property (nonatomic, strong) CMIOExtensionDevice *device;
 @property (nonatomic, strong) EldenCamStreamSource *streamSource;
@@ -502,6 +514,7 @@ static dispatch_queue_t camHwQueue(void)
 {
     self = [super init];
     if (!self) return nil;
+    _deviceName = [name copy];
     _modelName = [model copy];
     _device = [CMIOExtensionDevice deviceWithLocalizedName:name
                                                   deviceID:did
@@ -539,8 +552,10 @@ static dispatch_queue_t camHwQueue(void)
         props.suspended = @NO;
     }
     if ([properties containsObject:CMIOExtensionPropertyDeviceTransportType]) {
-        // Default kIOAudioDeviceTransportTypeUSB ('usb ' = 0x75736220) matching stock UVCAssistant
-        // so iPadOS cameracaptured exposes both sensors via AVCaptureDeviceTypeExternal & systemPreferredCamera.
+        // Default kIOAudioDeviceTransportTypeUSB ('usb ' = 0x75736220) matching stock UVCAssistant.
+        // Note: 24B156 CMCapture ignores transportType; Front/Rear separation is driven by
+        // CMIOExtensionPropertyStreamPosition + distinct deviceID/localizedName once
+        // _FigCaptureExternalCameraReplacesBuiltIn returns 0.
         const char *env = getenv("ELDEN_CAM_TRANSPORT");
         uint32_t tt = (env && strcmp(env, "bltn") == 0) ? 0x626c746eu : 0x75736220u;
         props.transportType = @(tt);
@@ -557,7 +572,7 @@ static dispatch_queue_t camHwQueue(void)
                     forProperty:CMIOExtensionPropertyDeviceManufacturer];
     }
     if ([properties containsObject:CMIOExtensionPropertyDeviceNameNonLocalized]) {
-        [props setPropertyState:[CMIOExtensionPropertyState propertyStateWithValue:self.modelName
+        [props setPropertyState:[CMIOExtensionPropertyState propertyStateWithValue:self.deviceName
                                                                         attributes:CMIOExtensionPropertyAttributes.readOnlyPropertyAttribute]
                     forProperty:CMIOExtensionPropertyDeviceNameNonLocalized];
     }

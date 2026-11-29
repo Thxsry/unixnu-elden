@@ -300,9 +300,62 @@ typedef struct {
     uint64_t variance_q8;   /* Variance * 256 (pure integer, 0 iff completely flat) */
 } EldenCamBayerStats;
 
+/* Persistent physically-contiguous RDI0 ping-pong DMA pool.
+ * Pre-allocated once at boot (when physical RAM is unfragmented) and retained/reused
+ * across sensor open/close cycles to eliminate runtime vm_page_find_contiguous stalls
+ * on 15 MiB RAW10 buffers while keeping idle camera hardware powered completely OFF. */
+typedef struct {
+    void *ctx;
+    int (*alloc_contig)(void *ctx, uint32_t bytes, void **handle_out,
+                        uint8_t **virt_out, uint64_t *iova_out);
+    void (*free_contig)(void *ctx, void *handle);
+    void (*prepare_zero_clean)(void *ctx, uint8_t *virt, uint32_t bytes);
+} EldenCamDmaPoolOps;
+
+typedef struct {
+    void *handle;
+    uint8_t *virt;
+    uint64_t iova;
+    uint32_t capacity;
+    bool valid;
+    bool in_use;
+} EldenCamDmaPoolSlot;
+
+typedef struct {
+    EldenCamDmaPoolSlot slots[ELDEN_CAM_INIT_BUF_COUNT];
+    uint32_t slot_target_bytes;
+    uint32_t alloc_calls;
+    uint32_t reuse_hits;
+    uint32_t fallback_allocs;
+    uint32_t fallback_frees;
+    bool initialized;
+} EldenCamDmaPool;
+
+typedef struct {
+    void *handle[ELDEN_CAM_INIT_BUF_COUNT];
+    uint8_t *virt[ELDEN_CAM_INIT_BUF_COUNT];
+    EldenCamDmaBuf buf[ELDEN_CAM_INIT_BUF_COUNT];
+    bool ephemeral[ELDEN_CAM_INIT_BUF_COUNT];
+    uint8_t slot_index[ELDEN_CAM_INIT_BUF_COUNT];
+    uint8_t count;
+    bool active;
+} EldenCamDmaLease;
+
 /* Pure geometry helpers: 16-byte aligned MIPI RAW10 packed stride & frame size. */
 uint32_t elden_cam_raw10_stride(uint32_t width);
 uint32_t elden_cam_raw10_frame_bytes(uint32_t width, uint32_t height);
+
+/* Maximum single-slot RAW10 DMA byte size across all supported sensor modes (15,679,488 B). */
+uint32_t elden_cam_dma_pool_max_frame_bytes(void);
+
+/* Persistent DMA pool lifecycle: init -> boot reserve -> acquire/release across open/close -> destroy. */
+void elden_cam_dma_pool_init(EldenCamDmaPool *pool, uint32_t slot_target_bytes);
+int elden_cam_dma_pool_reserve(EldenCamDmaPool *pool, const EldenCamDmaPoolOps *ops);
+int elden_cam_dma_pool_acquire(EldenCamDmaPool *pool, const EldenCamDmaPoolOps *ops,
+                               uint32_t frame_bytes, EldenCamDmaLease *lease_out);
+void elden_cam_dma_pool_release(EldenCamDmaPool *pool, const EldenCamDmaPoolOps *ops,
+                                EldenCamDmaLease *lease);
+void elden_cam_dma_pool_destroy(EldenCamDmaPool *pool, const EldenCamDmaPoolOps *ops);
 
 /* Initialize CSID-980 + VFE-gen4 handle and perform CSID hardware reset (polls INFO_RST_DONE). */
 int elden_cam_ife_init(EldenCamIfeRdi *ife, bool is_lite, const EldenCamIfeIo *io);

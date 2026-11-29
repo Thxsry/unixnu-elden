@@ -814,12 +814,235 @@ static void test_raw10_pack_unpack_and_nv12_colorbars(void)
     verify_colorbar_pipeline(EldenBayerGRBG, EldenColorBt709Limited, 64u);
 }
 
+/* ==================== 5. Persistent Boot-Reserved DMA Pool Tests ==================== */
+
+typedef struct {
+    uint32_t bytes;
+    uint64_t iova;
+    uint8_t *mem;
+} MockContigBuf;
+
+typedef struct {
+    uint64_t next_iova;
+    uint32_t max_allowed_bytes;
+    uint32_t fail_after_allocs;
+    uint32_t alloc_attempts;
+    uint32_t live_allocs;
+    uint32_t zero_cleans;
+} MockDmaPoolCtx;
+
+static int mock_dma_alloc(void *ctx, uint32_t bytes, void **handle_out,
+                          uint8_t **virt_out, uint64_t *iova_out)
+{
+    MockDmaPoolCtx *m = (MockDmaPoolCtx *)ctx;
+    m->alloc_attempts++;
+    if (m->alloc_attempts > m->fail_after_allocs) return -12;
+    if (m->max_allowed_bytes > 0u && bytes > m->max_allowed_bytes) return -12;
+
+    MockContigBuf *b = (MockContigBuf *)malloc(sizeof(MockContigBuf));
+    assert(b != NULL);
+    /* Allocate a small sentinel-backed region in host tests to stay fast under ASan
+     * while verifying full logical capacity accounting & zero-clean callbacks. */
+    const uint32_t host_sz = (bytes > 65536u) ? 65536u : bytes;
+    b->mem = (uint8_t *)malloc(host_sz);
+    assert(b->mem != NULL);
+    memset(b->mem, 0xCC, host_sz);
+    b->bytes = bytes;
+    b->iova = m->next_iova;
+    m->next_iova += 0x01000000ULL; /* 16 MiB stride, 256-byte aligned, in [2..64 GiB) */
+    m->live_allocs++;
+
+    *handle_out = b;
+    *virt_out = b->mem;
+    *iova_out = b->iova;
+    return 0;
+}
+
+static void mock_dma_free(void *ctx, void *handle)
+{
+    MockDmaPoolCtx *m = (MockDmaPoolCtx *)ctx;
+    MockContigBuf *b = (MockContigBuf *)handle;
+    assert(b != NULL);
+    assert(m->live_allocs > 0u);
+    m->live_allocs--;
+    free(b->mem);
+    free(b);
+}
+
+static void mock_dma_zero_clean(void *ctx, uint8_t *virt, uint32_t bytes)
+{
+    MockDmaPoolCtx *m = (MockDmaPoolCtx *)ctx;
+    const uint32_t host_sz = (bytes > 65536u) ? 65536u : bytes;
+    memset(virt, 0, host_sz);
+    m->zero_cleans++;
+}
+
+static void test_dma_pool_boot_reserve_reuse_and_fallback(void)
+{
+    const uint32_t rear_bytes = elden_cam_raw10_frame_bytes(4080u, 3072u);
+    const uint32_t front_bytes = elden_cam_raw10_frame_bytes(3264u, 2448u);
+    assert(rear_bytes == 15679488u);  /* 3828 x 4 KiB pages = 14.95 MiB */
+    assert(front_bytes == 9987840u);  /* 9.53 MiB */
+    assert(elden_cam_dma_pool_max_frame_bytes() == rear_bytes);
+
+    /* 1. Boot reservation + 20 alternating Rear/Front open/close cycles with 0 runtime allocs. */
+    MockDmaPoolCtx ctx = {
+        .next_iova = 0x100000000ULL,
+        .max_allowed_bytes = 0u,
+        .fail_after_allocs = 100u,
+    };
+    EldenCamDmaPoolOps ops = {
+        .ctx = &ctx,
+        .alloc_contig = mock_dma_alloc,
+        .free_contig = mock_dma_free,
+        .prepare_zero_clean = mock_dma_zero_clean,
+    };
+    EldenCamDmaPool pool;
+    elden_cam_dma_pool_init(&pool, 0u);
+    assert(pool.slot_target_bytes == rear_bytes);
+    assert(elden_cam_dma_pool_reserve(&pool, &ops) == 0);
+    assert(pool.alloc_calls == ELDEN_CAM_INIT_BUF_COUNT);
+    assert(ctx.live_allocs == ELDEN_CAM_INIT_BUF_COUNT);
+    /* Second reserve call must be a clean idempotent no-op. */
+    assert(elden_cam_dma_pool_reserve(&pool, &ops) == 0);
+    assert(pool.alloc_calls == ELDEN_CAM_INIT_BUF_COUNT);
+
+    const uint64_t boot_iova0 = pool.slots[0].iova;
+    const uint64_t boot_iova1 = pool.slots[1].iova;
+    assert(boot_iova0 != 0ULL && boot_iova1 != 0ULL && boot_iova0 != boot_iova1);
+
+    for (uint32_t iter = 0u; iter < 20u; ++iter) {
+        const uint32_t req_bytes = ((iter & 1u) == 0u) ? rear_bytes : front_bytes;
+        EldenCamDmaLease lease;
+        assert(elden_cam_dma_pool_acquire(&pool, &ops, req_bytes, &lease) == 0);
+        assert(lease.active && lease.count == ELDEN_CAM_INIT_BUF_COUNT);
+        assert(lease.buf[0].iova == boot_iova0 && lease.buf[1].iova == boot_iova1);
+        assert(lease.buf[0].size == req_bytes && lease.buf[1].size == req_bytes);
+        assert(lease.buf[0].cookie == 0u && lease.buf[1].cookie == 1u);
+        assert(!lease.ephemeral[0] && !lease.ephemeral[1]);
+        /* Verify prepare_zero_clean wiped previous frame's sentinel bytes. */
+        assert(lease.virt[0][0] == 0u && lease.virt[0][4095] == 0u);
+        assert(lease.virt[1][0] == 0u && lease.virt[1][4095] == 0u);
+        /* Dirty both buffers as if RDI0 DMA wrote a live frame. */
+        memset(lease.virt[0], 0xA5, 4096u);
+        memset(lease.virt[1], 0x5A, 4096u);
+        elden_cam_dma_pool_release(&pool, &ops, &lease);
+        assert(!lease.active);
+        /* Double release must be a safe no-op. */
+        elden_cam_dma_pool_release(&pool, &ops, &lease);
+        /* Persistent slots remain allocated (retained, never freed on close). */
+        assert(ctx.live_allocs == ELDEN_CAM_INIT_BUF_COUNT);
+    }
+    assert(pool.alloc_calls == ELDEN_CAM_INIT_BUF_COUNT); /* ZERO runtime allocs! */
+    assert(pool.fallback_allocs == 0u && pool.fallback_frees == 0u);
+    assert(pool.reuse_hits == 20u * ELDEN_CAM_INIT_BUF_COUNT);
+    assert(ctx.zero_cleans == 20u * ELDEN_CAM_INIT_BUF_COUNT);
+
+    /* Invalid arguments must fail cleanly without leaking or corrupting pool state. */
+    EldenCamDmaLease bad_lease;
+    assert(elden_cam_dma_pool_acquire(&pool, &ops, 0u, &bad_lease) == -22);
+    assert(elden_cam_dma_pool_acquire(&pool, &ops, 123u, &bad_lease) == -22); /* unaligned */
+    assert(elden_cam_dma_pool_acquire(NULL, &ops, rear_bytes, &bad_lease) == -22);
+
+    elden_cam_dma_pool_destroy(&pool, &ops);
+    assert(ctx.live_allocs == 0u);
+
+    /* 2. Boot reserve failure -> runtime fallback promotes persistent pool on first open. */
+    MockDmaPoolCtx fb_ctx = {
+        .next_iova = 0x180000000ULL,
+        .max_allowed_bytes = 0u,
+        .fail_after_allocs = 0u, /* fail during boot */
+    };
+    EldenCamDmaPoolOps fb_ops = {
+        .ctx = &fb_ctx,
+        .alloc_contig = mock_dma_alloc,
+        .free_contig = mock_dma_free,
+        .prepare_zero_clean = mock_dma_zero_clean,
+    };
+    EldenCamDmaPool fb_pool;
+    elden_cam_dma_pool_init(&fb_pool, rear_bytes);
+    assert(elden_cam_dma_pool_reserve(&fb_pool, &fb_ops) == -12);
+    assert(fb_ctx.live_allocs == 0u);
+
+    fb_ctx.fail_after_allocs = 100u; /* memory available on open */
+    EldenCamDmaLease fb_lease;
+    assert(elden_cam_dma_pool_acquire(&fb_pool, &fb_ops, front_bytes, &fb_lease) == 0);
+    assert(!fb_lease.ephemeral[0] && !fb_lease.ephemeral[1]); /* promoted to persistent max-size */
+    assert(fb_pool.slots[0].capacity == rear_bytes && fb_pool.slots[1].capacity == rear_bytes);
+    assert(fb_pool.fallback_allocs == 2u && fb_ctx.live_allocs == 2u);
+    elden_cam_dma_pool_release(&fb_pool, &fb_ops, &fb_lease);
+
+    /* Next Rear open hits the newly promoted slots with 0 extra allocs! */
+    assert(elden_cam_dma_pool_acquire(&fb_pool, &fb_ops, rear_bytes, &fb_lease) == 0);
+    assert(fb_pool.alloc_calls == 2u && fb_pool.reuse_hits == 2u);
+    elden_cam_dma_pool_release(&fb_pool, &fb_ops, &fb_lease);
+    elden_cam_dma_pool_destroy(&fb_pool, &fb_ops);
+    assert(fb_ctx.live_allocs == 0u);
+
+    /* 3. Fragmentation fallback: 15 MiB fails, Front 9.99 MiB succeeds as ephemeral & frees on close. */
+    MockDmaPoolCtx frag_ctx = {
+        .next_iova = 0x200000000ULL,
+        .max_allowed_bytes = 10485760u, /* 10 MiB cap: rejects Rear 15 MiB, allows Front 9.99 MiB */
+        .fail_after_allocs = 100u,
+    };
+    EldenCamDmaPoolOps frag_ops = {
+        .ctx = &frag_ctx,
+        .alloc_contig = mock_dma_alloc,
+        .free_contig = mock_dma_free,
+        .prepare_zero_clean = mock_dma_zero_clean,
+    };
+    EldenCamDmaPool frag_pool;
+    elden_cam_dma_pool_init(&frag_pool, rear_bytes);
+    assert(elden_cam_dma_pool_reserve(&frag_pool, &frag_ops) == -12);
+    assert(frag_ctx.live_allocs == 0u);
+
+    EldenCamDmaLease eph_lease;
+    assert(elden_cam_dma_pool_acquire(&frag_pool, &frag_ops, front_bytes, &eph_lease) == 0);
+    assert(eph_lease.ephemeral[0] && eph_lease.ephemeral[1]);
+    assert(frag_ctx.live_allocs == 2u && frag_pool.fallback_allocs == 2u);
+    elden_cam_dma_pool_release(&frag_pool, &frag_ops, &eph_lease);
+    assert(frag_ctx.live_allocs == 0u && frag_pool.fallback_frees == 2u);
+
+    /* 4. Partial slot-1 failure unwinds slot 0 cleanly (no stuck in_use, no leak). */
+    MockDmaPoolCtx part_ctx = {
+        .next_iova = 0x280000000ULL,
+        .max_allowed_bytes = 0u,
+        .fail_after_allocs = 1u, /* only slot 0 succeeds during boot reserve */
+    };
+    EldenCamDmaPoolOps part_ops = {
+        .ctx = &part_ctx,
+        .alloc_contig = mock_dma_alloc,
+        .free_contig = mock_dma_free,
+        .prepare_zero_clean = mock_dma_zero_clean,
+    };
+    EldenCamDmaPool part_pool;
+    elden_cam_dma_pool_init(&part_pool, rear_bytes);
+    assert(elden_cam_dma_pool_reserve(&part_pool, &part_ops) == -12);
+    assert(part_pool.slots[0].valid && !part_pool.slots[1].valid);
+    assert(part_ctx.live_allocs == 1u);
+
+    EldenCamDmaLease fail_lease;
+    assert(elden_cam_dma_pool_acquire(&part_pool, &part_ops, rear_bytes, &fail_lease) == -12);
+    assert(!fail_lease.active);
+    assert(!part_pool.slots[0].in_use); /* slot 0 cleanly unwound! */
+    assert(part_ctx.live_allocs == 1u);
+
+    /* Once memory frees up, slot 0 is reused and slot 1 promotes cleanly. */
+    part_ctx.fail_after_allocs = 100u;
+    assert(elden_cam_dma_pool_acquire(&part_pool, &part_ops, rear_bytes, &fail_lease) == 0);
+    assert(part_pool.slots[0].valid && part_pool.slots[1].valid);
+    elden_cam_dma_pool_release(&part_pool, &part_ops, &fail_lease);
+    elden_cam_dma_pool_destroy(&part_pool, &part_ops);
+    assert(part_ctx.live_allocs == 0u);
+}
+
 int main(void)
 {
     RUN_TEST(test_sensor_modes_s5kjns_and_gc08a8);
     RUN_TEST(test_csiphy_sm8750_v240);
     RUN_TEST(test_ife_rdi_pingpong_and_overflow_recovery);
     RUN_TEST(test_raw10_pack_unpack_and_nv12_colorbars);
+    RUN_TEST(test_dma_pool_boot_reserve_reuse_and_fallback);
     printf("ALL %d PHASE 2 HOST TESTS PASSED (ASan + UBSan clean)\n", g_passed);
     return 0;
 }

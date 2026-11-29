@@ -125,8 +125,8 @@ Stock Qualcomm ABL (boot_a / fastboot boot)
 | [`soc/sm8750/`](soc/sm8750/) & [`dts/`](dts/) | SM8750P SoC headers, RPMh/CmdDB/SMMU/GPU-power helpers, and TB322FC device trees |
 | [`configs/`](configs/) | Sanitized `elden-ufs_ipados27_display_defconfig` and offline `unixnu.toml.release.example` (`timeout = 2`) |
 | [`manifests/`](manifests/) | `firmware-hashes.json` — exact byte sizes & SHA-256 digests of every required Apple IPSW & TB322FC vendor firmware input |
-| [`tools/`](tools/) | `extract-vendor-fw.py`, `gen-firmware-headers.py`, `ci-audit.py`, `build-release.sh`, `pack_elden_system_gpu.py`, and host control/capture utilities |
-| [`docs/`](docs/) | `HARDWARE-MATRIX.md`, `BUILD-GUIDE.md`, `ARCHITECTURE.md`, `METAL-GAP-AUDIT-24B156.md`, and `ICONSERVICESAGENT-AUDIT-24B156.md` |
+| [`tools/`](tools/) | `extract-vendor-fw.py`, `gen-firmware-headers.py`, `calc_sku_layout.py`, `daily_driver_audit.py`, `ci-audit.py`, `build-release.sh`, `pack_elden_system_gpu.py`, and host control/capture utilities |
+| [`docs/`](docs/) | `PROVISIONING-GUIDE.md`, `BUILD-GUIDE.md`, `HARDWARE-MATRIX.md`, `ARCHITECTURE.md`, `METAL-GAP-AUDIT-24B156.md`, and `ICONSERVICESAGENT-AUDIT-24B156.md` |
 | [`LICENSES/`](LICENSES/) | Full SPDX license texts, `APSL-2.0-BOUNDARY.md`, and `SUBSYSTEM-LICENSES.md` provenance matrix |
 
 ---
@@ -159,7 +159,7 @@ Stock Qualcomm ABL (boot_a / fastboot boot)
    python3 tools/ci-audit.py
    ```
 
-5. **Build and RAM-boot test:** Follow [`docs/BUILD-GUIDE.md`](docs/BUILD-GUIDE.md) and run `tools/build-release.sh --dry-run` (then full build), and always test via `fastboot boot ram.img` first.
+5. **Provision, build, and RAM-boot test:** Follow [`docs/PROVISIONING-GUIDE.md`](docs/PROVISIONING-GUIDE.md) (multi-SKU 12/16 GB RAM & 256 GB/512 GB/1 TB UFS layout via `tools/calc_sku_layout.py`, stock backup, and rollback) and [`docs/BUILD-GUIDE.md`](docs/BUILD-GUIDE.md), run `tools/build-release.sh --dry-run` (then full build), always test via `fastboot boot ram.img` first, and validate on live hardware with `tools/daily_driver_audit.py`.
 
 ---
 

@@ -871,3 +871,247 @@ int elden_cam_raw10_to_nv12(const uint8_t *raw10, uint32_t width, uint32_t heigh
 
     return 0;
 }
+
+/* ==================== Persistent RDI0 Ping-Pong DMA Pool ==================== */
+
+static void dma_pool_zero_bytes(void *dst, size_t len)
+{
+    uint8_t *p = (uint8_t *)dst;
+    for (size_t i = 0u; i < len; ++i) p[i] = 0u;
+}
+
+static bool dma_pool_iova_valid(uint64_t iova)
+{
+    return iova != 0ULL &&
+           (iova & (ELDEN_CAM_DMA_ALIGN_BYTES - 1u)) == 0ULL &&
+           (iova >> 8) <= 0xffffffffULL;
+}
+
+uint32_t elden_cam_dma_pool_max_frame_bytes(void)
+{
+    uint32_t max_bytes = 0u;
+    for (unsigned id = 0u; id < (unsigned)EldenCamModeCount; ++id) {
+        const EldenCamModeDesc *m = elden_cam_mode_get((enum EldenCamModeId)id);
+        if (!m) continue;
+        const uint32_t fb = elden_cam_raw10_frame_bytes(m->width, m->height);
+        if (fb > max_bytes) max_bytes = fb;
+    }
+    return max_bytes;
+}
+
+void elden_cam_dma_pool_init(EldenCamDmaPool *pool, uint32_t slot_target_bytes)
+{
+    if (!pool) return;
+    dma_pool_zero_bytes(pool, sizeof(*pool));
+    pool->slot_target_bytes = (slot_target_bytes != 0u)
+                                  ? slot_target_bytes
+                                  : elden_cam_dma_pool_max_frame_bytes();
+    pool->initialized = true;
+}
+
+int elden_cam_dma_pool_reserve(EldenCamDmaPool *pool, const EldenCamDmaPoolOps *ops)
+{
+    if (!pool || !ops || !ops->alloc_contig || !ops->free_contig) return -22;
+    if (!pool->initialized) elden_cam_dma_pool_init(pool, 0u);
+    if (pool->slot_target_bytes == 0u ||
+        (pool->slot_target_bytes & (ELDEN_CAM_DMA_ALIGN_BYTES - 1u)) != 0u) {
+        return -22;
+    }
+
+    int first_err = 0;
+    for (uint32_t i = 0u; i < ELDEN_CAM_INIT_BUF_COUNT; ++i) {
+        EldenCamDmaPoolSlot *s = &pool->slots[i];
+        if (s->valid && s->capacity >= pool->slot_target_bytes) continue;
+        if (s->in_use) {
+            if (first_err == 0) first_err = -16;
+            continue;
+        }
+
+        void *h = NULL;
+        uint8_t *v = NULL;
+        uint64_t iova = 0ULL;
+        const int rc = ops->alloc_contig(ops->ctx, pool->slot_target_bytes, &h, &v, &iova);
+        if (rc != 0 || !h || !v || !dma_pool_iova_valid(iova)) {
+            if (h) ops->free_contig(ops->ctx, h);
+            if (first_err == 0) first_err = (rc != 0) ? rc : -12;
+            continue;
+        }
+
+        if (s->valid && s->handle) {
+            ops->free_contig(ops->ctx, s->handle);
+        }
+        s->handle = h;
+        s->virt = v;
+        s->iova = iova;
+        s->capacity = pool->slot_target_bytes;
+        s->valid = true;
+        s->in_use = false;
+        pool->alloc_calls++;
+    }
+    return first_err;
+}
+
+int elden_cam_dma_pool_acquire(EldenCamDmaPool *pool, const EldenCamDmaPoolOps *ops,
+                               uint32_t frame_bytes, EldenCamDmaLease *lease_out)
+{
+    if (!pool || !ops || !ops->alloc_contig || !ops->free_contig || !lease_out) return -22;
+    if (frame_bytes == 0u || (frame_bytes & (ELDEN_CAM_DMA_ALIGN_BYTES - 1u)) != 0u) return -22;
+    if (!pool->initialized) elden_cam_dma_pool_init(pool, 0u);
+
+    dma_pool_zero_bytes(lease_out, sizeof(*lease_out));
+
+    for (uint32_t i = 0u; i < ELDEN_CAM_INIT_BUF_COUNT; ++i) {
+        /* 1. Fast path: reuse an idle boot-reserved (or previously promoted) persistent slot. */
+        int found = -1;
+        if (pool->slots[i].valid && !pool->slots[i].in_use &&
+            pool->slots[i].capacity >= frame_bytes) {
+            found = (int)i;
+        } else {
+            for (uint32_t j = 0u; j < ELDEN_CAM_INIT_BUF_COUNT; ++j) {
+                if (pool->slots[j].valid && !pool->slots[j].in_use &&
+                    pool->slots[j].capacity >= frame_bytes) {
+                    found = (int)j;
+                    break;
+                }
+            }
+        }
+
+        if (found >= 0) {
+            EldenCamDmaPoolSlot *s = &pool->slots[found];
+            s->in_use = true;
+            pool->reuse_hits++;
+            if (ops->prepare_zero_clean) {
+                ops->prepare_zero_clean(ops->ctx, s->virt, frame_bytes);
+            }
+            lease_out->handle[i] = s->handle;
+            lease_out->virt[i] = s->virt;
+            lease_out->buf[i].iova = s->iova;
+            lease_out->buf[i].size = frame_bytes;
+            lease_out->buf[i].cookie = i;
+            lease_out->ephemeral[i] = false;
+            lease_out->slot_index[i] = (uint8_t)found;
+            lease_out->count = (uint8_t)(i + 1u);
+            continue;
+        }
+
+        /* 2. Fallback path: if boot reservation failed for an empty pool slot, try promoting
+         *    a full-size persistent slot first so subsequent opens achieve 100% pool reuse. */
+        int empty_idx = -1;
+        if (!pool->slots[i].valid && !pool->slots[i].in_use) {
+            empty_idx = (int)i;
+        } else {
+            for (uint32_t j = 0u; j < ELDEN_CAM_INIT_BUF_COUNT; ++j) {
+                if (!pool->slots[j].valid && !pool->slots[j].in_use) {
+                    empty_idx = (int)j;
+                    break;
+                }
+            }
+        }
+
+        const uint32_t promote_bytes = (frame_bytes > pool->slot_target_bytes)
+                                           ? frame_bytes
+                                           : pool->slot_target_bytes;
+        bool promoted = false;
+        bool tried_exact = false;
+        if (empty_idx >= 0) {
+            void *h = NULL;
+            uint8_t *v = NULL;
+            uint64_t iova = 0ULL;
+            if (promote_bytes == frame_bytes) tried_exact = true;
+            const int rc = ops->alloc_contig(ops->ctx, promote_bytes, &h, &v, &iova);
+            if (rc == 0 && h && v && dma_pool_iova_valid(iova)) {
+                EldenCamDmaPoolSlot *s = &pool->slots[empty_idx];
+                s->handle = h;
+                s->virt = v;
+                s->iova = iova;
+                s->capacity = promote_bytes;
+                s->valid = true;
+                s->in_use = true;
+                pool->alloc_calls++;
+                pool->fallback_allocs++;
+                if (ops->prepare_zero_clean) {
+                    ops->prepare_zero_clean(ops->ctx, s->virt, frame_bytes);
+                }
+                lease_out->handle[i] = s->handle;
+                lease_out->virt[i] = s->virt;
+                lease_out->buf[i].iova = s->iova;
+                lease_out->buf[i].size = frame_bytes;
+                lease_out->buf[i].cookie = i;
+                lease_out->ephemeral[i] = false;
+                lease_out->slot_index[i] = (uint8_t)empty_idx;
+                lease_out->count = (uint8_t)(i + 1u);
+                promoted = true;
+            } else if (h) {
+                ops->free_contig(ops->ctx, h);
+            }
+        }
+        if (promoted) continue;
+
+        /* 3. Last-resort ephemeral fallback (only if exact frame_bytes wasn't already tried):
+         *    allocates frame_bytes for this stream only and frees it cleanly on release(). */
+        if (!tried_exact) {
+            void *h = NULL;
+            uint8_t *v = NULL;
+            uint64_t iova = 0ULL;
+            const int rc = ops->alloc_contig(ops->ctx, frame_bytes, &h, &v, &iova);
+            if (rc == 0 && h && v && dma_pool_iova_valid(iova)) {
+                pool->alloc_calls++;
+                pool->fallback_allocs++;
+                if (ops->prepare_zero_clean) {
+                    ops->prepare_zero_clean(ops->ctx, v, frame_bytes);
+                }
+                lease_out->handle[i] = h;
+                lease_out->virt[i] = v;
+                lease_out->buf[i].iova = iova;
+                lease_out->buf[i].size = frame_bytes;
+                lease_out->buf[i].cookie = i;
+                lease_out->ephemeral[i] = true;
+                lease_out->slot_index[i] = 0xffu;
+                lease_out->count = (uint8_t)(i + 1u);
+                continue;
+            }
+            if (h) ops->free_contig(ops->ctx, h);
+        }
+
+        /* Allocation failed: cleanly unwind any slots already acquired for this lease. */
+        lease_out->active = true;
+        elden_cam_dma_pool_release(pool, ops, lease_out);
+        return -12;
+    }
+
+    lease_out->active = true;
+    return 0;
+}
+
+void elden_cam_dma_pool_release(EldenCamDmaPool *pool, const EldenCamDmaPoolOps *ops,
+                                EldenCamDmaLease *lease)
+{
+    if (!pool || !lease || !lease->active) return;
+
+    const uint8_t n = (lease->count <= ELDEN_CAM_INIT_BUF_COUNT)
+                          ? lease->count
+                          : (uint8_t)ELDEN_CAM_INIT_BUF_COUNT;
+    for (uint8_t i = 0u; i < n; ++i) {
+        if (lease->ephemeral[i]) {
+            if (lease->handle[i] && ops && ops->free_contig) {
+                ops->free_contig(ops->ctx, lease->handle[i]);
+                pool->fallback_frees++;
+            }
+        } else if (lease->slot_index[i] < ELDEN_CAM_INIT_BUF_COUNT) {
+            pool->slots[lease->slot_index[i]].in_use = false;
+        }
+    }
+    dma_pool_zero_bytes(lease, sizeof(*lease));
+}
+
+void elden_cam_dma_pool_destroy(EldenCamDmaPool *pool, const EldenCamDmaPoolOps *ops)
+{
+    if (!pool) return;
+    for (uint32_t i = 0u; i < ELDEN_CAM_INIT_BUF_COUNT; ++i) {
+        if (pool->slots[i].valid && pool->slots[i].handle && ops && ops->free_contig) {
+            ops->free_contig(ops->ctx, pool->slots[i].handle);
+        }
+        dma_pool_zero_bytes(&pool->slots[i], sizeof(pool->slots[i]));
+    }
+    pool->initialized = false;
+}

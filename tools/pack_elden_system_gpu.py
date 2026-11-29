@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Pack the 24B156 system GPU candidate with the byte-identical original Data seed."""
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Pack the 24B156 system GPU candidate across all TB322FC RAM/storage SKUs."""
 
 import argparse
 import hashlib
 from importlib.util import module_from_spec, spec_from_file_location
 import json
+import os
 from pathlib import Path
 import runpy
 import shutil
@@ -17,10 +19,23 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[3]
 GPU = ROOT / 'artifacts/24b156/gpu'
 AUDIT_PATH = GPU / 'metal-userspace/ram-addon/verify_ram_addon.py'
-spec = spec_from_file_location('ram_addon_verifier', AUDIT_PATH)
-audit = module_from_spec(spec)
-spec.loader.exec_module(audit)
-audit.PLUGIN = GPU / 'glass-userspace/build/adreno-metal-plugin27'
+MIN_DATA_SEED_BYTES = 3 * 1024**3  # 3 GiB floor; supports 256 GB (~194 GiB), 512 GB (~432 GiB), 1 TB (~911 GiB)
+
+
+def _load_audit():
+    spec = spec_from_file_location('ram_addon_verifier', AUDIT_PATH)
+    mod = module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.PLUGIN = GPU / 'glass-userspace/build/adreno-metal-plugin27'
+    return mod
+
+
+def _parse_unique_chip_id(raw: str) -> int:
+    text = raw.strip()
+    val = int(text, 16)
+    if val <= 0 or val > 0xFFFFFFFFFFFFFFFF:
+        raise ValueError(f'--unique-chip-id must be a non-zero 64-bit hex integer (got {raw!r})')
+    return val
 
 
 def digest(file):
@@ -32,8 +47,15 @@ def pack(candidate, kernel_dir, wallpaper_class_d=False, gallery_diagnostics=Fal
          gallery_addon=None, display_profile=None, gpu_opp=None, about_overlay=None, reserve_dpu_buffer=False,
          bonded_plugin=None, turnip_sha256=None, extra_args=(), text_fixups=(), wifi_overlay=None, product_p3=False,
          appsync_overlay=None, iris_fw=None, chosen_u32=(), product_u32=(), product_str=(), chosen_str=(), chosen_hex=(),
-         reserve_audio_dma=False, sensors_pack=None, bt_adt=False, no_wallpaper_png=False):
-    base = ROOT / 'elden-upstream-board/out/24b156-a830-metal-dt/payload.img'
+         reserve_audio_dma=False, sensors_pack=None, bt_adt=False, no_wallpaper_png=False,
+         base_payload=None, unique_chip_id=None, memory_class=None):
+    audit = _load_audit()
+    if base_payload is not None:
+        base = Path(base_payload)
+    elif os.environ.get('ELDEN_BASE_PAYLOAD'):
+        base = Path(os.environ['ELDEN_BASE_PAYLOAD'])
+    else:
+        base = ROOT / 'elden-upstream-board/out/24b156-a830-metal-dt/payload.img'
     file = candidate / 'payload.img'
     assert not file.exists()
     kernel = kernel_dir / 'kernel.macho'
@@ -266,6 +288,19 @@ def pack(candidate, kernel_dir, wallpaper_class_d=False, gallery_diagnostics=Fal
         assert name and len(name) < 32 and name not in product.properties, item
         assert 1 < len(data) <= 128 and b'\0' not in data[:-1], item
         product.properties[name] = data
+    chip_id_val = None
+    if unique_chip_id is not None:
+        chip_id_val = _parse_unique_chip_id(unique_chip_id) if isinstance(unique_chip_id, str) else int(unique_chip_id)
+        assert 0 < chip_id_val <= 0xFFFFFFFFFFFFFFFF, unique_chip_id
+        # Overwrite /chosen/unique-chip-id so every unit derives its own Wi-Fi MAC, BT BD_ADDR, UDID & SoftwareAES keys.
+        chosen.properties['unique-chip-id'] = struct.pack('<Q', chip_id_val)
+    if memory_class is not None:
+        assert memory_class in (7, 8), memory_class
+        product = audit.adt_child(adt, 'product')
+        assert 'device-perf-memory-class' not in product.properties, (
+            'cannot combine --memory-class with --product-u32 device-perf-memory-class=...'
+        )
+        product.properties['device-perf-memory-class'] = struct.pack('<I', memory_class)
     encoded = audit.encode_adt(adt)
     original_menu = audit.read_image_file(base, audit.MENU_PATH).decode()
     document = tomllib.loads(original_menu)
@@ -353,12 +388,19 @@ def pack(candidate, kernel_dir, wallpaper_class_d=False, gallery_diagnostics=Fal
                 assert audit.fingerprint(image, name) == audit.fingerprint(base, name), name
         assert all(audit.read_image_file(image, name) == value for name, value in add.items())
         seed = audit.read_image_file(image, audit.DATA_PATH)
-        assert audit.read_seed(seed)[0] == 978178801664
+        data_seed_bytes, _ = audit.read_seed(seed)
+        assert data_seed_bytes >= MIN_DATA_SEED_BYTES and (data_seed_bytes % 4096) == 0, (
+            f'Data seed logical size {data_seed_bytes} must be >= {MIN_DATA_SEED_BYTES} (3 GiB) and 4096-byte aligned'
+        )
         audit.verify_candidate_trust(audit.read_image_file(image, audit.TRUST_PATH), trust)
         shutil.move(image, file)
     manifest = dict(text_fixups=list(text_fixups), payload_sha256=digest(file), kernel_sha256=digest(kernel), kernel_bytes=kernel.stat().st_size,
-                    addon_sha256=digest(source), data_seed_bytes=978178801664, data_seed_sha256=audit.sha256(seed),
+                    addon_sha256=digest(source), data_seed_bytes=data_seed_bytes, data_seed_sha256=audit.sha256(seed),
                     boot_args=entry['args'], signatures=signatures, stock_trust_modules=original_modules)
+    if chip_id_val is not None:
+        manifest['unique_chip_id'] = f'0x{chip_id_val:016x}'
+    if memory_class is not None:
+        manifest['memory_class'] = memory_class
     if chosen_u32:
         manifest['chosen_u32'] = list(chosen_u32)
     if chosen_str:
@@ -417,6 +459,12 @@ if __name__ == '__main__':
     parser.add_argument('--sensors-pack', type=Path, help='stock SSCPACK1 pack.bin staged into sensors/pack.bin')
     parser.add_argument('--reserve-audio-dma', action='store_true', help='reserve 64 KiB <4GiB audio DMA carveout at 0xbcc30000')
     parser.add_argument('--bt-adt', action='store_true', help='populate /arm-io/bluetooth + /product/bluetooth-le in ADT for WCN7861 Phase 2')
+    parser.add_argument('--base-payload', type=Path, default=None,
+                        help='base FAT32 payload.img template (default: $ELDEN_BASE_PAYLOAD or workspace reference path)')
+    parser.add_argument('--unique-chip-id', type=str, default=None, metavar='HEX64',
+                        help='per-unit 64-bit hex /chosen/unique-chip-id (unique Wi-Fi MAC, BT BD_ADDR, UDID, SoftwareAES keys)')
+    parser.add_argument('--memory-class', type=int, choices=(7, 8), default=None,
+                        help='set /product/device-perf-memory-class (7 for 12 GB TB322FC, 8 for 16 GB TB322FC)')
     options = parser.parse_args()
     pack(options.candidate, options.kernel_dir, options.wallpaper_class_d, options.gallery_diagnostics,
          options.wide_gpu, options.gallery_addon, options.display_profile, options.gpu_opp, options.about_overlay,
@@ -425,4 +473,5 @@ if __name__ == '__main__':
          chosen_u32=tuple(options.chosen_u32), product_u32=tuple(options.product_u32),
          product_str=tuple(options.product_str), chosen_str=tuple(options.chosen_str), chosen_hex=tuple(options.chosen_hex),
          reserve_audio_dma=options.reserve_audio_dma, sensors_pack=options.sensors_pack, bt_adt=options.bt_adt,
-         no_wallpaper_png=options.no_wallpaper_png)
+         no_wallpaper_png=options.no_wallpaper_png, base_payload=options.base_payload,
+         unique_chip_id=options.unique_chip_id, memory_class=options.memory_class)

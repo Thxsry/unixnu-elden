@@ -11,11 +11,18 @@ ipsw_dir = "./local-inputs/ipados-27.2.1-24B156"
 firmware_dir = "./local-inputs/firmware"
 # Output directory for compiled kernel, payload.img, and ram.img
 out_dir = "./out/24b156-release"
+# Optional base FAT32 payload.img template override for tools/pack_elden_system_gpu.py
+# base_payload = "./local-inputs/base-payload.img"
 # Optional LLVM 20 clang path for BootShim / UEFI builds
 llvm_clang = "/opt/homebrew/opt/llvm/bin/clang"
 
 [device]
 # APFS Data volume UUID on your own TB322FC UFS LUN 0 (never commit your real UUID!)
 data_volume_uuid = "00000000-0000-0000-0000-000000000000"
+# Per-unit unique 64-bit hex /chosen/unique-chip-id (generate once per tablet via: openssl rand -hex 8)
+# Derives unique Wi-Fi MAC, Bluetooth BD_ADDR, MobileGestalt UDID, and SoftwareAES local keys.
+# unique_chip_id = "0x0123456789abcdef"
+# Physical RAM SKU in GB: 12 (device-perf-memory-class=7) or 16 (device-perf-memory-class=8, default)
+sku_ram_gb = 16
 # Optional LAN IP of your tablet when using tools/elden-apps.py or tools/elden-net-shot.py
 tablet_host = "192.0.2.10"

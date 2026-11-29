@@ -125,8 +125,8 @@
 | [`soc/sm8750/`](soc/sm8750/) & [`dts/`](dts/) | SM8750P SoC 头文件、RPMh/CmdDB/SMMU/GPU 功耗辅助模块与 TB322FC 设备树 |
 | [`configs/`](configs/) | 脱敏后的 `elden-ufs_ipados27_display_defconfig` 与脱机 `unixnu.toml.release.example`（`timeout = 2`） |
 | [`manifests/`](manifests/) | `firmware-hashes.json` — 全部必需 Apple IPSW 与 TB322FC 厂商固件的精确字节数与 SHA-256 清单 |
-| [`tools/`](tools/) | `extract-vendor-fw.py`、`gen-firmware-headers.py`、`ci-audit.py`、`build-release.sh`、`pack_elden_system_gpu.py` 与主机控制/抓图工具 |
-| [`docs/`](docs/) | `HARDWARE-MATRIX.md`、`BUILD-GUIDE.md`、`ARCHITECTURE.md`、`METAL-GAP-AUDIT-24B156.md` 与 `ICONSERVICESAGENT-AUDIT-24B156.md` |
+| [`tools/`](tools/) | `extract-vendor-fw.py`、`gen-firmware-headers.py`、`calc_sku_layout.py`、`daily_driver_audit.py`、`ci-audit.py`、`build-release.sh`、`pack_elden_system_gpu.py` 与主机控制/抓图工具 |
+| [`docs/`](docs/) | `PROVISIONING-GUIDE.md`、`BUILD-GUIDE.md`、`HARDWARE-MATRIX.md`、`ARCHITECTURE.md`、`METAL-GAP-AUDIT-24B156.md` 与 `ICONSERVICESAGENT-AUDIT-24B156.md` |
 | [`LICENSES/`](LICENSES/) | 完整 SPDX 许可证全文、`APSL-2.0-BOUNDARY.md` 与 `SUBSYSTEM-LICENSES.md` 分目录许可证溯源矩阵 |
 
 ---
@@ -159,7 +159,7 @@
    python3 tools/ci-audit.py
    ```
 
-5. **编译与无损内存启动测试**：详细构建与打包步骤请查阅 [`docs/BUILD-GUIDE.md`](docs/BUILD-GUIDE.md)，先执行 `tools/build-release.sh --dry-run` 预检，务必优先使用 `fastboot boot ram.img` 验证。
+5. **多 SKU 部署、编译与无损内存启动测试**：多 SKU（12/16 GB 内存、256 GB/512 GB/1 TB UFS）备份、布局计算（`tools/calc_sku_layout.py`）与回滚步骤请参阅 [`docs/PROVISIONING-GUIDE.md`](docs/PROVISIONING-GUIDE.md)，构建与打包请参阅 [`docs/BUILD-GUIDE.md`](docs/BUILD-GUIDE.md)；先执行 `tools/build-release.sh --dry-run` 预检，务必优先使用 `fastboot boot ram.img` 验证，并可通过 `tools/daily_driver_audit.py` 运行 14 大类日常可用性体检。
 
 ---
 

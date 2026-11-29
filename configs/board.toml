@@ -42,18 +42,25 @@ smmu_base = 0x15000000
 stream_id = 0x60
 
 [board.hardware.ufs_install]
-# Saved LUN 0 userdata geometry in 4096-byte logical blocks.
-first_lba = 5972392
-last_lba = 62500000
+# Optional host-side LUN 0 userdata geometry override in 4096-byte logical blocks.
+# Do NOT hardcode single-SKU LBAs in git: runtime NativeUfs discovers `userdata`
+# dynamically via ShengUfs Dual-GPT validation (`ShengUfs/EldenDataWindow.h`) across
+# 256 GB, 512 GB, and 1 TB TB322FC SKUs. Measure your own tablet with `sgdisk -p`
+# and `python3 tools/calc_sku_layout.py --from-sgdisk <dump>` before staging.
 
 [userdata]
-# Stock LUN 0 GPT (device-preflight-a/gpt-primary.bin, header and entry CRCs valid;
-# re-confirmed read-only over adb 2026-11-19 23:4x): entry 16 "userdata" = sda16,
-# 4096-byte LBAs 5972392..248838138 (994778099712 bytes). The SHNGROOT root image is
-# written at the start of this partition; NativeUfs finds it by the GPT name
-# "userdata" and reads the manifest from its first block. The GPT is not changed.
-first_lba = 5972392
-last_lba = 248838138
+# Runtime Multi-SKU Dual-GPT Discovery (ShengUfs/EldenDataWindow.h):
+# `NativeUfs` does NOT rely on hardcoded 1 TB LBAs. It verifies LUN 0 Primary + Backup
+# GPT CRC32s, locates the unique "userdata" entry dynamically, checks the SHNGROOT v1/v2
+# superblock at `userdata_first`, and anchors the persistent APFS Data tail window at
+# `userdata_last + 1 - reserve_blocks - data_blocks` (>= 4 MiB above SHNGROOT).
+#
+# When running host-side `./unixnu build userdata`, uncomment and set `first_lba` and
+# `last_lba` from your own tablet's `sgdisk -p /dev/block/sda` output (or run
+# `python3 tools/calc_sku_layout.py --from-sgdisk lun0-gpt.txt`):
+#   - Reference 256 GB SKU: first_lba = 5972392, last_lba = 60899995  (~209.5 GiB)
+#   - Reference 512 GB SKU: first_lba = 5972392, last_lba = 123399995 (~448.0 GiB)
+#   - Reference   1 TB SKU: first_lba = 5972392, last_lba = 248838138 (~926.5 GiB)
 lba_bytes = 4096
 
 [board.hardware.usb_repeater]
