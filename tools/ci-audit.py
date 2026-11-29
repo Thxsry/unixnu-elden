@@ -3,14 +3,18 @@
 """Public CI sanitization gatekeeper for the Lenovo Legion Y700 Gen 4 (elden) repository.
 
 Scans every tracked/present file in the repository to enforce the source-only policy:
-  1. Zero forbidden binary/firmware/archive extensions or binary magic headers
+  1. Zero forbidden binary/firmware/archive extensions, stale backup files
+     (`*.phase*-bak`, `*-bak`, `*.orig`, `*.rej`), or binary magic headers
      (Mach-O, ELF, PE/MZ, IM4P, MBN, DMG, ZIP/IPSW/IPA, JPEG, PNG > 2 KiB).
-  2. Zero large embedded hex byte arrays (>4,096 bytes of hex literals in C/C++/H/M/MM/INC)
+  2. Zero embedded `GIT binary patch` sections in any tracked file or diff.
+  3. Zero large embedded hex byte arrays (>4,096 bytes of hex literals in C/C++/H/M/MM/INC)
      to prevent accidental commits of firmware byte headers.
-  3. Zero personal absolute host paths (macOS/Windows home dirs), private key
-     PEM blocks, or hardcoded RFC 1918 LAN IPs.
-  4. Valid `manifests/firmware-hashes.json` containing metadata only (zero raw blobs).
-  5. Optional extra forbidden regexes via `ELDEN_AUDIT_EXTRA_PATTERNS` env var (newline-separated).
+  4. Zero personal absolute host paths (macOS/Windows home dirs), private key
+     PEM blocks, hardcoded RFC 1918 LAN IPs, or Lenovo device serials (`HA2xxxxx`).
+  5. Valid `manifests/firmware-hashes.json` containing metadata only (zero raw blobs).
+  6. Non-fatal warning report for literal `<WORKSPACE>` / `<ELDEN_REPO>` / `<LOCAL_INPUTS>`
+     placeholders inside code/script files.
+  7. Optional extra forbidden regexes via `ELDEN_AUDIT_EXTRA_PATTERNS` env var (newline-separated).
 """
 from __future__ import annotations
 
@@ -26,7 +30,7 @@ FORBIDDEN_EXTENSIONS = {
     '.tlv', '.gpuaddon', '.ipa', '.macho', '.o', '.a', '.dylib', '.so',
     '.exe', '.dll', '.zip', '.tar', '.gz', '.bz2', '.xz', '.7z',
     '.jpg', '.jpeg', '.heic', '.mov', '.mp4', '.pem', '.key', '.p12',
-    '.mobileprovision', '.metallib',
+    '.mobileprovision', '.metallib', '.orig', '.rej',
 }
 
 FORBIDDEN_FILENAMES = {
@@ -39,6 +43,8 @@ FORBIDDEN_FILENAMES = {
     'system.gpuaddon',
     'local.toml',
 }
+
+FORBIDDEN_BACKUP_NAME_RE = re.compile(r'(?:\.phase[^/]*-bak|-bak|\.orig|\.rej)$', re.IGNORECASE)
 
 MAGIC_SIGNATURES: list[tuple[str, bytes]] = [
     ('Mach-O 64 LE', b'\xcf\xfa\xed\xfe'),
@@ -60,7 +66,12 @@ GENERIC_FORBIDDEN_RES: list[tuple[str, re.Pattern[str]]] = [
     ('Windows user path', re.compile(r'C:\\' + 'Users' + r'\\[A-Za-z0-9_.-]+')),
     ('Private key block', re.compile('-----' + 'BEGIN ' + r'[A-Z0-9 ]*' + 'PRIVATE KEY' + '-----')),
     ('Hardcoded 172.16.x.x LAN IP', re.compile(r'\b172\.16\.\d{1,3}\.\d{1,3}\b')),
+    ('Git binary patch section', re.compile('^GIT ' + 'binary' + ' patch$', re.MULTILINE)),
+    ('Lenovo tablet serial', re.compile(r'(?<![A-Za-z0-9])' + 'HA' + r'2[0-9A-Z]{5}(?![A-Za-z0-9])')),
 ]
+
+PLACEHOLDER_WARN_EXTS = {'.py', '.sh', '.c', '.cc', '.cpp', '.h', '.hpp', '.m', '.mm'}
+PLACEHOLDER_WARN_RE = re.compile('<(?:' + 'WORKSPACE' + '|' + 'ELDEN_REPO' + '|' + 'LOCAL_INPUTS' + ')>')
 
 
 def detect_magic(data: bytes) -> str | None:
@@ -84,8 +95,9 @@ def detect_magic(data: bytes) -> str | None:
     return None
 
 
-def audit_repo(root: Path) -> list[str]:
+def audit_repo(root: Path) -> tuple[list[str], list[str]]:
     findings: list[str] = []
+    warnings: list[str] = []
     extra_pats: list[tuple[str, re.Pattern[str]]] = []
     raw_extra = os.environ.get('ELDEN_AUDIT_EXTRA_PATTERNS', '').strip()
     if raw_extra:
@@ -109,6 +121,8 @@ def audit_repo(root: Path) -> list[str]:
             findings.append(f'[FORBIDDEN-NAME] {rel}')
         if path.suffix.lower() in FORBIDDEN_EXTENSIONS:
             findings.append(f'[FORBIDDEN-EXT] {rel}')
+        if FORBIDDEN_BACKUP_NAME_RE.search(path.name):
+            findings.append(f'[FORBIDDEN-BACKUP] {rel}')
 
         magic = detect_magic(data)
         if magic:
@@ -127,6 +141,10 @@ def audit_repo(root: Path) -> list[str]:
                 m = rx.search(text)
                 if m:
                     findings.append(f'[FORBIDDEN-PATTERN:{label}] {rel}: {m.group(0)!r}')
+            if path.suffix.lower() in PLACEHOLDER_WARN_EXTS:
+                found_ph = sorted(set(PLACEHOLDER_WARN_RE.findall(text)))
+                if found_ph:
+                    warnings.append(f'[WARN-PLACEHOLDER] {rel}: {", ".join(found_ph)}')
 
     manifest_path = root / 'manifests/firmware-hashes.json'
     if not manifest_path.is_file():
@@ -142,15 +160,20 @@ def audit_repo(root: Path) -> list[str]:
         except Exception as e:
             findings.append(f'[MANIFEST] invalid JSON: {e}')
 
-    print(f'CI Audit scanned {file_count} files ({total_bytes / (1024 * 1024):.2f} MiB): {len(findings)} findings')
-    return findings
+    print(
+        f'CI Audit scanned {file_count} files ({total_bytes / (1024 * 1024):.2f} MiB): '
+        f'{len(findings)} findings, {len(warnings)} warnings'
+    )
+    return findings, warnings
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--root', type=Path, default=Path(__file__).resolve().parents[1])
     args = ap.parse_args()
-    findings = audit_repo(args.root)
+    findings, warnings = audit_repo(args.root)
+    for item in warnings:
+        print('  WARN:', item)
     for item in findings:
         print('  FAIL:', item)
     return 1 if findings else 0

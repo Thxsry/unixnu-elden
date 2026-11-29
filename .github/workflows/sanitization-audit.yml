@@ -84,3 +84,4 @@ jobs:
       - name: Run SoftwareAES host ASan/UBSan tests (Darwin26 + legacy ABI)
         run: |
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest drivers/software-aes/tests/test_software_aes.py -v
+          SOFTWARE_AES_TEST_BACKEND=builtin PYTHONDONTWRITEBYTECODE=1 python3 -m unittest drivers/software-aes/tests/test_software_aes.py -v

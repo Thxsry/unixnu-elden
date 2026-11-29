@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
 # Link the public Linux headers that are used as they are into out/pinned (everything else comes from shim/include).
 cd "$(dirname "$0")/.."
 L=$PWD/deps/linux/include
@@ -27,5 +28,5 @@ for name in ('netdev_priv_flags', 'netdev_stat_type', 'netdev_cmd'):
     if not match:
         raise SystemExit('missing upstream netdevice enum: ' + name)
     blocks.append(match.group())
-Path(sys.argv[2]).write_text('/* SPDX-License-Identifier: GPL-2.0 */\n#ifndef NW_NETDEVICE_ENUMS_H\n#define NW_NETDEVICE_ENUMS_H\n' + '\n'.join(blocks) + '\n#endif\n')
+Path(sys.argv[2]).write_text('/* SPDX-License-Identifier: GPL-2.0-only */\n#ifndef NW_NETDEVICE_ENUMS_H\n#define NW_NETDEVICE_ENUMS_H\n' + '\n'.join(blocks) + '\n#endif\n')
 PY
