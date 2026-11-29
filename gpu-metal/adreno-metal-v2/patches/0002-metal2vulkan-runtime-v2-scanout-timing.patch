@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+# Elden Round 37 delta on UniXNU/metal2vulkan Runtime v2 (f783f5b..8850023):
+#   8850023 feat(runtime): expose submitted scanout timeline signal and completion timing
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 93a9b4438..c7a421064 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -178,6 +178,8 @@ struct CbState {
+     encoding: bool,
+     /// From its commit until it retires: its pair of timestamp queries, where it took one.
+     stamps: Option<Pair>,
++    /// Last submitted Vulkan queue progress signal `(VkDevice, VkSemaphore, value)` for scanout order.
++    submission_signal: Option<(u64, u64, u64)>,
+ }
+ 
+ impl CbState {
+@@ -446,6 +448,7 @@ impl CommandBuffer {
+                     times: Times::default(),
+                     encoding: false,
+                     stamps: None,
++                    submission_signal: None,
+                 }),
+                 changed: Condvar::new(),
+             }),
+@@ -893,6 +896,23 @@ impl CommandBuffer {
+         self.state().times.gpu_end
+     }
+ 
++    /// Raw Vulkan progress signal `(VkDevice, VkSemaphore, value)` once the command buffer's final
++    /// GPU submission has passed `vkQueueSubmit2`.
++    pub fn scanout_submission_signal(&self) -> Option<(u64, u64, u64)> {
++        self.state().submission_signal
++    }
++
++    /// Runtime timestamps `[submit_begin, submit_end, gpu_start, gpu_end, fence_seen]` in
++    /// nanoseconds of [`host_time`](crate::host_time), once completed.
++    pub fn scanout_timing(&self) -> Option<[u64; 5]> {
++        let state = self.state();
++        if state.status != CommandBufferStatus::Completed || state.times.fence_seen == 0 {
++            return None;
++        }
++        let t = state.times;
++        Some([t.submit_begin, t.submit_end, t.gpu_start, t.gpu_end, t.fence_seen])
++    }
++
+     /// For the device tests: records commands into the current segment with `f`, and keeps each
+     /// buffer's block until the command buffer retires. The command buffer is to dispatch nothing
+     /// after them: a barrier between dispatches orders only the dispatches before it.
+@@ -1701,6 +1721,20 @@ impl CbInner {
+         self.changed.notify_all();
+     }
+ 
++    pub(crate) fn record_submission(
++        &self,
++        device: u64,
++        semaphore: u64,
++        value: u64,
++        submit_begin: u64,
++        submit_end: u64,
++    ) {
++        let mut state = lock(&self.state);
++        state.submission_signal = Some((device, semaphore, value));
++        state.times.submit_begin = submit_begin;
++        state.times.submit_end = submit_end;
++    }
++
+     /// Ended while enqueued and not committed: the commit ends it with `error`.
+     pub(crate) fn end_uncommitted(&self, error: CommandBufferError) {
+         lock(&self.state).ended = Some(error);
+@@ -1795,6 +1829,9 @@ pub(crate) fn retire(
+             state.times.gpu_end = end;
+             inner.queue.last_end.fetch_max(end, Relaxed);
+         }
++        if error.is_none() {
++            state.times.fence_seen = round.seen();
++        }
+         let stages = (gpu_times.filter(|_| error.is_none()))
+             .map(|(start, end)| (state.times.kernel_end, start, end));
+         state.status = match error {
+diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
+index d1f4962ea..5d474cad0 100644
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -509,6 +509,10 @@ impl Round {
+         }
+     }
+ 
++    pub(crate) fn seen(&self) -> u64 {
++        self.seen
++    }
++
+     /// The steps of a command buffer's span from its GPU end, `end`, to its handlers, which
+     /// begin at `handled`, its retirement having begun at `retiring`: each from the earlier of
+     /// its two host times, 0 where the later comes first.
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index f581ccdff..525a6aaf2 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -76,7 +76,7 @@ use crate::record::{self, Reach, Recorder};
+ use crate::staging::{At, Oldest, Region, Stage, Staging, REGION_LEN};
+ use crate::texture::{Homing, Image, OverCopy, TextureInner, TextureObject, Zeroing};
+ use crate::times;
+-use ash::vk;
++use ash::vk::{self, Handle};
+ use std::collections::VecDeque;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+@@ -2674,6 +2674,8 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+             ..Staged::default()
+         }]),
+     }
++    let mut submit_begin = 0u64;
++    let mut submit_end = 0u64;
+     if ok.is_ok() {
+         let asked = times::host_time();
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -2721,13 +2723,18 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+                 core.counters.count(Metric::SubmissionsDuringFrees);
+             }
+             let began = times::host_time();
++            if submit_begin == 0 {
++                submit_begin = began;
++            }
+             // SAFETY: every command buffer is executable and in no other pending submission;
+             // the one wait, a sparse bind's, is on a signal submitted earlier, and every signal
+             // raises its semaphore;
+             // the queue is held.
+             ok = unsafe { device.queue_submit2(*queue, &infos, vk::Fence::null()) }
+                 .map_err(DeviceLoss::of("vkQueueSubmit2"));
+-            let nanos = times::host_time().saturating_sub(began);
++            let ended = times::host_time();
++            submit_end = ended;
++            let nanos = ended.saturating_sub(began);
+             core.counters.submit_call(nanos);
+             if call.met_free() {
+                 if !call.entered_in_free() {
+@@ -2751,7 +2758,12 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+             // One whose submission failed is not scheduled; its scheduled handlers run as it
+             // retires.
+             let now = times::host_time();
++            let raw_device = core.device.handle().as_raw();
++            let raw_progress = core.done.progress.as_raw();
+             for (cb, pending, error) in &mut finished {
++                if error.is_none() && !pending.gpu.is_empty() {
++                    cb.record_submission(raw_device, raw_progress, value, submit_begin, submit_end);
++                }
+                 if error.is_none() && pending.gpu.schedules_after_submit() {
+                     let scheduled = std::mem::take(&mut pending.handlers.scheduled);
+                     cb.scheduled(now, !scheduled.is_empty());
+diff --git a/crates/metal2vulkan-runtime/src/times.rs b/crates/metal2vulkan-runtime/src/times.rs
+index 2d703c9cd..06e360aff 100644
+--- a/crates/metal2vulkan-runtime/src/times.rs
++++ b/crates/metal2vulkan-runtime/src/times.rs
+@@ -119,6 +119,9 @@ pub(crate) struct Times {
+     pub(crate) kernel_end: u64,
+     pub(crate) gpu_start: u64,
+     pub(crate) gpu_end: u64,
++    pub(crate) submit_begin: u64,
++    pub(crate) submit_end: u64,
++    pub(crate) fence_seen: u64,
+ }
+ 
+ /// The device's timestamp facts: what a tick is, and which bits count.

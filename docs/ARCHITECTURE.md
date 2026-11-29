@@ -33,10 +33,12 @@ The kernel runs Apple's `xnu-12377` base patched with the curated 110-patch `arm
 ```text
 iPadOS Apps / SpringBoard / QuartzCore / CoreAnimation / MPSGraph
   ├── Metal / GLES / CoreAnimation
-  │     └── NativeAdrenoMetal.bundle (MIT)
-  │           ├── NativeBridgeMetalFrontend (.mm) — Apple1..Apple5 + compute imageblock + scanoutSeedBump
-  │           ├── metal2vulkan (Rust, GPL-2.0+/LGPL-3.0+) — AIR/GLIR -> SPIR-V (patches 0065..0106)
-  │           └── libvulkan_freedreno.dylib (Mesa Turnip, MIT, 39 Darwin KMD patches)
+  │     ├── NativeAdrenoMetal.bundle (v1 prod default, MIT)
+  │     │     ├── NativeBridgeMetalFrontend (.mm) — Apple1..Apple5 + compute imageblock + scanoutSeedBump
+  │     │     ├── metal2vulkan (Rust, GPL-2.0+/LGPL-3.0+) — AIR/GLIR -> SPIR-V (patches 0065..0117)
+  │     │     └── libvulkan_freedreno.dylib (Mesa Turnip, MIT, 49 Darwin KMD patches incl. R35b 16/16 A830 errata)
+  │     ├── Staged Runtime v2 (gpu-metal/adreno-metal-v2/, opt-in USE_GPU_V2=1; portrait live-verified, landscape awaiting rotation!=0)
+  │     └── Staged NativeMetal A830 (gpu-metal/native-metal-a830/, MIT; Phase 1 7/7 green: a8xx_*, air-to-nir, pm4-a830)
   ├── IOGPUFamily / NativeAdreno UserClient (PAC-audited vtables, zero-copy IOConnectMapMemory64)
   ├── drivers/adreno830 (MIT) — GMU/HFI, 4K Stage-1 SMMU, ZAP, IFPC + full GPU_CX collapse, fast-ramp DCVS
   └── drivers/backlight-lcd — GPU direct-flip 10-bit P3 scanout + Dual-DSI sleep/wake + Display Level A + AW99706

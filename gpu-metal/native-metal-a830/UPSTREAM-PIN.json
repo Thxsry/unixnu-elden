@@ -1,0 +1,12 @@
+{
+  "upstream_repo": "https://github.com/UniXNU/NativeMetal.git",
+  "upstream_branch": "feat/a740-bringup",
+  "upstream_base_commit": "ed1ac63e1560812135eeaf1ef1be6c9f80560351",
+  "elden_branch": "feat/a830-ipados27",
+  "elden_phase1_commit": "99a4e140c87b6941472f19871719131853c5342a",
+  "mesa_pin": "85fda3b36405bcaea8bffc64aa4f2651dc90770d",
+  "phase1_verification": "7/7 PASS (tools/check_ios27_target.py --require-mesa-host: schemas, 14/14 Mesa headers incl. a8xx_*, portable C++ ASan/UBSan + zero-Mesa AIR, pm4-a830 ASan/UBSan + cffdump 0x44050000, air-to-nir A830 + ir3-disasm, host Rust tests -D warnings, arm64e-apple-ios27.0 cargo check)",
+  "synced_source_files": 32,
+  "combined_patch": "patches/feat-a830-ipados27-phase1-delta.patch",
+  "note": "Mirrors Phase 0 + Phase 1 A830/iPadOS27 sources & patches only; zero build/ artifacts or binary .ir3.bin fixtures."
+}

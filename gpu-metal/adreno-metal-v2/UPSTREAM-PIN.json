@@ -1,0 +1,20 @@
+{
+  "adreno_metal_base_commit": "85832c3afdbc289f95b1939cd47ef8c33d87d0d5",
+  "adreno_metal_open_prs": [
+    "UniXNU/AdrenoMetal#73",
+    "UniXNU/AdrenoMetal#76",
+    "UniXNU/AdrenoMetal#77"
+  ],
+  "adreno_metal_r37_range": "c37d96b..74eab0a",
+  "adreno_metal_r37_patch": "patches/0001-adreno-metal-v2-elden-r37.patch",
+  "adreno_metal_ios27_sdk_patch": "patches/adreno-ios27-barrier-scope.patch",
+  "metal2vulkan_base_commit": "87a869f7fc4b73265d4812c40d8cccb6a83c7b17",
+  "metal2vulkan_open_prs": [
+    "UniXNU/metal2vulkan#1"
+  ],
+  "metal2vulkan_r37_range": "f783f5b..8850023",
+  "metal2vulkan_r37_patch": "patches/0002-metal2vulkan-runtime-v2-scanout-timing.patch",
+  "turnip_v35b_capabilities_patch": "patches/turnip-darwin-runtime-capabilities-v35b.patch",
+  "status": "Portrait (rotation==0) live-verified on ram-r37-v2-portrait-proto.img (81.12 MiB, KERN_DENIED 53 fixed, 0 faults); Landscape blocked on upstream metal2vulkan-runtime rotation!=0 support; production ships v35b-bundle (USE_GPU_V2=0).",
+  "note": "ScanoutScaleMetallib.h is intentionally excluded; compile shaders/scanout_scale.metal at build time."
+}

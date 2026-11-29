@@ -3,12 +3,14 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOMemoryDescriptor.h>
 
-// Ordinary iOS ABI, qualified against the original component and live metadata.
+// Ordinary iOS/iPadOS/macOS ABI, qualified against the original component and live metadata.
 class IOCryptoAccelerator : public IOService {
   OSDeclareDefaultStructors(IOCryptoAccelerator)
 #if defined(NATIVE_AES_DARWIN26) && NATIVE_AES_DARWIN26
-  // Darwin 26 (26C5035r, 24A446): the parent declares getAlgorithmName (its slot is signed with
-  // _ZN19IOCryptoAccelerator16getAlgorithmNameEv); IOAESAccelerator overrides it.
+  // Darwin 26 / iPadOS 27.2.1 (26C5035r, 24A446, 24B156 IOCryptoAcceleratorFamily UUID
+  // 942f46f2a040366188f2a50f98f9a25f, 181 authenticated vtable slots): the parent declares
+  // getAlgorithmName (signed with _ZN19IOCryptoAccelerator16getAlgorithmNameEv);
+  // IOAESAccelerator overrides it.
 public:
   virtual const char *getAlgorithmName();
 #endif
@@ -53,5 +55,8 @@ public:
 static_assert(sizeof(IOService) == 0x88, "source IOService ABI changed");
 static_assert(sizeof(IOCryptoAccelerator) == 0x88, "original crypto parent ABI changed");
 static_assert(sizeof(IOAESAccelerator) == 0x120, "original AES instance ABI changed");
-static_assert(sizeof(IOAESIV) == 16 && __builtin_offsetof(IOAESKeyData, selector) == 36,
+static_assert(sizeof(IOAESIV) == 16 && sizeof(IOAESKeyData) == 40 &&
+              __builtin_offsetof(IOAESKeyData, bits) == 0 &&
+              __builtin_offsetof(IOAESKeyData, bytes) == 4 &&
+              __builtin_offsetof(IOAESKeyData, selector) == 36,
               "original raw key/IV ABI changed");

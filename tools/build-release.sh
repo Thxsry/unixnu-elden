@@ -10,10 +10,12 @@
 #   ELDEN_IPSW_DIR         Directory containing decompressed/kernelcache.im4p.decompressed
 #   ELDEN_FW_DIR           Directory containing verified TB322FC vendor firmware blobs
 #   ELDEN_UEFI_FD          Built SILICIUM_UEFI-release-v2.fd (from uefi/ + mu_wide_platforms)
-#   ELDEN_METAL_BUNDLE     Built NativeAdrenoMetal.bundle (v35b-bundle)
+#   ELDEN_METAL_BUNDLE     Built NativeAdrenoMetal.bundle (production default: v35b-bundle)
+#   ELDEN_METAL_BUNDLE_V2  Optional staged AdrenoMetal Runtime v2 bundle (used when USE_GPU_V2=1)
+#   USE_GPU_V2             Set to 1 to opt into AdrenoMetal Runtime v2 portrait prototype (default: 0)
 #   ELDEN_ABOUT_DIR        Optional legacy EldenAbout overlay directory (default off: native ADT /product/product-description)
 #   ELDEN_WIFI_OVERLAY     Optional path to wifi-overlay.json
-#   ELDEN_APPSYNC_OVERLAY  Optional path to appsync-overlay.json (v36 hardened Camera P3 + token-auth)
+#   ELDEN_APPSYNC_OVERLAY  Optional path to appsync-overlay.json (v37 authenticated /fairplay + Camera P3 hygiene)
 #   ELDEN_SOFTWARE_AES_DIR Optional override for SoftwareAES (default: ./drivers/software-aes)
 #   ELDEN_XNUPRELINK_DIR   Optional override for XnuPrelink (default: ./kits/XnuPrelink)
 #   ELDEN_GPUADDON         Path to assembled system.gpuaddon (matching kernel SHA-256 pin)
@@ -74,7 +76,12 @@ BOARD_DIR="${ELDEN_BOARD_DIR:-${STAGE}/board}"
 IPSW_DIR="${ELDEN_IPSW_DIR:?Set ELDEN_IPSW_DIR (or paths.ipsw_dir in local.toml)}"
 FW_DIR="${ELDEN_FW_DIR:?Set ELDEN_FW_DIR (or paths.firmware_dir in local.toml)}"
 UEFI_FD="${ELDEN_UEFI_FD:?Set ELDEN_UEFI_FD to your built SILICIUM_UEFI-release-v2.fd}"
-PLUGIN="${ELDEN_METAL_BUNDLE:?Set ELDEN_METAL_BUNDLE to your built NativeAdrenoMetal.bundle}"
+USE_GPU_V2="${USE_GPU_V2:-0}"
+if [ "$USE_GPU_V2" = "1" ]; then
+  PLUGIN="${ELDEN_METAL_BUNDLE_V2:?Set ELDEN_METAL_BUNDLE_V2 when USE_GPU_V2=1 (or leave USE_GPU_V2=0 for production v35b-bundle)}"
+else
+  PLUGIN="${ELDEN_METAL_BUNDLE:?Set ELDEN_METAL_BUNDLE to your built NativeAdrenoMetal.bundle}"
+fi
 CANDIDATE="${ELDEN_OUT_DIR:-${REPO_ROOT}/out/24b156-release}"
 CLANG_BIN="${ELDEN_CLANG:-$(command -v clang)}"
 DONOR="${IPSW_DIR}/decompressed/kernelcache.im4p.decompressed"
@@ -199,9 +206,10 @@ while IFS= read -r line; do
 done < <(python3 -c 'import json,sys; [print(f["dt_entry"]) for f in json.load(open(sys.argv[1]))["fixups"]]' \
   "${REPO_ROOT}/drivers/bluetooth-p2/bluetoothd-fixups-24b156.json")
 
-# Round 36: 33/64 text-fixups (6 base + 20 bluetoothd + 7 UX), native stock HEIC wallpapers
+# Round 37: 33/64 text-fixups (6 base + 20 bluetoothd + 7 UX), native stock HEIC wallpapers
 # (--no-wallpaper-png), native ADT product-description, 55-kext prelink (+FairPlayIOKit),
-# SoftwareAES 0x899/0x8a4 (elden-software-aes=1), and ADT /chosen/vmm-hide (reclaiming ~51 B from boot-args).
+# SoftwareAES 0x899/0x89c/0x8a4 + native_aes_format_diag (elden-software-aes=1), ADT /chosen/vmm-hide,
+# authenticated GET /fairplay (v37 AppSync), and USE_GPU_V2=0 production v35b-bundle default.
 PACK_ARGS=(
   --wallpaper-class-d --wide-gpu --display-profile gpu-120 --reserve-dpu-buffer --reserve-audio-dma --gpu-opp 7
   --bt-adt --product-p3

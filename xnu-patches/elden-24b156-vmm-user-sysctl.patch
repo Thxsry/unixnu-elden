@@ -1,3 +1,5 @@
+diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
+index fb0b67c..345c810 100644
 --- a/bsd/kern/hvg_sysctl.c
 +++ b/bsd/kern/hvg_sysctl.c
 @@ -30,6 +30,9 @@
@@ -10,10 +12,11 @@
  
  /* Translate hypercall error code to syscall error code */
  static int
-@@ -132,6 +135,60 @@
+@@ -132,7 +135,61 @@ sysctl_get_bootsessionuuid(__unused struct sysctl_oid *oidp,
  	return SYSCTL_OUT(req, &uuid, sizeof(uuid));
  }
  
+-static int
 +extern const char *proc_best_name(proc_t p);
 +volatile uint32_t native_vmm_hide_hits = 0;
 +
@@ -68,10 +71,11 @@
 +	return false;
 +}
 +
- static int
++static __attribute__((minsize)) int
  sysctl_vmm_present(__unused struct sysctl_oid *oidp,
      __unused void *arg1, __unused int arg2, struct sysctl_req *req)
-@@ -147,7 +202,110 @@
+ {
+@@ -147,9 +204,107 @@ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
  #endif
  
  	vmm_present = !!vmm_present;
@@ -99,8 +103,7 @@
 +			int expected = 0;
 +			if (__atomic_compare_exchange_n(&vmm_hide_state, &expected, 1, false,
 +			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-+				bool has_arg = native_vmm_hide_load(vmm_hide, sizeof(vmm_hide));
-+				state = has_arg ? 3 : 2;
++				state = native_vmm_hide_load(vmm_hide, sizeof(vmm_hide)) ? 3 : 2;
 +				__atomic_store_n(&vmm_hide_state, state, __ATOMIC_RELEASE);
 +			} else if (expected < 2) {
 +				if (native_vmm_hide_load(fallback, sizeof(fallback))) {
@@ -145,40 +148,38 @@
 +#endif
  	return SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present));
  }
-+
+ 
 +#if defined(__arm64__)
-+/* Read-only telemetry for SoftwareAES hardware-key selectors and vmm-hide (UniXNU-sheng#150). */
-+extern volatile uint32_t native_aes_registered __attribute__((weak_import));
-+extern volatile uint32_t native_aes_fairplay_key_uses __attribute__((weak_import));
-+extern volatile uint32_t native_aes_nonce_key_uses __attribute__((weak_import));
-+extern volatile uint32_t native_aes_unsupported_key __attribute__((weak_import));
-+extern volatile uint32_t native_aes_last_unsupported_selector __attribute__((weak_import));
++/* Read-only telemetry for SoftwareAES selectors, unsupported histogram, and vmm-hide (UniXNU-sheng#150). */
++extern size_t native_aes_format_diag(char *buf, size_t cap,
++    uint32_t vmm_hide_hits, const char *vmm_hide) __attribute__((weak_import));
 +
 +static __attribute__((minsize)) int
 +sysctl_unixnu_fairplay_diag(__unused struct sysctl_oid *oidp,
 +    __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 +{
 +	char hide[256];
-+	char text[512];
++	char text[768];
 +	if (!native_vmm_hide_load(hide, sizeof(hide))) {
 +		hide[0] = '\0';
 +	}
-+	uint32_t reg = &native_aes_registered ? __atomic_load_n(&native_aes_registered, __ATOMIC_RELAXED) : 0;
 +	uint32_t hits = __atomic_load_n(&native_vmm_hide_hits, __ATOMIC_RELAXED);
-+	uint32_t fp = &native_aes_fairplay_key_uses ? __atomic_load_n(&native_aes_fairplay_key_uses, __ATOMIC_RELAXED) : 0;
-+	uint32_t nonce = &native_aes_nonce_key_uses ? __atomic_load_n(&native_aes_nonce_key_uses, __ATOMIC_RELAXED) : 0;
-+	uint32_t unsup = &native_aes_unsupported_key ? __atomic_load_n(&native_aes_unsupported_key, __ATOMIC_RELAXED) : 0;
-+	uint32_t last_sel = &native_aes_last_unsupported_selector ? __atomic_load_n(&native_aes_last_unsupported_selector, __ATOMIC_RELAXED) : 0;
-+	int n = snprintf(text, sizeof(text),
-+	    "aes_registered=%u vmm_hide_hits=%u fairplay_0x899_uses=%u "
-+	    "nonce_0x8a4_uses=%u unsupported_uses=%u last_unsupported_selector=0x%x vmm_hide=%s\n",
-+	    reg, hits, fp, nonce, unsup, last_sel, hide[0] ? hide : "none");
-+	size_t len = (n > 0) ? ((size_t)n < sizeof(text) ? (size_t)n : sizeof(text) - 1) : 0;
++	const char *hstr = hide[0] ? hide : "none";
++	size_t len;
++	if (native_aes_format_diag != NULL) {
++		len = native_aes_format_diag(text, sizeof(text), hits, hstr);
++	} else {
++		int n = snprintf(text, sizeof(text),
++		    "aes_registered=0 vmm_hide_hits=%u vmm_hide=%s\n", hits, hstr);
++		len = n > 0 ? ((size_t)n < sizeof(text) ? (size_t)n : sizeof(text) - 1) : 0;
++	}
 +	return SYSCTL_OUT(req, text, len);
 +}
 +SYSCTL_PROC(_kern, OID_AUTO, unixnu_fairplay_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
 +    NULL, 0, sysctl_unixnu_fairplay_diag, "A",
-+    "SoftwareAES selector counters and vmm-hide telemetry");
++    "SoftwareAES selector counters, unsupported-selector histogram, and vmm-hide telemetry");
 +#endif
- 
++
  static SYSCTL_NODE(_kern, OID_AUTO, hvg,
+     CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, 0,
+     "hypervisor guest");

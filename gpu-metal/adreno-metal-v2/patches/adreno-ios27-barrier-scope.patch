@@ -1,0 +1,19 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index d1e55b3..eb26f11 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -2663,7 +2663,13 @@ - (void)barrierAfter:(MTLRenderStages)after before:(MTLRenderStages)before {
+ }
+ - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {[self memoryBarrierWithScope:scope afterStages:0 beforeStages:0];}
+ - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
+- if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|MTLBarrierScopeRenderTargets)) {
++#if TARGET_OS_OSX
++ const NSUInteger allowedScope=MTLBarrierScopeBuffers|MTLBarrierScopeTextures|MTLBarrierScopeRenderTargets;
++#else
++ // MTLBarrierScopeRenderTargets (1 << 2) is marked API_UNAVAILABLE(ios) in iPhoneOS SDK headers.
++ const NSUInteger allowedScope=MTLBarrierScopeBuffers|MTLBarrierScopeTextures|(1u<<2);
++#endif
++ if(scope&~allowedScope) {
+   [self.commandBuffer refuse:@"invalid barrier scope"];return;
+  }
+  [self barrierAfter:after before:before];

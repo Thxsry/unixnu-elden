@@ -1,0 +1,2353 @@
+# SPDX-License-Identifier: MIT
+# Combined Elden Round 37 delta on UniXNU/AdrenoMetal Runtime v2 (c37d96b..74eab0a):
+#   16bbacd feat(scanout): port Elden V2 3-slot ordered GOP flip and scanout bridge hooks (excl. ScanoutScaleMetallib.h)
+#   e80b201 fix(cache): port Elden iPadOS sandbox shader cache and disable redundant Mesa disk cache
+#   3457bee feat(elden): port P0 iPadOS 27 frontend/plugin adaptations and Apple5/Common3 alignment
+#   74eab0a fix(ios27): avoid Seatbelt-denied mach_vm_read_overwrite (KERN_DENIED 53) in copy_readable and wire publish problem hook
+diff --git a/EldenWallpaperGallery.h b/EldenWallpaperGallery.h
+new file mode 100644
+index 0000000..6db5e89
+--- /dev/null
++++ b/EldenWallpaperGallery.h
+@@ -0,0 +1,263 @@
++/*
++ * Use the stock local wallpaper layout when the personalized provider fails to
++ * reply. This adapter is installed only in the 24B156 PosterBoard process.
++ */
++#include <objc/runtime.h>
++
++typedef void (^EldenGalleryReply)(id layout, NSError *error);
++typedef void (^EldenDescriptorReply)(BOOL updated, NSError *error);
++
++@protocol EldenWallpaperLayoutProvider <NSObject>
++- (void)fetchGalleryLayoutWithCompletion:(EldenGalleryReply)reply;
++- (void)regenerateGalleryLayoutWithCompletion:(EldenGalleryReply)reply;
++- (void)handlePosterDescriptorsDidChange:(NSDictionary *)descriptors
++                         withCompletion:(EldenDescriptorReply)reply;
++@optional
++- (BOOL)wantsFetchGalleryLayoutAfterHandlePosterDescriptorsDidChange;
++@end
++
++@protocol EldenWallpaperGalleryController
++@property(readonly) NSString *role;
++- (id)galleryLayoutProviderWithError:(NSError **)error;
++@end
++
++@protocol EldenWallpaperDescriptorRequest
++@property(readonly) NSDictionary *updatedDescriptors;
++@end
++
++@protocol EldenWallpaperLayout
++@property(readonly) NSArray *sections;
++@end
++
++@protocol EldenWallpaperSection
++@property(readonly) NSArray *items;
++@end
++
++@protocol EldenWallpaperDataStore
++- (void)checkForGalleryUpdates;
++@end
++
++@protocol EldenWallpaperModal
++- (void)_presentGalleryForRole:(NSString *)role;
++@end
++
++@interface EldenWallpaperReplyState : NSObject
++@property BOOL completed;
++@property BOOL triedLocal;
++@property BOOL localFailed;
++@property BOOL stockAnswered;
++@property(strong) id stockLayout;
++@property(strong) NSError *stockError;
++@end
++
++@implementation EldenWallpaperReplyState
++@end
++
++static void (*eldenWallpaperGalleryReport)(const char *);
++
++static NSUInteger eldenWallpaperItemCount(id layout) {
++    if (![layout isKindOfClass:NSClassFromString(@"PRSPosterGalleryLayout")]) return 0;
++    NSUInteger count = 0;
++    for (id<EldenWallpaperSection> section in [(id<EldenWallpaperLayout>)layout sections]) {
++        count += section.items.count;
++    }
++    return count;
++}
++
++@interface EldenWallpaperGalleryProvider : NSObject <EldenWallpaperLayoutProvider>
++@property(nonatomic, strong) id<EldenWallpaperLayoutProvider> proactive;
++@property(atomic, copy) NSDictionary *descriptors;
++@end
++
++@implementation EldenWallpaperGalleryProvider
++
++- (void)handlePosterDescriptorsDidChange:(NSDictionary *)descriptors
++                        withCompletion:(EldenDescriptorReply)reply {
++    self.descriptors = descriptors;
++    [self.proactive handlePosterDescriptorsDidChange:descriptors withCompletion:reply];
++}
++
++- (BOOL)wantsFetchGalleryLayoutAfterHandlePosterDescriptorsDidChange {
++    return [self.proactive respondsToSelector:_cmd] &&
++        [self.proactive wantsFetchGalleryLayoutAfterHandlePosterDescriptorsDidChange];
++}
++
++- (BOOL)conformsToProtocol:(Protocol *)protocol {
++    return [super conformsToProtocol:protocol] || [self.proactive conformsToProtocol:protocol];
++}
++
++- (void)requestLayout:(BOOL)regenerate completion:(EldenGalleryReply)reply {
++    if (!reply) return;
++    NSDictionary *descriptors = self.descriptors;
++    if (!descriptors.count) {
++        if (eldenWallpaperGalleryReport) eldenWallpaperGalleryReport("waiting for stock descriptors");
++        if (regenerate)
++            [self.proactive regenerateGalleryLayoutWithCompletion:reply];
++        else
++            [self.proactive fetchGalleryLayoutWithCompletion:reply];
++        return;
++    }
++
++    EldenWallpaperReplyState *state = [EldenWallpaperReplyState new];
++    EldenGalleryReply finish = ^(id layout, NSError *error) {
++        @synchronized (state) {
++            if (state.completed) return;
++            state.completed = YES;
++        }
++        reply(layout, error);
++    };
++    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
++    void (^tryLocal)(BOOL) = ^(BOOL deadline) {
++        @synchronized (state) {
++            if (state.completed || state.triedLocal) return;
++            state.triedLocal = YES;
++        }
++        dispatch_async(queue, ^{
++            id<EldenWallpaperLayoutProvider> local =
++                [[NSClassFromString(@"PBFBasicPosterGalleryLayoutProvider") alloc] init];
++            EldenGalleryReply localReply = ^(id layout, NSError *localError) {
++                (void)local;
++                NSUInteger count = eldenWallpaperItemCount(layout);
++                if (count) {
++                    char line[64];
++                    snprintf(line, sizeof line, "local %s %lu descriptors %lu items",
++                             deadline ? "timeout" : "error", (unsigned long)descriptors.count,
++                             (unsigned long)count);
++                    if (eldenWallpaperGalleryReport) eldenWallpaperGalleryReport(line);
++                    finish(layout, nil);
++                } else {
++                    id stockLayout = nil;
++                    NSError *error = nil;
++                    BOOL answered;
++                    @synchronized (state) {
++                        state.localFailed = YES;
++                        answered = state.stockAnswered;
++                        if (answered) {
++                            stockLayout = state.stockLayout;
++                            error = state.stockError ?: localError;
++                        }
++                    }
++                    if (answered) finish(stockLayout, error);
++                }
++            };
++            // Start fetchGalleryLayoutWithCompletion: inside handlePosterDescriptorsDidChange:'s
++            // completion so the basic provider never races descriptor installation.
++            [local handlePosterDescriptorsDidChange:descriptors withCompletion:^(__unused BOOL updated,
++                                                                               __unused NSError *descError) {
++                [local fetchGalleryLayoutWithCompletion:localReply];
++            }];
++            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3000 * NSEC_PER_MSEC), queue, ^{
++                finish(nil, nil);
++            });
++        });
++    };
++    EldenGalleryReply stockReply = ^(id layout, NSError *error) {
++        if (eldenWallpaperItemCount(layout)) finish(layout, nil);
++        else {
++            BOOL localFailed;
++            @synchronized (state) {
++                state.stockAnswered = YES;
++                state.stockLayout = layout;
++                state.stockError = error;
++                localFailed = state.localFailed;
++            }
++            if (localFailed) finish(layout, error);
++            else tryLocal(NO);
++        }
++    };
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC), queue, ^{
++        tryLocal(YES);
++    });
++    if (regenerate)
++        [self.proactive regenerateGalleryLayoutWithCompletion:stockReply];
++    else
++        [self.proactive fetchGalleryLayoutWithCompletion:stockReply];
++}
++
++- (void)fetchGalleryLayoutWithCompletion:(EldenGalleryReply)reply {
++    [self requestLayout:NO completion:reply];
++}
++
++- (void)regenerateGalleryLayoutWithCompletion:(EldenGalleryReply)reply {
++    [self requestLayout:YES completion:reply];
++}
++@end
++
++static Ivar eldenWallpaperObjectIvar(Class type, const char *name) {
++    Ivar field = class_getInstanceVariable(type, name);
++    return field && ivar_getTypeEncoding(field)[0] == '@' ? field : nullptr;
++}
++
++static void eldenInstallWallpaperGallery(void (*report)(const char *)) {
++    if (![[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.PosterBoard"]) return;
++    Class controller = NSClassFromString(@"PBFGalleryController");
++    Class proactive = NSClassFromString(@"PBFProactivePosterGalleryLayoutProvider");
++    Class basic = NSClassFromString(@"PBFBasicPosterGalleryLayoutProvider");
++    SEL selector = @selector(galleryLayoutProviderWithError:);
++    Method method = class_getInstanceMethod(controller, selector);
++    if (!method || !proactive || !basic || method_getNumberOfArguments(method) != 3 ||
++        !class_getInstanceMethod(controller, @selector(role))) return;
++
++    Ivar pending = eldenWallpaperObjectIvar(controller, "_stateLock_enqueuedPushToProactive");
++    Ivar active = eldenWallpaperObjectIvar(controller, "_stateLock_activePushToProactive");
++    Ivar last = eldenWallpaperObjectIvar(controller, "_stateLock_lastSuccessfulPushToProactive");
++    Ivar sent = eldenWallpaperObjectIvar(controller, "_stateLock_lastSentPosterDescriptorsForExtensionBundleIdentifier");
++    if (!pending || !active || !last || !sent) return;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        eldenWallpaperGalleryReport = report;
++        static const char association = 0;
++        using GetProvider = id (*)(id, SEL, NSError *__autoreleasing *);
++        GetProvider original = reinterpret_cast<GetProvider>(method_getImplementation(method));
++        id (^replacement)(id, NSError *__autoreleasing *) = ^id(id owner, NSError *__autoreleasing *error) {
++            id provider = original(owner, selector, error);
++            if (object_getClass(provider) != proactive ||
++                ![[(id<EldenWallpaperGalleryController>)owner role] isEqualToString:@"PRPosterRoleLockScreen"]) {
++                return provider;
++            }
++            EldenWallpaperGalleryProvider *wrapper = objc_getAssociatedObject(owner, &association);
++            if (!wrapper) {
++                wrapper = [EldenWallpaperGalleryProvider new];
++                wrapper.proactive = provider;
++                // The stock caller owns the controller's state lock while selecting its provider.
++                for (Ivar field : {pending, active, last}) {
++                    id<EldenWallpaperDescriptorRequest> request = object_getIvar(owner, field);
++                    NSDictionary *descriptors = request.updatedDescriptors;
++                    if (descriptors.count) {
++                        wrapper.descriptors = descriptors;
++                        break;
++                    }
++                }
++                if (!wrapper.descriptors.count)
++                    wrapper.descriptors = object_getIvar(owner, sent);
++                objc_setAssociatedObject(owner, &association, wrapper, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++            }
++            return wrapper;
++        };
++        method_setImplementation(method, imp_implementationWithBlock(replacement));
++        if (eldenWallpaperGalleryReport) eldenWallpaperGalleryReport("installed stock local fallback");
++    });
++}
++
++static void eldenInstallWallpaperScreenClassMatch(void) {
++    Class bundleCls = NSClassFromString(@"WKWallpaperBundle");
++    if (!bundleCls) return;
++    SEL sel = NSSelectorFromString(@"shouldLoadWallpaperBundleAtURL:displayContext:");
++    Method method = class_getClassMethod(bundleCls, sel);
++    if (!method || method_getNumberOfArguments(method) != 4) return;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        using ShouldLoad = BOOL (*)(id, SEL, NSURL *, id);
++        ShouldLoad original = reinterpret_cast<ShouldLoad>(method_getImplementation(method));
++        method_setImplementation(method, imp_implementationWithBlock(^BOOL(id selfCls, NSURL *url, id displayContext) {
++            if (original(selfCls, sel, url, displayContext)) return YES;
++            if (!url) return NO;
++            // Keep artwork-device-subtype=0x8da (8.8" icon grid), while matching the 1032w-1376h@2x~ipad
++            // stock iPadOS_17 collection (PNG-overlaid in system.gpuaddon) without loading duplicate 834w sets.
++            NSURL *plistUrl = [url URLByAppendingPathComponent:@"Wallpaper.plist"];
++            NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:plistUrl];
++            id cls = [info isKindOfClass:[NSDictionary class]] ? info[@"logicalScreenClass"] : nil;
++            return [cls isKindOfClass:[NSString class]] && [cls isEqualToString:@"1032w-1376h@2x~ipad"];
++        }));
++    });
++}
+diff --git a/GpuScanoutClient.h b/GpuScanoutClient.h
+index abfd69b..3e23178 100644
+--- a/GpuScanoutClient.h
++++ b/GpuScanoutClient.h
+@@ -1,14 +1,11 @@
+ // SPDX-License-Identifier: MIT
+-// Userspace side of the GPU hand-off (boot-arg fb-gpu=1): serves the display driver's frames with the GPU. For every offered frame the
+-// GPU copies the compositor's surface pages into the scanout mapping (GpuScanoutPresenter.h), and the swap is completed with the GPU's
+-// verdict. A failed copy is reported as failed; the display driver then falls back to its own path and counts it.
+-// The calls reach the kernel through a Transport. In the plugin that is the Adreno accelerator's connection (the original sandbox profiles
+-// admit that class, not the presenter's own service): methods 0x7000 + NGP_METHOD_* through the tunnel selector, scanout as memory type 0x5343.
++// Userspace GPU handoff. V1 writes the firmware scanout. V2 writes only the offered destination slot.
+ #pragma once
+ #import <Metal/Metal.h>
+ #include <mach/mach_time.h>
+ #include <stdint.h>
+ #include <unistd.h>
++#include <memory>
+ #include "GpuScanoutPresenter.h"
+ 
+ extern "C" void NBWaitInFlight(uint64_t beforeUs) __attribute__((weak_import));
+@@ -18,117 +15,246 @@ namespace gpuscanout {
+ 
+ struct Transport {
+     void *context;
+-    // NGP_METHOD_MODE / WAIT_SWAP / COMPLETE_SWAP with the wire records; returns the IOReturn (0 = success).
+     int (*call)(void *context, uint32_t method, const void *in, size_t inSize, void *out, size_t outSize);
+-    // The scanout, writable, mapped into this task.
+-    int (*mapScanout)(void *context, uint64_t *address, uint64_t *length);
+-    // Progress marker (the plugin shows the latest ones on the boot page, which survives a panic that parks the calling core).
++    int (*mapScanout)(void *context, uint32_t type, uint64_t *address, uint64_t *length);
++    // Captures the connection so the buffer deallocator may unmap from its release thread.
++    void (^unmapScanout)(uint32_t type, uint64_t address);
+     void (*mark)(void *context, uint32_t value);
+ };
+ 
+ struct Stats {
+     uint64_t frames, failures, timeouts;
+-    int lastResult;     // gpupresent::Result of the last frame
+-    int step;           // 0 idle, 2 mode refused, 3 scanout not mappable/importable, 4 serving
+-    int error;          // the failing call's return, when there is one
+-    uint64_t verified;  // frames whose scanout was read back and compared with the surface
+-    uint64_t mismatchRows;   // rows of those frames that differ (CPU reads only: nothing is rendered or copied by the CPU)
+-    uint32_t lastMs;    // the GPU copy's time for the last frame
+-    uint64_t totalMs;   // and for all frames (the mean is totalMs / (frames + failures))
++    int lastResult, step, error;
++    uint64_t verified, mismatchRows;
++    uint32_t lastMs;
++    uint64_t totalMs;
++    uint64_t flipGeneration;
++    uint32_t flipSlots;
+ };
+ 
+ class Client {
+ public:
+-    // Reads the mode and maps the scanout; false with stats.step telling where it stopped.
+-    bool open(id<MTLDevice> device, const Transport &transport, Stats *stats) {
++    bool open(id<MTLDevice> device, const Transport &transport, Stats *stats, bool preferFlip) {
+         transport_ = transport;
+         stats_ = stats;
+         NGPMode mode = {};
+         note(0x6710);
+-        int status = transport_.call(transport_.context, NGP_METHOD_MODE, nullptr, 0, &mode, sizeof mode);
++        int status = call(NGP_METHOD_MODE, nullptr, 0, &mode, sizeof mode);
+         note(0x6711);
+-        if (status || mode.version != NGP_VERSION || mode.format != NGP_BGRX8888 || !mode.width || !mode.height ||
+-            mode.stride < mode.width * 4 || mode.bytes < mode.stride * mode.height) return fail(2, status);
+-        const size_t page = (size_t)getpagesize();
+-        uint64_t address = 0, length = 0;
++        if (status || mode.version != NGP_VERSION || !validMode(mode)) return fail(2, status);
++        presenter_ = std::make_unique<gpupresent::Presenter>(device);
+         note(0x6712);
+-        status = transport_.mapScanout(transport_.context, &address, &length);
+-        note(0x6713);
+-        if (status || !address || length < mode.bytes) return fail(3, status);
+-        // The mapping covers whole pages; the framebuffer allocation ends on a page boundary, the copy never writes past the last row.
+-        gpupresent::Scanout scanout = {(void *)(uintptr_t)address, (size_t)((mode.bytes + page - 1) & ~(page - 1)), (size_t)mode.stride,
+-                                       (uint32_t)mode.width, (uint32_t)mode.height};
+-        note(0x6714);
+-        scanout_ = scanout;
+-        presenter_ = new gpupresent::Presenter(device, scanout);
++        status = attach(0, kLegacyMemory, mode, false);
+         note(0x6715);
+-        if (!presenter_->ready()) return fail(3, 0);
++        if (status) return fail(3, status);
+         stats_->step = 4;
++        mach_timebase_info(&timebase_);
++        flipProbeUntil_ = preferFlip ? nowNs() + 30 * kSecond : 0;
++        gpupresent::gHalfRows.store(false, std::memory_order_relaxed);
+         return true;
+     }
+-    // One wait (at most timeoutMs) and, when the display driver offered a frame, one GPU copy and its completion. Returns false on a
+-    // protocol error that makes further serving pointless.
++
++    bool retryLegacy() const { return retryLegacy_; }
++
++    // There is no outstanding V1 offer at negotiation. Each wait is paired with its completion here.
+     bool serveOne(uint64_t timeoutMs) {
+-        NGPWait wait = {timeoutMs};
+-        NGPSwap swap = {};
+-        if (!stats_->timeouts && !stats_->frames) note(0x6720);   // first wait
+-        const int status = transport_.call(transport_.context, NGP_METHOD_WAIT_SWAP, &wait, sizeof wait, &swap, sizeof swap);
+-        if (status) {
+-            if ((unsigned)status == 0xe00002d6u /* kIOReturnTimeout */) {++stats_->timeouts; return true;}
+-            ++stats_->failures;
+-            stats_->error = status;
+-            return false;
++        if (!probeFlip()) return false;
++        const bool flip = stats_->flipGeneration != 0;
++        NGPFlipSwap offer = {};
++        NGPSwap &swap = offer.frame;
++        if (!stats_->timeouts && !stats_->frames) note(0x6720);
++        int status;
++        if (flip) {
++            const NGPFlipWait wait = {timeoutMs, stats_->flipGeneration};
++            if (flipWait_ == FlipWait::Legacy) {
++                status = call(NGP_METHOD_WAIT_FLIP, &wait, sizeof wait, &offer, sizeof offer);
++            } else {
++                status = call(NGP_METHOD_WAIT_ORDERED_FLIP, &wait, sizeof wait, &offer, sizeof offer);
++                if (flipWait_ == FlipWait::Probe && ((uint32_t)status == kUnsupported ||
++                                                     (uint32_t)status == kNotPermitted)) {
++                    flipWait_ = FlipWait::Legacy;
++                    offer = {};
++                    status = call(NGP_METHOD_WAIT_FLIP, &wait, sizeof wait, &offer, sizeof offer);
++                } else {
++                    flipWait_ = FlipWait::Ordered;
++                }
++            }
++        } else {
++            const NGPWait wait = {timeoutMs};
++            status = call(NGP_METHOD_WAIT_SWAP, &wait, sizeof wait, &swap, sizeof swap);
+         }
+-        const size_t page = (size_t)getpagesize();
+-        {   // measurement: the second half of the run copies half the rows
+-            static uint64_t first = 0;
+-            const uint64_t nowS = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000000ull;
+-            if (!first) first = nowS;
+-            (void)first; gpupresent::gHalfRows.store(false, std::memory_order_relaxed);
++        if (status) {
++            if ((uint32_t)status == kTimeout) {++stats_->timeouts; return true;}
++            return stop(status);
+         }
+-        note(0x6730);   // a frame was offered
+-        const uint64_t offeredUs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
+-        if (NBWaitInFlight) NBWaitInFlight(offeredUs);
++        NGPFlipGpuTimingComplete timing = {};
++        NGPFlipTimedComplete *const sample = flip && completionBytes_ >= sizeof(NGPFlipTimedComplete) ?
++            &timing.timed : nullptr;
++        NGPFlipGpuTimingComplete *const gpu = flip && completionBytes_ == sizeof timing ? &timing : nullptr;
++        if (sample) sample->received_us = gpupresent::uptimeUs();
++
++        const bool validOffer = !flip || (offer.generation == stats_->flipGeneration && offer.slot < stats_->flipSlots &&
++                                          !offer.reserved && swap.sequence);
++        const unsigned target = validOffer && flip ? offer.slot + 1 : 0;
++        note(0x6730);
++        const uint64_t offeredUs = nowNs() / 1000;
++        if (validOffer && NBWaitInFlight) NBWaitInFlight(offeredUs);
+         const uint64_t began = mach_absolute_time();
+-        const gpupresent::Result r = presenter_->present({(const void *)(uintptr_t)swap.address, (size_t)((swap.bytes + page - 1) & ~(page - 1)),
+-                                                          (size_t)swap.stride, swap.width, swap.height, swap.reserved, swap.format});
+-        {
+-            static mach_timebase_info_data_t base;
+-            if (!base.denom) mach_timebase_info(&base);
+-            stats_->lastMs = (uint32_t)(((mach_absolute_time() - began) * base.numer / base.denom) / 1000000);
+-            stats_->totalMs += stats_->lastMs;
++        const size_t length = rounded(swap.bytes);
++        gpupresent::Result result = gpupresent::kBadFrame;
++        if (validOffer && length && swap.address <= UINTPTR_MAX - length) {
++            void (^queued)(void) = nil;
++            if (flip && flipWait_ == FlipWait::Ordered) {
++                const NGPFlipQueued acknowledgment = {swap.sequence, offer.generation, offer.slot, 0};
++                queued = ^{
++                    // Even a refused acknowledgment leaves the fence completion pending.
++                    call(NGP_METHOD_QUEUED_FLIP, &acknowledgment, sizeof acknowledgment, nullptr, 0);
++                };
++            }
++            result = presenter_->present({(const void *)(uintptr_t)swap.address, length, (size_t)swap.stride,
++                                          swap.width, swap.height, swap.reserved, swap.format}, target, sample, gpu, queued);
++        }
++        stats_->lastMs = (uint32_t)(((mach_absolute_time() - began) * timebase_.numer / timebase_.denom) / 1000000);
++        stats_->totalMs += stats_->lastMs;
++        stats_->lastResult = (int)result;
++        // Slot zero can be the same physical buffer as the V1 scanout. Keep V1 if its GPU writes might still be live.
++        if (!flip && result == gpupresent::kGpuFailed) flipProbeUntil_ = 0;
++        if (result == gpupresent::kOk && swap.format == NGP_BGRX8888 && swap.width == kWidth && swap.height == kHeight && stats_->verified < 4) verify(swap, target);
++        note(0x6731);
++        const uint64_t copiedUs = nowNs() / 1000;
++        // Echo the complete offer identity even for a failed render. The kernel owns quarantine and retirement.
++        const NGPComplete done = {swap.sequence, result == gpupresent::kOk ? 0u : kError, 0};
++        if (flip) {
++            timing.timed.complete = {done, offer.generation, offer.slot, 0};
++            status = call(NGP_METHOD_COMPLETE_FLIP, &timing, completionBytes_, nullptr, 0);
++            while ((uint32_t)status == kBadArgument && completionBytes_ != sizeof(NGPFlipComplete)) {
++                completionBytes_ = completionBytes_ == sizeof timing ?
++                    sizeof(NGPFlipTimedComplete) : sizeof(NGPFlipComplete);
++                status = call(NGP_METHOD_COMPLETE_FLIP, &timing, completionBytes_, nullptr, 0);
++            }
++        } else {
++            status = call(NGP_METHOD_COMPLETE_SWAP, &done, sizeof done, nullptr, 0);
+         }
+-        stats_->lastResult = (int)r;
+-        if (r == gpupresent::kOk && swap.format == NGP_BGRX8888 && stats_->verified < 4) verify(swap);
+-        note(0x6731);   // the GPU copy returned
+-        const uint64_t copiedUs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
+-        NGPComplete done = {swap.sequence, r == gpupresent::kOk ? 0u : 0xe00002bcu /* kIOReturnError */, 0};
+-        const int completed = transport_.call(transport_.context, NGP_METHOD_COMPLETE_SWAP, &done, sizeof done, nullptr, 0);
+-        if (NBTraceSwap) NBTraceSwap(offeredUs, copiedUs, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000, (uint32_t)swap.sequence, (uint32_t)r);
+-        if (completed) {++stats_->failures; stats_->error = completed; return false;}
+-        if (r == gpupresent::kOk) ++stats_->frames; else ++stats_->failures;
++        if (NBTraceSwap) NBTraceSwap(offeredUs, copiedUs, nowNs() / 1000, (uint32_t)swap.sequence, (uint32_t)result);
++        if (status) return stop(status);
++        if (result == gpupresent::kOk) ++stats_->frames; else ++stats_->failures;
+         return true;
+     }
++
+ private:
+-    // Reads the scanout back with aligned 32-bit loads (the framebuffer is device memory; wider loads can fault) and compares the top rows with the
+-    // surface the GPU copied. The lower part of the panel is skipped: the diagnostic renderer paints there. Evidence only; nothing is written.
+-    void verify(const NGPSwap &swap) {
+-        const uint32_t rows = swap.height < 400 ? swap.height : 400, words = swap.width;
+-        const volatile uint32_t *shown = (const volatile uint32_t *)scanout_.base;
++    enum class FlipWait { Probe, Legacy, Ordered };
++    static constexpr uint32_t kLegacyMemory = 0x5343;
++    static constexpr uint32_t kError = 0xe00002bcu, kBadArgument = 0xe00002c2u, kNoResources = 0xe00002beu;
++    static constexpr uint32_t kUnsupported = 0xe00002c7u, kNotPermitted = 0xe00002e2u;
++    static constexpr uint32_t kBusy = 0xe00002d5u, kTimeout = 0xe00002d6u, kNotReady = 0xe00002d8u;
++    static constexpr uint64_t kSecond = 1000000000;
++    static constexpr uint64_t kFlipAlignment = 16384, kFlipBytes = 0x1618000;
++    static constexpr uint64_t kWidth = 1904, kHeight = 3040, kStride = 7616, kVisible = 23152640;
++    static_assert(kStride == kWidth * 4 && kVisible == kStride * kHeight &&
++                  kFlipBytes == ((kVisible + kFlipAlignment - 1) & ~(kFlipAlignment - 1)));
++
++    static uint64_t nowNs() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
++    static size_t rounded(uint64_t bytes) {
++        const size_t page = (size_t)getpagesize();
++        if (!bytes || bytes > SIZE_MAX - (page - 1)) return 0;
++        return (size_t)((bytes + page - 1) & ~(page - 1));
++    }
++    static bool validMode(const NGPMode &mode) {
++        return (mode.format == NGP_BGRX8888 || mode.format == NGP_XRGB2101010_P3) && mode.width && mode.width <= UINT32_MAX &&
++               mode.height && mode.height <= UINT32_MAX && mode.stride >= mode.width * 4 &&
++               mode.stride <= mode.bytes / mode.height && rounded(mode.bytes);
++    }
++    int attach(unsigned target, uint32_t type, const NGPMode &mode, bool flip) {
++        uint64_t address = 0, length = 0;
++        int status = transport_.mapScanout(transport_.context, type, &address, &length);
++        if (status || !address) return status ? status : (int)kBadArgument;
++        const size_t mapped = flip ? kFlipBytes : rounded(mode.bytes);
++        bool valid = mapped && address <= UINTPTR_MAX - mapped && length >= mapped;
++        if (flip) {
++            valid = valid && !(address & (kFlipAlignment - 1)) && length == mapped;
++            for (unsigned i = 0; valid && i < target; ++i) {
++                const gpupresent::Scanout &previous = presenter_->scanout(i);
++                const uint64_t old = (uint64_t)(uintptr_t)previous.base;
++                valid = address + mapped <= old || old + previous.bytes <= address;
++            }
++        }
++        void (^unmap)(uint32_t, uint64_t) = transport_.unmapScanout;
++        if (!valid) {
++            unmap(type, address);
++            return (int)kBadArgument;
++        }
++        const gpupresent::Scanout scanout = {(void *)(uintptr_t)address, mapped, (size_t)mode.stride,
++                                           (uint32_t)mode.width, (uint32_t)mode.height};
++        if (!presenter_->attach(target, scanout, ^(void *, NSUInteger) { unmap(type, address); })) {
++            unmap(type, address);
++            return (int)kNoResources;
++        }
++        // A runtime copy would not establish a GPU write to the exact destination pages.
++        return !flip || presenter_->imported(target) ? 0 : (int)kNoResources;
++    }
++    bool probeFlip() {
++        if (!flipProbeUntil_) return true;
++        const uint64_t now = nowNs();
++        if (now >= flipProbeUntil_) { flipProbeUntil_ = 0; return true; }
++        if (now < nextFlipProbe_) return true;
++        NGPFlipMode reply = {};
++        const int status = call(NGP_METHOD_FLIP_MODE, nullptr, 0, &reply, sizeof reply);
++        if ((uint32_t)status == kNotReady || (uint32_t)status == kBusy) {
++            nextFlipProbe_ = now + kSecond / 4;
++            return true;
++        }
++        flipProbeUntil_ = 0;
++        if (status) return true;
++        const NGPMode &mode = reply.mode;
++        int failed = 0;
++        if (mode.version != NGP_FLIP_VERSION || !validMode(mode) || mode.width > kWidth || mode.height > kHeight ||
++            mode.stride < mode.width * 4 || mode.stride > kStride || mode.bytes > kVisible ||
++            !reply.generation || reply.reserved ||
++            (reply.slots != 2 && reply.slots != NGP_FLIP_MAX_SLOTS)) {
++            failed = (int)kBadArgument;
++        } else {
++            for (unsigned slot = 0; slot < reply.slots && !failed; ++slot)
++                failed = attach(slot + 1, NGP_FLIP_MEMORY_BASE + slot, mode, true);
++        }
++        if (failed) {
++            // A successful MODE reserved the connection. A new connection is needed for V1.
++            retryLegacy_ = true;
++            return stop(failed);
++        }
++        stats_->flipGeneration = reply.generation;
++        stats_->flipSlots = reply.slots;
++        presenter_->releaseLegacyTarget();
++        note(0x6722);
++        return true;
++    }
++    void verify(const NGPSwap &swap, unsigned target) {
++        const gpupresent::Scanout &scanout = presenter_->scanout(target);
++        if (swap.stride & 3) return;
++        const uint32_t rows = swap.height < 400 ? swap.height : 400;
++        const volatile uint32_t *shown = (const volatile uint32_t *)scanout.base;
+         const volatile uint32_t *surface = (const volatile uint32_t *)(uintptr_t)swap.address;
+         for (uint32_t y = 0; y < rows; ++y) {
+-            const volatile uint32_t *a = shown + (size_t)y * (scanout_.stride / 4), *b = surface + (size_t)y * (swap.stride / 4);
+-            for (uint32_t x = 0; x < words; ++x)
++            const volatile uint32_t *a = shown + (size_t)y * (scanout.stride / 4), *b = surface + (size_t)y * (swap.stride / 4);
++            for (uint32_t x = 0; x < swap.width; ++x)
+                 if (a[x] != b[x]) {++stats_->mismatchRows; break;}
+         }
+         ++stats_->verified;
+     }
++    int call(uint32_t method, const void *in, size_t inSize, void *out, size_t outSize) const {
++        return transport_.call(transport_.context, method, in, inSize, out, outSize);
++    }
+     void note(uint32_t value) {if (transport_.mark) transport_.mark(transport_.context, value);}
+     bool fail(int step, int error) {stats_->step = step; stats_->error = error; return false;}
++    bool stop(int error) {++stats_->failures; stats_->error = error; return false;}
++
+     Transport transport_ = {};
+-    gpupresent::Presenter *presenter_ = nullptr;
+-    gpupresent::Scanout scanout_ = {};
++    std::unique_ptr<gpupresent::Presenter> presenter_;
+     Stats *stats_ = nullptr;
++    mach_timebase_info_data_t timebase_ = {};
++    uint64_t flipProbeUntil_ = 0, nextFlipProbe_ = 0;
++    FlipWait flipWait_ = FlipWait::Probe;
++    bool retryLegacy_ = false;
++    size_t completionBytes_ = sizeof(NGPFlipGpuTimingComplete);
+ };
+ 
+ }  // namespace gpuscanout
+diff --git a/GpuScanoutPresenter.h b/GpuScanoutPresenter.h
+index 8c64a98..71ee393 100644
+--- a/GpuScanoutPresenter.h
++++ b/GpuScanoutPresenter.h
+@@ -10,20 +10,30 @@
+ #pragma once
+ #import <Metal/Metal.h>
+ #include <unistd.h>
++#include <math.h>
+ #include <stdint.h>
+ #include <string.h>
++#include <time.h>
+ #include <atomic>
+ #include "../GopFramebuffer/NativeGOPWire.h"
++#include "../GopFramebuffer/NativeGOPFlipWire.h"
+ #include "../GopFramebuffer/NativeHalfCodes.h"
++#include "GpuScanoutTiming.h"
++#include "ScanoutScaleMetallib.h"
+ 
+ // The conversion kernel's AIR and the frontend's loader for bare AIR (both in the plugin; weak, so a device without them only blits).
+ extern "C" const void *nmb_scanout_convert_air(size_t *length) __attribute__((weak_import));
+ extern "C" id native_bridge_metal_library_with_air(const void *bytes, size_t length) __attribute__((weak_import));
++extern "C" bool NBScanoutUsesHostImport(id<MTLBuffer>) __attribute__((weak_import));
++extern "C" bool NBScanoutReadCommandTiming(id<MTLCommandBuffer>, uint64_t *) __attribute__((weak_import));
++extern "C" bool NBScanoutTrackSubmission(id<MTLCommandBuffer>) __attribute__((weak_import));
++extern "C" void NBScanoutWaitForCompletion(id<MTLCommandBuffer>, void (^)(void)) __attribute__((weak_import));
+ 
+ namespace gpupresent {
+ 
+ // Measurement only: when set, the copy covers the upper half of the rows (the GPU cost of the copy is what is being measured).
+ inline std::atomic<bool> gHalfRows{false};
++inline uint64_t uptimeUs() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000; }
+ 
+ struct Scanout {
+     void *base;       // writable mapping of the firmware framebuffer (page aligned)
+@@ -44,46 +54,81 @@ struct Frame {
+ enum Result { kOk = 0, kBadFrame, kBadScanout, kNoResource, kGpuFailed };
+ 
+ class Presenter {
++    struct Target { Scanout scanout; id<MTLBuffer> buffer; };
+ public:
+-    Presenter(id<MTLDevice> device, const Scanout &scanout) : device_(device), scanout_(scanout) {
+-        queue_ = [device newCommandQueue];
+-        if (!validScanout() || !queue_) return;
+-        target_ = [device newBufferWithBytesNoCopy:scanout.base length:scanout.bytes options:MTLResourceStorageModeShared deallocator:nil];
++    explicit Presenter(id<MTLDevice> device) : device_(device), queue_([device newCommandQueue]) {
++        warmPipelines();
+     }
+-    bool ready() const { return target_ != nil; }
++    void warmPipelines() {
++        if (!device_) return;
++        (void)scalePipeline(scaleOpaque_, scaleOpaqueFailed_, @"scanout_scale_opaque");
++        (void)pipeline(opaque_, opaqueFailed_, @"scanout_opaque");
++        (void)scalePipeline(convertP3_10_, convertP3_10Failed_, @"scanout_convert_p3_10bit");
++    }
++    Presenter(id<MTLDevice> device, const Scanout &scanout) : Presenter(device) {
++        attach(0, scanout, nil);
++    }
++    // Target 0 is the legacy scanout. V2 slots start at target 1 and share this queue and source cache.
++    bool attach(unsigned index, const Scanout &scanout, void (^release)(void *, NSUInteger)) {
++        if (index > NGP_FLIP_MAX_SLOTS || targets_[index].buffer || !validScanout(scanout) || !queue_) return false;
++        id<MTLBuffer> buffer = [device_ newBufferWithBytesNoCopy:scanout.base length:scanout.bytes
++                                                      options:MTLResourceStorageModeShared deallocator:release];
++        if (!buffer) return false;
++        targets_[index] = {scanout, buffer};
++        return true;
++    }
++    bool ready(unsigned index = 0) const { return index <= NGP_FLIP_MAX_SLOTS && targets_[index].buffer != nil; }
++    bool imported(unsigned index) const {
++        return ready(index) && NBScanoutUsesHostImport && NBScanoutUsesHostImport(targets_[index].buffer);
++    }
++    void releaseLegacyTarget() { targets_[0] = {}; }
++    const Scanout &scanout(unsigned index) const { return targets_[index].scanout; }
+     // One frame: encodes the GPU copy, commits, waits for the GPU. Rows are copied as whole rows of width*4 bytes.
+-    Result present(const Frame &frame) {
+-        if (!ready()) return kBadScanout;
+-        if (frame.format == NGP_RGBA16F_LINEAR || frame.format == NGP_RGBA16F_ENCODED) return convert(frame);
+-        if (frame.format != NGP_BGRX8888) return kBadFrame;
+-        const size_t page = (size_t)getpagesize(), row = (size_t)frame.width * 4;
++    Result present(const Frame &frame, unsigned index = 0, NGPFlipTimedComplete *timing = nullptr,
++                   NGPFlipGpuTimingComplete *gpu = nullptr, void (^queued)(void) = nil) {
++        if (!ready(index)) return kBadScanout;
++        const Target &target = targets_[index];
++        const Scanout &scanout = target.scanout;
++        const bool halfFloat = frame.format == NGP_RGBA16F_LINEAR || frame.format == NGP_RGBA16F_ENCODED ||
++                               frame.format == NGP_RGBA16F_LINEAR_P3_10 || frame.format == NGP_RGBA16F_ENCODED_P3_10 ||
++                               frame.format == NGP_RGBA16F_LINEAR_P3_DIRECT_10 || frame.format == NGP_RGBA16F_ENCODED_P3_DIRECT_10;
++        const bool bgra = frame.format == NGP_BGRX8888 || frame.format == NGP_BGRX8888_TO_P3_10;
++        if (!halfFloat && !bgra) return kBadFrame;
++        const size_t page = (size_t)getpagesize(), row = (size_t)frame.width * (halfFloat ? 8 : 4);
+         if (!frame.base || ((uintptr_t)frame.base & (page - 1)) || !frame.bytes || (frame.bytes & (page - 1)) ||
+-            frame.width != scanout_.width || frame.height != scanout_.height || frame.stride < row ||
+-            (size_t)frame.height > frame.bytes / frame.stride || frame.stride * (frame.height - 1) + row > frame.bytes) return kBadFrame;
+-        const uint32_t rows = gHalfRows.load(std::memory_order_relaxed) ? frame.height / 2 : frame.height;
+-        id<MTLBuffer> source = sourceFor(frame);
++            !frame.width || !frame.height || frame.width > scanout.width || frame.height > scanout.height ||
++            frame.stride < row || frame.bytes < row || (frame.height - 1) > (frame.bytes - row) / frame.stride ||
++            frame.stride / 4 > UINT32_MAX) return kBadFrame;
++        const bool scaled = frame.width != scanout.width || frame.height != scanout.height;
++        if (halfFloat) {
++            if (!scaled && (frame.format == NGP_RGBA16F_LINEAR || frame.format == NGP_RGBA16F_ENCODED))
++                return convert(frame, target, timing, gpu, queued);
++            return convertScale(frame, target, timing, gpu, queued);
++        }
++        if (scaled || frame.format == NGP_BGRX8888_TO_P3_10)
++            return scaleOpaque(frame, target, timing, gpu, queued);
++        const uint32_t rows = !index && gHalfRows.load(std::memory_order_relaxed) ? frame.height / 2 : frame.height;
++        id<MTLBuffer> source = sourceFor(frame, timing);
+         if (!source) return kNoResource;
+-        if (!(frame.stride & 3) && !(scanout_.stride & 3) && pipeline(opaque_, opaqueFailed_, @"scanout_opaque")) {
++        if (!(frame.stride & 3) && !(scanout.stride & 3) && pipeline(opaque_, opaqueFailed_, @"scanout_opaque")) {
+             id<MTLCommandBuffer> commands = [queue_ commandBuffer];
+             id<MTLComputeCommandEncoder> encoder = commands ? [commands computeCommandEncoder] : nil;
+             if (!encoder) return kNoResource;
+-            const uint32_t params[4] = {frame.width, rows, (uint32_t)(frame.stride / 4), (uint32_t)(scanout_.stride / 4)};
++            const uint32_t params[4] = {frame.width, rows, (uint32_t)(frame.stride / 4), (uint32_t)(scanout.stride / 4)};
+             [encoder setComputePipelineState:opaque_];
+             [encoder setBuffer:source offset:0 atIndex:0];
+-            [encoder setBuffer:target_ offset:0 atIndex:1];
++            [encoder setBuffer:target.buffer offset:0 atIndex:1];
+             [encoder setBytes:params length:sizeof params atIndex:3];
+             [encoder dispatchThreadgroups:MTLSizeMake((frame.width + 15) / 16, (rows + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+             [encoder endEncoding];
+-            [commands commit];
+-            [commands waitUntilCompleted];
+-            return commands.status == MTLCommandBufferStatusCompleted ? kOk : kGpuFailed;
++            return finish(commands, timing, gpu, queued);
+         }
+         id<MTLCommandBuffer> commands = [queue_ commandBuffer];
+         id<MTLBlitCommandEncoder> blit = commands ? [commands blitCommandEncoder] : nil;
+         if (!blit) return kNoResource;
+-        if (frame.stride == scanout_.stride) {
++        if (frame.stride == scanout.stride) {
+             // Equal pitch: the rows are one contiguous run.
+-            [blit copyFromBuffer:source sourceOffset:0 toBuffer:target_ destinationOffset:0 size:frame.stride * (rows - 1) + row];
++            [blit copyFromBuffer:source sourceOffset:0 toBuffer:target.buffer destinationOffset:0 size:frame.stride * (rows - 1) + row];
+         } else {
+             // A linear texture over the surface pages reads them with the surface's pitch and writes the scanout's pitch.
+             MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:frame.width
+@@ -92,45 +137,176 @@ public:
+             d.usage = MTLTextureUsageShaderRead;
+             if (frame.stride % [device_ minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm]) {
+                 for (uint32_t y = 0; y < rows; ++y)
+-                    [blit copyFromBuffer:source sourceOffset:y * frame.stride toBuffer:target_ destinationOffset:y * scanout_.stride size:row];
++                    [blit copyFromBuffer:source sourceOffset:y * frame.stride toBuffer:target.buffer destinationOffset:y * scanout.stride size:row];
+             } else {
+                 id<MTLTexture> texture = [source newTextureWithDescriptor:d offset:0 bytesPerRow:frame.stride];
+                 if (!texture) {[blit endEncoding]; return kNoResource;}
+                 [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+-                           sourceSize:MTLSizeMake(frame.width, rows, 1) toBuffer:target_ destinationOffset:0
+-                    destinationBytesPerRow:scanout_.stride destinationBytesPerImage:scanout_.stride * frame.height];
++                           sourceSize:MTLSizeMake(frame.width, rows, 1) toBuffer:target.buffer destinationOffset:0
++                    destinationBytesPerRow:scanout.stride destinationBytesPerImage:scanout.stride * frame.height];
+             }
+         }
+         [blit endEncoding];
+-        [commands commit];
+-        [commands waitUntilCompleted];
+-        return commands.status == MTLCommandBufferStatusCompleted ? kOk : kGpuFailed;
++        return finish(commands, timing, gpu, queued);
+     }
++private:
+     // A half-float frame: one thread per pixel, 16 x 8 threads a group (the kernel skips threads past the edges).
+-    Result convert(const Frame &frame) {
+-        const size_t page = (size_t)getpagesize(), row = (size_t)frame.width * 8;
+-        if (!frame.base || ((uintptr_t)frame.base & (page - 1)) || !frame.bytes || (frame.bytes & (page - 1)) ||
+-            frame.width != scanout_.width || frame.height != scanout_.height || frame.stride < row || (frame.stride & 3) ||
+-            (scanout_.stride & 3) || frame.stride * (frame.height - 1) + row > frame.bytes) return kBadFrame;
++    Result convert(const Frame &frame, const Target &target, NGPFlipTimedComplete *timing,
++                   NGPFlipGpuTimingComplete *gpu, void (^queued)(void)) {
++        const Scanout &scanout = target.scanout;
++        if ((frame.stride & 3) || (scanout.stride & 3)) return kBadFrame;
+         const bool encoded = frame.format == NGP_RGBA16F_ENCODED;
+         if (!pipeline(convert_, convertFailed_, @"scanout_convert") || !table(encoded)) return kNoResource;
+-        id<MTLBuffer> source = sourceFor(frame);
++        id<MTLBuffer> source = sourceFor(frame, timing);
+         if (!source) return kNoResource;
+         id<MTLCommandBuffer> commands = [queue_ commandBuffer];
+         id<MTLComputeCommandEncoder> encoder = commands ? [commands computeCommandEncoder] : nil;
+         if (!encoder) return kNoResource;
+-        const uint32_t params[4] = {frame.width, frame.height, (uint32_t)(frame.stride / 4), (uint32_t)(scanout_.stride / 4)};
++        const uint32_t params[4] = {frame.width, frame.height, (uint32_t)(frame.stride / 4), (uint32_t)(scanout.stride / 4)};
+         [encoder setComputePipelineState:convert_];
+         [encoder setBuffer:source offset:0 atIndex:0];
+-        [encoder setBuffer:target_ offset:0 atIndex:1];
++        [encoder setBuffer:target.buffer offset:0 atIndex:1];
+         [encoder setBuffer:tables_[encoded] offset:0 atIndex:2];
+         [encoder setBytes:params length:sizeof params atIndex:3];
+         [encoder dispatchThreadgroups:MTLSizeMake((frame.width + 15) / 16, (frame.height + 7) / 8, 1)
+                 threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+         [encoder endEncoding];
++        return finish(commands, timing, gpu, queued);
++    }
++    static Result finish(id<MTLCommandBuffer> commands, NGPFlipTimedComplete *timing,
++                         NGPFlipGpuTimingComplete *gpu, void (^queued)(void)) {
++        const bool tracked = queued && NBScanoutTrackSubmission && NBScanoutWaitForCompletion &&
++                             NBScanoutTrackSubmission(commands);
++        const ClockOffset before = gpu ? scanoutClockOffset() : ClockOffset{};
++        if (timing) timing->encoded_us = uptimeUs();
+         [commands commit];
+-        [commands waitUntilCompleted];
+-        return commands.status == MTLCommandBufferStatusCompleted ? kOk : kGpuFailed;
++        if (timing) timing->committed_us = uptimeUs();
++        if (tracked) NBScanoutWaitForCompletion(commands, queued);
++        else [commands waitUntilCompleted];
++        if (timing) timing->waited_us = uptimeUs();
++        if (commands.status != MTLCommandBufferStatusCompleted) return kGpuFailed;
++        if (gpu && NBScanoutReadCommandTiming) {
++            const ClockOffset after = scanoutClockOffset();
++            uint64_t runtimeTimes[5] = {};
++            if (NBScanoutReadCommandTiming(commands, runtimeTimes))
++                recordGpuTiming(*gpu, runtimeTimes, before, after);
++        }
++        return kOk;
++    }
++    struct ScaleParams {
++        uint32_t dstW, dstH, srcW, srcH;
++        uint32_t srcStride, dstStride, stepX, stepY;
++        uint32_t flags, pad0, pad1, pad2;
++    };
++    Result scaleOpaque(const Frame &frame, const Target &target, NGPFlipTimedComplete *timing,
++                       NGPFlipGpuTimingComplete *gpu, void (^queued)(void)) {
++        const Scanout &scanout = target.scanout;
++        if ((frame.stride & 3) || (scanout.stride & 3)) return kBadFrame;
++        if (!scalePipeline(scaleOpaque_, scaleOpaqueFailed_, @"scanout_scale_opaque")) return kNoResource;
++        id<MTLBuffer> source = sourceFor(frame, timing);
++        if (!source) return kNoResource;
++        id<MTLCommandBuffer> commands = [queue_ commandBuffer];
++        id<MTLComputeCommandEncoder> encoder = commands ? [commands computeCommandEncoder] : nil;
++        if (!encoder) return kNoResource;
++        const bool out10 = frame.format == NGP_BGRX8888_TO_P3_10;
++        const bool scaled = frame.width != scanout.width || frame.height != scanout.height;
++        const ScaleParams params = {
++            scanout.width, scanout.height, frame.width, frame.height,
++            (uint32_t)(frame.stride / 4), (uint32_t)(scanout.stride / 4),
++            (uint32_t)(((uint64_t)frame.width << 19) / scanout.width),
++            (uint32_t)(((uint64_t)frame.height << 19) / scanout.height),
++            (out10 ? 1u : 0u) | (scaled ? 4u : 0u), 0u, 0u, 0u
++        };
++        [encoder setComputePipelineState:scaleOpaque_];
++        [encoder setBuffer:source offset:0 atIndex:0];
++        [encoder setBuffer:target.buffer offset:0 atIndex:1];
++        [encoder setBytes:&params length:sizeof params atIndex:3];
++        [encoder dispatchThreadgroups:MTLSizeMake((scanout.width + 15) / 16, (scanout.height + 7) / 8, 1)
++                threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
++        [encoder endEncoding];
++        return finish(commands, timing, gpu, queued);
++    }
++    Result convertScale(const Frame &frame, const Target &target, NGPFlipTimedComplete *timing,
++                        NGPFlipGpuTimingComplete *gpu, void (^queued)(void)) {
++        const Scanout &scanout = target.scanout;
++        if ((frame.stride & 3) || (scanout.stride & 3)) return kBadFrame;
++        const bool encoded = frame.format == NGP_RGBA16F_ENCODED ||
++                             frame.format == NGP_RGBA16F_ENCODED_P3_10 ||
++                             frame.format == NGP_RGBA16F_ENCODED_P3_DIRECT_10;
++        const bool out10 = frame.format == NGP_RGBA16F_LINEAR_P3_10 ||
++                           frame.format == NGP_RGBA16F_ENCODED_P3_10 ||
++                           frame.format == NGP_RGBA16F_LINEAR_P3_DIRECT_10 ||
++                           frame.format == NGP_RGBA16F_ENCODED_P3_DIRECT_10;
++        const bool applyMat = frame.format == NGP_RGBA16F_LINEAR_P3_10 ||
++                              frame.format == NGP_RGBA16F_ENCODED_P3_10;
++        const bool scaled = frame.width != scanout.width || frame.height != scanout.height;
++        if (!scalePipeline(convertP3_10_, convertP3_10Failed_, @"scanout_convert_p3_10bit") || !floatTable(encoded))
++            return kNoResource;
++        id<MTLBuffer> source = sourceFor(frame, timing);
++        if (!source) return kNoResource;
++        id<MTLCommandBuffer> commands = [queue_ commandBuffer];
++        id<MTLComputeCommandEncoder> encoder = commands ? [commands computeCommandEncoder] : nil;
++        if (!encoder) return kNoResource;
++        const ScaleParams params = {
++            scanout.width, scanout.height, frame.width, frame.height,
++            (uint32_t)(frame.stride / 4), (uint32_t)(scanout.stride / 4),
++            (uint32_t)(((uint64_t)frame.width << 19) / scanout.width),
++            (uint32_t)(((uint64_t)frame.height << 19) / scanout.height),
++            (out10 ? 1u : 0u) | (applyMat ? 2u : 0u) | (scaled ? 4u : 0u) | (encoded ? 8u : 0u), 0u, 0u, 0u
++        };
++        [encoder setComputePipelineState:convertP3_10_];
++        [encoder setBuffer:source offset:0 atIndex:0];
++        [encoder setBuffer:target.buffer offset:0 atIndex:1];
++        [encoder setBuffer:floatTables_[encoded] offset:0 atIndex:2];
++        [encoder setBytes:&params length:sizeof params atIndex:3];
++        [encoder dispatchThreadgroups:MTLSizeMake((scanout.width + 15) / 16, (scanout.height + 7) / 8, 1)
++                threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
++        [encoder endEncoding];
++        return finish(commands, timing, gpu, queued);
++    }
++    bool scalePipeline(__strong id<MTLComputePipelineState> &state, bool &failed, NSString *name) {
++        if (state || failed) return state != nil;
++        failed = true;
++        if (!scaleLibrary_) {
++            dispatch_data_t dd = dispatch_data_create(kScanoutScaleMetallib, sizeof kScanoutScaleMetallib, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
++            NSError *libErr = nil;
++            scaleLibrary_ = dd ? [device_ newLibraryWithData:dd error:&libErr] : nil;
++        }
++        id<MTLFunction> function = [scaleLibrary_ newFunctionWithName:name];
++        NSError *error = nil;
++        state = function ? [device_ newComputePipelineStateWithFunction:function error:&error] : nil;
++        if (state && state.maxTotalThreadsPerThreadgroup < 128) state = nil;
++        failed = state == nil;
++        return state != nil;
++    }
++    id<MTLBuffer> floatTable(bool encoded) {
++        if (floatTables_[encoded]) return floatTables_[encoded];
++        id<MTLBuffer> buffer = [device_ newBufferWithLength:65536 * sizeof(float) options:MTLResourceStorageModeShared];
++        if (!buffer) return nil;
++        float *lut = (float *)buffer.contents;
++        for (uint32_t bits = 0; bits < 65536; ++bits) {
++            const uint32_t mag = bits & 0x7fffu;
++            float v = 0.0f;
++            if (mag > 0x7c00u) {
++                v = 0.0f;
++            } else if (mag == 0x7c00u) {
++                v = (bits & 0x8000u) ? -65504.0f : 65504.0f;
++            } else {
++                const uint16_t h16 = (uint16_t)bits;
++                __fp16 hf;
++                memcpy(&hf, &h16, sizeof hf);
++                v = (float)hf;
++            }
++            if (encoded) {
++                const float a = fabsf(v);
++                const float lin = (a <= 0.04045f) ? (a / 12.92f) : powf((a + 0.055f) / 1.055f, 2.4f);
++                lut[bits] = (v < 0.0f) ? -lin : lin;
++            } else {
++                lut[bits] = v;
++            }
++        }
++        floatTables_[encoded] = buffer;
++        return buffer;
+     }
+     // A kernel of the scanout library, made once; a failure is not retried (every later half-float frame then goes back to the display
+     // driver's own path, every BGRA frame to the blit).
+@@ -158,12 +334,17 @@ public:
+         tables_[encoded] = buffer;
+         return buffer;
+     }
+-private:
+     // The compositor cycles through a few surfaces and the kernel keeps each one's mapping under one id, so the GPU import (pinning and
+     // mapping the pages, milliseconds per frame otherwise) is made once per surface. The kernel keeps more mappings (6) than kSources, so
+     // every import cached here still has its mapping.
+     static constexpr unsigned kSources = 4;
+     struct Source { uint32_t mapping; const void *base; size_t bytes; uint64_t used; id<MTLBuffer> buffer; };
++    id<MTLBuffer> sourceFor(const Frame &frame, NGPFlipTimedComplete *timing) {
++        if (timing) timing->source_begin_us = uptimeUs();
++        id<MTLBuffer> source = sourceFor(frame);
++        if (timing) timing->source_end_us = uptimeUs();
++        return source;
++    }
+     id<MTLBuffer> sourceFor(const Frame &frame) {
+         if (!frame.mapping)
+             return [device_ newBufferWithBytesNoCopy:(void *)frame.base length:frame.bytes options:MTLResourceStorageModeShared deallocator:nil];
+@@ -177,19 +358,20 @@ private:
+         if (buffer) sources_[victim] = {frame.mapping, frame.base, frame.bytes, ++uses_, buffer};
+         return buffer;
+     }
+-    bool validScanout() const {
++    static bool validScanout(const Scanout &scanout) {
+         const size_t page = (size_t)getpagesize();
+-        return scanout_.base && !((uintptr_t)scanout_.base & (page - 1)) && scanout_.bytes && !(scanout_.bytes & (page - 1)) &&
+-               scanout_.width && scanout_.height && scanout_.stride >= (size_t)scanout_.width * 4 &&
+-               scanout_.stride * scanout_.height <= scanout_.bytes;
++        return scanout.base && !((uintptr_t)scanout.base & (page - 1)) && scanout.bytes && !(scanout.bytes & (page - 1)) &&
++               scanout.width && scanout.height && scanout.stride >= (size_t)scanout.width * 4 &&
++               scanout.stride <= scanout.bytes / scanout.height && scanout.stride / 4 <= UINT32_MAX;
+     }
+     id<MTLDevice> device_;
+-    Scanout scanout_;
+     id<MTLCommandQueue> queue_;
+-    id<MTLBuffer> target_;
+-    id<MTLComputePipelineState> convert_ = nil, opaque_ = nil;
+-    bool convertFailed_ = false, opaqueFailed_ = false;
++    Target targets_[1 + NGP_FLIP_MAX_SLOTS] = {};
++    id<MTLLibrary> scaleLibrary_ = nil;
++    id<MTLComputePipelineState> convert_ = nil, opaque_ = nil, scaleOpaque_ = nil, convertP3_10_ = nil;
++    bool convertFailed_ = false, opaqueFailed_ = false, scaleOpaqueFailed_ = false, convertP3_10Failed_ = false;
+     id<MTLBuffer> tables_[2] = {nil, nil};
++    id<MTLBuffer> floatTables_[2] = {nil, nil};
+     Source sources_[kSources] = {};
+     uint64_t uses_ = 0;
+ };
+diff --git a/GpuScanoutTiming.h b/GpuScanoutTiming.h
+new file mode 100644
+index 0000000..81c8e4d
+--- /dev/null
++++ b/GpuScanoutTiming.h
+@@ -0,0 +1,72 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <stdint.h>
++#include <time.h>
++#include <TargetConditionals.h>
++#include "../GopFramebuffer/NativeGOPFlipWire.h"
++
++namespace gpupresent {
++
++// metal2vulkan-runtime v2 times.rs uses CLOCK_MONOTONIC_RAW on macOS and
++// CLOCK_MONOTONIC on iOS/iPadOS. Convert runtime timestamps to CLOCK_UPTIME_RAW
++// microseconds using a tight bracket read on both clocks.
++struct ClockOffset {
++    int64_t low, high;
++    bool valid;
++};
++
++inline uint64_t runtimeClockNs() {
++#if TARGET_OS_OSX
++    constexpr clockid_t kRuntimeClock = CLOCK_MONOTONIC_RAW;
++#else
++    constexpr clockid_t kRuntimeClock = CLOCK_MONOTONIC;
++#endif
++    struct timespec ts = {};
++    if (clock_gettime(kRuntimeClock, &ts) != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0) return 0;
++    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++}
++
++inline ClockOffset scanoutClockOffset() {
++    constexpr uint64_t maxSampleNs = 20000;
++    const uint64_t before = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    const uint64_t runtime = runtimeClockNs();
++    const uint64_t after = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    if (!before || !runtime || after < before || after - before > maxSampleNs ||
++        after > INT64_MAX || runtime > INT64_MAX) return {};
++    return {(int64_t)before - (int64_t)runtime, (int64_t)after - (int64_t)runtime, true};
++}
++
++inline uint64_t runtimeToUptimeUs(uint64_t runtime, int64_t offset) {
++    if (!runtime) return 0;
++    const __int128 uptime = (__int128)runtime + offset;
++    return uptime > 0 && uptime <= UINT64_MAX ? (uint64_t)uptime / 1000 : 0;
++}
++
++inline void recordGpuTiming(NGPFlipGpuTimingComplete &record, const uint64_t (&raw)[5],
++                            ClockOffset before, ClockOffset after) {
++    if (!before.valid || !after.valid) return;
++    // Both brackets must admit one common offset. A sleep or a preempted
++    // clock read makes the sample unavailable instead of shifting its times.
++    const int64_t low = before.low > after.low ? before.low : after.low;
++    const int64_t high = before.high < after.high ? before.high : after.high;
++    if (low > high) return;
++    const int64_t offset = low + (high - low) / 2;
++    const uint64_t seen = runtimeToUptimeUs(raw[4], offset);
++    if (!seen || seen < record.timed.encoded_us || seen > record.timed.waited_us) return;
++    record.fence_seen_us = seen;
++    const uint64_t submitBegin = runtimeToUptimeUs(raw[0], offset);
++    const uint64_t submitEnd = runtimeToUptimeUs(raw[1], offset);
++    if (!submitBegin || submitBegin < record.timed.encoded_us || submitEnd < submitBegin || submitEnd > seen)
++        return;
++    record.submit_begin_us = submitBegin;
++    record.submit_end_us = submitEnd;
++    const uint64_t gpuBegin = runtimeToUptimeUs(raw[2], offset);
++    const uint64_t gpuEnd = runtimeToUptimeUs(raw[3], offset);
++    if (gpuBegin >= submitBegin && gpuEnd >= gpuBegin && gpuEnd <= seen) {
++        record.gpu_begin_us = gpuBegin;
++        record.gpu_end_us = gpuEnd;
++    }
++}
++
++}  // namespace gpupresent
+diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
+index 112ff9f..633c045 100644
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -35,6 +35,7 @@
+ #include "CacheExport.h"
+ #if !TARGET_OS_OSX
+ #include "PrimeShaders.h"
++#include "EldenWallpaperGallery.h"
+ #include "ShaderCache/PrimeMemoryBudget.h"
+ #include "ShaderCache/ShaderCacheIOS.h"
+ #include <fcntl.h>
+@@ -98,22 +99,6 @@ static bool requested() {
+ static std::string gCacheDirectory;   // the runtime's cache directory (the one that opened the device), exported by CacheExport.h
+ // Progress markers 0x68xx (GPU6): 6800 entered, 6801 Turnip found, 6802 device made, 6803 returned to the discovery, 68f1 no Turnip, 68f2 no device.
+ static unsigned gDiagBits;
+-// Reads of the render server's own state for the framebuffer-format question (diagnostic only, for the exact QuartzCore of the target image; a read
+-// that fails or a build that differs reports zeros). Each value is one marker, 0x7Kvv: K picks the item, vv the value.
+-static bool readTask(uintptr_t address, void *out, size_t size) {
+-    vm_size_t got = 0;
+-    return vm_read_overwrite(mach_task_self(), address, size, (vm_address_t) out, &got) == KERN_SUCCESS && got == size;
+-}
+-[[maybe_unused]] static bool writeTask(uintptr_t address, const void *data, size_t size) {   // iPadOS only (24A446 QuartzCore)
+-    return vm_write(mach_task_self(), address, (vm_offset_t) data, (mach_msg_type_number_t) size) == KERN_SUCCESS;
+-}
+-// EXPERIMENT (second report onward): this display path takes plain 8-bit BGRA only, so tell the render server's display that it has neither the deep
+-// (10-bit) framebuffer nor universal buffer compression. Whether the state it reads those from is the whole story is what the markers show.
+-// EXPERIMENT (boot-arg fb-bgra=1): the render server's framebuffer format with every other virtualized answer left as it is.
+-// framebuffer_pixel_format (24A446 0x184461838) takes RGhA on `tbnz w8, #0` at 0x184461928 when CADeviceIsVirtualized (byte 0x1e701bdd9) is 1;
+-// 40 other places in QuartzCore read the same byte (XR formats, backdrop compute, ASTC ...). Holding the byte at 0 turned all of them, and the
+-// tablet drew light blue blocks. Here the byte stays 1 and only this branch is made a NOP, so the framebuffer is chosen as on a real device and
+-// nothing else changes. Marks 0x6E40 unreadable, 0x6E41 other instruction, 0x6E42 patched, 0x6E50|stage failures.
+ // The boot argument token that starts with prefix (a whole name, or name=value), or nullptr: a name is matched only at the start of the
+ // command line or after a space, so "log=1" does not find "cache-log=1".
+ static const char *bootArgToken(const char *args, const char *prefix) {
+@@ -130,21 +115,48 @@ static bool bootArgSet(const char *key) {
+     const size_t length = strlen(key);
+     return at && (at[length] == 0 || at[length] == ' ');
+ }
+-// `site` is the slid address of that branch in the running QuartzCore; any other word there is left alone (0x6E41).
+-[[maybe_unused]] static unsigned patchFramebufferBranch(uintptr_t site) {
+-    uint32_t word = 0;
+-    if (!readTask(site, &word, sizeof word)) return 0x6E40;
+-    if (word == 0xd503201f) return 0x6E42;
+-    if (word != 0x37000608) return 0x6E41;
+-    const vm_address_t page = site & ~(uintptr_t)(vm_page_size - 1);
+-    if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) return 0x6E51;
+-    const uint32_t nop = 0xd503201f;
+-    const bool wrote = vm_write(mach_task_self(), site, (vm_offset_t)&nop, sizeof nop) == KERN_SUCCESS;
+-    const bool restored = vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) == KERN_SUCCESS;
+-    sys_icache_invalidate((void *)site, sizeof nop);
+-    if (!wrote) return 0x6E52;
+-    if (!restored) return 0x6E53;
+-    return 0x6E42;
++// Read a u32 property from the accelerator registry entry (works even inside strict sandboxes).
++static uint32_t accelPropU32(unsigned port, const char *name) {
++    if (!port) return 0;
++    void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW | RTLD_LOCAL);
++    auto property = iokit ? (CFTypeRef (*)(unsigned, CFStringRef, CFAllocatorRef, uint32_t))dlsym(iokit, "IORegistryEntryCreateCFProperty")
++                          : nullptr;
++    if (!property) return 0;
++    uint32_t result = 0;
++    if (CFStringRef key = CFStringCreateWithCString(nullptr, name, kCFStringEncodingUTF8)) {
++        if (CFTypeRef value = property(port, key, nullptr, 0)) {
++            if (CFGetTypeID(value) == CFNumberGetTypeID()) {
++                CFNumberGetValue((CFNumberRef)value, kCFNumberSInt32Type, &result);
++            } else if (CFGetTypeID(value) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)value) >= 4) {
++                memcpy(&result, CFDataGetBytePtr((CFDataRef)value), sizeof result);
++            }
++            CFRelease(value);
++        }
++        CFRelease(key);
++    }
++    return result;
++}
++// Read a u32 property from ADT IODeviceTree:/chosen (pack_elden_system_gpu.py --chosen-u32), else 0.
++static uint32_t chosenU32(const char *name) {
++    void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW | RTLD_LOCAL);
++    auto fromPath = iokit ? (unsigned (*)(unsigned, const char *))dlsym(iokit, "IORegistryEntryFromPath") : nullptr;
++    auto property = iokit ? (CFTypeRef (*)(unsigned, CFStringRef, CFAllocatorRef, uint32_t))dlsym(iokit, "IORegistryEntryCreateCFProperty")
++                          : nullptr;
++    auto release = iokit ? (int (*)(unsigned))dlsym(iokit, "IOObjectRelease") : nullptr;
++    if (!fromPath || !property || !release) return 0;
++    const unsigned entry = fromPath(0, "IODeviceTree:/chosen");
++    if (!entry) return 0;
++    uint32_t result = 0;
++    if (CFStringRef key = CFStringCreateWithCString(nullptr, name, kCFStringEncodingUTF8)) {
++        if (CFTypeRef value = property(entry, key, nullptr, 0)) {
++            if (CFGetTypeID(value) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)value) >= 4)
++                memcpy(&result, CFDataGetBytePtr((CFDataRef)value), sizeof result);
++            CFRelease(value);
++        }
++        CFRelease(key);
++    }
++    release(entry);
++    return result;
+ }
+ // Every process other than the render server: the same runtime on its own connection, with none of the render server's threads (no
+ // display hand-off, telemetry, benchmark or cache export). Its shader cache lives in its own cache or temp directory.
+@@ -271,7 +283,9 @@ static id clientDevice(unsigned port) {
+         if (auto entryID = (int (*)(unsigned, uint64_t *))dlsym(iokit, "IORegistryEntryGetRegistryEntryID")) entryID(port, &registryID);
+     }
+     // IOSurfaces this GPU reads or writes must be plain rows, as in the render server.
++    setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
+     CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
++    CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+ #if TARGET_OS_OSX
+     if (geteuid() == 0 && getenv("NATIVE_METAL_PRIMER")) {
+         const std::string root = systemcache::writerDirectory();
+@@ -285,23 +299,174 @@ static id clientDevice(unsigned port) {
+         return root.empty() ? nil : native_bridge_metal_open(turnip, root.c_str(), registryID, nullptr);
+     }
+ #endif
+-    char candidates[3][512] = {};
+-    if (!confstr(_CS_DARWIN_USER_CACHE_DIR, candidates[0], sizeof candidates[0] - 16)) candidates[0][0] = 0;
+-    if (!confstr(_CS_DARWIN_USER_TEMP_DIR, candidates[1], sizeof candidates[1] - 16)) candidates[1][0] = 0;
++    auto mkdirP = [](const char *path, mode_t mode) {
++        if (!path || path[0] != '/') return;
++        char buf[512];
++        size_t len = strlcpy(buf, path, sizeof buf);
++        if (len == 0 || len >= sizeof buf) return;
++        while (len > 1 && buf[len - 1] == '/') buf[--len] = '\0';
++        for (char *p = buf + 1; *p; ++p) {
++            if (*p == '/') {
++                *p = '\0';
++                mkdir(buf, mode);
++                *p = '/';
++            }
++        }
++        mkdir(buf, mode);
++    };
++    auto sanitizeProg = [](char *dst, size_t dstSize, bool lower) {
++        const char *raw = getprogname();
++        if (!raw || !raw[0]) raw = "client";
++        size_t o = 0;
++        for (size_t k = 0; raw[k] && o + 1 < dstSize && o < 48; ++k) {
++            unsigned char c = static_cast<unsigned char>(raw[k]);
++            if (lower && c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
++            bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++                      (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
++            dst[o++] = ok ? static_cast<char>(c) : '_';
++        }
++        if (o == 0) strlcpy(dst, "client", dstSize);
++        else dst[o] = '\0';
++    };
++    auto canonVar = [](const char *in, char *out, size_t outSize) -> bool {
++        if (!in || in[0] != '/') return false;
++        if (strncmp(in, "/var/", 5) == 0) {
++            int n = snprintf(out, outSize, "/private%s", in);
++            return n > 0 && static_cast<size_t>(n) < outSize;
++        }
++        size_t n = strlcpy(out, in, outSize);
++        return n > 0 && n < outSize;
++    };
++    auto canWriteProbe = [&](const char *dir) -> bool {
++        char canon[512] = {};
++        if (!canonVar(dir, canon, sizeof canon)) return false;
++        size_t n = strlen(canon);
++        while (n > 1 && canon[n - 1] == '/') canon[--n] = '\0';
++        if (sandbox_check(getpid(), nullptr, 0) != 1) return true;
++        char cur[512] = {};
++        strlcpy(cur, canon, sizeof cur);
++        for (int up = 0; up < 3; ++up) {
++            if (strcmp(cur, "/") == 0 ||
++                strcmp(cur, "/private") == 0 ||
++                strcmp(cur, "/private/var") == 0 ||
++                strcmp(cur, "/private/var/mobile") == 0 ||
++                strcmp(cur, "/private/var/mobile/Library") == 0 ||
++                strcmp(cur, "/private/var/mobile/Library/Caches") == 0 ||
++                strcmp(cur, "/private/var/containers") == 0) {
++                return false;
++            }
++            struct stat st = {};
++            if (stat(cur, &st) == 0 && S_ISDIR(st.st_mode)) {
++                return sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, cur) == 0;
++            }
++            char *slash = strrchr(cur, '/');
++            if (!slash || slash == cur) break;
++            *slash = '\0';
++        }
++        return false;
++    };
++    char progSafe[64] = {};
++    char progLower[64] = {};
++    sanitizeProg(progSafe, sizeof progSafe, false);
++    sanitizeProg(progLower, sizeof progLower, true);
++    char candidates[9][512] = {};
++    if (!confstr(_CS_DARWIN_USER_CACHE_DIR, candidates[0], sizeof candidates[0] - 48)) candidates[0][0] = 0;
++    if (!confstr(_CS_DARWIN_USER_TEMP_DIR, candidates[1], sizeof candidates[1] - 48)) candidates[1][0] = 0;
+     strlcpy(candidates[2], sharedShaderCacheDirectory().c_str(), sizeof candidates[2]);
++#if !TARGET_OS_OSX
++    if (!bootArgSet("gpu-prime-system=0")) {
++        static const char kIPadSystemCache[] = "/System/Library/Extensions/NativeAdrenoMetal.cache";
++        static const uint32_t kIPadOwners[] = {0, 501};
++        if (sandbox_check(getpid(), nullptr, 0) != 1 ||
++            sandbox_check(getpid(), "file-read-data", 1 | 0x40000000, kIPadSystemCache) == 0) {
++            native_bridge_metal_system_cache(kIPadSystemCache, kIPadOwners, 2, false);
++        }
++    }
++    {
++        const char *home = getenv("HOME");
++        if (!home || !home[0] || strcmp(home, "/") == 0 || strcmp(home, "/var/empty") == 0) {
++            if (const passwd *pw = getpwuid(geteuid()); pw && pw->pw_dir && pw->pw_dir[0] &&
++                strcmp(pw->pw_dir, "/") != 0 && strcmp(pw->pw_dir, "/var/empty") != 0) {
++                home = pw->pw_dir;
++            } else {
++                home = nullptr;
++            }
++        }
++        char homeCanon[512] = {};
++        if (home && canonVar(home, homeCanon, sizeof homeCanon - 48)) {
++            char dir[512] = {};
++            if (strcmp(homeCanon, "/private/var/mobile") == 0) {
++                snprintf(dir, sizeof dir - 16, "%s/Library/Caches/com.apple.metal/%s-%u/",
++                         homeCanon, progSafe, static_cast<unsigned>(geteuid()));
++            } else {
++                snprintf(dir, sizeof dir - 16, "%s/Library/Caches/com.apple.metal/", homeCanon);
++            }
++            if (canWriteProbe(dir)) strlcpy(candidates[6], dir, sizeof candidates[6] - 16);
++        }
++    }
++    {
++        char dir[512] = {};
++        snprintf(dir, sizeof dir - 16, "/private/var/mobile/Library/Caches/com.apple.%s/", progSafe);
++        if (canWriteProbe(dir)) strlcpy(candidates[5], dir, sizeof candidates[5] - 16);
++    }
++    if (strcmp(progLower, progSafe) != 0) {
++        char dir[512] = {};
++        snprintf(dir, sizeof dir - 16, "/private/var/mobile/Library/Caches/com.apple.%s/", progLower);
++        if (canWriteProbe(dir)) strlcpy(candidates[7], dir, sizeof candidates[7] - 16);
++    }
++    {
++        char dir[512] = {};
++        snprintf(dir, sizeof dir - 16, "/private/var/mobile/Library/Caches/com.apple.metal/%s-%u/",
++                 progSafe, static_cast<unsigned>(geteuid()));
++        if (canWriteProbe(dir)) strlcpy(candidates[4], dir, sizeof candidates[4] - 16);
++    }
++    {
++        static const char kIconsCacheDir[] =
++            "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache/";
++        if (canWriteProbe(kIconsCacheDir)) strlcpy(candidates[8], kIconsCacheDir, sizeof candidates[8] - 16);
++    }
++#endif
+     id device = nil;
+     const char *lastError = "";
+     unsigned usable = 0;
+-    for (unsigned i : {2u, 0u, 1u}) {
++    for (unsigned i : {2u, 6u, 5u, 7u, 4u, 0u, 3u, 8u, 1u}) {
+         if (device) break;
++#if !TARGET_OS_OSX
++        if (i == 3 && !candidates[3][0]) {
++            if (auto getPath = (NSString *(*)(void))dlsym(RTLD_DEFAULT, "MTLGetShaderCachePath")) {
++                @try {
++                    NSString *metalPath = getPath();
++                    if ([metalPath isKindOfClass:[NSString class]] && metalPath.length > 0 && metalPath.length < sizeof(candidates[3]) - 48) {
++                        const char *utf8 = metalPath.UTF8String;
++                        if (utf8 && utf8[0] == '/') canonVar(utf8, candidates[3], sizeof candidates[3] - 48);
++                    }
++                } @catch (NSException *) {
++                    candidates[3][0] = 0;
++                }
++            }
++        }
++#endif
+         if (!candidates[i][0]) continue;
+-        // In the user cache directory the cache sits inside Metal's own shader cache directory (com.apple.metal): a sandboxed process may
+-        // write there whenever its profile lets Metal cache shaders at all (macOS iconservicesagent: its profile allows METAL_CACHE_PATH
+-        // and denied every write to <cache>/m2v, so each of its launches compiled every pipeline again and it was killed at its memory
+-        // limit within seconds).
+-        if (i == 0) {strlcat(candidates[i], "com.apple.metal", sizeof candidates[i]); mkdir(candidates[i], 0700); strlcat(candidates[i], "/", sizeof candidates[i]);}
++        if (i == 0) {
++            char c0[512] = {};
++            if (canonVar(candidates[0], c0, sizeof c0 - 48)) strlcpy(candidates[0], c0, sizeof candidates[0] - 48);
++            if (!canWriteProbe(candidates[0])) continue;
++            mkdirP(candidates[0], 0700);
++            if (candidates[0][strlen(candidates[0]) - 1] != '/') strlcat(candidates[0], "/", sizeof candidates[0]);
++            strlcat(candidates[0], "com.apple.metal/", sizeof candidates[0]);
++            mkdirP(candidates[0], 0700);
++        } else if (i == 3) {
++            if (!canWriteProbe(candidates[3])) continue;
++            mkdirP(candidates[3], 0700);
++            if (candidates[3][strlen(candidates[3]) - 1] != '/') strlcat(candidates[3], "/", sizeof candidates[3]);
++        } else if (i == 4) {
++            mkdirP("/private/var/mobile/Library/Caches/com.apple.metal", 0755);
++            mkdirP(candidates[4], 0700);
++        } else if (i >= 5u && i <= 8u) {
++            mkdirP(candidates[i], 0700);
++        }
+         if (i != 2) strlcat(candidates[i], "m2v", sizeof candidates[i]);
+-        mkdir(candidates[i], 0700);
++        mkdirP(candidates[i], 0700);
+         if (access(candidates[i], W_OK) != 0) continue;
+         ++usable;
+         @try {
+@@ -329,6 +494,16 @@ static id clientDevice(unsigned port) {
+     // once-a-second reader never ran before the crash (i568).
+     if (device) {
+         gClientPort = port;
++#if !TARGET_OS_OSX
++        if (bootArgSet("elden-wallpaper-class-d=1")) {
++            if (!strcmp(getprogname(), "PosterBoard")) {
++                eldenInstallWallpaperGallery([](const char *message) {
++                    clientFailure(gClientPort, "gallery", message);
++                });
++            }
++            eldenInstallWallpaperScreenClassMatch();
++        }
++#endif
+         native_bridge_metal_problem_hook = [](const char *problem) {clientFailure(gClientPort, "problem", problem);};
+         char problem[200] = {};
+         if (native_bridge_metal_first_problem(problem, sizeof problem) && problem[0]) clientFailure(port, "problem", problem);
+@@ -403,6 +578,27 @@ static id deviceForPort(unsigned port) {
+                     setenv("MESA_LOG_FILE", log, 0);
+                 }
+         }
++        uint32_t mFlags = accelPropU32(port, "EldenMetalFlags");
++        if (!mFlags) {
++            if (Gpu *probe = makeGpu(port)) {
++                unsigned c = 0;
++                const uint32_t kr = (uint32_t)(probe->openFn ? probe->openFn(port, mach_task_self(), 0x41476ffe, &c) : 0);
++                if ((kr & 0xffffc000u) == 0xe0004000u) mFlags = kr & 0x3fffu;
++                if (c && probe->closeFn) probe->closeFn(c);
++                delete probe;
++            }
++        }
++        const uint32_t tuBits = chosenU32("elden-tu-debug") | ((mFlags >> 16) & 0xffffu);
++        if (tuBits & 0xffff) {
++            static const char *const names[] = {"nobin", "unaligned_store", "3d_load", "forcebin", "gmem", "sysmem"};
++            char value[96] = {};
++            for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++)
++                if (tuBits & (1u << i)) {
++                    if (value[0]) strlcat(value, ",", sizeof value);
++                    strlcat(value, names[i], sizeof value);
++                }
++            if (value[0]) setenv("TU_DEBUG", value, 1);
++        }
+         // Turnip chooses each pass's rendering: tile memory (GMEM) or system memory, by its own rules (a pass with a memoryless
+         // attachment or a feedback loop in tile memory, a pass of few draws in system memory, the others by the bandwidth each would
+         // take). A pass in system memory has no tile load and store, which is what a screen-size pass that
+@@ -410,13 +606,19 @@ static id deviceForPort(unsigned port) {
+         // swap on the memory side (patches/mesa/turnip-gmem-memory-side-swap.patch). The RM row of the memory log counts both kinds;
+         // tu-debug= (for instance gmem,nocb: every pass in tile memory, no concurrent binning) overrides this.
+         // A7xx bins on BV while BR renders; Turnip retains its per-pass LRZ, query and hardware-binning checks.
+-        setenv("tu_allow_concurrent_binning", bootArgSet("tu-cb=0") ? "false" : "true", 1);
++        setenv("tu_allow_concurrent_binning", bootArgSet("tu-cb=0") || (tuBits & 0x10000) ? "false" : "true", 1);
+         // A740 has the sampler's built-in border constants; custom colors retain Turnip's table route.
+         setenv("tu_enable_fast_border_color_for_undefined_formats", bootArgSet("tu-fbc=0") ? "false" : "true", 1);
+         // diag=1 turns on every diagnostic of the GPU stack in this process: the frontend's frame trace, Turnip's pass stamps and
+         // submission ring, the runtime's stage ring, and in the render server the status and telemetry lines. Without it none of them runs.
+         if (bootArgSet("diag=1") || bootArgSet("gpu-trace=1")) setenv("SHENG_DIAG", "1", 1);
+         else unsetenv("SHENG_DIAG");
++        if (chosenU32("elden-pass-trace") || (mFlags & 2u)) setenv("TU_PASS_TRACE", "1", 1);
++        else unsetenv("TU_PASS_TRACE");
++        // /chosen elden-scanout-seed-bump=1: bump IOSurface seed after GPU write completion so CoreAnimation
++        // invalidates compositor damage caches cleanly.
++        if (chosenU32("elden-scanout-seed-bump") || (mFlags & 1u)) setenv("NATIVE_METAL_SCANOUT_SEED_BUMP", "1", 1);
++        else unsetenv("NATIVE_METAL_SCANOUT_SEED_BUMP");
+         if (getenv("SHENG_DIAG")) {
+             char boot[64] = {};
+             size_t size = sizeof boot - 1;
+@@ -552,69 +754,11 @@ static id deviceForPort(unsigned port) {
+         // The render server compresses its framebuffer (an Apple/AGX layout this GPU does not write) unless told not to; the display driver takes plain rows.
+         setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
+ #if defined(__arm64e__)
+-        // iPadOS 27 picks a 64-bit half-float framebuffer ('RGhA') whenever the display's EDR headroom is above 1 (this panel reports XDR
+-        // headroom), which the display path can only show converted, slowly and greyed. As on iPadOS 17, where the render server drew plain
+-        // 8-bit BGRA, the headroom is held at 1. IOMFBDisplay::framebuffer_pixel_format (24A446 0x184461838, asked on every update) takes
+-        // RGhA when the headroom (Display::edr_headroom, CA_DISPLAY_EDR_HEADROOM first when nonzero) is above CA_FP16_MIN_HEADROOM and
+-        // the panel's own above 8, or when CA_FORCE_FP16_FRAMEBUFFER, CA_ALLOW_EDR_MIRRORING or the display's own flag says so. Both
+-        // options are QuartzCore's float options: init_debug reads them from the environment into debug_values (index 21 at
+-        // __DATA_DIRTY 0x1e7021014, index 81 at 0x1e7021104), so they are set in the environment for a read after this and written for
+-        // one before it. i84edf75a1 wrote only the stored values (marks 6E01, 6E02) and the framebuffer stayed RGhA: an option read after
+-        // the plugin loaded put the threshold back to 0. CADefaultsGetFloat takes the environment first (getenv, atof), then the defaults:
+-        // a threshold of 1e30 is above any headroom.
+-        // id02fe1633 read back 0x6E19 in one process: CA_ALLOW_EDR_MIRRORING set and the threshold not raised (a process whose options
+-        // were read after the write). The mirroring option is held off the same two ways (bool option 156 at _ca_debug_options
+-        // 0x1e702116c + 156; init_debug stores value != 0).
++        // Hold EDR headroom at 1 via environment variables so QuartzCore avoids unnecessary FP16 promotion;
++        // never patch hardcoded 24A446 QuartzCore offsets (24B156 addresses differ).
+         setenv("CA_DISPLAY_EDR_HEADROOM", "1", 1);
+         setenv("CA_FP16_MIN_HEADROOM", "1e30", 1);
+         setenv("CA_ALLOW_EDR_MIRRORING", "0", 1);
+-#if !TARGET_OS_OSX
+-        // The stored option values and the framebuffer branch are addresses of iPadOS 27's QuartzCore (24A446).
+-        if (void *start = dlsym(RTLD_DEFAULT, "CARenderServerStart")) {
+-            const uintptr_t slide = (uintptr_t)ptrauth_strip(start, ptrauth_key_function_pointer) - 0x1846dce88;
+-            const float one = 1.0f, never = 1e30f;
+-            gpu->mark(writeTask(0x1e7021014 + slide, &one, sizeof one) ? 0x6E01 : 0x6EF1);
+-            gpu->mark(writeTask(0x1e7021104 + slide, &never, sizeof never) ? 0x6E02 : 0x6EF2);
+-            const uint8_t off = 0;
+-            gpu->mark(writeTask(0x1e702116c + 156 + slide, &off, sizeof off) ? 0x6E03 : 0x6EF3);
+-            if (!strcmp(getprogname(), "backboardd") && bootArgSet("fb-bgra=1")) gpu->mark(patchFramebufferBranch(0x184461928 + slide));
+-            // What framebuffer_pixel_format reads in the render server, once the desktop has started (other processes draw no
+-            // framebuffer): 0x6E20 | 1 headroom override 1, 2 threshold above 1, 4 CA_FORCE_FP16_FRAMEBUFFER (_ca_debug_options
+-            // 0x1e702116c + 128), 8 CA_ALLOW_EDR_MIRRORING (+ 156), 0x10 the device-is-virtualized byte (0x1e701bdd9).
+-            // i35abaf83 read 0x6E23 and the framebuffer stayed RGhA (48388K swap surfaces, 8 bytes a pixel). The function has two more
+-            // ways to RGhA: the display's own flag (+0x6840 of the display) and, when no compression format was picked, the virtualized
+-            // byte, which sub_184541f10 stores once from a call with the constant CFString at 0x1e9021680; the string's text is noted
+-            // ("ca virtualized key ...") so the answer behind it can be found.
+-            static uintptr_t gSlide;
+-            gSlide = slide;
+-            pthread_t reader;
+-            if (!strcmp(getprogname(), "backboardd") && pthread_create(&reader, nullptr, [](void *arg) -> void * {
+-                sleep(30);
+-                const float headroom = *reinterpret_cast<volatile const float *>(0x1e7021014 + gSlide);
+-                const float threshold = *reinterpret_cast<volatile const float *>(0x1e7021104 + gSlide);
+-                const uint8_t force = *reinterpret_cast<volatile const uint8_t *>(0x1e702116c + 128 + gSlide);
+-                const uint8_t mirroring = *reinterpret_cast<volatile const uint8_t *>(0x1e702116c + 156 + gSlide);
+-                const uint8_t virtualized = *reinterpret_cast<volatile const uint8_t *>(0x1e701bdd9 + gSlide);
+-                static_cast<Gpu *>(arg)->mark(0x6E20 | (headroom == 1.0f ? 1 : 0) | (threshold > 1.0f ? 2 : 0) | (force ? 4 : 0) | (mirroring ? 8 : 0) |
+-                                              (virtualized ? 0x10 : 0));
+-                // A constant CFString: isa, flags, bytes, length. Only an 8-bit constant (flags 0x7c8) with a short length is read.
+-                const uint64_t *cf = reinterpret_cast<const uint64_t *>(0x1e9021680 + gSlide);
+-                char note[96];
+-                if ((uint32_t)cf[1] == 0x7c8 && cf[3] > 0 && cf[3] < 64) {
+-                    const char *text = reinterpret_cast<const char *>(ptrauth_strip(reinterpret_cast<void *>(cf[2]), ptrauth_key_process_independent_data));
+-                    snprintf(note, sizeof note, "ca virtualized key %.*s = %u", (int)cf[3], text, virtualized);
+-                } else
+-                    snprintf(note, sizeof note, "ca virtualized key ? flags %llx = %u", (unsigned long long)cf[1], virtualized);
+-                native_bridge_metal_note(note);
+-                return nullptr;
+-            }, gpu) == 0)
+-                pthread_detach(reader);
+-        }
+-#else
+-        // macOS: the framebuffer format is changed as a fixup of signed text (the board's payload text_fixups), applied when the page
+-        // passes code signing validation. A write into the mapped page from here made the page invalid, and code signing killed
+-        // WindowServer at its next validation of that page.
+-#endif  // !TARGET_OS_OSX
+ #endif
+         // The runtime's creation log reports each VkPipeline making's time to the device's sink, which the telemetry's V row sums
+         // (diag=1).
+@@ -639,6 +783,20 @@ static id deviceForPort(unsigned port) {
+         // First the system shader cache's directory, where the kernel made it for this process (marker 0x6816): what the render
+         // server compiles and primes there, every process reads (SharedShaderCache.h). Not with gpu-prime-system=0.
+         if (!bootArgSet("gpu-prime-system=0")) strlcpy(candidates[6], systemcache::writerDirectory().c_str(), sizeof candidates[6]);
++#else
++        if (!bootArgSet("gpu-prime-system=0")) {
++            static const char kParent[] = "/private/var/mobile/Library/Caches/com.apple.backboardd";
++            static const char kSysDir[] = "/private/var/mobile/Library/Caches/com.apple.backboardd/m2v-sys";
++            mkdir(kParent, 0755);
++            chmod(kParent, 0755);
++            mkdir(kSysDir, 0755);
++            chmod(kSysDir, 0755);
++            struct stat st = {};
++            if (lstat(kSysDir, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0022) == 0 &&
++                (st.st_uid == 0 || st.st_uid == 501) && access(kSysDir, W_OK) == 0) {
++                strlcpy(candidates[6], kSysDir, sizeof candidates[6]);
++            }
++        }
+ #endif
+         static const unsigned order[] = {6, 5, 4, 0, 1, 2, 3};
+         for (unsigned i : order) {
+@@ -663,14 +821,19 @@ static id deviceForPort(unsigned port) {
+ #if TARGET_OS_OSX
+             native_bridge_metal_system_cache(nullptr, nullptr, 0, i == 6);
+ #else
+-            const uint32_t owner = getuid();
+-            const std::string layer = bootArgSet("gpu-prime-system=0") ? std::string() :
+-                                      shaderCacheWorkerDirectory();
+-            if (!layer.empty() && native_bridge_metal_system_cache(layer.c_str(), &owner, 1, false))
+-                gPrimerLayer = layer;
+-            else {
++            if (i == 6) {
+                 gPrimerLayer.clear();
+-                native_bridge_metal_system_cache(nullptr, nullptr, 0, false);
++                native_bridge_metal_system_cache(nullptr, nullptr, 0, true);
++            } else {
++                const uint32_t owner = getuid();
++                const std::string layer = bootArgSet("gpu-prime-system=0") ? std::string() :
++                                          shaderCacheWorkerDirectory();
++                if (!layer.empty() && native_bridge_metal_system_cache(layer.c_str(), &owner, 1, false))
++                    gPrimerLayer = layer;
++                else {
++                    gPrimerLayer.clear();
++                    native_bridge_metal_system_cache(nullptr, nullptr, 0, false);
++                }
+             }
+ #endif
+             @try {
+@@ -688,6 +851,22 @@ static id deviceForPort(unsigned port) {
+             return nil;
+         }
+         gpu->mark(0x6802);
++        static Gpu *gPublishGpu = nullptr;
++        gPublishGpu = gpu;
++        native_bridge_metal_problem_hook = [](const char *problem) {
++            if (!gPublishGpu || !problem) return;
++            char text[64];
++            snprintf(text, sizeof text, "problem %.54s", problem);
++            streamText(*gPublishGpu, text);
++        };
++        {
++            char problem[200] = {};
++            if (native_bridge_metal_first_problem(problem, sizeof problem) && problem[0]) {
++                char text[64];
++                snprintf(text, sizeof text, "problem %.54s", problem);
++                streamText(*gpu, text);
++            }
++        }
+         // The display hand-off client on its own thread: it only serves, not the discovery.
+         pthread_t scanout;
+         pthread_attr_t attributes;
+@@ -695,7 +874,7 @@ static id deviceForPort(unsigned port) {
+         pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+         pthread_attr_setstacksize(&attributes, 1u << 20);
+         // The telemetry table with diag=1 (streamTelemetry); without it the thread does not exist.
+-        if (getenv("SHENG_DIAG")) {
++        if (getenv("SHENG_DIAG") || bootArgSet("metal-table=1") || chosenU32("elden-metal-table")) {
+             pthread_t telemetry;
+             pthread_create(&telemetry, &attributes, streamTelemetry, gpu);
+         }
+@@ -942,31 +1121,45 @@ - (id)initWithAcceleratorPort:(unsigned)port {
+ }
+ @end
+ 
+-#if TARGET_OS_OSX
+-#include <objc/runtime.h>
+-#include <mach/mach_time.h>
+-#include <atomic>
+-// WindowServer's frame pacing, as macOS-DroidVM's plugin (24af265, kc253-kc292), each behind its boot argument.
+-//
+-// ca-triple-buffer=1 sets QuartzCore's debug option CA_FORCE_TRIPLE_BUFFERED_LATENCY (read by IOMFBDisplay::can_update_):
+-// CoreAnimation renders a frame ahead instead of starting each frame only after the last one's buffer came back, which it otherwise
+-// does whenever a frame took longer than a refresh (DroidVM: a heavy window drag from 56-60 to 61-67 frames a second).
+-__attribute__((constructor)) static void tripleBufferFromBootArgs() {
+-    if (strcmp(getprogname(), "WindowServer") || !publish::bootArgSet("ca-triple-buffer=1")) return;
++// QuartzCore debug options (opt-in, all default OFF):
++// - /chosen u32 elden-triple-buffer=1 or ca-triple-buffer=1, or boot-arg ca-triple-buffer=1:
++//   sets CA_FORCE_TRIPLE_BUFFERED_LATENCY (read by IOMFBDisplay::can_update_) so CoreAnimation pipelines a frame ahead.
++// - /chosen u32 elden-ca-debug=<mask>:
++//   bit 0 (1): CA_DISABLE_SDF_CACHE, bit 1 (2): CA_DISABLE_SDF_INTERFRAME_CACHE,
++//   bit 2 (4): CA_DISABLE_BACKDROP_CACHE, bit 3 (8): CA_DISABLE_DIRTY_REGIONS.
++static void enableCaDebugOption(const char *envName) {
++    setenv(envName, "1", 1);
+     auto setOption = reinterpret_cast<void (*)(unsigned, bool)>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));
+     auto optionName = reinterpret_cast<const char *(*)(unsigned)>(dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
+-    // The option's index differs between QuartzCore builds, so it is found by its name.
+     unsigned index = ~0u;
+     for (unsigned i = 0; optionName && i < 1024; ++i) {
+         const char *name = optionName(i);
+         if (!name) break;
+-        if (!strcmp(name, "CA_FORCE_TRIPLE_BUFFERED_LATENCY")) { index = i; break; }
++        if (!strcmp(name, envName)) { index = i; break; }
+     }
+     const bool set = setOption && index != ~0u;
+     if (set) setOption(index, true);
+-    os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal: CA_FORCE_TRIPLE_BUFFERED_LATENCY %{public}s (option %u)", set ? "set" : "not found", index);
++    os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal: %{public}s %{public}s (option %u)", envName, set ? "set" : "not found", index);
++}
++
++__attribute__((constructor)) static void tripleBufferFromBootArgs() {
++    if (!nativeIsRenderServer()) return;
++    const bool triple = publish::chosenU32("elden-triple-buffer") != 0 ||
++                        publish::chosenU32("ca-triple-buffer") != 0 ||
++                        publish::bootArgSet("ca-triple-buffer=1");
++    if (triple) enableCaDebugOption("CA_FORCE_TRIPLE_BUFFERED_LATENCY");
++    const uint32_t caMask = publish::chosenU32("elden-ca-debug");
++    if (caMask & 1u) enableCaDebugOption("CA_DISABLE_SDF_CACHE");
++    if (caMask & 2u) enableCaDebugOption("CA_DISABLE_SDF_INTERFRAME_CACHE");
++    if (caMask & 4u) enableCaDebugOption("CA_DISABLE_BACKDROP_CACHE");
++    if (caMask & 8u) enableCaDebugOption("CA_DISABLE_DIRTY_REGIONS");
+ }
+ 
++#if TARGET_OS_OSX
++#include <objc/runtime.h>
++#include <mach/mach_time.h>
++#include <atomic>
++// WindowServer's frame pacing, as macOS-DroidVM's plugin (24af265, kc253-kc292), behind its boot argument.
+ // ca-free-wakeup=1: SkyLight starts each WindowServer update at -[CAWindowServerDisplay nextWakeupTime], which QuartzCore puts on the
+ // refresh grid (the last VBL plus a frame), so an update that took 13 ms is followed by one at 16.7 ms. This answers the earlier of that
+ // and a refresh after the last update's start (-beginExternalUpdate:usingSoftwareRenderer:): the display shows a swap when it comes,
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index eb26f11..6b9bdca 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1123,6 +1123,9 @@ static void releaseBlock(void *context,void *pointer,uint64_t length) {
+  void (^deallocator)(void *,NSUInteger)=(__bridge_transfer void (^)(void *,NSUInteger))context;deallocator(pointer,(NSUInteger)length);
+ }
+ static void releaseSurface(void *context,void *,uint64_t) {DetailSpan timing(7,(uintptr_t)context);gSurfaceImportsReleased++;CFRelease((IOSurfaceRef)context);}
++extern "C" bool NBScanoutUsesHostImport(id<MTLBuffer> resource) {
++ return [resource isKindOfClass:[NBBuffer class]] && nmb_buffer_imported_by_pointer(((NBBuffer *)resource).handle);
++}
+ @implementation NBBuffer {
+  uint8_t _purgeCounted;   // which of gPurgeable[3] and [4] counts its bytes (0: neither)
+ }
+@@ -2234,7 +2237,8 @@ @interface NBCommandBuffer : NBObject {
+ @property(nonatomic) uint64_t committedUs;
+ @property(nonatomic) uint32_t commitIndex;
+ @property(nonatomic,strong) NSMutableArray *scheduledHandlers,*completedHandlers;
+-@property(nonatomic,strong) NSMutableSet *surfaces;
++@property(nonatomic,strong) NSMutableSet *surfaces,*writtenSurfaces;
++@property(nonatomic) BOOL seedBumped;
+ // Runtime handles retain GPU storage, but only the Objective-C owner retains
+ // a no-copy deallocator, its memory owner and texture/heap ancestry.
+ @property(nonatomic,strong) NSMutableSet *resourceOwners;
+@@ -3485,10 +3489,30 @@ static void dumpReadback(NBCommandBuffer *source,uint64_t appIndex) {
+  [(id<MTLCommandBuffer>)readback commit];
+ }
+ 
++// /chosen elden-scanout-seed-bump=1 (NATIVE_METAL_SCANOUT_SEED_BUMP): after the GPU completes a command buffer,
++// every written IOSurface (screen-size in render server, any size in clients) is locked and unlocked for writing
++// without cache sync so its seed advances as a CPU write does, before completed handlers run.
++static bool scanoutSeedBumpOn() {static const bool on=getenv("NATIVE_METAL_SCANOUT_SEED_BUMP")!=nullptr;return on;}
++static std::atomic<uint64_t> gSeedBumps{0},gSeedBumpUs{0},gSeedBumpMaxUs{0},gSeedBumpFails{0};
++static void scanoutSeedBump(NSSet *surfaces) {
++ const uint64_t minPixels=isRenderServer()?2000000ull:1ull;
++ for(NBTexture *texture in surfaces) {
++  IOSurfaceRef surface=texture.surface;
++  if(!surface || (uint64_t)IOSurfaceGetWidth(surface)*IOSurfaceGetHeight(surface)<minPixels)continue;
++  const uint64_t began=nowUs();
++  uint32_t seed=0;
++  if(IOSurfaceLock(surface,kIOSurfaceLockAvoidSync,&seed)!=0){gSeedBumpFails++;continue;}
++  IOSurfaceUnlock(surface,kIOSurfaceLockAvoidSync,&seed);
++  const uint64_t took=nowUs()-began;
++  gSeedBumps++;gSeedBumpUs+=took;
++  uint64_t seen=gSeedBumpMaxUs.load();while(took>seen && !gSeedBumpMaxUs.compare_exchange_weak(seen,took)){}
++ }
++}
++
+ // Retain the surface's colour-space description and serialized-property hash with each sample.
+ @implementation NBCommandBuffer
+ - (void)noteSurfaceWrite:(NBTexture *)texture {
+- if(texture.surface)self.nativePresentation=YES;
++ if(texture.surface){self.nativePresentation=YES;[_writtenSurfaces addObject:texture];}
+ }
+ // IOGPUMetalCommandBuffer's userDictionary: a mutable dictionary per command buffer, which MPS keeps its per-buffer state in (nil lost it).
+ static char kUserDictionaryKey;
+@@ -3502,7 +3526,7 @@ - (id)userDictionary {
+ // iPadOS 27: QuartzCore names the tasks a command buffer works for (GPU time attribution), on every buffer; there is no such accounting here.
+ - (void)setResponsibleTaskIDs:(const void *)ids count:(NSUInteger)count {(void)ids;(void)count;}
+ - (instancetype)init {
+- if((self=[super init])){_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
++ if((self=[super init])){_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_writtenSurfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
+  if(self){traceNumber=++gFrameNumber;createdUs=nowUs();createCpu=threadCpuUs();createTid=threadIdLow();earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
+  return self;
+ }
+@@ -3674,14 +3698,15 @@ - (id)encoder:(NBEncoder *)encoder make:(NmbEncoder *(^)(void))make what:(NSStri
+   if(!a.texture)return true;
+   if(![(id)a.texture isKindOfClass:[NBTexture class]])return false;
+   NBTexture *texture=(NBTexture *)a.texture;if(texture.surface)[_surfaces addObject:texture];
+-  [self own:texture];[self noteSurfaceWrite:texture];
++  [self own:texture];if(a.storeAction!=MTLStoreActionDontCare)[self noteSurfaceWrite:texture];
+   const size_t copiesBefore=resolveCopies.size();
+   out.texture=texture.handle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
+   if(a.resolveTexture) {
+    if(![(id)a.resolveTexture isKindOfClass:[NBTexture class]])return false;
+    NBTexture *resolve=(NBTexture *)a.resolveTexture;
+-   [self own:resolve];[self noteSurfaceWrite:resolve];if(resolve.surface)[_surfaces addObject:resolve];
++   [self own:resolve];if(resolve.surface)[_surfaces addObject:resolve];
+    const bool resolves=a.storeAction==MTLStoreActionMultisampleResolve || a.storeAction==MTLStoreActionStoreAndMultisampleResolve;
++   if(resolves)[self noteSurfaceWrite:resolve];
+    if(singleSample()) {
+     if(resolves) {
+      if(a.loadAction!=MTLLoadActionLoad && a.storeAction==MTLStoreActionMultisampleResolve) {
+@@ -3807,6 +3832,7 @@ - (void)finish {
+  frontStage(traceNumber,self.commitIndex,8);
+  const uint64_t flushed=flushSurfaces(_surfaces);
+  frontStage(traceNumber,self.commitIndex,9,flushed,(uint32_t)_surfaces.count);
++ if(scanoutSeedBumpOn() && !self.failedLocally && _writtenSurfaces.count && !_seedBumped){_seedBumped=YES;scanoutSeedBump(_writtenSurfaces);}
+  if(_dumpAppIndex) {
+   if(self.status==MTLCommandBufferStatusCompleted)for(NSDictionary *read in _dumpPassReads)dumpPrint(_dumpAppIndex,read);
+   else dumpWrite("native-metal dump cb %llu: pass snapshots failed: %s\n",(unsigned long long)_dumpAppIndex,self.error.localizedDescription.UTF8String?:"command refused");
+@@ -3824,7 +3850,7 @@ - (void)finish {
+  // Actual GPU completion (or a local refusal that never submitted) is the
+  // release point. A retained completed command must not pin every old frame.
+  frontStage(traceNumber,self.commitIndex,10);
+- [_surfaces removeAllObjects];[self disown];
++ [_surfaces removeAllObjects];[_writtenSurfaces removeAllObjects];[self disown];
+  self.wallpaperOutput=nil;
+  @synchronized(gInFlight){[gInFlight removeObject:self];}
+  // Surfaces this command buffer kept alive may now have no other owner: their held imports go.
+@@ -3941,9 +3967,31 @@ - (void)fireEarly {
+  dispatch_queue_t queue=_queue.completionQueue?:dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0);
+  dispatch_async(queue,^{for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);});
+ }
++using NativeScanoutPending = bool (*)(uint64_t device,uint64_t semaphore,uint64_t value);
++static NativeScanoutPending nativeScanoutPending() {
++ static const auto probe=[] {
++  if(gLoaderPath.empty())return (NativeScanoutPending)nullptr;
++  void *turnip=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD);
++  return turnip ? (NativeScanoutPending)dlsym(turnip,"tu_darwin_scanout_submission_pending") : nullptr;
++ }();
++ return probe;
++}
+ - (void)waitUntilCompleted {
++ [self waitUntilCompletedWithQueued:nil caller:(uintptr_t)__builtin_return_address(0)];
++}
++- (void)waitUntilCompletedWithQueued:(void (^)(void))queued caller:(uintptr_t)caller {
+  if(!self.committed)return;
+  encodeDrain();
++ if(queued && self.submitted && !self.failedLocally) {
++  // nativePresentation holds scheduling until vkQueueSubmit2 has returned and published
++  // the Vulkan progress timeline signal (VkDevice, VkSemaphore, value).
++  if(nmb_command_buffer_wait_scheduled(_handle)) {
++   const auto probe=nativeScanoutPending();
++   uint64_t signal[3]={};
++   if(probe && nmb_command_buffer_scanout_submission_signal(_handle,signal) &&
++      probe(signal[0],signal[1],signal[2]))queued();
++  }
++ }
+  const uint64_t began=nowUs();
+  // As Metal's waitUntilCompleted: until the command buffer completes, with an error when the GPU was restarted under it (the kernel's
+  // hangcheck ends a hang and the client whose work hung sees its device lost), never after a fixed time.
+@@ -3954,16 +4002,36 @@ - (void)waitUntilCompleted {
+  const uint32_t cpuStart=threadCpuUs();
+  dispatch_group_wait(_handlers,DISPATCH_TIME_FOREVER);
+  {
+-  TraceRec rec={};rec.type=2;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
++  TraceRec rec={};rec.type=2;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)caller;
+   rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
+  }
+- noteWaitCaller((uint64_t)__builtin_return_address(0)&0xfffffffffull,(uint64_t)__builtin_return_address(0),nowUs()-began);
++ noteWaitCaller((uint64_t)caller&0xfffffffffull,(uint64_t)caller,nowUs()-began);
+  gTimeWaitCompleted.add(began);
+ }
+ - (void)waitUntilScheduled {
+  if(!self.committed)return;
+  encodeDrain();
+  const uint64_t began=nowUs();
++ /* Cross-ring RB1->RB0 synchronization for CAMetalLayer.presentsWithTransaction=YES clients:
++  * Under 2-ring HW preemption, RB0 (backboardd) can preempt RB1 (wallpaper/UI clients) immediately
++  * after [cb waitUntilScheduled] -> [drawable present] commits CATransaction. Waiting for GPU
++  * completion + -finish (which runs flushSurfaces + scanoutSeedBump) whenever a non-render-server
++  * command buffer wrote IOSurfaces guarantees backboardd never composites unwritten pixels or a stale seed. */
++ const bool syncWrittenSurface=!isRenderServer() && !self.failedLocally && _writtenSurfaces.count>0;
++ if(syncWrittenSurface) {
++  if(nmb_command_buffer_wait(_handle,0)!=0) {
++   gWaitTimeouts++;
++   NBLOG(@"native-metal: waitUntilScheduled(surface) wait failed (status %llu)",(unsigned long long)nmb_command_buffer_status(_handle));
++  }
++  const uint32_t cpuStart=threadCpuUs();
++  dispatch_group_wait(_handlers,DISPATCH_TIME_FOREVER);
++  {
++   TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
++   rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
++  }
++  gTimeWaitScheduled.add(began);
++  return;
++ }
+  if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
+   NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
+  }
+@@ -3976,6 +4044,20 @@ - (void)waitUntilScheduled {
+  gTimeWaitScheduled.add(began);
+ }
+ @end
++extern "C" bool NBScanoutTrackSubmission(id<MTLCommandBuffer> commands) {
++ if(!nativeScanoutPending() || ![commands isKindOfClass:[NBCommandBuffer class]])return false;
++ NBCommandBuffer *buffer=(NBCommandBuffer *)commands;
++ buffer.nativePresentation=YES;
++ return true;
++}
++extern "C" void NBScanoutWaitForCompletion(id<MTLCommandBuffer> commands,void (^queued)(void)) {
++ [(NBCommandBuffer *)commands waitUntilCompletedWithQueued:queued caller:(uintptr_t)__builtin_return_address(0)];
++}
++extern "C" bool NBScanoutReadCommandTiming(id<MTLCommandBuffer> commands, uint64_t *times) {
++ if(![commands isKindOfClass:[NBCommandBuffer class]] || !times)return false;
++ NBCommandBuffer *buffer=(NBCommandBuffer *)commands;
++ return buffer.submitted && !buffer.failedLocally && nmb_command_buffer_scanout_timing(buffer.handle,times);
++}
+ // The scanout client: before it copies an offered frame, the GPU work committed up to then must be done.
+ extern "C" void NBWaitInFlight(uint64_t beforeUs) {
+  if(!earlyOn())return;
+@@ -4767,10 +4849,24 @@ - (BOOL)respondsToSelector:(SEL)selector {
+ // Core Image's CIMetalDeviceGetLimits reads both (Apple's GPU devices answer them; _MTLDevice does not): without them every CIContext
+ // creation threw and iconservicesagent aborted while rasterizing symbol glyphs. The GPU has no memory of its own; it shares the system's.
+ - (uint64_t)dedicatedMemorySize {return 0;}
+-- (uint64_t)sharedMemorySize {return [NSProcessInfo processInfo].physicalMemory;}
++static uint64_t sandboxSafePhysicalMemory() {
++ uint64_t bytes=0;size_t size=sizeof bytes;
++ if(!sysctlbyname("hw.memsize",&bytes,&size,nullptr,0)&&bytes>0)return bytes;
++ size=sizeof bytes;
++ if(!sysctlbyname("hw.memsize_physical",&bytes,&size,nullptr,0)&&bytes>0)return bytes;
++ mach_msg_type_number_t count=HOST_BASIC_INFO_COUNT;
++ host_basic_info_data_t info{};
++ if(host_info(mach_host_self(),HOST_BASIC_INFO,(host_info_t)&info,&count)==KERN_SUCCESS&&info.max_mem>0)
++  return (uint64_t)info.max_mem;
++ return std::max<uint64_t>(gDevice?nmb_device_max_buffer_length(gDevice):0,1ull<<30);
++}
++- (uint64_t)sharedMemorySize {return sandboxSafePhysicalMemory();}
+ - (BOOL)isLowPower {return NO;}
+ - (BOOL)isRemovable {return NO;}
+ - (BOOL)isHeadless {return NO;}
++- (BOOL)supportsRaytracing {return NO;}
++- (BOOL)supportsRaytracingFromRender {return NO;}
++- (BOOL)supportsPrimitiveMotionBlur {return NO;}
+ // supportsFamily: and the other queries the runtime answers are installed from it (installAnswers); supportsFamily: also answers the target
+ // hardware's families (the bridge's TARGET_FAMILIES, journaled with their waived rows as F lines). A legacy feature set is a family at an OS
+ // release: iOS_GPUFamilyN_vM is MTLGPUFamilyAppleN on an iOS that has vM (this one has them all), so it is answered as supportsFamily:
+@@ -4818,10 +4914,9 @@ - (void)forwardInvocation:(NSInvocation *)invocation {answerMissing(invocation);
+ }
+ - (NSUInteger)currentAllocatedSize {return nmb_device_current_allocated_size(gDevice);}
+ - (NSUInteger)recommendedMaxWorkingSetSize {
+- // A process's cache budget is a quarter of the RAM exposed by the selected board.
+- uint64_t bytes=0;size_t size=sizeof bytes;
+- if(sysctlbyname("hw.memsize",&bytes,&size,nullptr,0))return 256ull<<20;
+- return (NSUInteger)std::min<uint64_t>(bytes/4,2ull<<30);
++ // A process's cache budget is a quarter of the RAM exposed by the selected board (sandbox-safe).
++ uint64_t bytes=sandboxSafePhysicalMemory();
++ return (NSUInteger)std::min<uint64_t>(std::max<uint64_t>(bytes/4,256ull<<20),2ull<<30);
+ }
+ - (id<MTLCommandQueue>)newCommandQueue {
+  NmbQueue *handle=nmb_queue_new(gDevice);if(!handle)return nil;
+@@ -5398,10 +5493,9 @@ static void installAnswers(Class cls) {
+   switch(kind) {
+   case NMB_ANSWER_COUNT: case NMB_ANSWER_FLAG:
+    if(!nmb_device_answer(gDevice,name,0,&value)){NBLOG(@"native-metal: no device answer: %@",lastError());continue;}
+-   // Extended-range 10-bit (XR10) framebuffers are withheld: this display chain presents 8-bit BGRX scanout only. The render server picks its
+-   // wide-gamut 64-bit (and Apple-compressed) framebuffer when a device offers them, and the display driver could not show it (int-089: the
+-   // swap's surface was '&w4a', 8 bytes per pixel, and every swap was refused).
+-   if(!strcmp(name,"supportsExtendedXR10Formats") && (!strstr(getprogname(),"Poster") || !strcmp(getprogname(),"PosterBoard")))value=0;
++   // Uniformly report supportsExtendedXR10Formats = NO across all processes.
++   if(!strcmp(name,"supportsExtendedXR10Formats"))value=0;
++   if(!strcmp(name,"supportsRaytracing") || !strcmp(name,"supportsRaytracingFromRender") || !strcmp(name,"supportsPrimitiveMotionBlur"))value=0;
+    gAnswers[sel]=value;
+    class_addMethod(cls,sel,kind==NMB_ANSWER_COUNT?(IMP)countAnswer:(IMP)flagAnswer,kind==NMB_ANSWER_COUNT?"Q16@0:8":"B16@0:8");
+    break;
+@@ -5409,6 +5503,15 @@ static void installAnswers(Class cls) {
+   case NMB_ANSWER_FLAG_ARG: class_addMethod(cls,sel,(IMP)flagArgAnswer,"B24@0:8Q16");break;
+   }
+  }
++ // Answers the runtime does not give: maxFramebufferStorageBits (512 for Apple4/Apple5 families).
++ // Without this, AppleMetalGLRenderer's GLDFramebufferRec::updateState reads 0 and fails GL_FRAMEBUFFER_UNSUPPORTED.
++ static const std::pair<const char *,uint64_t> frontendCounts[]={{"maxFramebufferStorageBits",512}};
++ for(const auto &[name,value]:frontendCounts) {
++  SEL sel=sel_registerName(name);
++  if(gAnswers.count(sel))continue;
++  gAnswers[sel]=value;
++  class_addMethod(cls,sel,(IMP)countAnswer,"Q16@0:8");
++ }
+  if(Method family=class_getInstanceMethod(cls,@selector(supportsFamily:))) {
+   gFamilyAnswer=(BOOL (*)(id,SEL,NSInteger))method_getImplementation(family);
+   method_setImplementation(family,(IMP)familyForCaller);
+@@ -5506,7 +5609,8 @@ static void logClientMemory() {
+ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint64_t registryID,void (*missing)(const char *,const char *)) {
+  if(gDeviceObject)return gDeviceObject;
+  gMissing=missing;gInFlight=[NSMutableSet set];
+- if(cache && *cache){configureShaderDiskCache(cache);gCacheRoot=cache;}
++ configureShaderDiskCache(cache ? cache : "");
++ if(cache && *cache){gCacheRoot=cache;}
+ #if TARGET_OS_OSX
+  // The iPadOS render service sandbox forbids replacing its stderr descriptor.
+  const bool renderStderr=diagOn() && nativeIsRenderServer();
+diff --git a/NativeMetalBridgePhase.h b/NativeMetalBridgePhase.h
+index 94b860a..a5417df 100644
+--- a/NativeMetalBridgePhase.h
++++ b/NativeMetalBridgePhase.h
+@@ -89,16 +89,21 @@ static void *worker(void *arg) {
+ // and the first failure, "PX ..." when serving stops. Returns when serving stops.
+ struct ScanoutContext {
+     Gpu link;
+-    Gpu *marker;
++    Gpu *marker = nullptr;
++    dispatch_group_t mappings = dispatch_group_create();
++    void close() {
++        if (link.conn && link.closeFn) link.closeFn(link.conn);
++        link.conn = 0;
++    }
++    ~ScanoutContext() { close(); }
+ };
+-static void serveScanout(Gpu &gpu, id device) {
+-    // This thread carries every frame to the screen; at the default priority it waited behind the launching apps' threads.
+-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+-    ScanoutContext context;
+-    context.marker = &gpu;
+-    Gpu &link = context.link;
++static bool serveScanoutConnection(Gpu &gpu, id device, bool preferFlip) {
++    auto context = std::make_shared<ScanoutContext>();
++    context->marker = &gpu;
++    Gpu &link = context->link;
+     link.call = gpu.call; link.map = gpu.map; link.unmap = gpu.unmap; link.openFn = gpu.openFn; link.closeFn = gpu.closeFn; link.port = gpu.port;
+     gpuscanout::Stats st = {};
++    bool retryLegacy = false;
+     char line[64];
+     gpu.mark(0x6700);
+     const int openResult = link.openFn ? link.openFn(link.port, mach_task_self(), 0x4148, &link.conn) : -1;
+@@ -106,40 +111,77 @@ static void serveScanout(Gpu &gpu, id device) {
+         snprintf(line, sizeof line, "P0 e%x", (unsigned)openResult);
+     } else if (gpu.mark(0x6701), !link.probe()) {
+         snprintf(line, sizeof line, "P1");
+-    } else {
++    } else if (link.map) {
+         gpu.mark(0x6702);
+-        gpuscanout::Transport transport = {&context,
++        gpuscanout::Transport transport = {context.get(),
+             [](void *c, uint32_t method, const void *in, size_t is, void *out, size_t os) -> int {
+                 return static_cast<ScanoutContext *>(c)->link.method(0x7000 + method, in, is, out, os);
+             },
+-            [](void *c, uint64_t *address, uint64_t *length) -> int {
+-                Gpu &g = static_cast<ScanoutContext *>(c)->link;
+-                return g.map(g.conn, 0x5343, mach_task_self(), address, length, 0x101);   // anywhere + inhibit cache
++            [](void *c, uint32_t type, uint64_t *address, uint64_t *length) -> int {
++                auto *owner = static_cast<ScanoutContext *>(c);
++                Gpu &g = owner->link;
++                const int result = g.map(g.conn, type, mach_task_self(), address, length, 0x101);
++                if (!result && *address) dispatch_group_enter(owner->mappings);
++                return result;
++            },
++            ^(uint32_t type, uint64_t address) {
++                Gpu &g = context->link;
++                if (g.unmap) g.unmap(g.conn, type, mach_task_self(), address);
++                dispatch_group_leave(context->mappings);
+             },
+             [](void *c, uint32_t value) {static_cast<ScanoutContext *>(c)->marker->mark(value);}};
+-        gpuscanout::Client client;
+-        const bool opened = client.open((id<MTLDevice>)device, transport, &st);
+-        snprintf(line, sizeof line, "P%d e%x", st.step, (unsigned)st.error);
+-        streamText7(gpu, line);
+-        if (opened) {
+-            uint64_t reportedFrames = 0, reportedFailures = 0;
+-            while (client.serveOne(500)) {
+-                const bool frame = st.frames && (st.frames == 1 || st.frames - reportedFrames >= 5);
+-                if (frame || (st.failures && !reportedFailures)) {
+-                    reportedFrames = st.frames ? st.frames : reportedFrames;
+-                    reportedFailures = st.failures ? st.failures : reportedFailures;
+-                    const uint64_t served = st.frames + st.failures;
+-                    snprintf(line, sizeof line, "PF %llu/%llu r%d v%llu/%llu t%u a%llu", (unsigned long long)st.frames, (unsigned long long)st.failures,
+-                             st.lastResult, (unsigned long long)st.verified, (unsigned long long)st.mismatchRows, st.lastMs,
+-                             (unsigned long long)(served ? st.totalMs / served : 0));
+-                    streamText7(gpu, line);
++        @autoreleasepool {
++            gpuscanout::Client client;
++            const bool opened = client.open((id<MTLDevice>)device, transport, &st, preferFlip && link.unmap && link.closeFn);
++            snprintf(line, sizeof line, "P%d e%x", st.step, (unsigned)st.error);
++            streamText7(gpu, line);
++            if (opened) {
++                uint64_t reportedFrames = 0, reportedFailures = 0;
++                bool reportedFlip = false;
++                for (;;) {
++                    @autoreleasepool {
++                        if (!client.serveOne(500)) break;
++                        if (st.flipGeneration && !reportedFlip) {
++                            snprintf(line, sizeof line, "PV2 slots=%u gen=%llu", st.flipSlots, (unsigned long long)st.flipGeneration);
++                            streamText7(gpu, line);
++                            reportedFlip = true;
++                        }
++                        const bool frame = st.frames && (st.frames == 1 || st.frames - reportedFrames >= 5);
++                        if (frame || (st.failures && !reportedFailures)) {
++                            reportedFrames = st.frames ? st.frames : reportedFrames;
++                            reportedFailures = st.failures ? st.failures : reportedFailures;
++                            const uint64_t served = st.frames + st.failures;
++                            snprintf(line, sizeof line, "PF %llu/%llu r%d v%llu/%llu t%u a%llu",
++                                     (unsigned long long)st.frames, (unsigned long long)st.failures,
++                                     st.lastResult, (unsigned long long)st.verified, (unsigned long long)st.mismatchRows,
++                                     st.lastMs, (unsigned long long)(served ? st.totalMs / served : 0));
++                            streamText7(gpu, line);
++                        }
++                    }
+                 }
++                snprintf(line, sizeof line, "PX %llu/%llu r%d e%x",
++                         (unsigned long long)st.frames, (unsigned long long)st.failures, st.lastResult,
++                         (unsigned)st.error);
++                retryLegacy = client.retryLegacy();
+             }
+-            snprintf(line, sizeof line, "PX %llu/%llu r%d e%x", (unsigned long long)st.frames, (unsigned long long)st.failures, st.lastResult,
+-                     (unsigned)st.error);
+         }
++    } else {
++        snprintf(line, sizeof line, "P3 map missing");
+     }
+     streamText7(gpu, line);
++    if (!retryLegacy) return false;
++    // Only setup failures reopen. Release callbacks own the old connection until unmap.
++    if (dispatch_group_wait(context->mappings, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) != 0) {
++        streamText7(gpu, "PX V1 reopen deferred");
++        return false;
++    }
++    context->close();
++    return true;
++}
++static void serveScanout(Gpu &gpu, id device) {
++    // This thread carries every frame to the screen; at the default priority it waited behind the launching apps' threads.
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++    if (serveScanoutConnection(gpu, device, true)) serveScanoutConnection(gpu, device, false);
+ }
+ static void run(Gpu &gpu, const char *turnipPath) {
+     gpu.mark(0x6500);
+diff --git a/SharedShaderCache.h b/SharedShaderCache.h
+index 5492786..1c2575c 100644
+--- a/SharedShaderCache.h
++++ b/SharedShaderCache.h
+@@ -29,14 +29,17 @@ inline std::string sharedShaderCacheDirectory() {
+         struct stat st = {};
+         if (lstat(root.c_str(), &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0022)) return {};
+         // A sandboxed process (sandbox_check with no operation answers 1) asks for the write first: SANDBOX_FILTER_PATH (1) |
+-        // SANDBOX_CHECK_NO_REPORT (0x40000000), nonzero is a refusal.
++        // SANDBOX_CHECK_NO_REPORT (0x40000000), nonzero is a refusal. Pass the existing canonical directory itself (never a
++        // non-existent ".write-probe" child, which Darwin sandbox_check(SANDBOX_FILTER_PATH) always rejects with rc=1!).
++        std::string canon = root;
++        if (canon.rfind("/var/", 0) == 0) canon = "/private" + canon;
+         if (sandbox_check(getpid(), nullptr, 0) == 1 &&
+-            sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, (root + "/.write-probe").c_str()) != 0) return {};
+-        std::string probe = root + "/.write-XXXXXX";
++            sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, canon.c_str()) != 0) return {};
++        std::string probe = canon + "/.write-XXXXXX";
+         int fd = mkstemp(probe.data());
+         if (fd < 0) return {};
+         close(fd); unlink(probe.c_str());
+-        return root;
++        return canon;
+     }();
+     return path;
+ }
+@@ -69,9 +72,25 @@ inline std::string writerDirectory() {
+ }  // namespace systemcache
+ 
+ // Call before the first Vulkan device is opened, including the optional smoke path.
++// metal2vulkan-runtime already persists Turnip VkPipelineCache records in its own pipeline cache,
++// so Mesa's second disk_cache spawns 4 redundant disk$0..3 worker threads per Metal process
++// (pushing MercuryPosterExtension over the 32-thread EXC_RESOURCE watermark) and doubles APFS
++// tx_flush writes. Disable Mesa's redundant disk cache by default (opt-in via
++// NATIVE_METAL_KEEP_MESA_CACHE=1).
+ inline void configureShaderDiskCache(const std::string &root) {
++    if (!getenv("NATIVE_METAL_KEEP_MESA_CACHE")) {
++        setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
++        return;
++    }
+     if (root.empty()) return;
+     const std::string ir3 = root + "/ir3";
+-    mkdir(ir3.c_str(), 0700);
+-    if (access(ir3.c_str(), W_OK) == 0) setenv("MESA_SHADER_CACHE_DIR", ir3.c_str(), 0);
++    struct stat rst = {};
++    const mode_t mode = (!lstat(root.c_str(), &rst) && (rst.st_mode & 0055)) ? 0755 : 0700;
++    mkdir(ir3.c_str(), mode);
++    if (mode == 0755) {
++        struct stat ist = {};
++        if (!lstat(ir3.c_str(), &ist) && S_ISDIR(ist.st_mode) && ist.st_uid == getuid() && (ist.st_mode & 0777) != 0755)
++            chmod(ir3.c_str(), 0755);
++    }
++    if (access(ir3.c_str(), W_OK) == 0) setenv("MESA_SHADER_CACHE_DIR", ir3.c_str(), 1);
+ }
+diff --git a/bridge/NativeMetalCapabilities.rs b/bridge/NativeMetalCapabilities.rs
+index 8975ddb..9c7cbf0 100644
+--- a/bridge/NativeMetalCapabilities.rs
++++ b/bridge/NativeMetalCapabilities.rs
+@@ -97,6 +97,11 @@ pub fn clamp_linear_alignment(raw: u64, is_ios: bool) -> u64 {
+     }
+ }
+ 
++/// GPU families advertised globally by `supportsFamily:` (Apple1..Apple5, Common1..Common3)
++/// to satisfy iPadOS 27 UIKit/CoreAnimation/SwiftUI requirements on Adreno 830 while keeping
++/// `supportsTileShaders = NO`.
++pub const SUPPORTED_FAMILIES: &[u64] = &[1001, 1002, 1003, 1004, 1005, 3001, 3002, 3003];
++
+ /// Effective linear texture alignment advertised to Metal clients for `format`.
+ pub fn linear_texture_alignment(device: &Device, format: PixelFormat) -> Result<u64, String> {
+     let raw = device
+@@ -204,8 +209,9 @@ pub fn answer(device: &Device, selector: &str, arg: u64) -> Result<u64, String>
+             metal2vulkan::metal::TextureWriteRoundingMode::from_raw(arg).is_ok() as u64
+         }
+         "supportsVertexAmplificationCount:" => (arg == 1) as u64,
+-        // Keep the frontend's existing OS compatibility families. No higher family is inferred from the Vulkan floor.
+-        "supportsFamily:" => [1001, 1002, 1003, 3001, 3002].contains(&arg) as u64,
++        // Advertise Apple1..Apple5 and Common1..Common3 (matching Elden iPadOS 27 UIKit/CA/SwiftUI
++        // requirements on Adreno 830) while keeping supportsTileShaders = NO.
++        "supportsFamily:" => SUPPORTED_FAMILIES.contains(&arg) as u64,
+         "isFramebufferReadSupported" => 1,
+         "isRGB10A2GammaSupported"
+         | "supportsMemorylessRenderTargets"
+@@ -302,4 +308,13 @@ mod tests {
+         assert_ne!(display_bpr % 512, 0);
+         assert_eq!(display_bpr % clamp_linear_alignment(512, true), 0);
+     }
++
++    #[test]
++    fn supported_families_include_apple4_apple5_common3() {
++        for fam in [1001, 1002, 1003, 1004, 1005, 3001, 3002, 3003] {
++            assert!(SUPPORTED_FAMILIES.contains(&fam), "missing family {fam}");
++        }
++        assert!(!SUPPORTED_FAMILIES.contains(&1006));
++        assert!(!SUPPORTED_FAMILIES.contains(&5001));
++    }
+ }
+diff --git a/bridge/NativeMetalHostMapping.rs b/bridge/NativeMetalHostMapping.rs
+index 4a418b2..4b984a1 100644
+--- a/bridge/NativeMetalHostMapping.rs
++++ b/bridge/NativeMetalHostMapping.rs
+@@ -325,7 +325,9 @@ mod tests {
+     }
+ }
+ 
+-/// Copy caller-owned bytes through the VM API, which reports a hole or remap as an error.
++/// Copy caller-owned bytes through the VM API on macOS (which reports a hole or remap as an
++/// error), or directly on iOS/iPadOS where Seatbelt denies `mach_vm_read_overwrite` on
++/// `mach_task_self()` with `KERN_DENIED` (53) for sandboxed system processes.
+ /// No Rust slice borrows memory that another process or thread can replace.
+ #[cfg(target_vendor = "apple")]
+ pub unsafe fn copy_readable(
+@@ -333,42 +335,59 @@ pub unsafe fn copy_readable(
+     destination: NonNull<u8>,
+     length: u64,
+ ) -> Result<(), String> {
+-    unsafe extern "C" {
+-        static mach_task_self_: u32;
+-        fn mach_vm_read_overwrite(
+-            task: u32,
+-            source: u64,
+-            length: u64,
+-            destination: u64,
+-            copied: *mut u64,
+-        ) -> i32;
+-    }
+     if length == 0 {
+         return Ok(());
+     }
+-    if source.is_null()
+-        || (source as usize)
+-            .checked_add(usize::try_from(length).map_err(|_| "host copy length overflow")?)
+-            .is_none()
+-    {
++    let length_usize = usize::try_from(length).map_err(|_| "host copy length overflow")?;
++    if source.is_null() || (source as usize).checked_add(length_usize).is_none() {
+         return Err("host copy source range overflows".into());
+     }
+-    let mut copied = 0;
+-    let status = unsafe {
+-        mach_vm_read_overwrite(
+-            mach_task_self_,
+-            source as u64,
+-            length,
+-            destination.as_ptr() as u64,
+-            &mut copied,
+-        )
+-    };
+-    if status != 0 || copied != length {
+-        return Err(format!(
+-            "host bytes unavailable: VM status {status}, copied {copied}/{length}"
+-        ));
++    #[cfg(target_os = "ios")]
++    {
++        // SAFETY: Metal's `newBufferWithBytes:length:options:` contract guarantees `source`
++        // is readable for `length` bytes for the duration of the call; iOS/iPadOS Seatbelt
++        // denies `mach_vm_read_overwrite` with KERN_DENIED (53) even for `mach_task_self()`.
++        unsafe {
++            std::ptr::copy_nonoverlapping(source, destination.as_ptr(), length_usize);
++        }
++        return Ok(());
++    }
++    #[cfg(not(target_os = "ios"))]
++    {
++        unsafe extern "C" {
++            static mach_task_self_: u32;
++            fn mach_vm_read_overwrite(
++                task: u32,
++                source: u64,
++                length: u64,
++                destination: u64,
++                copied: *mut u64,
++            ) -> i32;
++        }
++        let mut copied = 0;
++        let status = unsafe {
++            mach_vm_read_overwrite(
++                mach_task_self_,
++                source as u64,
++                length,
++                destination.as_ptr() as u64,
++                &mut copied,
++            )
++        };
++        if status == 53 {
++            // KERN_DENIED under strict Seatbelt sandbox: fall back to direct copy.
++            unsafe {
++                std::ptr::copy_nonoverlapping(source, destination.as_ptr(), length_usize);
++            }
++            return Ok(());
++        }
++        if status != 0 || copied != length {
++            return Err(format!(
++                "host bytes unavailable: VM status {status}, copied {copied}/{length}"
++            ));
++        }
++        Ok(())
+     }
+-    Ok(())
+ }
+ #[cfg(not(target_vendor = "apple"))]
+ pub unsafe fn copy_readable(
+diff --git a/bridge/NativeMetalObjects.h b/bridge/NativeMetalObjects.h
+index caf4fab..143e2bf 100644
+--- a/bridge/NativeMetalObjects.h
++++ b/bridge/NativeMetalObjects.h
+@@ -172,6 +172,7 @@ NmbBuffer *nmb_buffer_new_no_copy_releasing(NmbDevice *, void *pointer, uint64_t
+ void nmb_buffer_release(NmbBuffer *);
+ /* The CPU pointer and the GPU address are the buffer's for its life: once either is handed out the buffer is never discarded. */
+ void *nmb_buffer_contents(const NmbBuffer *);
++bool nmb_buffer_imported_by_pointer(const NmbBuffer *);
+ uint64_t nmb_buffer_length(const NmbBuffer *);
+ uint64_t nmb_buffer_gpu_address(const NmbBuffer *);
+ /* A command buffer names the resource from the hold until the unhold (its completion, or its release without a commit): the
+@@ -376,6 +377,8 @@ size_t nmb_command_buffer_error(const NmbCommandBuffer *, char *out, size_t size
+ // Metal's MTLCommandBufferError code, or 0 for no error / a translation-runtime refusal.
+ uint64_t nmb_command_buffer_metal_error_code(const NmbCommandBuffer *);
+ double nmb_command_buffer_gpu_time(const NmbCommandBuffer *, bool end);
++bool nmb_command_buffer_scanout_submission_signal(const NmbCommandBuffer *, uint64_t signal[3]);
++bool nmb_command_buffer_scanout_timing(const NmbCommandBuffer *, uint64_t times[5]);
+ 
+ /* Events: an MTLEvent (shared false) or an MTLSharedEvent within this process. */
+ NmbEvent *nmb_event_new(NmbDevice *, bool shared);
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index 1226f72..fbf164c 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -1068,6 +1068,11 @@ pub extern "C" fn nmb_buffer_contents(buffer: *const NmbBuffer) -> *mut c_void {
+     })
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_buffer_imported_by_pointer(buffer: *const NmbBuffer) -> bool {
++    guard(false, || Ok(get(buffer)?.0.peek().is_some_and(|b| b.imported_by_pointer())))
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_buffer_length(buffer: *const NmbBuffer) -> u64 {
+     guard(0, || Ok(get(buffer)?.0.bytes()))
+@@ -2895,6 +2900,48 @@ pub extern "C" fn nmb_command_buffer_gpu_time(command_buffer: *const NmbCommandB
+     })
+ }
+ 
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_command_buffer_scanout_submission_signal(
++    command_buffer: *const NmbCommandBuffer,
++    signal: *mut u64,
++) -> bool {
++    guard(false, || {
++        if signal.is_null() {
++            return Ok(false);
++        }
++        let Some((device, semaphore, value)) = get(command_buffer)?.0.scanout_submission_signal() else {
++            return Ok(false);
++        };
++        // SAFETY: `signal` holds three u64 elements per C header contract.
++        unsafe {
++            *signal.add(0) = device;
++            *signal.add(1) = semaphore;
++            *signal.add(2) = value;
++        }
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_command_buffer_scanout_timing(
++    command_buffer: *const NmbCommandBuffer,
++    times: *mut u64,
++) -> bool {
++    guard(false, || {
++        if times.is_null() {
++            return Ok(false);
++        }
++        let Some(raw) = get(command_buffer)?.0.scanout_timing() else {
++            return Ok(false);
++        };
++        // SAFETY: `times` holds five u64 elements per C header contract.
++        unsafe {
++            std::ptr::copy_nonoverlapping(raw.as_ptr(), times, 5);
++        }
++        Ok(true)
++    })
++}
++
+ // ---- events and fences ----
+ 
+ pub enum NmbEvent {
+diff --git a/bridge/NativeMetalResources.rs b/bridge/NativeMetalResources.rs
+index a8f1eb8..7c01fcf 100644
+--- a/bridge/NativeMetalResources.rs
++++ b/bridge/NativeMetalResources.rs
+@@ -367,6 +367,9 @@ impl Buffer {
+             .and_then(|p| NonNull::new(p as *mut u8))
+             .or_else(|| self.raw.contents())
+     }
++    pub fn imported_by_pointer(&self) -> bool {
++        self.imported_pointer.is_some()
++    }
+     pub fn resource_options(&self) -> ResourceOptions {
+         self.options
+     }

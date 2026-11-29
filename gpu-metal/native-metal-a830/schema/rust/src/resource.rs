@@ -1,0 +1,240 @@
+use core::mem::{align_of, offset_of, size_of};
+
+pub const ADRENO740_CHIP_ID: u32 = 0x4305_0A01;
+pub const ADRENO740_GMEM_BASE: u64 = 0x0000_0000_0100_0000;
+pub const ADRENO740_GMEM_BYTES: u32 = 3_145_728;
+pub const ADRENO740_VA_START: u64 = 0x0000_0001_0000_0000;
+pub const ADRENO740_VA_SIZE: u64 = 0x0000_FFFF_0000_0000;
+pub const ADRENO740_VA_INPUT_BITS: u32 = 48;
+pub const ADRENO740_PA_OUTPUT_BITS: u32 = 40;
+pub const ADRENO740_UCHE_TRAP_BASE: u64 = 0x0001_FFFF_FFFF_F000;
+pub const ADRENO740_UBWC_VERSION: u32 = 4;
+pub const ADRENO740_HIGHEST_BANK_BIT: u32 = 16;
+pub const ADRENO740_UBWC_SWIZZLE: u32 = 6;
+pub const ADRENO740_MACROTILE_MODE: u32 = 1;
+pub const ADRENO740_LINEAR_ALIGN_BGRA8: u32 = 256;
+pub const ADRENO740_LINEAR_ALIGN_RGBA16F: u32 = 512;
+pub const ADRENO740_PAGE_BYTES: u32 = 4096;
+
+pub const GOP_SCANOUT_WIDTH: u32 = 3048;
+pub const GOP_SCANOUT_HEIGHT: u32 = 2032;
+pub const GOP_SCANOUT_REFRESH_HZ: u32 = 120;
+pub const GOP_SCANOUT_STRIDE_BYTES: u32 = 12_192;
+pub const GOP_SCANOUT_TOTAL_BYTES: u32 = 24_774_144;
+
+// Elden / SM8750 / Adreno 830 (`a8xx_gen1`, iPadOS 27.2.1 `24B156`) hardware constants
+// verified against Mesa `85fda3b36405` (`freedreno_devices.py`) and Elden KMD (`A830Regs.h`).
+pub const ADRENO830_CHIP_ID: u32 = 0x4405_0000;
+pub const ADRENO830_CHIP_ID_KGSL: u32 = 0x4405_0001;
+pub const ADRENO830_GMEM_BASE: u64 = 0x0000_0000_0400_0000; // 64 MiB aligned
+pub const ADRENO830_GMEM_BYTES: u32 = 12 * 1024 * 1024; // 12 MiB (`0x00C0_0000`)
+pub const ADRENO830_UCHE_TRAP_BASE: u64 = 0x0001_FFFF_FFFF_F000;
+pub const ADRENO830_VA_START_DEFAULT: u64 = 0x0000_0000_2000_0000;
+pub const ADRENO830_VA_SIZE_DEFAULT: u64 = 0x0000_0003_E000_0000;
+pub const ADRENO830_NUM_CCU: u32 = 6;
+pub const ADRENO830_NUM_SLICES: u32 = 3;
+pub const ADRENO830_TILE_ALIGN_W: u32 = 96;
+pub const ADRENO830_TILE_ALIGN_H: u32 = 32;
+pub const ADRENO830_TILE_MAX_W: u32 = 16_416;
+pub const ADRENO830_TILE_MAX_H: u32 = 16_384;
+pub const ADRENO830_UBWC_VERSION: u32 = 5;
+pub const ADRENO830_HIGHEST_BANK_BIT: u32 = 16;
+pub const ADRENO830_UBWC_SWIZZLE: u32 = 6;
+pub const ADRENO830_MACROTILE_MODE: u32 = 1;
+pub const ADRENO830_PAGE_BYTES: u32 = 4096;
+
+pub const ELDEN_PANEL_WIDTH: u32 = 1904;
+pub const ELDEN_PANEL_HEIGHT: u32 = 3040;
+pub const ELDEN_PANEL_STRIDE_BYTES: u32 = ELDEN_PANEL_WIDTH * 4;
+pub const ELDEN_PANEL_TOTAL_BYTES: u32 = ELDEN_PANEL_STRIDE_BYTES * ELDEN_PANEL_HEIGHT;
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BackendKind {
+    Invalid = 0,
+    LinuxMsm = 1,
+    XnuAdreno = 2,
+}
+
+impl BackendKind {
+    pub const fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            1 => Some(Self::LinuxMsm),
+            2 => Some(Self::XnuAdreno),
+            _ => None,
+        }
+    }
+}
+
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResourceKind {
+    Invalid = 0,
+    Buffer = 1,
+    Texture2D = 2,
+    TextureView = 3,
+    Heap = 4,
+    ExternalIoSurface = 5,
+    ExternalDmaBuf = 6,
+    DescriptorPool = 7,
+    CommandBufferIb = 8,
+    ShaderBinary = 9,
+}
+
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImageLayout {
+    Linear = 0,
+    Ubwc4 = 1,
+    Gmem = 2,
+    Tiled6_3 = 3,
+    ScanoutLinear = 4,
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CoherencyMode {
+    Invalid = 0,
+    NonCoherent = 1,
+    OwnedCoherent = 2,
+    HostImportExplicitMaint = 3,
+}
+
+pub mod visibility_flags {
+    pub const REQUIRES_CPU_CLEAN_BEFORE_GPU: u32 = 1 << 0;
+    pub const REQUIRES_CPU_INVALIDATE_AFTER_GPU: u32 = 1 << 1;
+    pub const GMEM_APPROVED_BY_BACKEND: u32 = 1 << 2;
+    pub const UBWC_APPROVED_BY_BACKEND: u32 = 1 << 3;
+    pub const SCANOUT_COMPATIBLE: u32 = 1 << 4;
+    pub const EXTERNAL_SHARED: u32 = 1 << 5;
+    pub const ALIASED_IN_HEAP: u32 = 1 << 6;
+}
+
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PixelFormat {
+    None = 0,
+    A8Unorm = 1,
+    R8Unorm = 10,
+    R8Snorm = 12,
+    R8Uint = 13,
+    R8Sint = 14,
+    R16Unorm = 20,
+    R16Uint = 23,
+    R16Sint = 24,
+    R16Float = 25,
+    Rg8Unorm = 30,
+    Rg8Snorm = 32,
+    Rg8Uint = 33,
+    Rg8Sint = 34,
+    R32Uint = 53,
+    R32Sint = 54,
+    R32Float = 55,
+    Rg16Unorm = 60,
+    Rg16Uint = 63,
+    Rg16Sint = 64,
+    Rg16Float = 65,
+    Rgba8Unorm = 70,
+    Rgba8UnormSrgb = 71,
+    Rgba8Snorm = 72,
+    Rgba8Uint = 73,
+    Rgba8Sint = 74,
+    Bgra8Unorm = 80,
+    Bgra8UnormSrgb = 81,
+    Rgb10A2Unorm = 90,
+    Rg11B10Float = 92,
+    Bgr10A2Unorm = 94,
+    Rg32Uint = 103,
+    Rg32Sint = 104,
+    Rg32Float = 105,
+    Rgba16Unorm = 110,
+    Rgba16Uint = 113,
+    Rgba16Sint = 114,
+    Rgba16Float = 115,
+    Rgba32Uint = 123,
+    Rgba32Sint = 124,
+    Rgba32Float = 125,
+    Depth16Unorm = 250,
+    Depth32Float = 252,
+    Stencil8 = 253,
+    Depth32FloatStencil8 = 260,
+    YCbCr420v = 500,
+    YCbCr420f = 501,
+    YCbCrP010 = 502,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NmResourceToken {
+    pub id: u64,
+    pub generation: u32,
+    pub kind: u16,
+    pub flags: u16,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NmGpuAddress {
+    pub va: u64,
+    pub address_space_generation: u64,
+    pub size_bytes: u64,
+    pub align_bytes: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NmVisibilityContract {
+    pub coherency_mode: u32,
+    pub cpu_access_mask: u32,
+    pub gpu_access_mask: u32,
+    pub capability_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NmResourceDescriptor {
+    pub token: NmResourceToken,
+    pub gpu_addr: NmGpuAddress,
+    pub visibility: NmVisibilityContract,
+    pub layout: u16,
+    pub pixel_format: u16,
+    pub width: u32,
+    pub height: u32,
+    pub stride_bytes: u32,
+}
+
+const _: () = {
+    assert!(size_of::<NmResourceToken>() == 16);
+    assert!(align_of::<NmResourceToken>() == 8);
+    assert!(offset_of!(NmResourceToken, id) == 0);
+    assert!(offset_of!(NmResourceToken, generation) == 8);
+    assert!(offset_of!(NmResourceToken, kind) == 12);
+    assert!(offset_of!(NmResourceToken, flags) == 14);
+
+    assert!(size_of::<NmGpuAddress>() == 32);
+    assert!(align_of::<NmGpuAddress>() == 8);
+    assert!(offset_of!(NmGpuAddress, va) == 0);
+    assert!(offset_of!(NmGpuAddress, address_space_generation) == 8);
+    assert!(offset_of!(NmGpuAddress, size_bytes) == 16);
+    assert!(offset_of!(NmGpuAddress, align_bytes) == 24);
+    assert!(offset_of!(NmGpuAddress, flags) == 28);
+
+    assert!(size_of::<NmVisibilityContract>() == 16);
+    assert!(align_of::<NmVisibilityContract>() == 4);
+    assert!(offset_of!(NmVisibilityContract, coherency_mode) == 0);
+    assert!(offset_of!(NmVisibilityContract, cpu_access_mask) == 4);
+    assert!(offset_of!(NmVisibilityContract, gpu_access_mask) == 8);
+    assert!(offset_of!(NmVisibilityContract, capability_flags) == 12);
+
+    assert!(size_of::<NmResourceDescriptor>() == 80);
+    assert!(align_of::<NmResourceDescriptor>() == 8);
+    assert!(offset_of!(NmResourceDescriptor, token) == 0);
+    assert!(offset_of!(NmResourceDescriptor, gpu_addr) == 16);
+    assert!(offset_of!(NmResourceDescriptor, visibility) == 48);
+    assert!(offset_of!(NmResourceDescriptor, layout) == 64);
+    assert!(offset_of!(NmResourceDescriptor, pixel_format) == 66);
+    assert!(offset_of!(NmResourceDescriptor, width) == 68);
+    assert!(offset_of!(NmResourceDescriptor, height) == 72);
+    assert!(offset_of!(NmResourceDescriptor, stride_bytes) == 76);
+};

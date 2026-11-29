@@ -80,3 +80,7 @@ jobs:
       - name: Run XnuPrelink Python unit tests (incl. PR#8 addend support)
         run: |
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s kits/XnuPrelink -p 'test_*.py'
+
+      - name: Run SoftwareAES host ASan/UBSan tests (Darwin26 + legacy ABI)
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest drivers/software-aes/tests/test_software_aes.py -v
