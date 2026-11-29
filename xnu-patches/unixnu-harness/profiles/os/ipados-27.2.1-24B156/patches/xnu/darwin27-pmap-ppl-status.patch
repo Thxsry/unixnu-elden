@@ -1,0 +1,19 @@
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -13048,14 +13048,13 @@
+ void *
+ pmap_claim_reserved_ppl_page(void)
+ {
+-	// Unsupported
+-	return NULL;
++	panic("%s: function not supported in this environment", __FUNCTION__);
+ }
+ 
+ void
+ pmap_free_reserved_ppl_page(void __unused *kva)
+ {
+-	// Unsupported
++	panic("%s: function not supported in this environment", __FUNCTION__);
+ }
+ 
+ 

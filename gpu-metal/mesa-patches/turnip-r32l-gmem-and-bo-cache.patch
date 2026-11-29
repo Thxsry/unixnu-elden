@@ -1,3 +1,5 @@
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index d748039..3247292 100644
 --- a/src/freedreno/vulkan/tu_autotune.cc
 +++ b/src/freedreno/vulkan/tu_autotune.cc
 @@ -1806,9 +1806,25 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
@@ -27,16 +29,8 @@
     /* We can return early with the decision based on the draw call count, instead of needing to hash the renderpass
      * instance and look up the history, which is far more expensive.
      *
---- a/src/freedreno/vulkan/tu_cmd_buffer.h
-+++ b/src/freedreno/vulkan/tu_cmd_buffer.h
-@@ -756,6 +756,7 @@ struct tu_cmd_buffer
-    uint64_t vsc_size;
-    bool vsc_initialized;
- 
-+   uint64_t max_rp_pixels;
-    bool prev_fsr_is_null;
- };
- VK_DEFINE_HANDLE_CASTS(tu_cmd_buffer, vk.base, VkCommandBuffer,
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 0fd9feb..8f3a8ef 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
 @@ -4602,6 +4602,7 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
@@ -47,7 +41,7 @@
  
     for (unsigned i = 0; i < MAX_BIND_POINTS; i++) {
        memset(&cmd_buffer->descriptors[i].sets, 0, sizeof(cmd_buffer->descriptors[i].sets));
-@@ -7287,6 +7288,10 @@ tu_cmd_update_render_areas(struct tu_cmd_buffer *cmd,
+@@ -7286,6 +7287,10 @@ tu_set_render_area(struct tu_cmd_buffer *cmd,
        cmd->state.render_areas[0] = *render_area;
        cmd->state.per_layer_render_area = false;
     }
@@ -58,6 +52,37 @@
  }
  
  template <chip CHIP>
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index 71d4745..b5508df 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -756,6 +756,7 @@ struct tu_cmd_buffer
+    uint64_t vsc_size;
+    bool vsc_initialized;
+ 
++   uint64_t max_rp_pixels;
+    bool prev_fsr_is_null;
+ };
+ VK_DEFINE_HANDLE_CASTS(tu_cmd_buffer, vk.base, VkCommandBuffer,
+diff --git a/src/freedreno/vulkan/tu_knl.cc b/src/freedreno/vulkan/tu_knl.cc
+index 16db0b9..78c8d73 100644
+--- a/src/freedreno/vulkan/tu_knl.cc
++++ b/src/freedreno/vulkan/tu_knl.cc
+@@ -319,10 +319,10 @@ tu_submit_add_entries(struct tu_device *dev, void *submit,
+ }
+ 
+ void
+-tu_submit_begin_command_buffer(struct tu_device *dev, void *submit)
++tu_submit_begin_command_buffer(struct tu_device *dev, void *submit, bool heavy)
+ {
+    if (dev->instance->knl->submit_begin_command_buffer)
+-      dev->instance->knl->submit_begin_command_buffer(dev, submit);
++      dev->instance->knl->submit_begin_command_buffer(dev, submit, heavy);
+ }
+ 
+ void
+diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
+index 2c09442..e82195c 100644
 --- a/src/freedreno/vulkan/tu_knl.h
 +++ b/src/freedreno/vulkan/tu_knl.h
 @@ -171,7 +171,7 @@ struct tu_knl {
@@ -77,37 +102,12 @@
 +tu_submit_begin_command_buffer(struct tu_device *dev, void *submit, bool heavy);
  
  void
- tu_submit_add_bind(struct tu_device *dev,
---- a/src/freedreno/vulkan/tu_knl.cc
-+++ b/src/freedreno/vulkan/tu_knl.cc
-@@ -319,10 +319,10 @@ tu_submit_add_entries(struct tu_device *dev, void *submit,
- }
- 
- void
--tu_submit_begin_command_buffer(struct tu_device *dev, void *submit)
-+tu_submit_begin_command_buffer(struct tu_device *dev, void *submit, bool heavy)
- {
-    if (dev->instance->knl->submit_begin_command_buffer)
--      dev->instance->knl->submit_begin_command_buffer(dev, submit);
-+      dev->instance->knl->submit_begin_command_buffer(dev, submit, heavy);
- }
- 
- void
---- a/src/freedreno/vulkan/tu_queue.cc
-+++ b/src/freedreno/vulkan/tu_queue.cc
-@@ -489,7 +489,8 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
-           cmd_buffer->queue_family_index == TU_QUEUE_GENERAL &&
-           cmd_buffer->vk.pool !=
-              vk_command_pool_from_handle(device->dynamic_rendering_pool))
--         tu_submit_begin_command_buffer(device, submit);
-+         tu_submit_begin_command_buffer(device, submit,
-+                                        cmd_buffer->max_rp_pixels >= 4000000ull);
- 
-       if (perf_pass_index != ~0) {
-          struct tu_cs_entry *perf_cs_entry =
+ tu_submit_add_bind(struct tu_device *device,
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index cbb9fef..a9edf72 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
-@@ -714,10 +714,10 @@ darwin_bo_cache_budget(void)
+@@ -715,9 +715,9 @@ darwin_bo_cache_budget(void)
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, [] {
        /* Compositor keeps 224 MiB to stay warm across wallpaper/UI browsing without VA bloat;
@@ -129,6 +129,15 @@
     while (retire->cache_bytes > budget && retire->cache_count) {
        int oldest_large = -1;
        unsigned oldest_any = 0;
+@@ -961,7 +961,7 @@ darwin_cache_queue_trim_locked(struct darwin_retire_state *retire)
+    if (now == retire->cache_cleaned_s)
+       return;
+    retire->cache_cleaned_s = now;
+-   const uint64_t ttl = darwin_is_compositor() ? 120u : 3u;
++   const uint64_t ttl = darwin_is_compositor() ? 120u : 15u;
+    for (unsigned i = retire->cache_count; i-- > 0;) {
+       if (now - retire->cache[i].freed_s > ttl) {
+          if (!darwin_cache_queue_evict_locked(retire, i))
 @@ -980,7 +980,7 @@ darwin_reaper_thread(void *arg)
     struct tu_device *dev = retire->dev;
     pthread_setname_np("tu-bo-reaper");
@@ -149,12 +158,12 @@
 +
  struct tu_darwin_queue_submit {
     struct util_dynarray commands; /* NativeAdrenoAbiSubmitBuffer */
--   struct util_dynarray starts;   /* uint32_t: where a primary command buffer begins */
+-   struct util_dynarray starts;   /* uint32_t: the index in commands where a command buffer that sets up its own state begins */
 +   struct util_dynarray starts;   /* tu_darwin_cb_start: where a primary command buffer begins */
  };
  
  /* Submissions that took more than one kernel submission: [0] such submissions, [1] cuts made where a command buffer begins, [2] cuts
-@@ -1713,10 +1718,13 @@ darwin_submit_finish(struct tu_device *device, void *_submit)
+@@ -1713,11 +1718,14 @@ darwin_submit_finish(struct tu_device *device, void *_submit)
  }
  
  static void
@@ -172,7 +181,7 @@
  }
  
  static void
-@@ -2320,33 +2328,37 @@ darwin_queue_submit(struct vk_queue *vk_queue, void *_submit,
+@@ -2318,32 +2326,36 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
        if (total > NativeAdrenoAbiMaxBuffers)
           p_atomic_inc(&darwin_split_counts[0]);
        const bool split_multi_cb = !darwin_is_compositor() &&
@@ -211,7 +220,7 @@
                    chunk_bytes += all[prev].bytes;
                    ++prev;
                 }
--               if (chunk_bytes >= 4096) {
+-               if (chunk_bytes >= 8192) {
 -                  early_cut = *start;
 +               if (chunk_heavy && chunk_bytes >= 8192) {
 +                  early_cut = start->at;
@@ -221,7 +230,7 @@
              }
              if (early_cut && early_cut < total) {
                 count = early_cut - at;
-@@ -2361,9 +2373,9 @@ darwin_queue_submit(struct vk_queue *vk_queue, void *_submit,
+@@ -2359,9 +2371,9 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
               * place within reach: tu_init_hw selects the threads again there, as at the start of any submission.
               */
              unsigned cut = 0;
@@ -234,3 +243,17 @@
              }
              if (cut) {
                 count = cut - at;
+diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
+index ec07654..78b633b 100644
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -489,7 +489,8 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+           cmd_buffer->queue_family_index == TU_QUEUE_GENERAL &&
+           cmd_buffer->vk.pool !=
+              vk_command_pool_from_handle(device->dynamic_rendering_pool))
+-         tu_submit_begin_command_buffer(device, submit);
++         tu_submit_begin_command_buffer(device, submit,
++                                        cmd_buffer->max_rp_pixels >= 4000000ull);
+ 
+       if (perf_pass_index != ~0) {
+          struct tu_cs_entry *perf_cs_entry =

@@ -1,0 +1,334 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+schema_version = 2
+
+# Board description for the Lenovo Legion Y700 Gen 4 (elden, SM8750P).
+
+[board]
+name = "elden"
+soc = "SM8750P"
+soc_source = "sm8750"
+os_profile = "ipados-17.7.11-21H461"
+model_id = "TB322FC"
+description = "Lenovo Legion Y700 Gen 4"
+kit = "elden"
+stage = 1
+
+[components]
+include = [
+  "ArmDTPlatform",
+  "ArmCpu",
+  "SoftwareAES",
+  "XnuPrelink",
+  "DarwinBoot",
+]
+
+[board.hardware]
+display = "1904x3040 bonded dual-DSI + DSC"
+timebase_hz = 19200000
+dram_base = "0x80000000"
+gic_distributor = "0x16000000"
+gic_redistributors = "0x16080000"
+gic_redistributor_stride = "0x40000"
+ufs_host = "0x1d84000"
+ufs_phy = "0x1d80000"
+usb_debug_controller = "0x0a600000"
+usb_debug_sid = "0x40"
+usb_debug_resources = "soc/sm8750/include/EldenUsbResources.h"
+pon_watchdog_resources = "soc/sm8750/include/EldenPonResources.h"
+
+[board.hardware.ufs_handoff]
+gcc_page = 0x177000
+smmu_base = 0x15000000
+stream_id = 0x60
+
+[board.hardware.ufs_install]
+# Saved LUN 0 userdata geometry in 4096-byte logical blocks.
+first_lba = 5972392
+last_lba = 62500000
+
+[userdata]
+# Stock LUN 0 GPT (device-preflight-a/gpt-primary.bin, header and entry CRCs valid;
+# re-confirmed read-only over adb 2026-11-19 23:4x): entry 16 "userdata" = sda16,
+# 4096-byte LBAs 5972392..248838138 (994778099712 bytes). The SHNGROOT root image is
+# written at the start of this partition; NativeUfs finds it by the GPT name
+# "userdata" and reads the manifest from its first block. The GPT is not changed.
+first_lba = 5972392
+last_lba = 248838138
+lba_bytes = 4096
+
+[board.hardware.usb_repeater]
+# Lenovo Linux DT and the Qualcomm TOP_QUP table from this board's xbl_config.
+geni_base = 0xa94000
+i2c_address = 0x4f
+reset_ppid = 0x88d
+port_mux_gpio = 29
+long_edge_tuning = [[0x06, 0x40], [0x07, 0x22], [0x08, 0x65], [0x0a, 0x03]]
+
+[board.hardware.gop_framebuffer]
+# The firmware splash reservation bounds the inherited 32-bit scanout.
+base = 0xfc800000
+aperture = 0x2b00000
+width = 1904
+height = 3040
+width_mm = 118
+height_mm = 190
+pixel_format = "a8r8g8b8"
+
+[kernel]
+defconfig = "elden_defconfig"
+config_fragments = [
+  "arch:configs/common.config",
+  "soc:configs/sm8750.config",
+  "os:configs/ipados.config",
+]
+patch_series = [
+  "arch:patches/xnu/series",
+  "soc:patches/xnu/series",
+  "device:patches/xnu/series",
+  "os:patches/xnu/series",
+  "device:patches/xnu/console-series",
+]
+# Only consumed when a defconfig sets CONFIG_XNU_BUILD_ARCHIVES. The entries
+# mirror the arm64 arch profile and append the board UFS probe archive, which
+# has to be built here because the SM8750 substrate lives in a board patch
+# applied to the catalog-pinned ShengUfs source.
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "component:SoftwareAES",
+  "build-software-aes-bindings.py",
+  "build-elden-mockfs-fixture.py",
+  "build-libpthread-kernel.py",
+  "build-sheng-ufs-probe.py",
+]
+status = "phase-2-pending"
+
+[device_tree]
+source = "device:dts/elden.dts"
+include_dirs = ["soc:dts"]
+
+[firmware]
+config = "lenovo-y700g4"
+baseline = "mu_wide_platforms"
+device = "lenovo-y700g4"
+target = "DEBUG"
+toolchain = "CLANGPDB"
+dsc = "Platforms/PakalaPkg/PakalaNoSb.dsc"
+fd = "Build/PakalaPkg/{target}_CLANGPDB/FV/SM8750_EFI.fd"
+output_fd = "out/SILICIUM_UEFI.fd"
+output_image = "out/elden-phase1.img"
+submodules = ["MU_BASECORE", "Common/MU", "Common/MU_TIANO"]
+packages = [
+  "{uefi}",
+  "{uefi}/Platforms",
+  "{tree}/package",
+  "{tree}/drivers/DarwinBoot",
+  "{edk2}",
+  "{uefi}/Common/MU",
+  "{uefi}/Common/MU_TIANO",
+  "{uefi}/Common/MU_OEM_SAMPLE",
+  "{uefi}/Silicon/Arm/MU_TIANO",
+  "{uefi}/Features/DFCI",
+  "{uefi}/Features/CONFIG",
+  "{uefi}/Binaries",
+  "{uefi}/Silicon/QC/Sm8750",
+  "{uefi}/Platforms/CranePkg",
+  "{uefi}/Platforms/SurfaceDuoACPI",
+]
+
+[payload]
+volume = "ELDENRAM"
+size_mib = 56
+loader = "firmware"
+title = "ELDEN 2.3 INITRD 56M"
+timeout = -1
+dram_size = "0x10000000"
+panic_screen = false
+kernel_args = [
+  "-v",
+  "serial=3",
+  "debug=0x14e",
+  "armcpu-diagnostics=1",
+  "-no_slto_panic",
+]
+
+[payload.adt]
+chip_id = "207"
+unique_chip_id = "required"
+owned_memory_size = "0x10000000"
+
+[adt.defaults.u32]
+# Suspend is not implemented for the first boot-CPU milestone.
+sleep-disabled = 1
+
+
+# XNU 12377 native arm64e bring-up. Keep the arm64-specific console, USB,
+# and storage diagnostics in their original profile until ported.
+[os_overrides."ipados-27.2.1-24B156".components]
+# Arrays replace the inherited value. ShengUfs is built from the local module
+# (--local-module ShengUfs=artifacts/24b156/ufs/ShengUfs: catalog 2b6638be + elden SM8750 port);
+# RamBlock is compiled into the source-storage archive unconditionally (vermeer board.toml).
+# GopFramebuffer and AppleKeyStoreState are the sources of the owned Legacy display archive (build-legacy-display-24b156.py);
+# they are only linked when the defconfig sets CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y.
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState"]
+
+[os_overrides."ipados-27.2.1-24B156".components.source_files]
+# ArmCpu with platform-sleep (ArmCpuSleep.h) + SM8750 hot-path fixes.
+ArmCpu = ["ArmCpu.cpp", "ArmCpuSleep.h"]
+
+[os_overrides."ipados-27.2.1-24B156".payload]
+title = "iPadOS 27.2.1 (24B156)"
+timeout = 5
+auto_confirm_selection = true
+# Readable menu on the 1904x3040 panel, as in the earlier Elden payloads.
+ui_scale = 4
+# Native panic handling lets the USB console drain its log before reset.
+# 2026-11-19 device, ld64 chained-fixup kernel (f5ecff05): MMU on, then a stop in
+# _arm_init before _arm_vm_init: its pointers were never rebased or signed
+# (__thread_starts empty). Relinked with ld-classic (2468a3fd): __thread_starts 0x64.
+panic_screen = false
+# The native kernel alone is 23.3 MiB. ABL RAM boot returned to fastboot with the
+# 240 MiB gzip payload (as with the earlier 228 MiB image); raise this only
+# together with the verified-root hash tables and a qualified boot path.
+# Prelinked 24B156 MH_FILESET kernel.macho is 96,092,160 B (91.6 MiB span); the
+# macOS line RAM-booted a 112 MiB FAT payload successfully.
+size_mib = 128
+# Arrays replace the inherited value: keep the base arguments. elden-gop-console=1
+# routes the console to the inherited GOP framebuffer (elden-gop-console.patch);
+# -enable_kprintf_spam opens the kprintf gate so early output and panics show.
+kernel_args = [
+  "-v",
+  "serial=3",
+  "debug=0x14e",
+  "armcpu-diagnostics=1",
+  "-no_slto_panic",
+  "elden-gop-console=1",
+  "-enable_kprintf_spam",
+  # Native-only kernel: no AppleImage4/AMFI kexts yet (prelink pending).
+  "elden-skip-trustcache=1",
+  # Prelinked fileset: adjacent segments with different protections share a
+  # 64 KiB contiguous-hint block; arm_vm_init.c:1107 asserts on re-hinting.
+  "use_contiguous_hint=0",
+  # Storage (stage 6): bsd_init starts SourceStorage, which loads IOStorageFamily/APFS,
+  # authenticates the root policies and starts NativeUfs on LUN 0 "userdata".
+  "native-source-storage=1",
+  "native-ufs-root=1",
+  "native-ufs-lun=0",
+  # elden-24b156-usb-console.patch (device-verified 2026-11-20): polled USB CDC
+  # console 1209:7004 "ELDEN-XNU" from arm_init (host: scripts/elden-usb-control.py
+  # capture); feed the firmware's Gunyah handoff watchdog, then PSCI
+  # SYSTEM_RESET2 to fastboot 180 s after arm_init; on panic send the ring and
+  # paniclog over USB, then reset to fastboot.
+  "elden-usb-early=1",
+  # Read-only USB/SMMU state probe, see elden_usb_probe.c; remove for normal boots.
+  "elden-wdog-keepalive=1",
+  "autoreset=180",
+  "elden-panic-fastboot=1",
+]
+# VROOTB01 bundle of the OS/SystemOS signed headers; DarwinBoot places it and writes
+# /chosen/memory-map/RootPolicies. Built with the kernel; never swap one without the other.
+root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
+
+[os_overrides."ipados-27.2.1-24B156".payload.adt]
+packed_data_ramdisk = true
+
+[os_overrides."ipados-27.2.1-24B156".adt.defaults.u32]
+sleep-disabled = 1
+# No Apple PMGR/SEP on this board (vermeer-qusno1: AMFI otherwise panics "No PMGR" once it is
+# prelinked). unixnu payload also refuses native-ufs-root=1 without vmm-present or pmgr=2.
+vmm-present = 1
+
+[os_overrides."ipados-27.2.1-24B156".adt.chosen.u32]
+# iBoot's CTRR policy: SM8750 has no CTRR, so kernel text stays writable (0).
+# Absent, ml_unsafe_kernel_text() asserts at machine_routines.c:3379 from
+# sdt_init in bsd_init (device 2026-11-19 23:17).
+kernel-ctrr-to-be-enabled = 0
+
+[os_overrides."ipados-27.2.1-24B156".device_tree]
+source = "device:dts/elden-24b156.dts"
+
+[os_overrides."ipados-27.2.1-24B156".kernel]
+defconfig = "elden-ufs_ipados27_defconfig"
+patch_series = [
+  "arch:patches/xnu/series",
+  "soc:patches/xnu/series",
+  "device:patches/xnu/series",
+  "os:patches/xnu/series",
+  "device:patches/xnu/arm64e-console-series",
+]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "component:SoftwareAES",
+  "build-elden-24b156-aes.py",
+  "build-libpthread-kernel.py",
+  "component:ShengUfs",
+  "component:RamBlock",
+  "component:AppleKeyStoreState",
+  # No-op unless CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y; then builds build/native-legacy-display/libNativeLegacyDisplay.late.a.
+  "build-legacy-display-24b156.py",
+  # Adds the Elden NT36536 touch members to that archive (stub-only with XNU_ELDEN_TOUCH=0); inert unless boot-arg elden-touch=<mask>.
+  "build-elden-touch-24b156.py",
+  # Adds the Elden TB322FC battery/VADC + ADSP PMIC-GLINK IOPMPowerSource members; inert unless boot-arg batt=<1..4>.
+  "build-elden-battery-24b156.py",
+  # Adds the Elden TB322FC WCN7861 Peach Wi-Fi members; inert unless boot-arg wifi=<1..3>.
+  "build-elden-wifi-24b156.py",
+  # Adds the Elden TB322FC SM8750 Iris VPU35 Phase 1 hardware bring-up members; inert unless boot-arg iris=1.
+  "build-elden-iris-24b156.py",
+  "build-elden-buttons-audio-24b156.py",
+]
+
+[os_overrides."ipados-27.2.1-24B156".kernel.prelink]
+# 24B156 profile roots (54 kexts) + com.apple.driver.FairPlayIOKit (55 kexts; KPI dependencies only)
+# for native fairplayd.A2 / adid / fairplaydeviceidentityd / Anisette (UniXNU#324).
+roots = [
+  "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
+  "com.apple.driver.AppleARMPlatform",
+  "com.apple.driver.AppleARMWatchdogTimer",
+  "com.apple.driver.AppleAudioClockLibs",
+  "com.apple.driver.AppleEffaceableStorage",
+  "com.apple.driver.AppleIISController",
+  "com.apple.driver.AppleM2ScalerCSCDriver",
+  "com.apple.driver.AppleMobileFileIntegrity",
+  "com.apple.driver.ApplePMGR",
+  "com.apple.driver.IODARTFamily",
+  "com.apple.filesystems.apfs",
+  "com.apple.iokit.CoreAnalyticsFamily",
+  "com.apple.iokit.IOAVFamily",
+  "com.apple.iokit.IOAudio2Family",
+  "com.apple.iokit.IOCECFamily",
+  "com.apple.iokit.IOCryptoAcceleratorFamily",
+  "com.apple.iokit.IOGPUFamily",
+  "com.apple.iokit.IOHDCPFamily",
+  "com.apple.iokit.IOMobileGraphicsFamily",
+  "com.apple.iokit.IOReportFamily",
+  "com.apple.iokit.IOSlowAdaptiveClockingFamily",
+  "com.apple.iokit.IOStorageFamily",
+  "com.apple.iokit.IOSurface",
+  "com.apple.kec.Libm",
+  "com.apple.kec.corecrypto",
+  "com.apple.kext.AppleMatch",
+  "com.apple.kext.CoreTrust",
+  "com.apple.security.AppleImage4",
+  "com.apple.security.Image4",
+  "com.apple.security.sandbox",
+  "com.apple.iokit.IOHIDFamily",
+  "com.apple.iokit.IOUSBHostFamily",
+  "com.apple.driver.usb.AppleUSBXHCI",
+  "com.apple.driver.usb.AppleUSBHostPlatformProperties",
+  "com.apple.driver.AppleUSBHostMergeProperties",
+  "com.apple.driver.usb.AppleUSBHostCompositeDevice",
+  "com.apple.driver.usb.AppleUSBHub",
+  "com.apple.driver.usb.IOUSBHostHIDDevice",
+  "com.apple.iokit.IOUSBMassStorageDriver",
+  "com.apple.iokit.IOSCSIArchitectureModelFamily",
+  "com.apple.iokit.IOSCSIBlockCommandsDevice",
+  "com.apple.filesystems.lifs",
+  "com.apple.driver.FairPlayIOKit",
+  "!com.apple.driver.AppleOnboardSerial",
+  "!com.apple.driver.AppleSMC",
+]

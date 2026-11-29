@@ -1,0 +1,20 @@
+{
+  "inputs": {
+    "kernelcache_sha256": "26766ede824116440f25d3f21392e6a2882a02927643b9abdd7bf92215de2da4",
+    "entry": "com.apple.kernel",
+    "native_sha256": "61dfe19d2a73fc5389f43f32873295d8a024343ccab455c4cc42c74c9dc57862"
+  },
+  "functions": [],
+  "sites": [
+    {
+      "site": "0xfffffe00084bace8",
+      "native_symbol": "_rootdev",
+      "evidence": "APFS non-auth GOT slot; the only pointer in com.apple.filesystems.apfs to the 4-byte com.apple.kernel __DATA,__common cell 0xfffffe000b97ff0c (0x64 below _rootvp 0xfffffe000b97ff70, paired by reference-data). Write 0xfffffe000ab84ed8: str w0 of the call through stub 0xfffffe000ac3d83c -> auth GOT 0xfffffe00084bab30 -> _vnode_specrdev(x21), right after x21 is stored through the adjacent slot 0xfffffe00084bacf0 (_rootvp): the set_rootvnode rootvp/rootdev sequence of bsd_init.c (rootdev = vnode_specrdev(new_devvp)). Read 0xfffffe000abac9ac: ldr w0 as a 32-bit argument. The GOT is name-sorted (paired neighbours _kernel_task < slot < _rootvp < _rsr_check_vnode); of the KPI-exported native __DATA symbols in that name window, _kernproc, _kext_assertions_enable, _linesw, _page_* are paired to other stock addresses, _kmod_info is a struct and _max_mem/_mem_size/_rootvnode are 8-byte, leaving the 4-byte dev_t _rootdev (bsd_init.c:245). The native kernel 41d6fda6 has _rootdev at 0xfffffff007d7dad0 (__DATA,__common, 4 bytes, after _rootvp); bsd_init passes it to IOFindBSDRoot and vfs_mountroot calls bdevvp(rootdev, &rootvp). The target-level unbound_data review of 0xfffffe000b97ff0c (fileset-24B156-symbols.json) stays: it rejects a reference pairing with ___stack_chk_guard, not this per-site binding. Data only: artifacts/24b156/prelink-ufs/evidence/rootdev-*.txt."
+    },
+    {
+      "site": "0xfffffe00084a8288",
+      "native_symbol": "_rootdev",
+      "evidence": "Sandbox non-auth GOT slot; the only pointer in com.apple.security.sandbox to the same 4-byte cell 0xfffffe000b97ff0c. Both uses (0xfffffe000aabc940, 0xfffffe000aad01b0) are ldr w of the cell compared with a sandbox-private 32-bit value, in code that calls _vfs_flags/_vnode_mount (auth GOT 0xfffffe00084a8068/0xfffffe00084a8160): a read-only root-device check. The GOT is name-sorted (paired neighbours _kernproc < slot < _rootvp); the same candidate elimination as the APFS site leaves _rootdev. Binding both kexts to the one native _rootdev keeps the stock single-cell semantics: sandbox sees the device APFS publishes. Data only: artifacts/24b156/prelink-ufs/evidence/rootdev-*.txt."
+    }
+  ]
+}

@@ -1,0 +1,165 @@
+diff --git a/components.toml b/components.toml
+index 69a8cff..c3fdc39 100644
+--- a/components.toml
++++ b/components.toml
+@@ -214,7 +214,7 @@ repository = "https://github.com/UniXNU/GopFramebuffer.git"
+ revision = "e47c1b8de169cd2bd0b885c7d85e433010e3cdf2"
+ path = "drivers/GopFramebuffer"
+ hardware = ["UEFI GOP framebuffer"]
+-os_abi = ["ipados-17.7.11-21H461", "ipados-27.0.1-24A446"]
++os_abi = ["ipados-17.7.11-21H461", "ipados-27.0.1-24A446", "ipados-27.2.1-24B156"]
+ board_dependencies = ["framebuffer handoff", "display power hooks"]
+ verified_devices = ["sheng"]
+ dependencies = []
+@@ -258,7 +258,7 @@ repository = "https://github.com/UniXNU/AppleKeyStoreState.git"
+ revision = "8c70daf814aafdf4a3d35e40dde0322655fd0a83"
+ path = "drivers/AppleKeyStoreState"
+ hardware = ["AppleKeyStore ABI"]
+-os_abi = ["ipados-17.7.11-21H461", "ipados-27.0.1-24A446"]
++os_abi = ["ipados-17.7.11-21H461", "ipados-27.0.1-24A446", "ipados-27.2.1-24B156"]
+ board_dependencies = ["platform state callbacks"]
+ verified_devices = []
+ dependencies = []
+diff --git a/patches/xnu-12377/native-text-fixup.patch b/patches/xnu-12377/native-text-fixup.patch
+index 8917f34..47af83a 100644
+--- a/patches/xnu-12377/native-text-fixup.patch
++++ b/patches/xnu-12377/native-text-fixup.patch
+@@ -13,7 +13,7 @@ index b5ef6a71..3d96b9ac 100644
+ + * the original bytes match, so a different file or build is left alone.
+ + */
+ +#include <pexpert/device_tree.h>
+-+#define CS_TEXT_FIXUP_MAX 32
+++#define CS_TEXT_FIXUP_MAX 64
+ +#define CS_TEXT_FIXUP_BYTES 16
+ +struct cs_text_fixup {
+ +	char            name[64];
+diff --git a/patches/xnu/native-text-fixup.patch b/patches/xnu/native-text-fixup.patch
+index a96c66c..d27515b 100644
+--- a/patches/xnu/native-text-fixup.patch
++++ b/patches/xnu/native-text-fixup.patch
+@@ -13,7 +13,7 @@ index 22c5bf1..05c6504 100644
+ + * the original bytes match, so a different file or build is left alone.
+ + */
+ +#include <pexpert/device_tree.h>
+-+#define CS_TEXT_FIXUP_MAX 32
+++#define CS_TEXT_FIXUP_MAX 64
+ +#define CS_TEXT_FIXUP_BYTES 16
+ +struct cs_text_fixup {
+ +	char            name[64];
+diff --git a/scripts/build-fileset-release-reference.py b/scripts/build-fileset-release-reference.py
+index 2e87000..a0f0f9b 100644
+--- a/scripts/build-fileset-release-reference.py
++++ b/scripts/build-fileset-release-reference.py
+@@ -134,6 +134,7 @@ def main():
+         f'RC_DARWIN_KERNEL_VERSION={os.environ.get("UNIXNU_XNU_DARWIN", "25.5.0")}',
+         f'RC_ProjectSourceVersion={os.environ.get("UNIXNU_XNU_VERSION", "12377.121.6")}',
+         f'BUILD_LTO={int(options.lto)}','BOUND_CHECKS=0','BUILD_WERROR=0','MAKEJOBS=-j8',
++        'XNU_KERNEL_CHAINED_FIXUPS=1',
+         f'LDFLAGS_KERNEL_LTO=-miphoneos-version-min={inputs["versions"]["UNIXNU_IOS_VERSION"]} -Wl,-mllvm,-inline-threshold=100',
+         f'CFLAGS_EXTRA={flags}',
+         'copyio.o_CFLAGS_ADD=-march=armv8.1-a','pcb.o_CFLAGS_ADD=-march=armv8.1-a',
+@@ -151,7 +152,7 @@ def main():
+     build_log = (output / f'{mode}-build.log').read_text()
+     require_link_phase(output / f'{mode}-obj/RELEASE_ARM64_BCM2837', options.lto,
+                        result.returncode, build_log, output / f'{mode}-build.log')
+-    stub_names = sorted(set(re.findall(r'^\s+"(_(?:native_[a-z0-9_]+|boot_log_[a-z0-9_]+|boot_cache_input_capture))"', build_log, re.M)))
++    stub_names = sorted(set(re.findall(r'^\s+"(_(?:native_[a-z0-9_]+|boot_log_[a-z0-9_]+|boot_cache_input_capture|elden_[a-z0-9_]+|adreno830_[a-z0-9_]+|pagani_[a-z0-9_]+))"', build_log, re.M)))
+     if stub_names:
+         (output / 'native-stubs.c').write_text(''.join(f'long {name[1:]};\n' for name in stub_names))   # the linker names carry the leading underscore
+         iphoneos = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+diff --git a/scripts/build-xnu-4k-baseline.sh b/scripts/build-xnu-4k-baseline.sh
+index 394299b..25f6dd4 100755
+--- a/scripts/build-xnu-4k-baseline.sh
++++ b/scripts/build-xnu-4k-baseline.sh
+@@ -413,7 +413,14 @@ if [ "$OWNER_BOOT_MANIFEST" != 0 ] && [ "$OWNER_BOOT_MANIFEST" != 1 ]; then
+   echo 'XNU_OWNER_BOOT_MANIFEST must be 0 or 1' >&2
+   exit 1
+ fi
+-if [ "$OWNER_BOOT_MANIFEST" = 1 ] && [ "$OWNER_CACHE_STARTUP" != 1 ]; then
++ELDEN_EARLY_OWNER_MANIFEST=${XNU_ELDEN_EARLY_OWNER_MANIFEST:-0}
++if [ "$ELDEN_EARLY_OWNER_MANIFEST" = 1 ] &&
++   { [ "$OWNER_BOOT_MANIFEST" != 1 ] || [ "$OWNER_ROOT_AUDIT" != 1 ] || [ "$OWNER_ROOT_TRUST" != 1 ]; }; then
++  echo 'Elden manifest publication requires owner root authentication and its mount audit' >&2
++  exit 1
++fi
++if [ "$OWNER_BOOT_MANIFEST" = 1 ] && [ "$OWNER_CACHE_MOUNT" != 1 ] &&
++   [ "$ELDEN_EARLY_OWNER_MANIFEST" != 1 ]; then
+   echo 'Owner boot metadata requires real authenticated owner root/cache startup' >&2
+   exit 1
+ fi
+@@ -496,8 +503,8 @@ if [ "$OWNER_UNION_SYSTEMOS" != 0 ] && [ "$OWNER_UNION_SYSTEMOS" != 1 ]; then
+   echo 'XNU_OWNER_UNION_SYSTEMOS must be 0 or 1' >&2
+   exit 1
+ fi
+-if [ "$OWNER_UNION_SYSTEMOS" = 1 ] && { [ "$OWNER_CACHE_STARTUP" != 1 ] || [ "$OWNER_CRYPTEX_FILES" != 0 ]; }; then
+-  echo 'Owner union composition requires authenticated startup and no fallback-path experiment' >&2
++if [ "$OWNER_UNION_SYSTEMOS" = 1 ] && { [ "$OWNER_CACHE_MOUNT" != 1 ] || [ "$OWNER_CRYPTEX_FILES" != 0 ]; }; then
++  echo 'Owner union composition requires an authenticated SystemOS mount with stock lookup' >&2
+   exit 1
+ fi
+ OWNER_UNION_STAMP=$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/.owner-union-systemos-mode
+@@ -542,7 +549,7 @@ VM_UNIX_TYPES=
+ if grep -q FORCE_UNSAFE_TYPES .cache/xnu-work/bsd/conf/Makefile.template; then
+   VM_UNIX_TYPES=-DVM_UNSAFE_TYPES
+ fi
+-EXTRA_MAKE_ARGS+=("vm_unix.o_CFLAGS_ADD=$VM_UNIX_TYPES -DXNU_OWNER_CACHE_CARRIER=$OWNER_CACHE_CARRIER -DXNU_OWNER_CACHE_CARRIER_WRONG_UUID=$OWNER_CACHE_CARRIER_WRONG_UUID")
++EXTRA_MAKE_ARGS+=("vm_unix.o_CFLAGS_ADD=$VM_UNIX_TYPES -DXNU_OWNER_CACHE_CARRIER=$OWNER_CACHE_CARRIER -DXNU_OWNER_CACHE_CARRIER_WRONG_UUID=$OWNER_CACHE_CARRIER_WRONG_UUID -DELDEN_PID1_CACHE_UFS_COUNTERS=1")
+ OWNER_CARRIER_STAMP=$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/.owner-cache-carrier-mode
+ if [ "$(cat "$OWNER_CARRIER_STAMP" 2>/dev/null || echo 0:0)" != "$OWNER_CACHE_CARRIER:$OWNER_CACHE_CARRIER_WRONG_UUID" ]; then
+   rm -f "$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/vm_unix.o"
+@@ -791,6 +798,7 @@ PY_BINDINGS
+     KERNEL_ARCHIVE_DEPENDENCIES="$KERNEL_ARCHIVE_DEPENDENCIES $ROOT/build/boot-progress/libBootProgress.a"
+   fi
+   KERNEL_EXTRA_ARCHIVES="$KERNEL_EXTRA_ARCHIVES ${XNU_EXTRA_LD_ARCHIVES:-}"
++  KERNEL_ARCHIVE_DEPENDENCIES="$KERNEL_ARCHIVE_DEPENDENCIES ${XNU_EXTRA_LD_ARCHIVE_DEPS:-}"
+   EXTRA_MAKE_ARGS+=("LD_KERNEL_ARCHIVES=$KERNEL_EXTRA_ARCHIVES")
+   EXTRA_MAKE_ARGS+=("XNU_EXTERNAL_KERNEL_ARCHIVES=$KERNEL_ARCHIVE_DEPENDENCIES")
+ fi
+diff --git a/scripts/unixnu/components.py b/scripts/unixnu/components.py
+index ece8fc2..7493224 100644
+--- a/scripts/unixnu/components.py
++++ b/scripts/unixnu/components.py
+@@ -8,12 +8,13 @@ from .util import Error, git
+ 
+ def catalog(ctx):
+     entries = load_toml(ctx.root / 'components.toml').get('component', [])
++    source_files = ctx.board.get('components', {}).get('source_files', {})
+     result = {}
+     for entry in entries:
+         identifier = entry.get('id')
+         if not identifier or identifier in result:
+             raise Error(f'components.toml: missing or duplicate component id {identifier!r}')
+-        result[identifier] = entry
++        result[identifier] = {**entry, 'source_files': source_files[identifier]} if identifier in source_files else entry
+     return result
+ 
+ 
+diff --git a/scripts/unixnu/kernel.py b/scripts/unixnu/kernel.py
+index 7858f42..8a15e76 100644
+--- a/scripts/unixnu/kernel.py
++++ b/scripts/unixnu/kernel.py
+@@ -317,6 +317,8 @@ def prelink(ctx):
+     spec = ctx.board.get('kernel', {}).get('prelink')
+     if not spec:
+         raise Error('board.toml has no [kernel.prelink]')
++    if spec.get('native_only') and not getattr(ctx.args, 'skip_prelink', False):
++        raise Error('this OS profile has no qualified prelink configuration; build with --skip-prelink for native bring-up')
+     kernel = ctx.tree / spec['kernel']
+     if not kernel.is_file():
+         raise Error(f'{kernel} not found; run "unixnu build kernel" first')
+diff --git a/scripts/unixnu/profiles.py b/scripts/unixnu/profiles.py
+index 973fbae..01e68cd 100644
+--- a/scripts/unixnu/profiles.py
++++ b/scripts/unixnu/profiles.py
+@@ -30,6 +30,11 @@ def resolve_os(ctx, wanted):
+             break
+     matches = [name for name in names
+                if name.startswith(f'{family}{version}.') or name.startswith(f'{family}{version}-')]
++    if len(matches) > 1:
++        supported = [name for name in matches if not load_toml(ctx.root / 'profiles/os' / name / 'profile.toml')
++                     .get('kernel', {}).get('prelink', {}).get('native_only')]
++        if len(supported) == 1:
++            return supported[0]
+     if len(matches) != 1:
+         raise Error(f'--os {wanted}: expected one of {", ".join(names)} or 17, 26, 27, macos-27')
+     return matches[0]

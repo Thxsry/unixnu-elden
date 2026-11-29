@@ -1,0 +1,160 @@
+{
+  "_comment": "Pinned upstream source repositories and exact commits for clean-room reproduction of Lenovo Legion Y700 Gen 4 (elden, TB322FC / SM8750P) iPadOS 27.2.1 (24B156). SPDX-License-Identifier: BSD-2-Clause-Patent.",
+  "schema_version": 1,
+  "target": {
+    "board": "elden",
+    "model": "TB322FC",
+    "soc": "SM8750P",
+    "os_profile": "ipados-27.2.1-24B156",
+    "arch": "arm64e"
+  },
+  "repositories": {
+    "UniXNU": {
+      "url": "https://github.com/UniXNU/UniXNU.git",
+      "commit": "563595abedfdfa413ad583b66b6176d82007e633",
+      "lock_commit_arm64_baseline": "c62bf12595f9a86c1b7282cf12d5af40b441fdac",
+      "local_delta": "xnu-patches/unixnu-harness/"
+    },
+    "mu_wide_platforms": {
+      "url": "https://github.com/sunflower2333/mu_wide_platforms.git",
+      "commit": "3e1d052064beb6e59cda3cfba87d50e6cc088174",
+      "device_pkg": "Platforms/PakalaPkg/Device/lenovo-y700g4",
+      "local_delta": "uefi/overlays/mu_wide_platforms/"
+    },
+    "edk2": {
+      "url": "https://github.com/microsoft/mu_basecore.git",
+      "ref": "release/202608",
+      "commit": "cfb93724a06ff86ff5ba971413368a7809ee42a5"
+    },
+    "DarwinBoot": {
+      "url": "https://github.com/UniXNU/DarwinBoot.git",
+      "commit": "3c75734014cdab0acd9541e88057b7606ee7ae08",
+      "local_delta": "uefi/patches/darwinboot/elden-ledger-and-appos.patch"
+    },
+    "AdrenoMetal": {
+      "url": "https://github.com/UniXNU/AdrenoMetal.git",
+      "commit": "c9ebd2fb17253996f0a8d835c9ab7c2f740778e1",
+      "v2_upstream_commit": "85832c3afdbc289f95b1939cd47ef8c33d87d0d5",
+      "local_delta": "gpu-metal/adreno-metal/ (production v35b) & gpu-metal/adreno-metal-v2/ (v2 prototype)"
+    },
+    "metal2vulkan": {
+      "url": "https://github.com/UniXNU/metal2vulkan.git",
+      "commit": "46e7cc96a284150bdf19b4a6a7890b0a8bc0ef71",
+      "v2_upstream_commit": "87a869f7fc4b73265d4812c40d8cccb6a83c7b17",
+      "local_delta": "gpu-metal/adreno-metal/bridge/patches/0065..0117 (51 patches)"
+    },
+    "Mesa": {
+      "url": "https://gitlab.freedesktop.org/mesa/mesa",
+      "mirror": "https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa",
+      "commit": "85fda3b36405bcaea8bffc64aa4f2651dc90770d",
+      "tree": "b72ff1eb2138026ed6aba524770899faabf7d7c8",
+      "local_delta": "gpu-metal/mesa-patches/ (49 patches, listed in adreno-compiler-inputs.json)"
+    },
+    "NativeMetal": {
+      "url": "https://github.com/UniXNU/NativeMetal.git",
+      "branch": "feat/a740-bringup",
+      "commit": "ed1ac63",
+      "local_delta": "gpu-metal/native-metal-a830/"
+    },
+    "Ath12kWifi": {
+      "url": "https://github.com/UniXNU/Ath12kWifi.git",
+      "commit": "28de7b91d7a880682b777e0e3564245a99dbc3f5",
+      "notes": "Elden production uses Ath12kWifi PR #9/#13 (61c3fac WPA3-SAE + TKIP) + PR #14 + drivers/wifi/EldenWifi24B156/ + drivers/wifi/build_peach_24b156.py"
+    },
+    "QcaBluetooth": {
+      "url": "https://github.com/UniXNU/QcaBluetooth.git",
+      "commit": "effe4ec5c57cd400a5f818b21c9903fef237edbc",
+      "local_delta": "drivers/bluetooth-p2/"
+    },
+    "SoftwareAES": {
+      "url": "https://github.com/UniXNU/SoftwareAES.git",
+      "commit": "4a45326da5c2cd6fe6813d79ee43db20805628af",
+      "local_delta": "drivers/software-aes/"
+    },
+    "XnuPrelink": {
+      "url": "https://github.com/UniXNU/XnuPrelink.git",
+      "commit": "c645d76bb0ab8c506a76840ddf93a2276d419a0e",
+      "local_delta": "kits/XnuPrelink/"
+    },
+    "Adreno740": {
+      "url": "https://github.com/UniXNU/Adreno740.git",
+      "commit": "1c9029bc3216a39d9e514ba41dee12e95e8f3598",
+      "local_delta": "drivers/adreno830/"
+    },
+    "ArmCpu": {
+      "url": "https://github.com/UniXNU/ArmCpu.git",
+      "commit": "5f3702697ed80fd2e98594de1af7e32b4b77b08b"
+    },
+    "ArmDTPlatform": {
+      "url": "https://github.com/UniXNU/ArmDTPlatform.git",
+      "commit": "417ff95d6a6e8607ddea9309ec45c3bfd4a67c60"
+    },
+    "ShengUfs": {
+      "url": "https://github.com/UniXNU/ShengUfs.git",
+      "commit": "2b6638be3e5630969e316dd1755065542fcee505"
+    },
+    "GopFramebuffer": {
+      "url": "https://github.com/UniXNU/GopFramebuffer.git",
+      "commit": "e47c1b8de169cd2bd0b885c7d85e433010e3cdf2",
+      "local_delta": "drivers/backlight-lcd/"
+    },
+    "AppleKeyStoreState": {
+      "url": "https://github.com/UniXNU/AppleKeyStoreState.git",
+      "commit": "8c70daf814aafdf4a3d35e40dde0322655fd0a83",
+      "local_delta": "drivers/keystore/"
+    },
+    "RamBlock": {
+      "url": "https://github.com/UniXNU/RamBlock.git",
+      "commit": "00a6e5dd6bb1709e817e13daec7986308cfb6d0f",
+      "local_delta": "drivers/ramblock/"
+    },
+    "QcomGeniSpi": {
+      "url": "https://github.com/UniXNU/QcomGeniSpi.git",
+      "commit": "eac47baefe6a5d2368a70351e6ad1b6361bedbe2",
+      "local_delta": "drivers/spi/"
+    }
+  },
+  "apple_oss_references_24b156": {
+    "xnu": {
+      "url": "https://github.com/apple-oss-distributions/xnu.git",
+      "version": "12377.121.6",
+      "commit": "ac9718fb1af618d5ce8678d0dc6e8a58f252216f",
+      "driverkit_tag": "xnu-12377.121.6",
+      "trustcache_tag": "xnu-8796.101.5"
+    },
+    "IOStorageFamily": {
+      "url": "https://github.com/apple-oss-distributions/IOStorageFamily.git",
+      "ref": "IOStorageFamily-337.100.1",
+      "commit": "7edb88fbae296fb7c8ce2f64e115e116e566d51c"
+    },
+    "IOHIDFamily": {
+      "url": "https://github.com/apple-oss-distributions/IOHIDFamily.git",
+      "ref": "IOHIDFamily-2238.120.5",
+      "commit": "e31e90a24c27ad6cbe981650d12a1a4124065b03"
+    },
+    "libplatform": {
+      "url": "https://github.com/apple-oss-distributions/libplatform.git",
+      "ref": "libplatform-375.120.2",
+      "commit": "b7ed7cf5cf7dd12b98672435db2225a860f199d8"
+    },
+    "libdispatch": {
+      "url": "https://github.com/apple-oss-distributions/libdispatch.git",
+      "ref": "libdispatch-1542.100.32",
+      "commit": "701f4d1a24ae9c6863901bbbb22624b7d1b87321"
+    },
+    "AvailabilityVersions": {
+      "url": "https://github.com/apple-oss-distributions/AvailabilityVersions.git",
+      "ref": "AvailabilityVersions-157.2",
+      "commit": "149b1777f3e8c2133042d8e188f72e3adf6a7110"
+    },
+    "libpthread": {
+      "url": "https://github.com/apple-oss-distributions/libpthread.git",
+      "ref": "libpthread-539.100.4",
+      "commit": "1f4f5265b319111142f1bf3a27d4484ef5a98314"
+    },
+    "corecrypto-2023": {
+      "url": "https://github.com/ONLYA/corecrypto-2023.git",
+      "commit": "11fba65b12d8830630e248dfa8344caf8b065f26"
+    }
+  }
+}

@@ -2651,8 +2651,11 @@ static void irisThreadEntry(void *param, wait_result_t)
     printf("ELDEN-IRIS: PHASE2 DISPATCHER ACTIVE (avc1/hvc1 hw decode ready, enc=%u, pm=%u mask=0x%x, out_slots=%u)\n",
            c->encEnabled, c->pmEnabled, c->pmMask, c->numOutSlots);
 
-    /* Persistent MSGQ + SPI 206 event loop + 0-session runtime PM collapse. */
-    c->sleepTcsAutoMask = readConfigU32("elden-sleeptcs", 0x07u);
+    /* Persistent MSGQ + SPI 206 event loop + 0-session runtime PM collapse.
+     * Safe default 0x15f: core BCMs + ARCs + WAKE WAIT_FOR_CMPL (0x10) + idle ARCs (0x40) + DDR/LNOC (0x100);
+     * explicitly omits 0x800 (WCN SMPS owned by wlan_pdc) & 0x200 (shared PCIe/DSI/UFS PHY LDOs) that caused
+     * 180s WCN7861 WoW wakeup timeouts (-110). */
+    c->sleepTcsAutoMask = readConfigU32("elden-sleeptcs", 0x15fu);
     for (;;) {
         const bool isPowered = (__atomic_load_n(&c->powered, __ATOMIC_ACQUIRE) != 0u);
         bool gotAny = false;
@@ -2902,10 +2905,14 @@ static int irisDisarmSleepTcsLocked(IrisCtx *c)
     irisSleepTcsInhibitEnter();
     Sm8750RpmhIo rscIo = { &c->rsc, rpmhRd, rpmhWr, rpmhDelay };
     uint32_t waits = 0u;
+    uint32_t tcsCmdSt[4] = {};
+    uint32_t tcsStat[4] = {};
     rc = Sm8750RpmhDrv2Acquire(&rscIo, 0x534c5054u /* 'SLPT' */, &waits);
     if (rc == 0) {
         for (unsigned t = 3u; t < 7u; ++t) {
             const uint32_t b = Sm8750RpmhTcsBase + t * Sm8750RpmhTcsStride;
+            (void)c->rsc.rd32(b + os, &tcsStat[t - 3u]);
+            (void)c->rsc.rd32(b + om + 0x0cu, &tcsCmdSt[t - 3u]);
             int r1 = rscWriteChecked(c->rsc, b + oc, 0u);
             int r2 = rscWriteChecked(c->rsc, b + oe, 0u);
             int r3 = rscWriteChecked(c->rsc, b + ow, 0u);
@@ -2919,7 +2926,10 @@ static int irisDisarmSleepTcsLocked(IrisCtx *c)
     c->sleepTcsCurMask = 0u;
     c->sleepTcsDisarmCount++;
     c->sleepTcsLastRc = rc;
-    printf("ELDEN-SLEEPTCS: disarmed rc=%d waits=%u count=%u\n", rc, waits, c->sleepTcsDisarmCount);
+    printf("ELDEN-SLEEPTCS: disarmed rc=%d waits=%u count=%u tcsSt=%x/%x/%x/%x cmd0St=%08x/%08x/%08x/%08x\n",
+           rc, waits, c->sleepTcsDisarmCount,
+           tcsStat[0], tcsStat[1], tcsStat[2], tcsStat[3],
+           tcsCmdSt[0], tcsCmdSt[1], tcsCmdSt[2], tcsCmdSt[3]);
     return rc;
 }
 
@@ -2979,8 +2989,11 @@ static int irisProgramSleepTcsLocked(IrisCtx *c, uint32_t mask)
     const bool hasEbi = irisResolveArcHlvl(&c->cmdDb, "ebi.lvl", 0x40u, &ebiAddr, &ebiWake);
     const bool hasLcx = irisResolveArcHlvl(&c->cmdDb, "lcx.lvl", 0x100u, &lcxAddr, &lcxWake);
     const bool hasLmx = irisResolveArcHlvl(&c->cmdDb, "lmx.lvl", 0x100u, &lmxAddr, &lmxWake);
+    uint32_t ddrAddr = 0u, ddrWake = 0u, lnocAddr = 0u, lnocWake = 0u;
+    const bool hasDdr = irisResolveArcHlvl(&c->cmdDb, "ddr.lvl", 0xa0u, &ddrAddr, &ddrWake);
+    const bool hasLnoc = irisResolveArcHlvl(&c->cmdDb, "lnoc.lvl", 0x20u, &lnocAddr, &lnocWake);
 
-    /* ---- WAKE order: XO -> MX -> CX -> MMCX -> LMX/LCX/EBI -> active BCMs ---- */
+    /* ---- WAKE order: XO -> MX -> CX -> MMCX -> LMX/LCX/EBI/DDR/LNOC -> VRM HPM -> active BCMs ---- */
     if ((mask & 0x04u) && hasXo) {
         /* Linux clk-rpmh.c DEFINE_CLK_RPMH_ARC(bi_tcxo, "xo.lvl", 0x3, 2): active = 3. */
         pushWake(xoAddr, 3u);
@@ -2999,6 +3012,34 @@ static int irisProgramSleepTcsLocked(IrisCtx *c, uint32_t mask)
         if (hasLcx) pushWake(lcxAddr, lcxWake);
         if (hasEbi) pushWake(ebiAddr, ebiWake);
     }
+    if (mask & 0x100u) {
+        if (hasDdr) pushWake(ddrAddr, ddrWake);
+        if (hasLnoc) pushWake(lnocAddr, lnocWake);
+    }
+    if (mask & 0x200u) {
+        static const char *const kPcieLdos[] = { "ldof1", "ldog3" };
+        for (unsigned i = 0; i < 2u; ++i) {
+            uint32_t v = 0u;
+            if (Sm8750CmdDbVrm(&c->cmdDb, kPcieLdos[i], &v) == Sm8750RpmhOk && v)
+                pushWake(v + 8u, 7u); /* HPM */
+        }
+    }
+    if (mask & 0x400u) {
+        static const char *const kWcnLdos[] = { "ldof2", "ldof3" };
+        for (unsigned i = 0; i < 2u; ++i) {
+            uint32_t v = 0u;
+            if (Sm8750CmdDbVrm(&c->cmdDb, kWcnLdos[i], &v) == Sm8750RpmhOk && v)
+                pushWake(v + 8u, 7u); /* HPM */
+        }
+    }
+    if (mask & 0x800u) {
+        static const char *const kWcnSmps[] = { "smpf5", "smpd4", "smpi7", "smpg3" };
+        for (unsigned i = 0; i < 4u; ++i) {
+            uint32_t v = 0u;
+            if (Sm8750CmdDbVrm(&c->cmdDb, kWcnSmps[i], &v) == Sm8750RpmhOk && v)
+                pushWake(v + 8u, 7u); /* HPM */
+        }
+    }
     if (mask & 0x01u) {
         static const struct { const char *name; uint32_t wakeData; } kWakeBcms[] = {
             { "SH0", 0x60004001u }, /* commit=1 valid=1 x=1 y=1 */
@@ -3014,13 +3055,45 @@ static int irisProgramSleepTcsLocked(IrisCtx *c, uint32_t mask)
         }
     }
 
-    /* ---- SLEEP order: BCMs -> idle subsystem ARCs -> MXC -> EBI/LCX/LMX -> CX -> MX -> XO ---- */
+    /* ---- SLEEP order: BCMs -> VRM LPM/AUTO -> idle ARCs -> MXC -> DDR/LNOC/EBI/LCX/LMX -> CX -> MX -> XO ---- */
     if (mask & 0x01u) {
         static const char *const kSleepBcms[] = { "SN4", "SH1", "MM0", "MM1", "CN0", "ACV", "SH0", "MC0" };
         for (unsigned i = 0; i < 8u; ++i) {
             Sm8750CmdDbEntry e = {};
             if (Sm8750CmdDbFind(&c->cmdDb, kSleepBcms[i], Sm8750CmdDbSlaveBcm, &e) == Sm8750RpmhOk)
                 pushSleep(e.addr, Sm8750BcmCommand(1, 0, 0u, 0u));
+        }
+    }
+    if (mask & 0x100u) {
+        static const char *const kExtraBcms[] = { "ALC", "CN1", "CE0" };
+        for (unsigned i = 0; i < 3u; ++i) {
+            Sm8750CmdDbEntry e = {};
+            if (Sm8750CmdDbFind(&c->cmdDb, kExtraBcms[i], Sm8750CmdDbSlaveBcm, &e) == Sm8750RpmhOk)
+                pushSleep(e.addr, Sm8750BcmCommand(1, 0, 0u, 0u));
+        }
+    }
+    if (mask & 0x200u) {
+        static const char *const kPcieLdos[] = { "ldof1", "ldog3" };
+        for (unsigned i = 0; i < 2u; ++i) {
+            uint32_t v = 0u;
+            if (Sm8750CmdDbVrm(&c->cmdDb, kPcieLdos[i], &v) == Sm8750RpmhOk && v)
+                pushSleep(v + 8u, 4u); /* LPM */
+        }
+    }
+    if (mask & 0x400u) {
+        static const char *const kWcnLdos[] = { "ldof2", "ldof3" };
+        for (unsigned i = 0; i < 2u; ++i) {
+            uint32_t v = 0u;
+            if (Sm8750CmdDbVrm(&c->cmdDb, kWcnLdos[i], &v) == Sm8750RpmhOk && v)
+                pushSleep(v + 8u, 4u); /* LPM */
+        }
+    }
+    if (mask & 0x800u) {
+        static const char *const kWcnSmps[] = { "smpf5", "smpd4", "smpi7", "smpg3" };
+        for (unsigned i = 0; i < 4u; ++i) {
+            uint32_t v = 0u;
+            if (Sm8750CmdDbVrm(&c->cmdDb, kWcnSmps[i], &v) == Sm8750RpmhOk && v)
+                pushSleep(v + 8u, 6u); /* AUTO */
         }
     }
     if (mask & 0x40u) {
@@ -3036,6 +3109,10 @@ static int irisProgramSleepTcsLocked(IrisCtx *c, uint32_t mask)
     }
     if (mask & 0x02u) {
         if (hasMxc)  pushSleep(mxcAddr, 0u);
+    }
+    if (mask & 0x100u) {
+        if (hasLnoc) pushSleep(lnocAddr, 0u);
+        if (hasDdr)  pushSleep(ddrAddr, 0u);
     }
     if (mask & 0x08u) {
         if (hasEbi) pushSleep(ebiAddr, 0u);

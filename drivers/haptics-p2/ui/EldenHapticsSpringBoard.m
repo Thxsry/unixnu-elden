@@ -11,7 +11,7 @@
 #include <stdint.h>
 #include <time.h>
 
-#import "../haptics-ui/EldenHapticsClient.h"
+#import "EldenHapticsClient.h"
 
 typedef struct {
     double x;

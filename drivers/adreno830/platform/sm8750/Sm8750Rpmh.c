@@ -456,7 +456,10 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
 
     r->step = Sm8750RpmhStepSelect;
     uint32_t slot;
+    /* Elden's known-free polled HLOS transaction slot. Match the qualified CDC bring-up. */
     for (slot = 0; slot < Sm8750RpmhActiveTcs; slot++) {
+        if (slot != 1 || (rd(c, RscIrqEnable) & (1u << slot)))
+            continue;
         uint32_t b = Sm8750RpmhTcsBase + slot * Sm8750RpmhTcsStride;
         if (rd(c, b + l.control) || rd(c, b + l.enable) || rd(c, b + l.wait) || (rd(c, RscIrqStatus) & (1u << slot)) ||
             rd(c, b + l.status) != 1) {

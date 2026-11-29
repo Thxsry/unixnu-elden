@@ -106,11 +106,12 @@
     },
     "uefi_pmic_dxe": {
       "subsystem": "uefi",
-      "filename_hint": "pmic_dxe_la.efi",
+      "filename_hint": "PmicDxeLA.efi",
+      "inf_reference": "Platforms/PakalaPkg/Device/lenovo-y700g4/PatchedBinaries/PmicDxeLa.inf",
       "bytes": 274432,
       "sha256": "e34f2478c1719c5c53fe25255b6d6ec0a20ca544eade294b83e86185f861694a",
-      "device_path": "Extracted from stock TB322FC uefi_a / xbl_a FV",
-      "partition_hint": "uefi_a (Qualcomm PMIC DXE required by mu_wide_platforms PakalaPkg)"
+      "device_path": "Extracted from stock TB322FC uefi_a Firmware Volume (FV) PE32 section (PmicDxeLA.efi)",
+      "partition_hint": "uefi_a (Qualcomm PMIC DXE required by mu_wide_platforms PakalaPkg; place as PatchedBinaries/PmicDxeLA.efi or PmicDxeLa.efi per PmicDxeLa.inf)"
     }
   },
   "on_device_ufs_lun4_firmware": {

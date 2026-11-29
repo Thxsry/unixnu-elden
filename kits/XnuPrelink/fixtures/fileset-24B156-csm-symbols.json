@@ -1,0 +1,71 @@
+{
+  "inputs": {
+    "kernelcache_sha256": "26766ede824116440f25d3f21392e6a2882a02927643b9abdd7bf92215de2da4",
+    "entry": "com.apple.kernel"
+  },
+  "functions": [
+    {
+      "original": "0xfffffe000b2f9490",
+      "original_size": 128,
+      "original_sha256": "df2913a9400d86084966ffd440032be212b45422c131462d6f3f45be593e2689",
+      "native_symbol": "_query_trust_cache_for_rem_with_length",
+      "evidence": "Relocation-normalized and PAC-checked shapes and size equal the reviewed 24A446 function 0xfffffe000b29fac4 (_query_trust_cache_for_rem_with_length; fixtures/fileset-24A446-symbols.json). Both sit at the same kern_codesigning.c/kern_trustcache.c source-order delta in com.apple.kernel. 24A446 evidence: Darwin 26 KPI: query_trust_cache_for_rem(cdhash, length, rem_perms); its neighbour fixes the length at 0x14. Name chosen here; implemented in darwin26-kpi.patch."
+    },
+    {
+      "original": "0xfffffe000b2f9b44",
+      "original_size": 240,
+      "original_sha256": "4e3484dcb7f3c5e0d20a0e9269c170980df2b845e9a3cf6270b58a80a9c131d7",
+      "native_symbol": "_code_signing_configuration",
+      "evidence": "Relocation-normalized and PAC-checked shapes and size equal the reviewed 24A446 function 0xfffffe000b2a0178 (_code_signing_configuration; fixtures/fileset-24A446-symbols.json). Both sit at the same kern_codesigning.c/kern_trustcache.c source-order delta in com.apple.kernel. 24A446 evidence: Computes the monitor type and configuration once behind an acquire-loaded flag and stores them through the two out pointers when non-NULL; kern_codesigning.c source order between code_signing_deallocate and disable_code_signing_feature, both paired. AppleImage4, AMFI and Image4 call it. Source: bsd/kern/kern_codesigning.c code_signing_configuration."
+    },
+    {
+      "original": "0xfffffe000b2f9f5c",
+      "original_size": 8,
+      "original_sha256": "224d4df0836ae187285a713f6eab38d506f106d5205135a58ab1548d5684fce9",
+      "native_symbol": "_garbage_collect_provisioning_profiles",
+      "evidence": "Relocation-normalized and PAC-checked shapes and size equal the reviewed 24A446 function 0xfffffe000b2a0590 (_garbage_collect_provisioning_profiles; fixtures/fileset-24A446-symbols.json). Both sit at the same kern_codesigning.c/kern_trustcache.c source-order delta in com.apple.kernel. 24A446 evidence: 8-byte function right after complete_security_boot_mode (paired) in kern_codesigning.c source order; blacktop symbolicator signatures name the same address. Source: bsd/kern/kern_codesigning.c garbage_collect_provisioning_profiles."
+    },
+    {
+      "original": "0xfffffe000b2fa684",
+      "original_size": 12,
+      "original_sha256": "429fdcc11af5d31325eef61e9fbf26548ea663f67efd99cd07db71dd79719b85",
+      "native_symbol": "_set_compilation_service_cdhash_ext",
+      "evidence": "Relocation-normalized and PAC-checked shapes and size equal the reviewed 24A446 function 0xfffffe000b2a0cb8 (_set_compilation_service_cdhash_ext; fixtures/fileset-24A446-symbols.json). Both sit at the same kern_codesigning.c/kern_trustcache.c source-order delta in com.apple.kernel. 24A446 evidence: Darwin 26 KPI: passes a 64-byte cdhash with its length at +0x40 to the compilation service setter that the 20-byte variant also uses. Name chosen here; implemented in darwin26-kpi.patch."
+    },
+    {
+      "original": "0xfffffe000b2fa704",
+      "original_size": 12,
+      "original_sha256": "2e376e704a319e774aafbad42d6f3dafec65ac170bf2878aeb490b00c25802c0",
+      "native_symbol": "_match_compilation_service_cdhash_ext",
+      "evidence": "Relocation-normalized and PAC-checked shapes and size equal the reviewed 24A446 function 0xfffffe000b2a0d38 (_match_compilation_service_cdhash_ext; fixtures/fileset-24A446-symbols.json). Both sit at the same kern_codesigning.c/kern_trustcache.c source-order delta in com.apple.kernel. 24A446 evidence: Darwin 26 KPI: the matching variant taking the 64-byte cdhash with its length at +0x40. Name chosen here; implemented in darwin26-kpi.patch."
+    },
+    {
+      "original": "0xfffffe000b2fa7b0",
+      "original_size": 80,
+      "original_sha256": "092cfe1bc3066d4a919d9eb3f96f09ae6a7e449850f55652d82d40dd5c0a87f6",
+      "native_symbol": "_unrestrict_local_signing_cdhash_ext",
+      "evidence": "Relocation-normalized and PAC-checked shapes and size equal the reviewed 24A446 function 0xfffffe000b2a0de4 (_unrestrict_local_signing_cdhash_ext; fixtures/fileset-24A446-symbols.json). Both sit at the same kern_codesigning.c/kern_trustcache.c source-order delta in com.apple.kernel. 24A446 evidence: Darwin 26 KPI: monitor selector 0x1c with a 64-byte cdhash and its length at +0x40; the 20-byte variant follows it. Name chosen here; implemented in darwin26-kpi.patch (no-op without a monitor, like native)."
+    },
+    {
+      "original": "0xfffffe000b2fa898",
+      "original_size": 240,
+      "original_sha256": "ce0c000d05ca88cc67fc2806250afa05c165bfb1ac15a0045a8b8c515fc7c766",
+      "native_symbol": "_csm_resolve_os_entitlements_from_proc",
+      "evidence": "Relocation-normalized and PAC-checked shapes and size equal the reviewed 24A446 function 0xfffffe000b2a0ecc (_csm_resolve_os_entitlements_from_proc; fixtures/fileset-24A446-symbols.json). Both sit at the same kern_codesigning.c/kern_trustcache.c source-order delta in com.apple.kernel. 24A446 evidence: Returns KERN_NOT_SUPPORTED (0x2e) when the monitor is disabled, else proc_require, proc task, its pmap and the monitor entitlements; native without a monitor returns KERN_NOT_SUPPORTED."
+    },
+    {
+      "original": "0xfffffe000b31c668",
+      "original_size": 152,
+      "original_sha256": "432535ff36d434b03972f28953413a4be4f7c1e8105bc458108180d141259248",
+      "native_symbol": "_csblob_register_profile",
+      "evidence": "Relocation-normalized and PAC-checked shapes and size equal the reviewed 24A446 function 0xfffffe000b2c28b8 (_csblob_register_profile; fixtures/fileset-24A446-symbols.json). Both sit at the same kern_codesigning.c/kern_trustcache.c source-order delta in com.apple.kernel. 24A446 evidence: Registers a provisioning profile with the monitor for the blob (csb_csm_obj, 0xe82b) and returns 0 when unsupported; native without a monitor returns 0."
+    },
+    {
+      "original": "0xfffffe000b2f8de4",
+      "original_size": 124,
+      "original_sha256": "313a990746305fafb22c83c1e964ac3ea1cfcef191f403036dc60930aad05ee3",
+      "native_symbol": "_load_trust_cache",
+      "evidence": "Four-argument wrapper: loops the trust-cache type from 4 (kTCTypeLTRS) while below 0x1c, calling the paired _load_trust_cache_with_type (0xfffffe000b2f8e60, reference-order) with the same image4 object/manifest and a NULL aux manifest, and returns on KERN_SUCCESS or KERN_ALREADY_IN_SET (0xb). This is bsd/kern/kern_trustcache.c load_trust_cache. A separate strict run against the Apple-signed 26B131 T8142 RELEASE KDK kernel (abi-work/kdk-prelink, reference 98fc19ca) names the same address _load_trust_cache by reference-symbol. The native image defines one _load_trust_cache."
+    }
+  ]
+}

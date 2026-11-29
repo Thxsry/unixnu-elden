@@ -1,0 +1,31 @@
+diff --git a/bsd/kern/kern_cs.c b/bsd/kern/kern_cs.c
+--- a/bsd/kern/kern_cs.c
++++ b/bsd/kern/kern_cs.c
+@@ -664,6 +664,16 @@ csblob_get_cdhash_with_length(struct cs_blob *csblob, uint8_t *length)
+ 	}
+ 	return csblob_get_cdhash(csblob);
+ }
+ 
++/* Borrow the original validated digest for the lifetime of the blob. */
++const uint8_t *
++csblob_get_full_cdhash_with_length(const struct cs_blob *csblob, uint8_t *length)
++{
++	if (length != NULL) {
++		*length = (uint8_t)csblob->csb_full_cdhash.length;
++	}
++	return csblob->csb_full_cdhash.hash;
++}
++
+ /*
+  * Function: csblob_get_signer_type
+diff --git a/bsd/sys/codesign.h b/bsd/sys/codesign.h
+--- a/bsd/sys/codesign.h
++++ b/bsd/sys/codesign.h
+@@ -116,6 +116,7 @@ const char *    csblob_get_teamid(struct cs_blob *);
+ const char *    csblob_get_identity(struct cs_blob *);
+ const uint8_t * csblob_get_cdhash(struct cs_blob *);
+ const uint8_t * csblob_get_cdhash_with_length(struct cs_blob *, uint8_t *);
++const uint8_t * csblob_get_full_cdhash_with_length(const struct cs_blob *, uint8_t *);
+ const CS_CodeDirectory* csblob_get_code_directory(struct cs_blob *csblob);
+ int             csblob_get_platform_binary(struct cs_blob *);
+ void            csblob_invalidate_flags(struct cs_blob *blob);

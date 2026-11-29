@@ -83,7 +83,17 @@
     "patches/mesa/turnip-pass-trace-gate.patch",
     "patches/mesa/turnip-linear-color-sysmem.patch",
     "patches/mesa/turnip-darwin-device-local-and-bo-cache.patch",
-    "patches/mesa/turnip-unpadded-linear-host-size.patch"
+    "patches/mesa/turnip-unpadded-linear-host-size.patch",
+    "patches/mesa/turnip-r28-ubwc-mutable-and-bo-cache.patch",
+    "patches/mesa/turnip-r29c-a8xx-multiplanar-ubwc-base0.patch",
+    "patches/mesa/turnip-r32-tuc-cache-fixes.patch",
+    "patches/mesa/turnip-r32j-gmem-and-sync-fixes.patch",
+    "patches/mesa/turnip-r32k-tuc-and-reap-fixes.patch",
+    "patches/mesa/turnip-r32k-a830-ir3-and-fp16.patch",
+    "patches/mesa/turnip-r32l-async-bo-reap.patch",
+    "patches/mesa/turnip-r32l-gmem-and-bo-cache.patch",
+    "patches/mesa/turnip-r33-cche-read-gate.patch",
+    "patches/mesa/turnip-r35b-a830-errata-and-fixes.patch"
   ],
   "integer_fma_reference": {
     "repository": "https://github.com/ucb-bar/berkeley-softfloat-3",

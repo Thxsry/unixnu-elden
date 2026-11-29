@@ -277,6 +277,9 @@ public:
 
         const uint32_t n = __atomic_fetch_add(&gSetCalls, 1u, __ATOMIC_RELAXED) + 1u;
         const uint32_t prevGoal = __atomic_exchange_n(&gLastGoal, goal, __ATOMIC_ACQ_REL);
+        if (goal == prevGoal && goal != 0u) {
+            return kIOReturnSuccess;
+        }
         __atomic_fetch_add(&gSetSeq, 1u, __ATOMIC_RELEASE);
         if (goal == 0u) {
             __atomic_store_n(&gEpochUnknownBudget, 4u, __ATOMIC_RELAXED);

@@ -1,0 +1,20 @@
+{
+  "kernelcache_sha256": "26766ede824116440f25d3f21392e6a2882a02927643b9abdd7bf92215de2da4",
+  "description": "Remaining unresolved references of the 24B156 startup baseline (missing=0, stubbed=5). This bounds regressions, not runtime qualification.",
+  "required_original_branches": [
+    "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass",
+    "__ZN11IOHIDDevice10handleOpenEP9IOServicejPv"
+  ],
+  "missing": {},
+  "stubbed": {
+    "com.apple.security.AppleImage4": {
+      "0xfffffe000b5feebc": 1
+    },
+    "com.apple.security.Image4": {
+      "0xfffffe000b2fb060": 1,
+      "0xfffffe000b2fb0d8": 1,
+      "0xfffffe000b2fb144": 1,
+      "0xfffffe000b2fb164": 1
+    }
+  }
+}

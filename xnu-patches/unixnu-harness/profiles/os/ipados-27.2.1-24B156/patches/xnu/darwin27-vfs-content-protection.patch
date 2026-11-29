@@ -1,0 +1,230 @@
+--- a/bsd/kern/kern_resource.c
++++ b/bsd/kern/kern_resource.c
+@@ -2065,7 +2065,7 @@
+ static int
+ iopolicysys_vfs_trigger_resolve(struct proc *p, int cmd, int scope, int policy, struct _iopol_param_t *iop_param);
+ static int
+-iopolicysys_vfs_ignore_content_protection(struct proc *p, int cmd, int scope, int policy, struct _iopol_param_t *iop_param);
++iopolicysys_vfs_content_protection(struct proc *p, int cmd, int scope, int policy, struct _iopol_param_t *iop_param);
+ static int
+ iopolicysys_vfs_ignore_node_permissions(struct proc *p, int cmd, int scope, int policy, struct _iopol_param_t *ipo_param);
+ static int
+@@ -2158,8 +2158,8 @@
+ 			goto out;
+ 		}
+ 		break;
+-	case IOPOL_TYPE_VFS_IGNORE_CONTENT_PROTECTION:
+-		error = iopolicysys_vfs_ignore_content_protection(p, uap->cmd, iop_param.iop_scope, iop_param.iop_policy, &iop_param);
++	case IOPOL_TYPE_VFS_CONTENT_PROTECTION:
++		error = iopolicysys_vfs_content_protection(p, uap->cmd, iop_param.iop_scope, iop_param.iop_policy, &iop_param);
+ 		if (error) {
+ 			goto out;
+ 		}
+@@ -2760,73 +2760,60 @@
+ }
+ 
+ static int
+-iopolicysys_vfs_ignore_content_protection(struct proc *p, int cmd, int scope,
++iopolicysys_vfs_content_protection(struct proc *p, int cmd, int scope,
+     int policy, struct _iopol_param_t *iop_param)
+ {
+-	int error = 0;
+-
+-	/* Validate scope */
+-	switch (scope) {
+-	case IOPOL_SCOPE_PROCESS:
+-		/* Only process OK */
+-		break;
+-	default:
+-		error = EINVAL;
+-		goto out;
+-	}
+-
+-	/* Validate policy */
+-	if (cmd == IOPOL_CMD_SET) {
+-		switch (policy) {
+-		case IOPOL_VFS_CONTENT_PROTECTION_DEFAULT:
+-			OS_FALLTHROUGH;
+-		case IOPOL_VFS_CONTENT_PROTECTION_IGNORE:
+-			/* These policies are OK */
++	const uint16_t mask = P_VFS_IOPOLICY_IGNORE_CONTENT_PROTECTION |
++	    P_VFS_IOPOLICY_STRICT_CONTENT_PROTECTION;
++	uint16_t flags, old_flags, new_flags;
++
++	if (scope != IOPOL_SCOPE_PROCESS) {
++		return EINVAL;
++	}
++	if (cmd == IOPOL_CMD_GET) {
++		flags = os_atomic_load(&p->p_vfs_iopolicy, relaxed) & mask;
++		switch (flags) {
++		case P_VFS_IOPOLICY_IGNORE_CONTENT_PROTECTION:
++			iop_param->iop_policy = IOPOL_VFS_CONTENT_PROTECTION_IGNORE;
++			break;
++		case P_VFS_IOPOLICY_STRICT_CONTENT_PROTECTION:
++			iop_param->iop_policy = IOPOL_VFS_CONTENT_PROTECTION_STRICT;
+ 			break;
+ 		default:
+-			error = EINVAL;
+-			goto out;
+-		}
+-	}
+-
+-	/* Perform command */
+-	switch (cmd) {
+-	case IOPOL_CMD_SET:
+-		if (0 == kauth_cred_issuser(kauth_cred_get())) {
+-			/* If it's a non-root process, it needs to have the entitlement to set the policy */
+-			boolean_t entitled = FALSE;
+-			entitled = IOCurrentTaskHasEntitlement("com.apple.private.iopol.case_sensitivity");
+-			if (!entitled) {
+-				error = EPERM;
+-				goto out;
+-			}
+-		}
+-
+-		switch (policy) {
+-		case IOPOL_VFS_CONTENT_PROTECTION_DEFAULT:
+-			os_atomic_andnot(&p->p_vfs_iopolicy, P_VFS_IOPOLICY_IGNORE_CONTENT_PROTECTION, relaxed);
++			iop_param->iop_policy = IOPOL_VFS_CONTENT_PROTECTION_DEFAULT;
+ 			break;
+-		case IOPOL_VFS_CONTENT_PROTECTION_IGNORE:
+-			os_atomic_or(&p->p_vfs_iopolicy, P_VFS_IOPOLICY_IGNORE_CONTENT_PROTECTION, relaxed);
+-			break;
+-		default:
+-			error = EINVAL;
+-			goto out;
+-		}
+-
+-		break;
+-	case IOPOL_CMD_GET:
+-		iop_param->iop_policy = (os_atomic_load(&p->p_vfs_iopolicy, relaxed) & P_VFS_IOPOLICY_IGNORE_CONTENT_PROTECTION)
+-		    ? IOPOL_VFS_CONTENT_PROTECTION_IGNORE
+-		    : IOPOL_VFS_CONTENT_PROTECTION_DEFAULT;
+-		break;
+-	default:
+-		error = EINVAL;         /* unknown command */
+-		break;
+-	}
+-
+-out:
+-	return error;
++		}
++		return 0;
++	}
++	if (cmd != IOPOL_CMD_SET) {
++		return EINVAL;
++	}
++
++	switch (policy) {
++	case IOPOL_VFS_CONTENT_PROTECTION_DEFAULT:
++		flags = 0;
++		break;
++	case IOPOL_VFS_CONTENT_PROTECTION_IGNORE:
++		flags = P_VFS_IOPOLICY_IGNORE_CONTENT_PROTECTION;
++		break;
++	case IOPOL_VFS_CONTENT_PROTECTION_STRICT:
++		flags = P_VFS_IOPOLICY_STRICT_CONTENT_PROTECTION;
++		break;
++	default:
++		return EINVAL;
++	}
++
++	if (!kauth_cred_issuser(kauth_cred_get()) &&
++	    !IOCurrentTaskHasEntitlement("com.apple.private.iopol.case_sensitivity") &&
++	    !IOCurrentTaskHasEntitlement("com.apple.private.vfs.content-protection")) {
++		return EPERM;
++	}
++
++	/* Publish both policy bits together without losing concurrent updates to other flags. */
++	os_atomic_rmw_loop(&p->p_vfs_iopolicy, old_flags, new_flags, relaxed, {
++		new_flags = (old_flags & ~mask) | flags;
++	});
++	return 0;
+ }
+ 
+ static int
+--- a/bsd/sys/resource.h
++++ b/bsd/sys/resource.h
+@@ -570,7 +570,8 @@
+ #define IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES 3
+ #define IOPOL_TYPE_VFS_STATFS_NO_DATA_VOLUME 4
+ #define IOPOL_TYPE_VFS_TRIGGER_RESOLVE 5
+-#define IOPOL_TYPE_VFS_IGNORE_CONTENT_PROTECTION 6
++#define IOPOL_TYPE_VFS_CONTENT_PROTECTION 6
++#define IOPOL_TYPE_VFS_IGNORE_CONTENT_PROTECTION IOPOL_TYPE_VFS_CONTENT_PROTECTION
+ #define IOPOL_TYPE_VFS_IGNORE_PERMISSIONS 7
+ #define IOPOL_TYPE_VFS_SKIP_MTIME_UPDATE 8
+ #define IOPOL_TYPE_VFS_ALLOW_LOW_SPACE_WRITES 9
+@@ -612,6 +613,7 @@
+ 
+ #define IOPOL_VFS_CONTENT_PROTECTION_DEFAULT 0
+ #define IOPOL_VFS_CONTENT_PROTECTION_IGNORE  1
++#define IOPOL_VFS_CONTENT_PROTECTION_STRICT  2
+ 
+ #define IOPOL_VFS_IGNORE_PERMISSIONS_OFF 0
+ #define IOPOL_VFS_IGNORE_PERMISSIONS_ON  1
+--- a/bsd/sys/proc_internal.h
++++ b/bsd/sys/proc_internal.h
+@@ -604,6 +604,8 @@
+ #define P_VFS_IOPOLICY_ENTITLED_RESERVE_ACCESS          0x2000
+ #define P_VFS_IOPOLICY_MATERIALIZE_DATALESS_FILES_ORIG  0x4000 /* preserves original at-launch policy */
+ 
++#define P_VFS_IOPOLICY_STRICT_CONTENT_PROTECTION        0x8000
++
+ #define P_VFS_IOPOLICY_INHERITED_MASK                   \
+ 	(P_VFS_IOPOLICY_FORCE_HFS_CASE_SENSITIVITY | \
+ 	P_VFS_IOPOLICY_ATIME_UPDATES | \
+@@ -617,7 +619,8 @@
+ 	P_VFS_IOPOLICY_ALTLINK | \
+ 	P_VFS_IOPOLICY_NOCACHE_WRITE_FS_BLKSIZE | \
+ 	P_VFS_IOPOLICY_SUPPORT_LONG_PATHS | \
+-	P_VFS_IOPOLICY_MATERIALIZE_DATALESS_FILES_ORIG)
++	P_VFS_IOPOLICY_MATERIALIZE_DATALESS_FILES_ORIG | \
++	P_VFS_IOPOLICY_STRICT_CONTENT_PROTECTION)
+ 
+ #define P_VFS_IOPOLICY_VALID_MASK                       \
+ 	(P_VFS_IOPOLICY_INHERITED_MASK | \
+--- a/bsd/sys/mount.h
++++ b/bsd/sys/mount.h
+@@ -1359,7 +1359,7 @@
+ boolean_t vfs_context_skip_mtime_update(vfs_context_t ctx);
+ boolean_t vfs_context_allow_entitled_reserve_access(vfs_context_t ctx);
+ boolean_t vfs_context_ignores_content_protection(vfs_context_t ctx);
+-boolean_t vfs_context_iopolicy_unassigned_0x8000(vfs_context_t ctx);
++boolean_t vfs_context_is_strict_content_protection(vfs_context_t ctx);
+ void    vfs_setmntsystem(mount_t mp);
+ void    vfs_setmntsystemdata(mount_t mp);
+ void    vfs_setmntswap(mount_t mp);
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -1455,14 +1455,12 @@
+ 	return p && (os_atomic_load(&p->p_vfs_iopolicy, relaxed) & P_VFS_IOPOLICY_IGNORE_CONTENT_PROTECTION);
+ }
+ 
+-/*
+- * The original kernel tests policy bit 0x8000, which has no definition and
+- * no setter in this kernel, so the policy is never in effect.
+- */
+ boolean_t
+-vfs_context_iopolicy_unassigned_0x8000(__unused vfs_context_t ctx)
+-{
+-	return false;
++vfs_context_is_strict_content_protection(vfs_context_t ctx)
++{
++	proc_t p = vfs_context_proc(ctx);
++
++	return p && (os_atomic_load(&p->p_vfs_iopolicy, relaxed) & P_VFS_IOPOLICY_STRICT_CONTENT_PROTECTION);
+ }
+ 
+ /*
+--- a/config/Private.exports
++++ b/config/Private.exports
+@@ -1134,7 +1134,7 @@
+ _vfs_context_skip_mtime_update
+ _vfs_context_allow_entitled_reserve_access
+ _vfs_context_ignores_content_protection
+-_vfs_context_iopolicy_unassigned_0x8000
++_vfs_context_is_strict_content_protection
+ _vfs_setdevvp
+ _vfs_devvp
+ _vfs_get_thread_fs_private

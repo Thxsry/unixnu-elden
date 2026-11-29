@@ -1,0 +1,111 @@
+{
+  "kernelcache_sha256": "26766ede824116440f25d3f21392e6a2882a02927643b9abdd7bf92215de2da4",
+  "root121_sha256": "c14f6655554a0ad72893bbac077250e45d0bd7e722ac9ff0d04aadf3e6bc6532",
+  "donor_path": "local-inputs/ipados-27.2.1-24B156/decompressed/kernelcache.im4p.decompressed",
+  "root121_path": "out/elden/ipados-27.2.1-24B156/elden-ufs_ipados27_display/kernel/kernel.macho",
+  "build": "24B156",
+  "deployment": "arm64e-apple-ios27.2",
+  "donor_collection_base": "0xfffffe0007004000",
+  "collection_slide": "0x1f000000000",
+  "kext": {
+    "identifier": "com.apple.iokit.IOGPUFamily",
+    "bundle_version": "162.16.1",
+    "uuid": "ee98ba29-2d20-3f06-ba18-06bf3ccc0895",
+    "donor_va": "0xfffffe00079a3240",
+    "root121_va": "0xfffffff0079a3240",
+    "text_bytes": 280604,
+    "original_text_sha256": "084ee9df09c384a8511877defac899231d87254ea6aa3a9ea85e0378ce1896df",
+    "dependency_closure": [
+      "com.apple.driver.AppleARMPlatform",
+      "com.apple.driver.AppleMobileFileIntegrity",
+      "com.apple.driver.ApplePMGR",
+      "com.apple.iokit.CoreAnalyticsFamily",
+      "com.apple.iokit.IOCryptoAcceleratorFamily",
+      "com.apple.iokit.IOGPUFamily",
+      "com.apple.iokit.IOReportFamily",
+      "com.apple.iokit.IOSlowAdaptiveClockingFamily",
+      "com.apple.iokit.IOStorageFamily",
+      "com.apple.iokit.IOSurface",
+      "com.apple.kec.corecrypto",
+      "com.apple.kext.CoreTrust",
+      "com.apple.kpi.bsd",
+      "com.apple.kpi.dsep",
+      "com.apple.kpi.iokit",
+      "com.apple.kpi.libkern",
+      "com.apple.kpi.mach",
+      "com.apple.kpi.private",
+      "com.apple.kpi.unsupported",
+      "com.apple.security.AppleImage4",
+      "com.apple.security.Image4"
+    ],
+    "chained_fixups_retained": 3597,
+    "chained_fixup_targets_rebound": 2017,
+    "root121_missing": [],
+    "root121_stubbed": []
+  },
+  "metaclass": "0xfffffe000bb97f20",
+  "instance_bytes": 136,
+  "virtual_entries": 168,
+  "metadata_overrides": [
+    0,
+    1,
+    7
+  ],
+  "operational_overrides": [],
+  "static_initializer": "0xfffffe000a1a5f8c",
+  "original_entry_sha256": {
+    "0xfffffe000a1a5f8c": "f4b73710c2154ddd9ed9ab23ddd6218bbd1e2822327e2b5ebf1b98d1dd25cce5",
+    "0xfffffe000a1a1068": "10b685e353724abd8574ce78a87687e2b10efe0f3920bc748bd031874b5cdb63",
+    "0xfffffe000a1a10a0": "a1877114c2a559fe7bb78db3b12962a1dc81c1a8313e665731187f3e5845258e",
+    "0xfffffe000a1a10d8": "a23143b81b91fa09707bd279e96da4f75ffb019fa68f8435fb4bd16ff3a3ec2e",
+    "0xfffffe000a1a10e0": "c2637d2368e731807498a777b4a5bbf4c40504669c0fc29e1ea14e809c179f8b",
+    "0xfffffe000a1a1148": "50afdd6350f4628603510319e3c3a5cf2bd87fb09338c0c109ecc23b67f0c459"
+  },
+  "vptr": "0xfffffe0008349b78",
+  "parent_vptr": "0xfffffe0007f1aff8",
+  "parent_metaclass": "0xfffffe000b983618",
+  "protected_compatible_constructor_aliases": [
+    "0xfffffe000a1a1068",
+    "0xfffffe000a1a10a0"
+  ],
+  "nondeleting_destructor": "0xfffffe000a1a10d8",
+  "nondeleting_vtable_entry": "0xfffffe000a1a10e0",
+  "get_meta_class": "0xfffffe000a1a1148",
+  "root121_rebound_imports": {
+    "__ZN11OSMetaClassC2EPKcPKS_j": {
+      "donor_slot": "0xfffffe000834dc60",
+      "donor_target": "0xfffffe000b42cdb0",
+      "root121_slot": "0xfffffff00834dc60",
+      "root121_target": "0xfffffff00b40dea4"
+    },
+    "__ZN9IOService10gMetaClassE": {
+      "donor_slot": "0xfffffe000834e268",
+      "donor_target": "0xfffffe000b983618",
+      "root121_slot": "0xfffffff00834e268",
+      "root121_target": "0xfffffff00b985660"
+    },
+    "__ZN9IOServiceC2EPK11OSMetaClass": {
+      "donor_slot": "0xfffffe000834df20",
+      "donor_target": "0xfffffe000b4c6674",
+      "root121_slot": "0xfffffff00834df20",
+      "root121_target": "0xfffffff00b488a68"
+    },
+    "__ZN9IOServiceD2Ev": {
+      "donor_slot": "0xfffffe000834df28",
+      "donor_target": "0xfffffe000b4c66cc",
+      "root121_slot": "0xfffffff00834df28",
+      "root121_target": "0xfffffff00b488ad0"
+    }
+  },
+  "donor_bindings": {
+    "__ZN15IOAcceleratorESC2EPK11OSMetaClass": "0xfffffe000a1a1068",
+    "__ZN15IOAcceleratorESD2Ev": "0xfffffe000a1a10d8",
+    "__ZN15IOAcceleratorES10gMetaClassE": "0xfffffe000bb97f20"
+  },
+  "fileset_bindings": {
+    "__ZN15IOAcceleratorESC2EPK11OSMetaClass": "0xfffffff00a1a1068",
+    "__ZN15IOAcceleratorESD2Ev": "0xfffffff00a1a10d8",
+    "__ZN15IOAcceleratorES10gMetaClassE": "0xfffffff00bb97f20"
+  },
+  "runtime_qualified": false
+}

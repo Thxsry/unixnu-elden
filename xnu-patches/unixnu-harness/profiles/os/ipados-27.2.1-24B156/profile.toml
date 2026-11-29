@@ -1,0 +1,132 @@
+["os"]
+"name" = "ipados-27.2.1-24B156"
+"arch" = "arm64e"
+"darwin" = "25.5.0"
+# Native bring-up on the same public XNU source used by the 27.0.1 profile.
+# The original 24B156 kernel reports Darwin 27.2 and xnu-13432.42.3.
+"xnu_version" = "12377.121.6"
+"xnu_revision" = "ac9718fb1af618d5ce8678d0dc6e8a58f252216f"
+# 12377 carries iokit/DriverKit; EXTERNAL_HEADERS/TrustCache comes from the last tag that ships it.
+"driverkit_tag" = "xnu-12377.121.6"
+"trustcache_tag" = "xnu-8796.101.5"
+"ios_version" = "27.2"
+"abi" = []
+
+
+["ipsw"]
+"url" = "https://updates.cdn-apple.com/2026FallFCS/02c18e38-cadb-4d4e-a754-96c00d73e8eb/iPad17,1,iPad17,2,iPad17,3,iPad17,4_27.2.1_24B156_Restore.ipsw"
+"product" = "iPad17,3"
+"version" = "27.2.1"
+"build" = "24B156"
+"device_class" = "j820ap"
+"chip_id" = 33090
+"board_id" = 12
+"fetch" = ["KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache"]
+
+
+["kernel"]
+
+["kernel"."prelink"]
+# Same fileset path as ipados-27.0.1-24A446. Experimental: --allow-missing sends unmatched
+# calls to the fileset-unmapped-call.patch reporting stub; the regression policy bounds what remains.
+"tool" = "kits/XnuPrelink/emit_prelink.py"
+"kernel" = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
+"kernelcache_sha256" = "26766ede824116440f25d3f21392e6a2882a02927643b9abdd7bf92215de2da4"
+# Not applied to MH_FILESET collections; kept for the static-prelink command shape.
+"slide" = "-0x1000000"
+regression_policy = "scripts/policies/ipados-27.2.1-24B156/prelink-regression.json"
+# AMFI wrapper that calls _initializeAppleMobileFileIntegrity and returns 0 (24A446: 0xfffffe00092551ac,
+# same 8-instruction body and the same -0x7b8 call distance in 24B156).
+"early_security_init" = "com.apple.driver.AppleMobileFileIntegrity=0xfffffe00092a1f10"
+"extra_args" = ["--fileset-reference", "build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf", "--allow-missing", "--split-text-const"]
+# The 24A446 root set + USB-C Host OTG Phase 2 (IOUSBHostFamily/AppleUSBXHCI/HID/MassStorage/SCSI) + lifs,
+# excluding AppleOnboardSerial & AppleSMC (saving ~1.54 MiB). com.apple.iokit.IONetworkingFamily stays dropped.
+"roots" = ["com.apple.AppleFSCompression.AppleFSCompressionTypeZlib", "com.apple.driver.AppleARMPlatform", "com.apple.driver.AppleARMWatchdogTimer", "com.apple.driver.AppleAudioClockLibs", "com.apple.driver.AppleEffaceableStorage", "com.apple.driver.AppleIISController", "com.apple.driver.AppleM2ScalerCSCDriver", "com.apple.driver.AppleMobileFileIntegrity", "com.apple.driver.ApplePMGR", "com.apple.driver.IODARTFamily", "com.apple.filesystems.apfs", "com.apple.iokit.CoreAnalyticsFamily", "com.apple.iokit.IOAVFamily", "com.apple.iokit.IOAudio2Family", "com.apple.iokit.IOCECFamily", "com.apple.iokit.IOCryptoAcceleratorFamily", "com.apple.iokit.IOGPUFamily", "com.apple.iokit.IOHDCPFamily", "com.apple.iokit.IOMobileGraphicsFamily", "com.apple.iokit.IOReportFamily", "com.apple.iokit.IOSlowAdaptiveClockingFamily", "com.apple.iokit.IOStorageFamily", "com.apple.iokit.IOSurface", "com.apple.kec.Libm", "com.apple.kec.corecrypto", "com.apple.kext.AppleMatch", "com.apple.kext.CoreTrust", "com.apple.security.AppleImage4", "com.apple.security.Image4", "com.apple.security.sandbox", "com.apple.iokit.IOHIDFamily", "com.apple.iokit.IOUSBHostFamily", "com.apple.driver.usb.AppleUSBXHCI", "com.apple.driver.usb.AppleUSBHostPlatformProperties", "com.apple.driver.AppleUSBHostMergeProperties", "com.apple.driver.usb.AppleUSBHostCompositeDevice", "com.apple.driver.usb.AppleUSBHub", "com.apple.driver.usb.IOUSBHostHIDDevice", "com.apple.iokit.IOUSBMassStorageDriver", "com.apple.iokit.IOSCSIArchitectureModelFamily", "com.apple.iokit.IOSCSIBlockCommandsDevice", "com.apple.filesystems.lifs", "!com.apple.driver.AppleOnboardSerial", "!com.apple.driver.AppleSMC"]
+
+
+["adt"]
+
+["adt"."root"]
+
+["adt"."root"."string"]
+"model" = "iPad17,3"
+"target-type" = "J820"
+"compatible" = "J820AP"
+
+
+["adt"."chosen"]
+
+["adt"."chosen"."string"]
+"osenvironment" = "main"
+"crypto-hash-method" = "sha2-384"
+
+
+["adt"."chosen"."u32"]
+# A Mac reads these two and chip-id over lockdown and looks them up in MobileDevice's device map. No match leaves the device class unknown,
+# which it reports as "a software update is required". The chip-id is the board's [payload.adt] chip_id.
+"board-id" = 12
+"security-domain" = 1
+"certificate-production-status" = 0
+"effective-production-status-ap" = 0
+"certificate-security-mode" = 1
+"effective-security-mode-sep" = 1
+"amfi-only-platform-code" = 1
+
+
+# Apple sources of the macOS 26.5 release that pairs with xnu-12377.121.6.
+# Public source interfaces; these pins do not qualify the stripped iPadOS family ABI.
+[[source]]
+name = "IOStorageFamily"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/IOStorageFamily.git"
+ref = "IOStorageFamily-337.100.1"
+commit = "7edb88fbae296fb7c8ce2f64e115e116e566d51c"
+
+[[source]]
+name = "IOHIDFamily"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/IOHIDFamily.git"
+ref = "IOHIDFamily-2238.120.5"
+commit = "e31e90a24c27ad6cbe981650d12a1a4124065b03"
+
+[[source]]
+name = "libplatform"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/libplatform.git"
+ref = "libplatform-375.120.2"
+commit = "b7ed7cf5cf7dd12b98672435db2225a860f199d8"
+
+[[source]]
+name = "libdispatch"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/libdispatch.git"
+ref = "libdispatch-1542.100.32"
+commit = "701f4d1a24ae9c6863901bbbb22624b7d1b87321"
+
+[[source]]
+name = "AvailabilityVersions"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/AvailabilityVersions.git"
+ref = "AvailabilityVersions-157.2"
+commit = "149b1777f3e8c2133042d8e188f72e3adf6a7110"
+
+[[source]]
+name = "libpthread"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/libpthread.git"
+ref = "libpthread-539.100.4"
+commit = "1f4f5265b319111142f1bf3a27d4484ef5a98314"
+
+[userdata]
+# Disk images of this OS, in window order; the device sets the partition geometry.
+windows = [{ name = "OS", component = "OS" }, { name = "SystemOS", component = "Cryptex1,SystemOS", optional = true }]
+
+[root]
+# Identities and bytes read back from the two 24B156 APFS images.
+os_volume_uuid = "B2699B82-5727-43D2-A1F3-B1E5FF359056"
+os_image_sha256 = "dcdf9a2076f807f4b447ab859711f91f0b2b202ba094d097f5aed9574d8ba42a"
+systemos_volume_uuid = "A3C68347-F1AD-4BF6-A519-45D60E6466F3"
+systemos_image_sha256 = "7251f75d3b4d4dff601587f15cc4b3e0d6a0b468566bf81fc3cad8e73448c65c"
+
+[payload.adt]
+root_match_volume_uuid = "B2699B82-5727-43D2-A1F3-B1E5FF359056"

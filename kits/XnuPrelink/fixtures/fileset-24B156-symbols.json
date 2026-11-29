@@ -1,0 +1,1198 @@
+{
+  "inputs": {
+    "kernelcache_sha256": "26766ede824116440f25d3f21392e6a2882a02927643b9abdd7bf92215de2da4",
+    "entry": "com.apple.kernel"
+  },
+  "functions": [
+    {
+      "original": "0xfffffe000b004290",
+      "original_size": 520,
+      "original_sha256": "eaeefa98f8673faaa1cca59002f7d1b9c91b5672102d4831aae2658a17ebb1dc",
+      "native_symbol": "_ifnet_dequeue_multi",
+      "evidence": "IONetworkingFamily import. Same-build A15 argument flow and bsd/net/dlil.c agree on the packet-limit / service-class ABI and dequeue bound."
+    },
+    {
+      "original": "0xfffffe000b0046a0",
+      "original_size": 736,
+      "original_sha256": "1348819e148d742d528934bfe1badef57874cb7b80e65429edd610604fe0e218",
+      "native_symbol": "_ifnet_dequeue_service_class_multi",
+      "evidence": "IONetworkingFamily import. Same-build A15 argument flow and bsd/net/dlil.c agree on the packet-limit / service-class ABI and dequeue bound."
+    },
+    {
+      "original": "0xfffffe000b013b0c",
+      "original_size": 260,
+      "original_sha256": "89d43c1c4eab43c9f45128774789dab7a46511ce04c75471f8760001c3e7bf26",
+      "native_symbol": "_ether_del_proto",
+      "evidence": "IONetworkingFamily import. The existing same-donor KDK-assisted comparison identifies the entry; the argument flow and original KPI/IOKit wrapper agree with the named unique native function."
+    },
+    {
+      "original": "0xfffffe000b01486c",
+      "original_size": 68,
+      "original_sha256": "1448d43eebcb1eb500943876c4da31276f3361e4001f807e8e9ab4e97684e4d4",
+      "native_symbol": "_ether_frameout",
+      "evidence": "IONetworkingFamily import. The existing same-donor KDK-assisted comparison identifies the entry; the argument flow and original KPI/IOKit wrapper agree with the named unique native function."
+    },
+    {
+      "original": "0xfffffe000b014b38",
+      "original_size": 88,
+      "original_sha256": "07d0195009b7c5c67d87a42de46c668446d2d4dc8ddf860620da839dc8f87d3d",
+      "native_symbol": "_ether_check_multi",
+      "evidence": "IONetworkingFamily import. The existing same-donor KDK-assisted comparison identifies the entry; the argument flow and original KPI/IOKit wrapper agree with the named unique native function."
+    },
+    {
+      "original": "0xfffffe000b053f88",
+      "original_size": 32,
+      "original_sha256": "5ace3d711537746932f4ecd9ec5eda3ae446acd0527cfce1a6cabd65a7ba91e5",
+      "native_symbol": "_ifnet_set_mtu",
+      "evidence": "IONetworkingFamily import. The existing same-donor KDK-assisted comparison identifies the entry; the argument flow and original KPI/IOKit wrapper agree with the named unique native function."
+    },
+    {
+      "original": "0xfffffe000b053fa8",
+      "original_size": 16,
+      "original_sha256": "ade3444a7be38deccecdce7a96ca330a5accf1dd4e4dedc9a6d48c678e49bc2e",
+      "native_symbol": "_ifnet_mtu",
+      "evidence": "IONetworkingFamily import. The existing same-donor KDK-assisted comparison identifies the entry; the argument flow and original KPI/IOKit wrapper agree with the named unique native function."
+    },
+    {
+      "original": "0xfffffe000b053fc8",
+      "original_size": 32,
+      "original_sha256": "01853cd7659510177e4442c656dbdeab51e9e05376e1a9b5da17715198a988bc",
+      "native_symbol": "_ifnet_set_addrlen",
+      "evidence": "IONetworkingFamily import. The existing same-donor KDK-assisted comparison identifies the entry; the argument flow and original KPI/IOKit wrapper agree with the named unique native function."
+    },
+    {
+      "original": "0xfffffe000b053fe8",
+      "original_size": 16,
+      "original_sha256": "e8bae2b9dcf2ea07f3c74639e96c7ee69c075a1925a7410dd1f2b754f0ffdd24",
+      "native_symbol": "_ifnet_addrlen",
+      "evidence": "IONetworkingFamily import. The existing same-donor KDK-assisted comparison identifies the entry; the argument flow and original KPI/IOKit wrapper agree with the named unique native function."
+    },
+    {
+      "original": "0xfffffe000b053ff8",
+      "original_size": 32,
+      "original_sha256": "27ea449f992ed634c6c6bffaf3ca1aca7fbf6973b2f3b0c2e02d4807eb73dac6",
+      "native_symbol": "_ifnet_set_hdrlen",
+      "evidence": "IONetworkingFamily import. The existing same-donor KDK-assisted comparison identifies the entry; the argument flow and original KPI/IOKit wrapper agree with the named unique native function."
+    },
+    {
+      "original": "0xfffffe000b054018",
+      "original_size": 16,
+      "original_sha256": "e37d5a15dee5750ce2254bf8715a2f7bc584f847db6999142d73c5171f60be41",
+      "native_symbol": "_ifnet_hdrlen",
+      "evidence": "IONetworkingFamily import. The existing same-donor KDK-assisted comparison identifies the entry; the argument flow and original KPI/IOKit wrapper agree with the named unique native function."
+    },
+    {
+      "original": "0xfffffe000b054058",
+      "original_size": 56,
+      "original_sha256": "bfec976f9e55aa9880d88119d2068a6b1b62a86ca38244cd27dc2f9165dd0619",
+      "native_symbol": "_ifnet_set_baudrate",
+      "evidence": "IONetworkingFamily import. The existing same-donor KDK-assisted comparison identifies the entry; the argument flow and original KPI/IOKit wrapper agree with the named unique native function."
+    },
+    {
+      "original": "0xfffffe000b2f471c",
+      "original_size": 16,
+      "original_sha256": "93e2981462c2821d47fbfaff18e8793719c582e5b2f73601bf22ba9476eddf88",
+      "native_symbol": "_mbuf_data",
+      "evidence": "IONetworkingFamily import. The existing same-donor KDK-assisted comparison identifies the entry; the argument flow and original KPI/IOKit wrapper agree with the named unique native function."
+    },
+    {
+      "original": "0xfffffe000b2f47ec",
+      "original_size": 104,
+      "original_sha256": "285c9b9309942b3c4735e49887e8763b8621a032c6359ba78ac586e4dcb03b86",
+      "native_symbol": "_mbuf_setdata",
+      "evidence": "IONetworkingFamily import. The existing same-donor KDK-assisted comparison identifies the entry; the argument flow and original KPI/IOKit wrapper agree with the named unique native function."
+    },
+    {
+      "original": "0xfffffe000b2f494c",
+      "original_size": 52,
+      "original_sha256": "02c65eb7a791b56b4011e5f97c25b7912e7c04174124180fe4acb0ce83f58d73",
+      "native_symbol": "_mbuf_data_to_physical",
+      "evidence": "IONetworkingFamily import. The existing same-donor KDK-assisted comparison identifies the entry; the argument flow and original KPI/IOKit wrapper agree with the named unique native function."
+    },
+    {
+      "original": "0xfffffe000b2f5c6c",
+      "original_size": 284,
+      "original_sha256": "96d7010798363d8f3d7bb9b0bc877deb603a9a7962f39e1f826ccec523cf6ec3",
+      "native_symbol": "_mbuf_add_drvaux",
+      "evidence": "IONetworkingFamily import. The existing same-donor KDK-assisted comparison identifies the entry; the argument flow and original KPI/IOKit wrapper agree with the named unique native function."
+    },
+    {
+      "original": "0xfffffe000b507b94",
+      "original_size": 36,
+      "original_sha256": "e4496bb2cf24a404f946b6a1692b6c796e41dc2dfe1f2b367c37da3f486a73a6",
+      "native_symbol": "__ZN21IONaturalMemoryCursor13outputSegmentEN14IOMemoryCursor15PhysicalSegmentEPvj",
+      "evidence": "IONetworkingFamily import. The existing same-donor KDK-assisted comparison identifies the entry; the argument flow and original KPI/IOKit wrapper agree with the named unique native function."
+    },
+    {
+      "original": "0xfffffe000b508218",
+      "original_size": 48,
+      "original_sha256": "f463b21760255a97dfb4dc84eabaa125220667c5510cd2e8d3aa9b4eeed7270f",
+      "native_symbol": "__ZN17IOBigMemoryCursor13outputSegmentEN14IOMemoryCursor15PhysicalSegmentEPvj",
+      "evidence": "IONetworkingFamily import. The existing same-donor KDK-assisted comparison identifies the entry; the argument flow and original KPI/IOKit wrapper agree with the named unique native function."
+    },
+    {
+      "original": "0xfffffe000b5088a8",
+      "original_size": 40,
+      "original_sha256": "144701ecdf7bee40c281ee32673456b111c86da56a1a390fb14af000070a6a60",
+      "native_symbol": "__ZN20IOLittleMemoryCursor13outputSegmentEN14IOMemoryCursor15PhysicalSegmentEPvj",
+      "evidence": "IONetworkingFamily import. The existing same-donor KDK-assisted comparison identifies the entry; the argument flow and original KPI/IOKit wrapper agree with the named unique native function."
+    },
+    {
+      "original": "0xfffffe000b5b10a0",
+      "original_size": 72,
+      "original_sha256": "7a4c4716ea841a22a87c665aa1a26aeebed66aeecb86d3766c389ae1c54cea5b",
+      "native_symbol": "__ZN14IOPMrootDomain17createPMAssertionEyjP9IOServicePKc",
+      "evidence": "IONetworkingFamily import. The existing same-donor KDK-assisted comparison identifies the entry; the argument flow and original KPI/IOKit wrapper agree with the named unique native function."
+    },
+    {
+      "original": "0xfffffe000b003fcc",
+      "original_size": 708,
+      "original_sha256": "43ebbf586ceeff5b95ce678bd7c6f72ab41332b08ae04fcbcf00b6a7f0367f30",
+      "native_symbol": "_ifnet_dequeue_service_class",
+      "evidence": "The stock 24B156 entry imported by IONetworkingFamily takes ifp/sc/mbuf**, checks the exact MBUF_SC values, obtains an ifnet I/O reference, dequeues one packet with the 0x100000 byte limit, releases the reference, fills the mbuf output and adds the interface crumb. This is ifnet_dequeue_service_class in bsd/net/dlil.c; the current native kernel has one defined symbol of that name."
+    },
+    {
+      "original": "0xfffffe000ad48684",
+      "original_size": 12,
+      "original_sha256": "d81a6809f44fa6dc4b5926986d74ff6c7aeec7cd278ab31bae93d2b5b4d2a2da",
+      "native_symbol": "_mach_continuous_time",
+      "evidence": "24A446 reviewed function 0xfffffe000acf4500 has the unique pinned name _mach_continuous_time. Both donor builds retain the same unique complete body, and every immediate branch stays inside the body. The body has no PC-relative address loads. The native image has a single defined function for this symbol."
+    },
+    {
+      "original": "0xfffffe000ad50550",
+      "original_size": 100,
+      "original_sha256": "32a4664a24d16140e97e8d3a551c1175bc036984a45a7ce2212cfd3954fd19fc",
+      "native_symbol": "_kdp_register_callout",
+      "evidence": "24A446 reviewed symbol _kdp_register_callout at 0xfffffe000acfc3a4 has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000ada0b5c",
+      "original_size": 312,
+      "original_sha256": "d3c589a48c3436db85b1d6d238fe72d862f54f81db89bd5b0079ca704818febc",
+      "native_symbol": "_lck_rw_gate_destroy",
+      "evidence": "Reviewed 24A446 0xfffffe000ad4b790 and named KDK wrapper accept the gate in x1, check tag bits at +0x10, reject an allocated gate and enforce owner/waiter restrictions. Native tail-calls gate_destroy with the same gate flags and layout."
+    },
+    {
+      "original": "0xfffffe000ada0df0",
+      "original_size": 308,
+      "original_sha256": "0e5b921032a350c79301ad1d3b0647c20e6b9d33e230201925c5394e7b855be1",
+      "native_symbol": "_lck_rw_gate_try_close",
+      "evidence": "The stock wrapper checks gate flags at x1 + 0x10 and tries to claim the holder through x1. The 308-byte body matches the argument behavior of the reviewed 24A446 lck_rw_gate_try_close wrapper. The native wrapper accepts (lock, gate) and calls gate_try_close with the gate."
+    },
+    {
+      "original": "0xfffffe000ada0f24",
+      "original_size": 284,
+      "original_sha256": "3a09339ffd1196f76075f90a675dd0ac21287594167ad2ef3763da8d2cf88383",
+      "native_symbol": "_lck_rw_gate_close",
+      "evidence": "This 284-byte wrapper follows lck_rw_gate_try_close and checks the gate at x1 + 0x10 before claiming its holder through x1. APFS import 0xfffffe00084ba2f0 targets this wrapper and passes (lock, gate). The earlier reference-order binding to gate_close made APFS pass the rw lock as the gate during its first root lookup on Elden."
+    },
+    {
+      "original": "0xfffffe000ada220c",
+      "original_size": 308,
+      "original_sha256": "a110824f8de6d4bc4ddea9778fa4df35c0d22a87ab9dd65cdaedcb7bb995f578",
+      "native_symbol": "_lck_mtx_gate_try_close",
+      "evidence": "Reviewed 24A446 0xfffffe000ad4ce40 and named KDK wrapper accept the gate in x1, validate it, claim ownership and return KERN_SUCCESS or KERN_FAILURE. Native checks the mutex then invokes gate_try_close with matching flag layout and an atomic holder claim."
+    },
+    {
+      "original": "0xfffffe000ada2340",
+      "original_size": 284,
+      "original_sha256": "f4d2dee2ed291c66c8e4b89e5d52a7aa9ab5c3de0409cce9c8de1b9509d9ce07",
+      "native_symbol": "_lck_mtx_gate_close",
+      "evidence": "24B156 AppleImage4 invokes stub 0xfffffe0009085a08 with mutex and gate, in the same instruction and argument sequence as 24A446 stub 0xfffffe000903a738 to reviewed 0xfffffe000ad4cf74. Both validate the x1 gate and wait on contention. Native uses its mutex and gate checks then tail-calls blocking gate_close."
+    },
+    {
+      "original": "0xfffffe000ada6df8",
+      "original_size": 56,
+      "original_sha256": "fc40ae160d329d2103fe9e9278509ed29d360daa7f457b36a61ddb3db9e4b7d4",
+      "native_symbol": "_printf",
+      "evidence": "24A446 reviewed symbol _printf at 0xfffffe000ad51994 has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000ada6f78",
+      "original_size": 36,
+      "original_sha256": "7a7c5dafbe7f84f5eda81981230c2cb2c4a3432432ec2a1be3192f236a9eb51f",
+      "native_symbol": "_vprintf",
+      "evidence": "24A446 reviewed symbol _vprintf at 0xfffffe000ad51b14 has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000ada93c4",
+      "original_size": 832,
+      "original_sha256": "31c54fe6f42ab249d8ab5b08017f4eac04d4b51e8568b8f603603ea6f50dc0ae",
+      "native_symbol": "_processor_info",
+      "evidence": "Same-UUID KDK names this five-register ABI with matching basic and load selector and count guards. 24B156 AppleARMWatchdogTimer call at 0xfffffe000874da90 passes flavor 1, separate host/info/count outputs and count five, matching native PROCESSOR_BASIC_INFO."
+    },
+    {
+      "original": "0xfffffe000adc3668",
+      "original_size": 860,
+      "original_sha256": "64b80d1fc43f5c40ce4de5835ab9bea967bc47717757beefdf958f9329803975",
+      "native_symbol": "_sched_disable_acc_rail",
+      "evidence": "Named KDK plus source identify the two-argument die/cluster routine. Original and native validate and clear the required-online PMGR mask under the scheduler core lock and wake the asynchronous update thread using their own scheduler state."
+    },
+    {
+      "original": "0xfffffe000adc9f88",
+      "native_symbol": "_smr_leave",
+      "original_sha256": "9587700e88f2de99e19dd2097fd63ee75d18e323a16e501f05c71354e65b9441",
+      "original_size": 80,
+      "evidence": "26B131 has the same complete 80-byte operation modulo build-local offsets and control-flow relocations. 24B156 releases the per-CPU read sequence using an STLR zero store at the 128-byte stride and then re-enables preemption. Native osfmk/kern/smr.c:684 implements the same void(smr_t) operation and uses the native preemption and per-CPU access primitives. APFS thunk reads its own import slot 0xfffffe00084ba510 and pairs it with smr_enter, whose original target is already bound.",
+      "validation": {
+        "native_address": "0xfffffff007353604",
+        "native_size": 128,
+        "native_function_sha256": "22b4d4ffdf2cb3a91e2e2a0f51bc7993a10a6d87e106ace69e35fea89e6365e7",
+        "kdk_symbol": "_smr_leave",
+        "kdk_address": "0xfffffe00073fc364",
+        "kdk_function_sha256": "c3abc904c73226a287e52460e2df22f774e59041673d5793b0af2a829983293d",
+        "strict_baseline_missing_by_consumer": {
+          "com.apple.filesystems.apfs": 1
+        }
+      }
+    },
+    {
+      "original": "0xfffffe000add5cc0",
+      "original_size": 12,
+      "original_sha256": "3432f29aac3e853b6e0d7137fc4847657d9090733766ec83091d1194104842e8",
+      "native_symbol": "_task_is_privileged",
+      "evidence": "24A446 reviewed function 0xfffffe000ad80834 has the unique pinned name _task_is_privileged. Both donor builds retain the same unique complete body, and every immediate branch stays inside the body. The body has no PC-relative address loads. The native image has a single defined function for this symbol."
+    },
+    {
+      "original": "0xfffffe000ade4af0",
+      "original_size": 144,
+      "original_sha256": "e5baf705efe78df5a100ead92c3d787f313b32a053b0553122dd742c8166cfc7",
+      "native_symbol": "_task_reference_external",
+      "evidence": "Reviewed 24A446 external retain 0xfffffe000ad8f628 matches the entire normalized 144-byte wrapper and the same five kext consumers. Native uses task_reference_grp with the external group and retains task validation and atomic increment. The release KDK has two otherwise-identical internal and external bodies."
+    },
+    {
+      "original": "0xfffffe000ade95f0",
+      "original_size": 16,
+      "original_sha256": "486f0d0485670e933a6986389c215972ab15ae46a265bfa627f24f6f43ee3ab1",
+      "native_symbol": "_thread_tid",
+      "evidence": "Named KDK and native both match the donor's unique zero-on-null thread getter instruction for instruction apart from thread_id field displacement."
+    },
+    {
+      "original": "0xfffffe000adea364",
+      "original_size": 84,
+      "original_sha256": "15e9c81465efac6623f23e50ec9ccfe028aa75f4b8d009b2ad9962c2639727a8",
+      "native_symbol": "_thread_set_allocation_name",
+      "evidence": "KDK and donor authenticate the thread kernel-state pointer with discriminator 0x6d42, conditionally assign at +0xc0 only for a null new or old name, and return the previous name. Native authenticates its state and preserves those conditions and return value."
+    },
+    {
+      "original": "0xfffffe000ae11150",
+      "original_size": 16,
+      "original_sha256": "8d9d5229bb16beb4bde6c314115f5f8b3200d9140c9c9eb729fa5f5159dbd1e9",
+      "native_symbol": "_get_task_pidsuspended",
+      "evidence": "24A446 reviewed function 0xfffffe000adbbc24 has the unique pinned name _get_task_pidsuspended. Both donor builds retain the same unique complete body, and every immediate branch stays inside the body. The body has no PC-relative address loads. The native image has a single defined function for this symbol."
+    },
+    {
+      "original": "0xfffffe000ae1250c",
+      "original_size": 60,
+      "original_sha256": "c6809ae34a7485924c9b25fd7ad35a8c020fc5fe1fa1f91eec5644caf46f45d1",
+      "native_symbol": "_mach_to_bsd_errno",
+      "evidence": "24A446 reviewed symbol _mach_to_bsd_errno at 0xfffffe000adbcfe0 has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000ae56b78",
+      "original_size": 140,
+      "original_sha256": "b8a380ef0e932ae5858104fc1a5c2618c5f445efef24b47006f5dbb657d16f6a",
+      "native_symbol": "_vm_kernel_addrhide",
+      "evidence": "24A446 reviewed symbol _vm_kernel_addrhide at 0xfffffe000ae013bc has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000ae59b70",
+      "original_size": 680,
+      "original_sha256": "dd554510f3875d8a9be14a4f8843cca84ec2556dc490a1bacacaed8c97f7b3c1",
+      "native_symbol": "_vm_map_copy_discard",
+      "evidence": "Reviewed 24A446 0xfffffe000ae043a4, KDK, donor and native share the Invalid vm_map_copy_t diagnostic, required-copy validation, entry-list draining and kernel-buffer/copy frees. Native consumes a copy object from native VM routines and validates it against its own allocator."
+    },
+    {
+      "original": "0xfffffe000ae6067c",
+      "original_size": 36,
+      "original_sha256": "2f6fec562b8d4b942dbabb093a78571b830b4bdf3e9034964852bb7ddac7fbe5",
+      "native_symbol": "_vm_map_page_mask",
+      "evidence": "24A446 reviewed function 0xfffffe000ae0aeb4 has the unique pinned name _vm_map_page_mask. Both donor builds retain the same unique complete body, and every immediate branch stays inside the body. The body has no PC-relative address loads. The native image has a single defined function for this symbol."
+    },
+    {
+      "original": "0xfffffe000ae65b14",
+      "original_size": 20,
+      "original_sha256": "adc5f6f6f0d2c6c32ce51521ca45e1ea67067c8a8f4598e59f7da541fef87a9a",
+      "native_symbol": "_vm_map_copyin",
+      "evidence": "24A446 reviewed symbol _vm_map_copyin at 0xfffffe000ae1024c has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000ae6a614",
+      "original_size": 32,
+      "original_sha256": "5fb51dd740f43c93bdf2a80fe754b033423025c869862799b89c4b5b92f72325",
+      "native_symbol": "_vm_map_page_size",
+      "evidence": "Exact same 32 raw bytes as UUID-matched KDK named vm_map_page_size at 0xfffffe000749e040. Both implement the source vm_map_page_size contract returning 1 << vm_map_page_shift(map), falling back to system page shift for null. Native uses its own vm_map structure layout and fallback PAGE_SHIFT_CONST."
+    },
+    {
+      "original": "0xfffffe000ae94bcc",
+      "original_size": 44,
+      "original_sha256": "bc74c5dddea0fba3483910e52839bb71601ab89dbf3f4b14b63eb85d28acc4c8",
+      "native_symbol": "_upl_page_present",
+      "evidence": "24A446 reviewed function 0xfffffe000ae462d0 has the unique pinned name _upl_page_present. Both donor builds retain the same unique complete body, and every immediate branch stays inside the body. The body has no PC-relative address loads. The native image has a single defined function for this symbol."
+    },
+    {
+      "original": "0xfffffe000ae9c06c",
+      "original_size": 56,
+      "original_sha256": "f1af82d101a3cacbfbc14ce825902314c70e6f3d1ad52658a000d193bb6e36d3",
+      "native_symbol": "_upl_dirty_page",
+      "evidence": "24A446 reviewed function 0xfffffe000ae462fc has the unique pinned name _upl_dirty_page. Both donor builds retain the same unique complete body, and every immediate branch stays inside the body. The body has no PC-relative address loads. The native image has a single defined function for this symbol."
+    },
+    {
+      "original": "0xfffffe000ae9c0a4",
+      "original_size": 60,
+      "original_sha256": "0c1008028891282d605d4c849d5df26b495a581d2026d819f28ccdf546388839",
+      "native_symbol": "_upl_valid_page",
+      "evidence": "24A446 reviewed function 0xfffffe000ae3ee30 has the unique pinned name _upl_valid_page. Both donor builds retain the same unique complete body, and every immediate branch stays inside the body. The body has no PC-relative address loads. The native image has a single defined function for this symbol."
+    },
+    {
+      "original": "0xfffffe000aed9b3c",
+      "original_size": 68,
+      "original_sha256": "ead6dc0c113a97093c78482605e0e0fa6b0903d412a1a6c1477575935ca2a2c9",
+      "native_symbol": "___memcpy_chk",
+      "evidence": "Unique normalized donor and KDK bodies compare requested copy size against checked object size, call memcpy if valid and use the same identifying panic diagnostic otherwise. Native source and emitted code preserve the check and abort behavior."
+    },
+    {
+      "original": "0xfffffe000af13c04",
+      "original_size": 352,
+      "original_sha256": "0cffc690528df0a94c0cf01084754e2f30e9530d86844be11c006f8c8a72b76d",
+      "native_symbol": "_ml_arm_sleep",
+      "evidence": "Donor loop traverses CpuDataEntries, waits for 0x5553 sleep tokens, records wake time, stamps sleep state 0xce55, calls serial_go_to_sleep and arm64_prepare_for_sleep then enters a nonreturning sleep loop. UUID-matched KDK ml_arm_sleep at 0xfffffe000754b470 shows the same operations and callees with its own SoC configuration. The native symbol has the same nonreturning interface described in osfmk/arm64/cpu.c and supplies the native platform implementation."
+    },
+    {
+      "original": "0xfffffe000af14e58",
+      "original_size": 84,
+      "original_sha256": "c0a5abef3fafcb87e88e1459ed8d0875c15e73819e2df8be142b123f69106a01",
+      "native_symbol": "_cpu_to_processor",
+      "evidence": "24A446 reviewed symbol _cpu_to_processor at 0xfffffe000aebde90 has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000af14eac",
+      "original_size": 16,
+      "original_sha256": "7a19bae6d03d743d2533c0a4a80daae82d83cc1f203fead056edf43aaab50ae4",
+      "native_symbol": "_cpu_number",
+      "evidence": "Named KDK matches the unique donor getter except for the CPU halfword displacement from the current thread. Native cpu_number uses current_act and the corresponding native machine.cpu_number field."
+    },
+    {
+      "original": "0xfffffe000af14ebc",
+      "original_size": 16,
+      "original_sha256": "2edefe2d782d7eca5154dc2d28c28d72403531a525acb67c9a58b70748a0482f",
+      "native_symbol": "_ml_get_wake_timebase",
+      "evidence": "Exact normalized 16-byte leaf alias across donor, UUID-matched KDK 0xfffffe000754c810 and native. Reads the 64-bit wake_abstime variable corresponding to osfmk/arm/cpu_common.c ml_get_wake_timebase(void); all resolve the same semantic datum."
+    },
+    {
+      "original": "0xfffffe000af1cfa8",
+      "original_size": 72,
+      "original_sha256": "70c01cf568a210d3abd5353036159dfac4da5df7290c552ff007139d1bec104c",
+      "native_symbol": "_ml_stack_remaining",
+      "evidence": "KDK and donor check the same 16 KiB interrupt stack interval and return the distance to either stack bottom. Native source computes the same distances using native thread and CPU layouts and a configuration-specific SPTM red zone."
+    },
+    {
+      "original": "0xfffffe000af1d664",
+      "original_size": 60,
+      "original_sha256": "b2abba24172aa23b5c8b4a6573d9aa3f23a7a0a65a3328d891d0ff84d882bac8",
+      "native_symbol": "_ml_cpu_signal",
+      "evidence": "24A446 reviewed function 0xfffffe000aec669c has the unique pinned name _ml_cpu_signal. Both donor builds retain the same unique complete body, and every immediate branch stays inside the body. The body has no PC-relative address loads. The native image has a single defined function for this symbol."
+    },
+    {
+      "original": "0xfffffe000af1d8b8",
+      "original_size": 12,
+      "original_sha256": "aff4a75f0d212d486d017c8d97110d534bb110f461d01315abddea98305ba5e1",
+      "native_symbol": "_OSSynchronizeIO",
+      "evidence": "Exact raw 12-byte bti c; dsb sy; ret sequence matches 24A reviewed OSSynchronizeIO at 0xfffffe000aec68f0, UUID-matched KDK named symbol at 0xfffffe000755676c and native. This is the ARM64 implementation of the named XNU interface in machine_routines.c."
+    },
+    {
+      "original": "0xfffffe000af1ee20",
+      "original_size": 92,
+      "original_sha256": "584e96b210ccd9d5b64bdf17279506d63b2d9659d825d4b96b033b64b3b0de68",
+      "native_symbol": "_ml_get_cpu_number",
+      "evidence": "24A446 reviewed symbol _ml_get_cpu_number at 0xfffffe000aec7e58 has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000af1ee7c",
+      "original_size": 124,
+      "original_sha256": "73cc9e443efb6efbec9e1018f99e90a089bf243de21f32c705df2728dda66667",
+      "native_symbol": "_ml_get_cluster_number",
+      "evidence": "24A446 reviewed symbol _ml_get_cluster_number at 0xfffffe000aec7eb4 has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000af1eef8",
+      "original_size": 92,
+      "original_sha256": "83ae23b1f84bf9d0da7a62a2d8040a364e70fcd7adad8acd7c918b9a93566090",
+      "native_symbol": "_ml_get_cpu_number_local",
+      "evidence": "24A446 reviewed symbol _ml_get_cpu_number_local at 0xfffffe000aec7f30 has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000af1ef54",
+      "original_size": 128,
+      "original_sha256": "a57dd1546cdf72a3c33ce16c09601e9dc40fb87fb83c9bc7c5e26cbb2a858881",
+      "native_symbol": "_ml_get_cluster_number_local",
+      "evidence": "24A446 reviewed symbol _ml_get_cluster_number_local at 0xfffffe000aec7f8c has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000af59364",
+      "original_size": 148,
+      "original_sha256": "8fcfbd460c2f8e9317045684cb87c1dc27c924c6125008c54ca025841e3ed2a3",
+      "native_symbol": "_buf_bawrite",
+      "evidence": "The complete 24B156 function uses the unique buf_bawrite string, waits for outstanding writes on the vnode with a limit of 15, sets B_ASYNC on the input buf_t, then dispatches through the vnode op descriptor whose chained vdesc_name is vnop_bwrite. The identified 26B131 and native bsd/vfs/vfs_bio.c:2715 functions execute the same one-parameter operation. Native code calls its existing authenticated VNOP_BWRITE implementation.",
+      "validation": {
+        "native_address": "0xfffffff007579084",
+        "native_size": 104,
+        "native_function_sha256": "d9ebdcd95152f87d099c2b5feca44aa5a5ef21a5ca5ee81c91d9efda69f8c3cd",
+        "kdk_address": "0xfffffe00075eb1a4",
+        "kdk_function_sha256": "341eff2508187b0f08ae5ea39f5c1e907a7c516893b89e055c4f3836e97eb4ba",
+        "strict_baseline_missing_by_consumer": {
+          "com.apple.filesystems.apfs": 1
+        }
+      }
+    },
+    {
+      "original": "0xfffffe000af613bc",
+      "original_size": 100,
+      "original_sha256": "eae23cfa8d529697d68067a7d5433ddf40900e905e94339a25435f067d35ecd4",
+      "native_symbol": "_cluster_max_io_size",
+      "evidence": "24A446 reviewed function 0xfffffe000af0a218 has the unique pinned name _cluster_max_io_size. Both donor builds retain the same unique complete body, and every immediate branch stays inside the body. The body has no PC-relative address loads. The native image has a single defined function for this symbol."
+    },
+    {
+      "original": "0xfffffe000af696f8",
+      "native_symbol": "_cluster_update_range",
+      "original_sha256": "32674fc7c9396a47e0ccfa4ce878034fd7f144d87d41dd939c9597348bd5a652",
+      "original_size": 372,
+      "evidence": "24B156 and UUID-paired KDK 26B131 _cluster_update_range_with_callback have identical normalized complete bodies. The existing native Darwin 26 KPI takes the same six arguments and invokes the same int(vnode_t, off_t, off_t, off_t, off_t, off_t, void *) callback signed with discriminator 0x8b37. The sole 24B156 APFS caller signs its callback with 0x8b37. The callback computes VM ranges and page counts from the imported _PAGE_SHIFT_CONST, already mapped to the exact variable used by the native KPI. The 64 MiB segmentation, offset/length/fsize validation, callback-error propagation, and deferred-writeback update on success all agree in the caller range. Native source uses the local VM page size and the local writebehind synchronization implementation. Existing macOS profile carries a wrapper by the donor name for this same function. See cluster-update-range-ABI.md for limits and tested provenance.",
+      "validation": {
+        "native_address": "0xfffffff0075863dc",
+        "native_size": 672,
+        "native_function_sha256": "28532d902de9eecf5dd58a40582dfdd545bde1a204dccb915467729bcb12b99b",
+        "kdk_symbol": "_cluster_update_range_with_callback",
+        "kdk_address": "0xfffffe00075fbad4",
+        "kdk_function_sha256": "c282864a2c2f27aa76635c762f907ce55824cf569de83466ccffd0f6860accaa",
+        "strict_baseline_missing_by_consumer": {
+          "com.apple.filesystems.apfs": 1
+        }
+      }
+    },
+    {
+      "original": "0xfffffe000af7c2f4",
+      "original_size": 12,
+      "original_sha256": "29a3d38acb8a600e9719f081fad28d27a3bb22e4b4d88cbbf6894ca8e48a25eb",
+      "native_symbol": "_vnode_lookup",
+      "evidence": "The complete 12-byte 24B156 wrapper matches the exact 26B131 symbol after branch relocation. Both set x4 to zero and tail-call independently identified _vnode_lookupat. Native bsd/vfs/vfs_subr.c:7802 emits the same wrapper and supplies NULLVP for the start vnode.",
+      "validation": {
+        "native_address": "0xfffffff007596618",
+        "native_size": 12,
+        "native_function_sha256": "f5c75cb10c128ce5feea3d0cfc0432b7d64ace51ac79041d5f627ae1a8aebfde",
+        "kdk_address": "0xfffffe0007612a1c",
+        "kdk_function_sha256": "dc3a2a25ccdf3425f9d9c634633ca86b9936bd88abd905772248af951419d794",
+        "strict_baseline_missing_by_consumer": {
+          "com.apple.filesystems.apfs": 1,
+          "com.apple.security.sandbox": 1
+        }
+      }
+    },
+    {
+      "original": "0xfffffe000af8b90c",
+      "native_symbol": "_vnode_getfromfd",
+      "original_sha256": "280c5f2b99aa5f74e694b4c5f97dfb142bca00b1c244b56bc9701163d56a2c58",
+      "original_size": 16,
+      "evidence": "The complete 24B156 three-parameter wrapper matches the named 26B131 wrapper after relocation and zeroes the private helper's two additional output pointers. The called helper zeros the vnode output, resolves the process with current process and kernproc fallbacks, acquires a fileproc and vnode by descriptor, obtains a vnode iocount, balances the descriptor reference on success and failure, and returns the KPI status. Native bsd/vfs/vfs_syscalls.c:4259 has the identical public API using vfs_context_proc, fp_getfvp, vnode_getwithref and fp_drop, with kernproc fallback through bsd/kern/bsd_stubs.c:76.",
+      "validation": {
+        "native_address": "0xfffffff0075a6d04",
+        "native_size": 136,
+        "native_function_sha256": "510d3d589e4dd0ea2700bdf32ffbca350068af5d8a1285a7b3763b4ed9af97ab",
+        "kdk_symbol": "_vnode_getfromfd",
+        "kdk_address": "0xfffffe00076245a0",
+        "kdk_function_sha256": "98d7ff86557726d5c83303fad2d24a7c3e060409d7015f7b2501c4f1e83336b2",
+        "strict_baseline_missing_by_consumer": {
+          "com.apple.filesystems.apfs": 1,
+          "com.apple.security.sandbox": 1
+        }
+      }
+    },
+    {
+      "original": "0xfffffe000afad5c4",
+      "original_size": 88,
+      "original_sha256": "337d15ef0ce90d819c78aa77842cac4c99e1f141b9398ae7dac5e483aee9d8bd",
+      "native_symbol": "_vfs_vnodecovered",
+      "evidence": "The 88-byte 24B156 implementation matches the exact 26B131 symbol after masking relocation encodings. It authenticates the covered vnode from the mount and acquires its iocount with blocking _vnode_getwithref, returning NULL without an available vnode. This is the precise native bsd/vfs/kpi_vfs.c:833 contract.",
+      "validation": {
+        "native_address": "0xfffffff0075c49b0",
+        "native_size": 108,
+        "native_function_sha256": "aaf212d32a074bb86238e70e1b1555d7606d2062337d1a3967712d7b3dda0d6c",
+        "kdk_address": "0xfffffe00076487d4",
+        "kdk_function_sha256": "4ecc9e0485ea53bdffd09ba6d59024af6f363c4e75c7e12d1577b406376c4581",
+        "strict_baseline_missing_by_consumer": {
+          "com.apple.filesystems.apfs": 1
+        }
+      }
+    },
+    {
+      "original": "0xfffffe000afad61c",
+      "original_size": 88,
+      "original_sha256": "d105308ab4ad1291a10e041908ad890f49674b94bbc3c590f8b30b67bfaa04a9",
+      "native_symbol": "_vfs_vnodecovered_noblock",
+      "evidence": "Donor, independent reviewed 24A 0xfffffe000af5635c and UUID-matched 26B131 KDK 0xfffffe000764882c wrapper bytes match exactly except the single BL at +0x34. This donor BL reaches 0xfffffe000af80374, which locks the vnode, verifies usecount or iocount, passes vid=0 and VNODE_NOBLOCK | VNODE_NODEAD | VNODE_WITHREF (0x6020) to vnode_getiocount and unlocks. The blocking sibling has a different BL. The linked native wrapper uses the same authenticated mount field (offset 0x38, discriminator 0x7e60), null/error semantics, and calls its unique native _vnode_getwithref_noblock with the same checks and flags. Native source bsd/vfs/kpi_vfs.c and bsd/vfs/vfs_subr.c."
+    },
+    {
+      "original": "0xfffffe000afae314",
+      "original_size": 80,
+      "original_sha256": "1b3d986a7dc8137b0dd7a01dc9ec1b59556d888e44d0a9591b77c7961d94b08d",
+      "native_symbol": "_vfs_context_ignores_content_protection",
+      "evidence": "Both the donor and exact native implementation query the process associated with the VFS context, fall back to the current process or kernproc, and extract bit 5 (0x0020) from that process's live p_vfs_iopolicy. The Apple KDK independently names the corresponding function. The native source bsd/vfs/kpi_vfs.c:1451 performs the same read from the native process layout, including native setter and inheritance behavior. This binding retains the actual process policy and does not change the setter, entitlement checks or the distinct strict-content-protection flag.",
+      "validation": {
+        "native_address": "0xfffffff0075c5664",
+        "native_function_sha256": "83de28da7a3d60b61cf624cd37c3f18859925cf565565710f93287e2d74206bf",
+        "kdk_address": "0xfffffe00076495fc",
+        "strict_baseline_missing_by_consumer": {
+          "com.apple.filesystems.apfs": 1
+        }
+      }
+    },
+    {
+      "original": "0xfffffe000afae364",
+      "original_size": 80,
+      "original_sha256": "bd6c68d691c853a78a509a897346bd29d156608f7cbb98fcd880b0a27f7b017d",
+      "native_symbol": "_vfs_context_is_strict_content_protection",
+      "evidence": "The named 26B131 KDK and exact 24B156 donor both read bit 15 of the live process VFS policy, with a context thread lookup and current-process fallback. The 24B156 native profile implements the real three-state setter, the original MAC call and credential/Boolean-entitlement checks, an atomic masked update and the donor process inheritance mask. Native linked code loads bit 15 of its own proc; the extracted implementation passed authorization, transition, inheritance-mask and concurrent-write checks."
+    },
+    {
+      "original": "0xfffffe000afaf63c",
+      "original_size": 196,
+      "original_sha256": "03f34c3374fa772a5fabdf1fc69dddecb0f0c219200a1df16d027f5531d514a2",
+      "native_symbol": "_vnode_setmountedon",
+      "evidence": "24A446 separately identifies 0xfffffe000af58324 as _vnode_setmountedon. The 24B156 implementation takes the vnode interlock, authenticates the signed specinfo pointer at vnode+0x78, sets SI_MOUNTEDON (0x0001) in specinfo+0x10, and releases the interlock. The native implementation performs the equivalent locked update in bsd/vfs/kpi_vfs.c:2432 and uses the same flag from bsd/miscfs/specfs/specdev.h:108.",
+      "validation": {
+        "native_address": "0xfffffff0075c6578",
+        "native_size": 132,
+        "native_function_sha256": "32ea0b2e2f83ae62ef3a56dd006068ed58d4ffda399c0dbc29fe82bcf2b12793",
+        "kdk_address": "0xfffffe000764a9c8",
+        "kdk_function_sha256": "9e1f2139950e61e419d3583244cfcfa0da485ceddc146156aa061eb3635656cd",
+        "strict_baseline_missing_by_consumer": {
+          "com.apple.filesystems.apfs": 1
+        }
+      }
+    },
+    {
+      "original": "0xfffffe000afaf700",
+      "original_size": 196,
+      "original_sha256": "eb2e76ecb33cd1504c428f83e9d8c9f48870c6e2b24f01ee4928602101471db2",
+      "native_symbol": "_vnode_clearmountedon",
+      "evidence": "24A446 separately identifies 0xfffffe000af583e8 as _vnode_clearmountedon. The 24B156 implementation takes the vnode interlock, authenticates the signed specinfo pointer at vnode+0x78, clears SI_MOUNTEDON (0x0001) in specinfo+0x10, and releases the interlock. The native implementation performs the equivalent locked update in bsd/vfs/kpi_vfs.c:2440 and uses the same flag from bsd/miscfs/specfs/specdev.h:108.",
+      "validation": {
+        "native_address": "0xfffffff0075c65fc",
+        "native_size": 132,
+        "native_function_sha256": "f7c10d375c19c10319d85e3464c2b750ff76cc7efa0bbd7025b537231a6d1cdf",
+        "kdk_address": "0xfffffe000764aaa8",
+        "kdk_function_sha256": "88013f7d6c01510f23f33b9520447a0461bd042ef5fdf808cebbcf89a54afafb",
+        "strict_baseline_missing_by_consumer": {
+          "com.apple.filesystems.apfs": 1
+        }
+      }
+    },
+    {
+      "original": "0xfffffe000afb1630",
+      "original_size": 104,
+      "original_sha256": "af204431800bd19622b0e99c61aea0c05ae96d398941da710f7bcb5dd3af21d5",
+      "native_symbol": "_VNOP_FSYNC",
+      "evidence": "24B156 references vnodeop_desc at 0xfffffe000b8f0da0 whose chained vdesc_name is vnop_fsync. The wrapper puts vnode, reserved field, 32-bit waitfor and context in the VOP argument struct and calls through the authenticated vnode dispatch table. Native bsd/vfs/kpi_vfs.c:4395 uses the identical KPI and references _vnop_fsync_desc.",
+      "validation": {
+        "native_address": "0xfffffff0075c8674",
+        "native_size": 104,
+        "native_function_sha256": "8bed04f85d2918ccfaa0d78bfa59d90f07d559e705f6c1b94d9e9a5431c31709",
+        "kdk_address": "0xfffffe000764d18c",
+        "kdk_function_sha256": "6a7a438833dbe59266d20a0103d98e686c4a20bd052fcae9405bf659735de703",
+        "strict_baseline_missing_by_consumer": {
+          "com.apple.filesystems.apfs": 1
+        }
+      }
+    },
+    {
+      "original": "0xfffffe000afb3208",
+      "original_size": 108,
+      "original_sha256": "154d7ac613c903124cc39506e87be20a900916bd503a4797d220e79d296d1a30",
+      "native_symbol": "_VNOP_GETXATTR",
+      "evidence": "24B156 references vnodeop_desc at 0xfffffe000b8f0e60 whose chained vdesc_name is vnop_getxattr. The six input registers are copied to the vnode, name, uio, size, options and context slots before authenticated dispatch. Native bsd/vfs/kpi_vfs.c:6169 has the same argument contract and references _vnop_getxattr_desc.",
+      "validation": {
+        "native_address": "0xfffffff0075c9eb8",
+        "native_size": 108,
+        "native_function_sha256": "9ab70f9bc8dedc08337ea7442df51e233a7561e9526a9e048dc5bf283a89ba2b",
+        "kdk_address": "0xfffffe000764f5e0",
+        "kdk_function_sha256": "85fa286649c31955a031e3878389ef33f9bd142dce4faed2449ba87136889072",
+        "strict_baseline_missing_by_consumer": {
+          "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib": 1
+        }
+      }
+    },
+    {
+      "original": "0xfffffe000afb3310",
+      "original_size": 96,
+      "original_sha256": "72fca1f080a0426d58f2a6974db962336d1d6f2bdee1c4956642e2392eb796cc",
+      "native_symbol": "_VNOP_STRATEGY",
+      "evidence": "24B156 references vnodeop_desc at 0xfffffe000b8e95a8 whose chained vdesc_name is vnop_strategy. It uses the single input buffer to find its vnode and performs authenticated VOP dispatch. Native bsd/vfs/kpi_vfs.c:6446 has the same KPI and references _vnop_strategy_desc.",
+      "validation": {
+        "native_address": "0xfffffff0075ca328",
+        "native_size": 100,
+        "native_function_sha256": "dda416c78a4a35229b32ffc8a1da00f664037e16cbda68ea14cb4d5806f19ad3",
+        "kdk_address": "0xfffffe000764fae0",
+        "kdk_function_sha256": "219c3d73f10671d018232b7e12ce2fc54bb340ca6f02fe889567c07ae2928e26",
+        "strict_baseline_missing_by_consumer": {
+          "com.apple.filesystems.apfs": 1
+        }
+      }
+    },
+    {
+      "original": "0xfffffe000afb3810",
+      "original_size": 76,
+      "original_sha256": "75c728e2e8507e6470e8e38bc57c37c42182cf84be1d647a8f1cb74da911eaba",
+      "native_symbol": "_need_fsevent",
+      "evidence": "24A446 reviewed symbol _need_fsevent at 0xfffffe000af5c4f8 has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000b26fda8",
+      "original_size": 420,
+      "original_sha256": "12511c7f647bff3b8cc780f04533483dae9cda7be161c8cc3a5394d2835fa368",
+      "native_symbol": "_ktriage_record",
+      "evidence": "Reviewed 24A446 0xfffffe000b2164d8 and KDK use the same default current thread id, three inputs, preemption guard and per-CPU diagnostic write. Native preserves its guard, argument order and local triage buffers."
+    },
+    {
+      "original": "0xfffffe000b27aa00",
+      "original_size": 16,
+      "original_sha256": "63f7baef323892990578a57f6f1fa48d54de1f990c7b9d95c9036bbd3fa539c5",
+      "native_symbol": "_get_aiotask",
+      "evidence": "24A446 reviewed function 0xfffffe000b221130 has the unique pinned name _get_aiotask. Both donor builds retain the same unique complete body, and every immediate branch stays inside the body. The body has no PC-relative address loads. The native image has a single defined function for this symbol."
+    },
+    {
+      "original": "0xfffffe000b2804e4",
+      "original_size": 148,
+      "original_sha256": "694a7508297a798e48c9d405e3d1bc03481c432c154776d642a69bc3d2aefc91",
+      "native_symbol": "_csproc_get_blob",
+      "evidence": "Complete normalized match to reviewed 24A446 0xfffffe000b226c14. The KDK and native both authenticate the execution vnode, require a signed process and retrieve the blob from the native UBC with the process text offset."
+    },
+    {
+      "original": "0xfffffe000b280608",
+      "original_size": 24,
+      "original_sha256": "55fc722c4e7aeef40a42998c29c096e4531cf112df3d45b004ff42983b6c817b",
+      "native_symbol": "_csblob_get_cdhash_with_length",
+      "evidence": "24A446 reviewed function 0xfffffe000b226d38 has the unique pinned name _csblob_get_cdhash_with_length. Both donor builds retain the same unique complete body, and every immediate branch stays inside the body. The body has no PC-relative address loads. The native image has a single defined function for this symbol."
+    },
+    {
+      "original": "0xfffffe000b280620",
+      "original_size": 12,
+      "original_sha256": "6093fdd3d959ebd2e704ba0b530470ceee27b3b2f81d673ccc8cdddeed17b8da",
+      "native_symbol": "_csblob_get_signer_type",
+      "evidence": "Identical bytes at the same function position in kern_cs.c between the independently resolved blob getters in the donor, 24A446 and named KDK. Native source and emitted code read the signer type from the corresponding cs_blob field without changing policy."
+    },
+    {
+      "original": "0xfffffe000b280720",
+      "original_size": 12,
+      "original_sha256": "b1dd9ff5da120675b30fe49ec40f25bc388cdcc25b41e78970f2afa692ec8278",
+      "native_symbol": "_csblob_get_auxiliary_info",
+      "evidence": "24A446 reviewed function 0xfffffe000b226e50 has the unique pinned name _csblob_get_auxiliary_info. Both donor builds retain the same unique complete body, and every immediate branch stays inside the body. The body has no PC-relative address loads. The native image has a single defined function for this symbol."
+    },
+    {
+      "original": "0xfffffe000b28072c",
+      "original_size": 44,
+      "original_sha256": "27af5a91eea6ca97fe28e565647e8bdd6554df4be3de7ddd7c9b87b64897b1cc",
+      "native_symbol": "_csblob_get_trust_level",
+      "evidence": "24A446 reviewed function 0xfffffe000b226e5c has the unique pinned name _csblob_get_trust_level. Both donor builds retain the same unique complete body, and every immediate branch stays inside the body. The body has no PC-relative address loads. The native image has a single defined function for this symbol."
+    },
+    {
+      "original": "0xfffffe000b2807d0",
+      "original_size": 108,
+      "original_sha256": "05ac7b80fe3885232a35b7ca81208b3a2c32902854d78134e208573a97af6090",
+      "native_symbol": "_csblob_os_entitlements_set",
+      "evidence": "24A446 reviewed function 0xfffffe000b226f00 has the unique pinned name _csblob_os_entitlements_set. Both donor builds retain the same unique complete body, and every immediate branch stays inside the body. The body has no PC-relative address loads. The native image has a single defined function for this symbol."
+    },
+    {
+      "original": "0xfffffe000b28083c",
+      "original_size": 120,
+      "original_sha256": "6065c9bb1851703369b5919a351e53c39394d2c3e0518baa77eb6c4ef00331d8",
+      "native_symbol": "_csblob_os_entitlements_copy",
+      "evidence": "24A446 reviewed function 0xfffffe000b226f6c has the unique pinned name _csblob_os_entitlements_copy. Both donor builds retain the same unique complete body, and every immediate branch stays inside the body. The body has no PC-relative address loads. The native image has a single defined function for this symbol."
+    },
+    {
+      "original": "0xfffffe000b2808b4",
+      "original_size": 40,
+      "original_sha256": "1ecc214dee130bb7a58957a3be0129b27e0fab4b059ea7e9d6086dce595bb06b",
+      "native_symbol": "_csblob_os_entitlements_get",
+      "evidence": "24A446 reviewed function 0xfffffe000b226fe4 has the unique pinned name _csblob_os_entitlements_get. Both donor builds retain the same unique complete body, and every immediate branch stays inside the body. The body has no PC-relative address loads. The native image has a single defined function for this symbol."
+    },
+    {
+      "original": "0xfffffe000b280b58",
+      "original_size": 164,
+      "original_sha256": "1c3086f72adda628b605df12fb3e1061a1f53ad395ad7c121c1eb8fc3deb00ce",
+      "native_symbol": "_csproc_get_platform_binary",
+      "evidence": "Complete normalized match to reviewed 24A446 0xfffffe000b227288. Donor, named KDK and native get the current code-signing blob through the signed-process checks and extract its platform-binary bit, returning zero only when the lookup returns no blob."
+    },
+    {
+      "original": "0xfffffe000b281124",
+      "original_size": 272,
+      "original_sha256": "9b2ccdcd662a4263b69843a31b18a219f01e078caa217cda0b95d29f319cc0dc",
+      "native_symbol": "_csfg_get_teamid",
+      "evidence": "Complete normalized match to reviewed 24A446 0xfffffe000b2278f8. The fileglob must be a vnode. The original and native lock it and read the team identity from its UBC blob list using the per-build layout."
+    },
+    {
+      "original": "0xfffffe000b28151c",
+      "original_size": 120,
+      "original_sha256": "a777f162cd8ce0791090f46096576a0b91c2cdb555166b9e4ccc98f07b3880c2",
+      "native_symbol": "_csproc_get_platform_identifier",
+      "evidence": "Complete normalized match to reviewed 24A446 0xfffffe000b227cf0. Same authenticated vnode, UBC blob lookup and platform identifier result as UUID-matched KDK and native. Native retains the platform-blob test."
+    },
+    {
+      "original": "0xfffffe000b28194c",
+      "original_size": 12,
+      "original_sha256": "461f0cd8c82fda303d244bd2e7d866dfa0a3a0e88e4e29eeaa32547988cb1a92",
+      "native_symbol": "_launch_constraint_data_get_launch_type",
+      "evidence": "Unique position immediately after cs_get_cdhash in both donor builds, named same-UUID KDK and native. The same 12 raw bytes return the launch-constraint byte at offset zero in every image, without modifying it."
+    },
+    {
+      "original": "0xfffffe000b2bc8d0",
+      "original_size": 368,
+      "original_sha256": "544ce839d41d82dbb01cacb97a7b6603e70719a68d0379e207fdf6cd1e465951",
+      "native_symbol": "_proc_parent",
+      "evidence": "Exact normalized 24A446 body 0xfffffe000b263060 between proc_setplatformdata and proc_name, matching the independently named KDK position. Native uses proc_list_lock, a retained parent reference and reparent/drain retry, matching the donor operation."
+    },
+    {
+      "original": "0xfffffe000b2bca40",
+      "original_size": 124,
+      "original_sha256": "43c7bd4131d0ed8ff0515c100cc2574e843125fa744f2e6ed9d2491ad3595fe3",
+      "native_symbol": "_proc_name",
+      "evidence": "Exact scan-masked 124-byte shape versus reviewed 24A _proc_name at 0xfffffe000b2631d0. Donor zeroes the named extent and looks up the pid via proc_find, copies up to the 17-byte p_comm limit and releases the proc; the UUID-matched KDK _proc_name at 0xfffffe0007992224 has the same four operations and argument ABI. The native implementation accepts pid, buffer and buffer size, accesses its own proc layout."
+    },
+    {
+      "original": "0xfffffe000b2bcfd0",
+      "original_size": 24,
+      "original_sha256": "aea2b55f8d66abe630c162c148a2eace9021fda1be01b90575a43db9d1b38486",
+      "native_symbol": "_proc_task",
+      "evidence": "24A446 reviewed function 0xfffffe000b263760 has the unique pinned name _proc_task. Both donor builds retain the same unique complete body, and every immediate branch stays inside the body. The body has no PC-relative address loads. The native image has a single defined function for this symbol."
+    },
+    {
+      "original": "0xfffffe000b2bd328",
+      "original_size": 248,
+      "original_sha256": "a49ac70e9bde67c80371582ae351db6a8dd10d50504573ab16c70a10c8e91734",
+      "native_symbol": "_proc_getcdhash_with_length",
+      "evidence": "Reviewed 24A446 address 0xfffffe000b263a90 and UUID-matched KDK confirm the three-register KPI. Native rejects kernproc, propagates vnode cdhash errors, checks destination capacity, and copies the actual validated code-directory hash plus its length."
+    },
+    {
+      "original": "0xfffffe000b2bd9f4",
+      "original_size": 288,
+      "original_sha256": "b8aadc42e570bd841d99e26383f7d3552c96e7eac450dd04429de816e238eb01",
+      "native_symbol": "_proc_getexecutablevnode",
+      "evidence": "Full normalized match to reviewed 24A446 0xfffffe000b26415c. 24B156 takes proc lock, reads authenticated p_textvp, retains a usecount, unlocks, acquires an iocount and releases the temporary usecount. The 24B156 profile carries the same lifetime fix in native kern_proc.c."
+    },
+    {
+      "original": "0xfffffe000b2bdb14",
+      "original_size": 240,
+      "original_sha256": "ba505a1ba28e26abec059410ac4f94a435683a5e39fb00daff3c6c59ea8d11b3",
+      "native_symbol": "_proc_getexecutablevnode_noblock",
+      "evidence": "Full normalized match to reviewed 24A446 0xfffffe000b26427c. 24B156 holds proc lock across the non-blocking vnode reference for foreign procs and uses the current proc's text vnode directly. The 24B156 profile backports these lock and iocount rules, preserving native vnode/PAC handling."
+    },
+    {
+      "original": "0xfffffe000b2c3490",
+      "original_size": 12,
+      "original_sha256": "6093fdd3d959ebd2e704ba0b530470ceee27b3b2f81d673ccc8cdddeed17b8da",
+      "native_symbol": "_proc_pgrpid",
+      "evidence": "Equivalent sandbox caller and chained stub at 24B156 0xfffffe000aad3c3c and 24A446 0xfffffe000aa80ee4 compare its value to the caller process group in the same branch. Raw getter bytes match both prior and UUID-matched KDK at 0xfffffe0007998f84 and native source returns p_pgrpid."
+    },
+    {
+      "original": "0xfffffe000b2c3a44",
+      "original_size": 236,
+      "original_sha256": "9aeebcdb09ea56a485531c213a661ac19f8bc4b961dc54ae48b63dfd8109d741",
+      "native_symbol": "_proc_get_syscall_filter_mask",
+      "evidence": "Exact normalized 24A446 body 0xfffffe000b26a158 and UUID-matched KDK identify the checked mask selector. Native proc_syscall_filter_mask preserves proc_ro validation and dispatches to the real per-task Mach/kobject policy masks for the other two selectors."
+    },
+    {
+      "original": "0xfffffe000b2db854",
+      "original_size": 128,
+      "original_sha256": "6a60420abb167cd0490c14ac86d48fd70d4112284df11dde1489d7b4921c0078",
+      "native_symbol": "_sysctl_handle_opaque",
+      "evidence": "24A446 reviewed function 0xfffffe000b281f18 has the unique pinned name _sysctl_handle_opaque. Both donor builds retain the same unique complete body, and every immediate branch stays inside the body. The body has no PC-relative address loads. The native image has a single defined function for this symbol."
+    },
+    {
+      "original": "0xfffffe000b2f8c10",
+      "original_size": 128,
+      "original_sha256": "b8cff8e7ab9b98cdef4fdfcd04c0001ec93046a2e9f6205a9320c6dc44a80df4",
+      "native_symbol": "_check_trust_cache_runtime_for_uuid",
+      "evidence": "24A446 reviewed symbol _check_trust_cache_runtime_for_uuid at 0xfffffe000b29f244 has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000b2f931c",
+      "original_size": 184,
+      "original_sha256": "826e9b3235a467dce6a1164333299cdabd386836a297fd3b2466b4b2e30bc42d",
+      "native_symbol": "_query_trust_cache_with_length",
+      "evidence": "24A446 reviewed symbol _query_trust_cache_with_length at 0xfffffe000b29f950 has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000b2f9d00",
+      "original_size": 80,
+      "original_sha256": "a3f530d39af28ef4ea1cd11e4dc94ecf28d2737e5dc9c7125214308264b30e93",
+      "native_symbol": "_enable_developer_mode",
+      "evidence": "24A446 reviewed symbol _enable_developer_mode at 0xfffffe000b2a0334 has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000b2f9d50",
+      "original_size": 80,
+      "original_sha256": "4e99366350e62ef486e85d8d17359dfdec7df6c65f63c7743d649d4f75780a08",
+      "native_symbol": "_disable_developer_mode",
+      "evidence": "24A446 reviewed symbol _disable_developer_mode at 0xfffffe000b2a0384 has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000b2f9e44",
+      "original_size": 64,
+      "original_sha256": "d86db2ac2413609aad06eb2a7d0c6a21a2a2d87cd4f48fd87962a9af23c25d7d",
+      "native_symbol": "_restricted_execution_mode_enable",
+      "evidence": "24A446 reviewed symbol _restricted_execution_mode_enable at 0xfffffe000b2a0478 has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000b2f9e84",
+      "original_size": 44,
+      "original_sha256": "e3f10ff92e048187987ba6611c2000bbc43bfbe34012ada82139987c4b86c26d",
+      "native_symbol": "_restricted_execution_mode_state",
+      "evidence": "24A446 reviewed symbol _restricted_execution_mode_state at 0xfffffe000b2a04b8 has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000b2f9eb0",
+      "original_size": 72,
+      "original_sha256": "19ceae774bd7f6bb43dadcd6df5a6c442ddaca07affafea6ae5ef412a89bb076",
+      "native_symbol": "_update_csm_device_state",
+      "evidence": "24A446 reviewed symbol _update_csm_device_state at 0xfffffe000b2a04e4 has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000b2f9ef8",
+      "original_size": 100,
+      "original_sha256": "749c85cf42f1ac446440a19c29d6993c1e081b88dd49734167d2ea0c2838b8c7",
+      "native_symbol": "_complete_security_boot_mode",
+      "evidence": "24A446 reviewed symbol _complete_security_boot_mode at 0xfffffe000b2a052c has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000b2fa710",
+      "original_size": 76,
+      "original_sha256": "7dd7839a24880ee45caf3e53ae3ee80bce90031855cb5423c8f2abb61d826731",
+      "native_symbol": "_set_local_signing_public_key",
+      "evidence": "24A446 reviewed symbol _set_local_signing_public_key at 0xfffffe000b2a0d44 has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000b2fa75c",
+      "original_size": 84,
+      "original_sha256": "5edc804c650bbfb8af4c580f3ffe9afb983c7c87dd3282718902fe949e687b5e",
+      "native_symbol": "_get_local_signing_public_key",
+      "evidence": "24A446 reviewed symbol _get_local_signing_public_key at 0xfffffe000b2a0d90 has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000b31e0b0",
+      "native_symbol": "_ubc_upl_commit_range",
+      "original_sha256": "cc08dbf955d64ef080184d00437e8f6dadaa392a9dd83ba4847ed8652af0adb6",
+      "original_size": 132,
+      "evidence": "The complete 132-byte 24B156 body matches the symbol-bearing 26B131 build after masking relocation. KDK dSYM independently identifies its underlying calls as _upl_commit_range and _upl_deallocate. It rejects the kernel-only flag mask 0x240, passes the internal UPL page list and native-page count to the UPL commit, and drops the UPL reference when FREE_ON_EMPTY is requested and commit reports empty. Native bsd/kern/ubc_subr.c:2851 operates on native UPLs with the same four-parameter KPI and implements its local empty notification convention.",
+      "validation": {
+        "native_address": "0xfffffff0078cafd4",
+        "native_size": 184,
+        "native_function_sha256": "48256b6572bceaa34148cdf72f50e12ac6138b306d3fbd921a81f9f95d5b9349",
+        "kdk_symbol": "_ubc_upl_commit_range",
+        "kdk_address": "0xfffffe00079f1280",
+        "kdk_function_sha256": "553e4601736312801581666e82964570d2025aee51e79d55c03b08cf2508f717",
+        "strict_baseline_missing_by_consumer": {
+          "com.apple.filesystems.apfs": 1
+        }
+      }
+    },
+    {
+      "original": "0xfffffe000b35a574",
+      "original_size": 300,
+      "original_sha256": "e1c9f68a594a661378e1b7fea73678a4f36298b4fddade9962a0e58284bd0ec7",
+      "native_symbol": "_sock_getsockname",
+      "evidence": "Exact complete normalized body and diagnostics match reviewed 24A446 0xfffffe000b3006b8. The named KDK and native lock the socket, dispatch the actual protocol address operation, and copy its result to the sized address buffer."
+    },
+    {
+      "original": "0xfffffe000b439a78",
+      "original_size": 212,
+      "original_sha256": "c1bd9b345dd7ec9dcbb569ea808c1f018a7cc550f47fe2dd2a2176114a25f442",
+      "native_symbol": "__ZN12OSDictionary14iterateObjectsEU13block_pointerFbPK8OSSymbolP8OSObjectE",
+      "evidence": "24A446 reviewed function 0xfffffe000b3df984 has the unique pinned name __ZN12OSDictionary14iterateObjectsEU13block_pointerFbPK8OSSymbolP8OSObjectE. Both donor builds retain the same unique complete body, and every immediate branch stays inside the body. The body has no PC-relative address loads. The native image has a single defined function for this symbol."
+    },
+    {
+      "original": "0xfffffe000b471634",
+      "original_size": 156,
+      "original_sha256": "6231be164c6eb70af395ddef47c6b9caa3f7718c1cb1bd2307c530bf80c55231",
+      "native_symbol": "__ZN11OSSerialize10setIndexedEb",
+      "evidence": "Exact masked 156-byte body versus 24A reviewed setIndexed at 0xfffffe000b417540. Both create an OSData index with capacity 0x100 and store it in the serializer; UUID-matched KDK also exports this wrapper with the same allocation contract. Native uses its own OSserializer field offset on its own object, constructed by OSSerialize::binaryWithCapacity."
+    },
+    {
+      "original": "0xfffffe000b48aeac",
+      "original_size": 288,
+      "original_sha256": "121fdcfddd838bc61ab1ca2871f96dff73a56dc7a7b5f52c4a140e11cf8efa7a",
+      "native_symbol": "__ZN9IOService12Start_InvokeE5IORPCP15OSMetaClassBasePFiS2_PS_E",
+      "evidence": "IOHID dispatch at 0xfffffe000a254158 selects generated IOService_Start_ID 0xab6f76dde6d693f2 and reaches BL 0xfffffe000a25467c, stub 0xfffffe000a27859c, exact chained slot 0xfffffe0008372c28. Independent IOStorage dispatch confirms Start at BL 0xfffffe000a4727f8. Same normalized 288-byte wrapper as UUID-matched KDK Start_Invoke at 0xfffffe0007b78e30 and same native handler PAC 0xe4fe."
+    },
+    {
+      "original": "0xfffffe000b48afcc",
+      "original_size": 288,
+      "original_sha256": "0bcdb2758a757e7e6e402dbaf9e5a5a43739d80ff9d37367eab28d208a94132c",
+      "native_symbol": "__ZN9IOService11Stop_InvokeE5IORPCP15OSMetaClassBasePFiS2_PS_E",
+      "evidence": "IOHID dispatch at 0xfffffe000a254158 selects generated IOService_Stop_ID 0x98e715041c459fa5 and reaches BL 0xfffffe000a2543d0, stub 0xfffffe000a27858c, exact chained slot 0xfffffe0008372c20. Independent IOStorage dispatch confirms Stop at BL 0xfffffe000a47272c. Same normalized 288-byte wrapper as UUID-matched KDK Stop_Invoke at 0xfffffe0007b78f50 and same native handler PAC 0xe4fe."
+    },
+    {
+      "original": "0xfffffe000b48b4e4",
+      "original_size": 276,
+      "original_sha256": "611dc7861a28af3f14e48f68347ef3f763e086c0bf0cdd6ed4102f99adf7f56c",
+      "native_symbol": "__ZN9IOService20SetProperties_InvokeE5IORPCP15OSMetaClassBasePFiS2_P12OSDictionaryE",
+      "evidence": "IOHID dispatch at 0xfffffe000a254158 selects generated IOService_SetProperties_ID 0xd8a753ea156f9162 and reaches BL 0xfffffe000a254708, stub 0xfffffe000a2785cc, exact chained slot 0xfffffe0008372c40. Same normalized 276-byte wrapper as UUID-matched KDK SetProperties_Invoke at 0xfffffe0007b79468. Donor and native extract OSDictionary and use handler PAC 0xe4fe."
+    },
+    {
+      "original": "0xfffffe000b48e00c",
+      "original_size": 480,
+      "original_sha256": "651b73c916c299907f7f21459b566c40864fa47e2f260da61ec322cedf41cf16",
+      "native_symbol": "__ZN9IOService20CallPlatformFunctionEP8OSStringbP12OSDictionaryPS3_PFiP15OSMetaClassBase5IORPCE",
+      "evidence": "Original AppleARMPlatform calls BL 0xfffffe00086fa304 and 0xfffffe00086fad2c both reach authenticated stub 0xfffffe000874bb94 and chained slot 0xfffffe0007f9e198. They pass the provider, name OSString, bool wait, arguments OSDictionary, result OSDictionary**, and null optional supermethod. The 480-byte donor body matches the masked instruction sequence of UUID-matched KDK IOService::CallPlatformFunction at 0xfffffe0007b7bf90 and embeds RPC ID 0xbf66f4287c60ef85. The exact private nonvirtual C++ RPC client and guarded provider dispatch are generated by Xcode 27.2 iig and built by the native DriverKit CallPlatformFunction compatibility patch. The generated symbol and provider implementation compiled under the actual arm64e kernel flags. The fixture requires the corresponding fully linked native kernel."
+    },
+    {
+      "original": "0xfffffe000b501558",
+      "original_size": 40,
+      "original_sha256": "9128c527e2274be1c86889c9e538f6a2b1041517fd46c2d71a00945e22450866",
+      "native_symbol": "__ZN12IODMACommand12OutputHost32EPS_NS_9Segment64EPvj",
+      "evidence": "24A446 reviewed function 0xfffffe000b4a715c has the unique pinned name __ZN12IODMACommand12OutputHost32EPS_NS_9Segment64EPvj. Both donor builds retain the same unique complete body, and every immediate branch stays inside the body. The body has no PC-relative address loads. The native image has a single defined function for this symbol."
+    },
+    {
+      "original": "0xfffffe000b5046a4",
+      "original_size": 40,
+      "original_sha256": "7b4649bc8eb8ed3ae87fb5efc6a734390f930bb9ee32b58efc1482d1265ef750",
+      "native_symbol": "__ZN12IODMACommand12OutputHost64EPS_NS_9Segment64EPvj",
+      "evidence": "24A446 reviewed function 0xfffffe000b4aa2a8 has the unique pinned name __ZN12IODMACommand12OutputHost64EPS_NS_9Segment64EPvj. Both donor builds retain the same unique complete body, and every immediate branch stays inside the body. The body has no PC-relative address loads. The native image has a single defined function for this symbol."
+    },
+    {
+      "original": "0xfffffe000b510b68",
+      "original_size": 308,
+      "original_sha256": "01e92eb1dadba4233bece0fcaf3a5ac3f57b67204d3f804d3d3210ba69c503d9",
+      "native_symbol": "__ZN18IOMemoryDescriptor26ktraceEmitPhysicalSegmentsEv",
+      "evidence": "Donor and KDK UUID-matched named kernel function at 0xfffffe0007c0c52c test the same kdebug filter then assign the descriptor ID, iterate its physical segments, and emit the same numeric trace IDs as iokit/Kernel/IOMemoryDescriptor.cpp. IOSurface BL 0xfffffe000a4acc18 uses IOMemoryDescriptor at +0x30 as receiver and exact slot 0xfffffe00083d0ac8. Native function uses the same descriptor API with its local layout."
+    },
+    {
+      "original": "0xfffffe000b5160e0",
+      "original_size": 20,
+      "original_sha256": "370aa00b0127930096ca2dd65cd438aa01ffe2f6b93f7b3a53772bef7f893e38",
+      "native_symbol": "__ZN18IOMemoryDescriptor10setContextEP8OSObject",
+      "evidence": "24A446 reviewed symbol __ZN18IOMemoryDescriptor10setContextEP8OSObject at 0xfffffe000b4bbc84 has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000b5160f4",
+      "original_size": 56,
+      "original_sha256": "63e4d303dfef042c48c5344e19a6ef96b11c40aa0a87007f9fbf5e4aa4094188",
+      "native_symbol": "__ZN18IOMemoryDescriptor15getDescriptorIDEv",
+      "evidence": "24A446 reviewed symbol __ZN18IOMemoryDescriptor15getDescriptorIDEv at 0xfffffe000b4bbc98 has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000b52462c",
+      "original_size": 72,
+      "original_sha256": "7af2f5e82ffc4c17139cae0751dfbe03be74cf11a65f014f8fd17409cfe603f7",
+      "native_symbol": "__ZN24IOCPUInterruptControllerC1Ev",
+      "evidence": "Exact ARM64 normalized 72-byte body vs same registered KDK symbol at 0xfffffe0007c20940. The body installs a PAC-signed IOCPUInterruptController vtable and increments the class initialized instance count, calling the IOInterruptController constructor. Native constructor uses its named IOCPUInterruptController vtable and gMetaClass with the same zero-argument C++ ABI."
+    },
+    {
+      "original": "0xfffffe000b5246bc",
+      "original_size": 136,
+      "original_sha256": "4cf063dc9d2e770224a20401fa8cc0cdbca11bf5df214ffc192efdf3ea759b4a",
+      "native_symbol": "_IOCPURunPlatformQuiesceActions",
+      "evidence": "Donor and UUID-matched KDK _IOCPURunPlatformQuiesceActions at 0xfffffe0007c209d0 have exact normalized 136-byte code and use queue index 2, before the active queue (index 3) by 16 bytes. This matches iokit/Kernel/IOPlatformActions.cpp gActionQueues and no-argument callback walker. AppleARMPlatform reaches it at BL 0xfffffe00086f8a1c via slot 0xfffffe0007f9dd00. Native uses its queue 2 with its local preemption assertion."
+    },
+    {
+      "original": "0xfffffe000b524744",
+      "original_size": 136,
+      "original_sha256": "1edab2db4e1f1b34f6b084b88b34e7402dc0c2faa921a07fa3872b30fb3d900c",
+      "native_symbol": "_IOCPURunPlatformActiveActions",
+      "evidence": "Donor uses the queue at 0xfffffe000ba26c08, 16 bytes after the independently named quiesce queue, selecting index 3 kQueueActive per IOPlatformActions.cpp. KDK named active and quiesce independently select adjacent +0x10 queues at 0xfffffe0007edd0b0 and 0xfffffe0007edd0a0 and use the same relative queue order. Native selects 0xfffffff007dc0a88 and retains native preemption and hibernate hooks. AppleARMPlatform branch 0xfffffe00086f895c reaches original slot 0xfffffe0007f9dcf8."
+    },
+    {
+      "original": "0xfffffe000b54edfc",
+      "original_size": 400,
+      "original_sha256": "4b2f2a89a5c01c9447eb769a8e74ffee8d499bdffc582d2c99b10491113ba773",
+      "native_symbol": "_IOCircularDataQueueEnqueue",
+      "evidence": "24A446 reviewed symbol _IOCircularDataQueueEnqueue at 0xfffffe000b4f49a0 has a unique relocation-normalized function and matching string operands in 24B156. A separate unique code-shape match against the Apple-signed 26B131 T8142 RELEASE reference and its same-UUID dSYM identifies the same symbol. The symbol resolves to one function start in the current native kernel."
+    },
+    {
+      "original": "0xfffffe000b54f1c0",
+      "original_size": 68,
+      "original_sha256": "733c3d1deeb6a84f14f002c6bc55029f14eadbd3c09935b3cf0bde76e4a06179",
+      "native_symbol": "_IOCircularDataQueueCopyLatest",
+      "evidence": "Exact same 68 raw bytes as the reviewed 24A function at 0xfffffe000b4f4d64 and UUID-matched KDK named function at 0xfffffe0007c4cf78. Null queue returns 0xe00002c2; otherwise passes the stack copy address and w3=1 to getLatestInQueueMemInternal, matching the public copyLatestInQueueMem contract and the native symbol."
+    },
+    {
+      "original": "0xfffffe000b552b90",
+      "original_size": 660,
+      "original_sha256": "511da8df2125bd0b5d6b29dc06bcbaafd023d3d0cb980d9dcddf3182eb9abadc",
+      "native_symbol": "__ZN10IOReporter16updateAllReportsEP5OSSetP19IOReportChannelListjPvS4_",
+      "evidence": "Exact 660-byte masked shape versus reviewed 24A updateAllReports at 0xfffffe000b4f8734. UUID-matched KDK 0xfffffe0007c54ef8 and native implementation share iokit/Kernel/IOReporter.cpp validation of four nonnull arguments and action 1, OSSet iteration and reporter metaclass cast, interrupt lock on reporter field +0x80 and PAC 0xc214 for the updateReport virtual call. Donor and native use the same virtual slot +0xa0 and argument order."
+    },
+    {
+      "original": "0xfffffe000b552e24",
+      "original_size": 304,
+      "original_sha256": "a68e647fda71b27f2b5604450f337e16168b9a642f315634f2803514460be764",
+      "native_symbol": "__ZN10IOReporter12updateReportEP19IOReportChannelListjPvS2_",
+      "evidence": "Exact normalized 304-byte shape versus 24A body at 0xfffffe000b4f89c8. Donor starts immediately after updateAllReports. Native and UUID-matched KDK named updateReport at 0xfffffe0007c5516c implement the same iokit/Kernel/IOReporter.cpp wrapper. In donor and native, the lock is at receiver +0x80, saved interrupt state +0x78, update flag +0x48. Both call the same virtual slot +0xa0 with PAC 0xc214 and x0..x4 argument order. AppleARMPlatform BL 0xfffffe000871c7ec reaches slot 0xfffffe0007f9de60."
+    },
+    {
+      "original": "0xfffffe000b5b6f4c",
+      "original_size": 400,
+      "original_sha256": "520af5c4eafab63ac8b67d90ace96ab4b9ecafdd27622035629118ac724eabc7",
+      "native_symbol": "_kprintf",
+      "evidence": "Donor corecrypto_kext_start logs \"corecrypto_kext_start (tracing disabled)\" at BL 0xfffffe000ac68b00 via authenticated stub 0xfffffe000acd5bf0 and slot 0xfffffe00084c7428. The exact 24A reviewed _kprintf uses the equivalent corecrypto startup call at 0xfffffe000ac7245c and slot 0xfffffe00084ac948. The 400-byte wrappers are 99% equal after masking external branch and address relocations and the UUID-matched KDK _kprintf at 0xfffffe0007cc26a0 is 98% equal; all form the variadic list, convert through __doprnt and log with os_log_with_args. The same public variadic interface is in pexpert/arm/pe_kprintf.c."
+    },
+    {
+      "original": "0xfffffe000b5ed268",
+      "original_size": 164,
+      "original_sha256": "518053430bda3d9a882526a44689c7b5ed9153684172f8330bcf64ebf8bf154a",
+      "native_symbol": "_panic_with_options",
+      "evidence": "Independent function start and exact masked 164-byte body versus both 24A reviewed _panic_with_options at 0xfffffe000b5920cc and UUID-matched KDK _panic_with_options at 0xfffffe0007d05628. All retain the variadic entry contract, strip LR via XPACI (donor +0x40), clear internal option bit 9 (+0x48), and dispatch through panic_trap_to_debugger (+0x60), diagnostic osfmk/kern/debug.c. Native function has the same public variadic argument order and keeps its own platform panic implementation."
+    },
+    {
+      "original": "0xfffffe000b5fcca0",
+      "original_size": 56,
+      "original_sha256": "0a4f2ad3ace8b25d60cf2fc43d3504829f78b3d932d82c28ca9e2ef36162a23b",
+      "native_symbol": "_pmap_claim_reserved_ppl_page",
+      "evidence": "The 24B156 and same-UUID KDK routines have the same relocation-normalized body and unconditionally panic with the unsupported-environment diagnostic named for this function. The 24B156 native profile reuses the open XNU SPTM rejection in the Elden non-PPL build. The rebuilt native entry has the same diagnostic and reaches _panic through its checked outlined path."
+    },
+    {
+      "original": "0xfffffe000b5fccd8",
+      "original_size": 56,
+      "original_sha256": "8ce3be7f9e61e59821681c3875445c195c275a67325a6bfea88b1ac432c06e42",
+      "native_symbol": "_pmap_free_reserved_ppl_page",
+      "evidence": "The 24B156 and same-UUID KDK routines have the same relocation-normalized body and unconditionally panic with the unsupported-environment diagnostic named for this function. The 24B156 native profile reuses the open XNU SPTM rejection in the Elden non-PPL build. The rebuilt native entry has the same diagnostic and reaches _panic through its checked outlined path."
+    }
+  ],
+  "unbound_data": [
+    {
+      "original": "0xfffffe000b97ff0c",
+      "original_size": 4,
+      "section": [
+        "__DATA",
+        "__common"
+      ],
+      "evidence": "The matching APFS and sandbox slots reference the writable 32-bit rootdev state. The compiler guard uses independently verified storage at 0xfffffe000b908000. A reference-derived pairing of this state to the guard is invalid."
+    }
+  ],
+  "retained_data": [
+    {
+      "native_symbol": "__ZN16IOAESAccelerator10gMetaClassE",
+      "original": "0xfffffe000bb96a80",
+      "owner": "com.apple.iokit.IOCryptoAcceleratorFamily",
+      "owner_uuid": "942f46f2a040366188f2a50f98f9a25f",
+      "section": [
+        "__DATA",
+        "__common"
+      ],
+      "size": 40,
+      "offsets": [
+        0
+      ],
+      "evidence": "The stock 24B156 module initializer passes this exact x0 address with IOAESAccelerator, its superclass and size 0x120 to the repeated OSMetaClass constructor. Vtable slot 7 returns the same pointer. NativeAES runs its constructor only after the original class registers."
+    },
+    {
+      "native_symbol": "__ZTV20IOBlockStorageDevice",
+      "original": "0xfffffe00083c4180",
+      "owner": "com.apple.iokit.IOStorageFamily",
+      "owner_uuid": "8e2d5b6f38ce3b57b64312712aade7b6",
+      "section": [
+        "__DATA_CONST",
+        "__const"
+      ],
+      "size": 1536,
+      "offsets": [
+        0,
+        16
+      ],
+      "evidence": "The IOBlockStorageDevice C2 constructor writes the pointer to this class vtable's first method slot at +16. The two header words and 190 authenticated method slots match the ABI and discriminators of the arm64e EldenUsbRootBlock class audit. The full table is in one read-only donor mapping."
+    },
+    {
+      "native_symbol": "__ZN20IOBlockStorageDevice10gMetaClassE",
+      "original": "0xfffffe000bbbdf20",
+      "owner": "com.apple.iokit.IOStorageFamily",
+      "owner_uuid": "8e2d5b6f38ce3b57b64312712aade7b6",
+      "section": [
+        "__DATA",
+        "__common"
+      ],
+      "size": 40,
+      "offsets": [
+        0
+      ],
+      "evidence": "The donor IOBlockStorageDevice getMetaClass returns this exact singleton. The class initializer uses this storage in the non-executable writable IOStorageFamily common section. The subclass must register only after the stock class initializes."
+    }
+  ],
+  "data": [
+    {
+      "original": "0xfffffe0007044778",
+      "native_symbol": "_PE_arm_debug_panic_hook",
+      "addend": 0,
+      "evidence": "AppleARMWatchdogTimer initialization tests its -panic_notify configuration, loads this exact slot via 0xfffffe0007f9ffc8, saves the existing callback, and calls OSCompareAndSwapPtr(old, handler signed with 0x2abe, exact slot address) at 0xfffffe000874d0d8. The 24A corresponding Watchdog code derives the same slot at 0xfffffe00070446a8. The 0x50-byte window from donor 0xfffffe0007044748 (SHA-256 86b34ecfb005e56570b514646e89a0228c212e8b99527f64dc40a3c21e0792e9) matches raw bytes around the UUID-verified KDK _PE_arm_debug_panic_hook at 0xfffffe000703e288, directly preceding _empty_label. pexpert/arm/hwtrace/hwtrace.c defines it as a release const-null pointer and a mutable development diagnostic callback. Native _PE_arm_debug_panic_hook has the expected authenticated pointer to _PE_arm_panic_hook with key IA and discriminator 0x2abe. The native development callback and all runtime configuration checks are preserved."
+    },
+    {
+      "original": "0xfffffe0007eec198",
+      "native_symbol": "__ZN12OSCollection9metaClassE",
+      "addend": 0,
+      "evidence": "Donor __DATA_CONST,__const pointer at 0xfffffe0007eec198 (8-byte raw SHA-256 9ba782717bbef52d16baa2fda81a5a0475336ea61e743509e4956bb86a3a7ff1) points to 0xfffffe000b980c30, __ZN12OSCollection10gMetaClassE. The independently reviewed 24A slot 0xfffffe0007ed80c0, UUID-matched KDK export 0xfffffe000726e780 and native symbol hold the identically named class singleton pointer with matching chained fixup type. The native target is the const pointer slot, distinct from the metaclass object itself."
+    },
+    {
+      "original": "0xfffffe0007eec1a0",
+      "native_symbol": "__ZN8OSObject9metaClassE",
+      "addend": 0,
+      "evidence": "Donor __DATA_CONST,__const pointer at 0xfffffe0007eec1a0 (8-byte raw SHA-256 de440da0b9ee437fecda0d21747ecd57bda2d3d8bbb483c55f28d16cf06310e9) points to 0xfffffe000b983578, __ZN8OSObject10gMetaClassE. The independently reviewed 24A slot 0xfffffe0007ed80c8, UUID-matched KDK export 0xfffffe000726e788 and native symbol hold the identically named class singleton pointer with matching chained fixup type. The native target is the const pointer slot, distinct from the metaclass object itself."
+    },
+    {
+      "original": "0xfffffe0007eec228",
+      "native_symbol": "__ZN12IOUserClient9metaClassE",
+      "addend": 0,
+      "evidence": "Donor __DATA_CONST,__const pointer at 0xfffffe0007eec228 (8-byte raw SHA-256 fc20a83ef8b10b0b02f06938d3dc79edd04d74ad8c24ba401231d04fcff3200d) points to 0xfffffe000b982fe0, __ZN12IOUserClient10gMetaClassE. The independently reviewed 24A slot 0xfffffe0007ed8150, UUID-matched KDK export 0xfffffe000726e810 and native symbol hold the identically named class singleton pointer with matching chained fixup type. The native target is the const pointer slot, distinct from the metaclass object itself."
+    },
+    {
+      "original": "0xfffffe0007f197c0",
+      "native_symbol": "__ZN18IOMemoryDescriptor9metaClassE",
+      "addend": 0,
+      "evidence": "Donor __DATA_CONST,__const pointer at 0xfffffe0007f197c0 (8-byte raw SHA-256 2619720c58a883e985563af87fb0c9a48d7d0b28855b8047bca96001641bb9ad) points to 0xfffffe000b981f50, __ZN18IOMemoryDescriptor10gMetaClassE. The independently reviewed 24A slot 0xfffffe0007f056c8, UUID-matched KDK export 0xfffffe000729f530 and native symbol hold the identically named class singleton pointer with matching chained fixup type. The native target is the const pointer slot, distinct from the metaclass object itself."
+    },
+    {
+      "original": "0xfffffe000b8e8680",
+      "native_symbol": "__vfs_smr",
+      "addend": 0,
+      "original_size": 64,
+      "original_sha256": "9583e4fe858cf6c942ad674e6de3e7c88b51da521c80d146ae667247408b6569",
+      "evidence": "The original __DATA,__data record is the live VFS SMR synchronization domain. Its whole 64-byte initial image is identical in 24B156, matching symbol-bearing 26B131, and native kernels. The clock pairs, SMR flags and inline VFS name are the same. bsd/vfs/vfs_init.c:112 defines the native domain through SMR_DEFINE and its own startup registration. Both APFS pointer fixups refer to the domain directly. The APFS GOT consumers pass the domain to smr_call, smr_enter, and smr_leave. The prelink must retarget to the existing native synchronization object. The similarly named exported _vfs_smr is a distinct pointer and would add incorrect indirection.",
+      "validation": {
+        "native_address": "0xfffffff007c89a40",
+        "native_initialized_image_sha256": "9583e4fe858cf6c942ad674e6de3e7c88b51da521c80d146ae667247408b6569",
+        "kdk_address": "0xfffffe0007d60340",
+        "kdk_initial_image_sha256": "9583e4fe858cf6c942ad674e6de3e7c88b51da521c80d146ae667247408b6569",
+        "strict_baseline_missing_by_consumer": {
+          "com.apple.filesystems.apfs": 2
+        }
+      }
+    },
+    {
+      "original": "0xfffffe000b90bce8",
+      "native_symbol": "_kext_assertions_enable",
+      "addend": 0,
+      "evidence": "IOHIDFamily chained slot 0xfffffe0008372f30 is a pointer to this 32-bit int. At IOHID text 0xfffffe000a208078 the consumer dereferences the pointer with a 32-bit load, and if nonzero it takes the assert path reaching BRK 0xbffc with integrated diagnostic metadata. This is the external IOKit mach_assert_enabled predicate from osfmk/kern/assert.h. UUID-matched KDK names this common data object at 0xfffffe0007d97e88. Native uses its own XNU debug.c setting, preserving development assertions."
+    },
+    {
+      "original": "0xfffffe000b915a38",
+      "native_symbol": "_audio_active",
+      "addend": 0,
+      "evidence": "24B156 text 0xfffffe000add19fc loads the 32-bit BSS variable after disable_exc_resource_during_audio and immediately before the bit test of task_jetsam_realtime_audio. The prior reviewed equivalent at 0xfffffe000ad7c580, named KDK data and native osfmk/kern/task.c read the same variable and guards."
+    },
+    {
+      "original": "0xfffffe000b9817c0",
+      "native_symbol": "_gIOParentMatchKey",
+      "addend": 0,
+      "evidence": "IOService::initialize at 0xfffffe000b4c76cc (SHA-256 d4e96e5a85c74f4cabc70d61899fba201762fad70b6dde3188c03e046efe9c5b) loads literal IOParentMatch at +0x100, calls OSSymbol::withCStringNoCopy at +0x104, and stores x0 to this slot at +0x10c. Same initialization and exact code offsets in 24A and UUID-matched KDK; native initialize stores the identical literal's OSSymbol at named _gIOParentMatchKey. Source iokit/Kernel/IOService.cpp."
+    },
+    {
+      "original": "0xfffffe000b983800",
+      "native_symbol": "_gIOAllCPUInitializedKey",
+      "addend": 0,
+      "evidence": "IOService::initialize at 0xfffffe000b4c76cc (SHA-256 d4e96e5a85c74f4cabc70d61899fba201762fad70b6dde3188c03e046efe9c5b) loads literal IOAllCPUInitialized at +0x8b8, calls OSSymbol::withCStringNoCopy at +0x8bc, and stores x0 to this slot at +0x8c4. Exact same argument and store offsets in 24A reviewed data. UUID-matched KDK and native initialize functions store this literal's OSSymbol to the named _gIOAllCPUInitializedKey."
+    }
+  ],
+  "sites": [
+    {
+      "site": "0xfffffe00081507f8",
+      "native_symbol": "_unixnu_kernel_stack_shift",
+      "evidence": "iPadOS 27.2.1 (24B156) AppleMobileFileIntegrity's only GOT slot for PAGE_SHIFT_CONST (donor target 0xfffffe0007e14d50). Its only reader is the CoreEntitlements DER iterator at 0xfffffe00092af1c0: sp & ~(-1 << *slot) < 0x80 returns error 2, which makes the OSDictionary builder return NULL and OSEntitlements_asdict panic \"AMFI: failed to create OSDictionary copy: 14\" (OSEntitlements.cpp:863). On the native 4 KiB kernel the page shift (12) fired at fixed call depths inside good stacks: root-25 on init_exclavekit, root-26..30 on launchd's sixth IOVnodeGetEntitlement copy with identical, valid DER and no libkern constructor failure. elden-24b156-kernel-stack-shift.patch aligns each 28 KiB stack allocation (2 lower guard pages, 16 KiB stack, 1 upper guard page) to 32 KiB and publishes shift 15, so sp & mask stays in [8 KiB, 24 KiB). Only this slot is rebound; other components keep PAGE_SHIFT_CONST for page arithmetic. Same fix as the 24A446 and 26C5035r fixtures."
+    }
+  ]
+}

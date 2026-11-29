@@ -22,13 +22,13 @@ import tempfile
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[2]
-UPSTREAM_APPSYNC = PROJECT / 'UniXNU-upstream/scripts/appsync'
-APPSYNC = PROJECT / 'artifacts/24b156/appsync'
-HAPTICS_UI = PROJECT / 'artifacts/24b156/haptics-ui'
-SRC_OUT = APPSYNC / 'out-24b156-v32d'
-DST_OUT = APPSYNC / 'out-24b156-v34'
+UPSTREAM_APPSYNC = Path(os.environ.get('ELDEN_UPSTREAM_APPSYNC') or (PROJECT / 'UniXNU-upstream/scripts/appsync'))
+APPSYNC = Path(os.environ.get('ELDEN_APPSYNC_DIR') or Path(__file__).resolve().parent)
+HAPTICS_UI = Path(os.environ.get('ELDEN_HAPTICS_UI_DIR') or (PROJECT / 'drivers/haptics-p2/ui'))
+SRC_OUT = Path(os.environ.get('ELDEN_APPSYNC_SRC_OUT') or (APPSYNC / 'out-24b156-v32d'))
+DST_OUT = Path(os.environ.get('ELDEN_APPSYNC_DST_OUT') or (APPSYNC / 'out-24b156-v34'))
 OS_ROOT = Path(os.environ.get('ELDEN_OS_ROOT', '/private/tmp/elden-24b156-os'))
-RC4_PATCH = PROJECT / 'artifacts/24b156/elden-boot-app-v2/patches/0001-appinstd-haptics-and-hwstatus.patch'
+RC4_PATCH = Path(os.environ.get('ELDEN_RC4_PATCH') or (APPSYNC / '0001-appinstd-haptics-and-hwstatus.patch'))
 SOUNDS_BUNDLE = 'System/Library/PreferenceBundles/SoundsAndHaptics.bundle'
 SOUNDS_DONOR_SHA = '4953aabdd191d61034f77a4968104086aaef8a3a81b00bfa06042c0a40f9c33d'
 HAPTICS_SETTINGS_DEP = b'@loader_path/EldenHapticsSettings.dylib\0'

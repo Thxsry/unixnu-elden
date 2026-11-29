@@ -23,6 +23,9 @@ void elden_bind_ncc0(unsigned core);
 void adreno830_dcvs_touch(void);
 uint32_t adreno830_screen_off(void) __attribute__((weak, noinline));
 void elden_request_fastboot_reboot(const char *reason) __attribute__((weak, noinline));
+IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*fn)(void *), void *cookie,
+                           uint32_t *flags, uint64_t *router) __attribute__((weak_import));
+IOReturn armcpu_spi_mask(uint32_t intid, bool mask) __attribute__((weak_import));
 
 volatile uint32_t pagani_input_key_events = 0;
 volatile uint32_t pagani_input_power_held = 0;
@@ -54,6 +57,63 @@ static IOService *gHidService;
 static volatile uint32_t gStarted;
 static volatile bool gStopping;
 static unsigned gMode;
+
+/* Round 24F: Physical Power Button S2Idle hardware wake via SPMI PMIC Arbiter v7 EE0 (GIC SPI 746 = INTID 778). */
+static IOMemoryMap *gPonChnlMap;
+static uintptr_t gPonChnlBase;
+static bool gPonWakeAttached;
+static volatile uint32_t gPonWakeIrqCount;
+static volatile uint32_t gPonWakeLastSt;
+static uint32_t gPonWakeArmedCount;
+static bool gPonWakeLoggedInit;
+
+static inline uint32_t ponChnlRd(uint32_t off)
+{
+    uint32_t v = 0;
+    __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(gPonChnlBase + off) : "memory");
+    return v;
+}
+
+static inline void ponChnlWr(uint32_t off, uint32_t v)
+{
+    __asm__ volatile("str %w0, [%1]\n\tdsb sy" :: "r"(v), "r"(gPonChnlBase + off) : "memory");
+}
+
+static void spmiDelayUs(void *, unsigned us);
+
+static int ponChanWrite8(uint8_t reg, uint8_t val)
+{
+    if (!gPonChnlBase || !gSpmi.pon_valid || gSpmi.pon_owner != 0u || gSpmi.poisoned) return -19;
+    int grc = elden_spmi_transaction_acquire(ELDEN_SPMI_BUTTONS_OWNER, nullptr, spmiDelayUs);
+    if (grc) return grc;
+    ponChnlWr(0x10u, val);
+    ponChnlWr(0x00u, (0u << 27) | ((uint32_t)reg << 4));
+    int rc = -110;
+    bool uncertain = true;
+    for (unsigned n = 0; n < 4000u; ++n) {
+        uint32_t st = ponChnlRd(0x08u);
+        if (st & 1u) {
+            uncertain = false;
+            rc = (st & 0xeu) ? -5 : 0;
+            break;
+        }
+        IODelay(1);
+    }
+    if (uncertain) gSpmi.poisoned = true;
+    (void)elden_spmi_transaction_release(ELDEN_SPMI_BUTTONS_OWNER, uncertain);
+    return rc;
+}
+
+static void spmiPonWakeIsr(void *)
+{
+    if (!gPonChnlBase) return;
+    const uint32_t st = ponChnlRd(0x104u);
+    /* One-shot disable PIC ACC_ENABLE for PON APID so level-high INTID 778 can never storm. */
+    ponChnlWr(0x100u, 0u);
+    ponChnlWr(0x108u, st ? st : 0xffu);
+    __atomic_store_n(&gPonWakeLastSt, st, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&gPonWakeIrqCount, 1u, __ATOMIC_RELAXED);
+}
 
 static unsigned readConfigU32(const char *chosenKey, const char *argA, const char *argB, unsigned fallback)
 {
@@ -182,6 +242,26 @@ static void buttonsThread(void *, wait_result_t)
         thread_terminate(current_thread());
     }
 
+    if (gSpmi.pon_valid && gSpmi.pon_owner == 0u && armcpu_spi_attach) {
+        const uint64_t chPa = 0x0c500000ULL + (uint64_t)gSpmi.pon_apid * 0x1000ULL;
+        IODeviceMemory *mem = IODeviceMemory::withRange(chPa, 0x1000u);
+        IOMemoryMap *mp = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+        OSSafeReleaseNULL(mem);
+        if (mp && mp->getVirtualAddress()) {
+            gPonChnlMap = mp;
+            gPonChnlBase = mp->getVirtualAddress();
+            ponChnlWr(0x100u, 0u);
+            ponChnlWr(0x108u, 0xffu);
+            IOReturn irc = armcpu_spi_attach(778u, false, spmiPonWakeIsr, nullptr, nullptr, nullptr);
+            gPonWakeAttached = (irc == kIOReturnSuccess);
+            if (gPonWakeAttached && armcpu_spi_mask) (void)armcpu_spi_mask(778u, true);
+            printf("ELDEN-BTNS: wake778 attach=%u pon_apid=%u ch=0x%llx\n",
+                   gPonWakeAttached ? 1u : 0u, (unsigned)gSpmi.pon_apid, (unsigned long long)chPa);
+        } else {
+            OSSafeReleaseNULL(mp);
+        }
+    }
+
     if (gMode >= 2u) {
         gResource = waitForHidResource(30000u);
         if (gResource) {
@@ -297,6 +377,62 @@ extern "C" int elden_buttons_inject_usage(uint32_t usage, uint32_t pressed)
     int drc = elden_buttons_service_dispatch(svc, ELDEN_HID_PAGE_CONSUMER, usage, pressed ? 1u : 0u, ts);
     printf("ELDEN-BTNS: inject usage=%#x %s drc=%d\n", usage, pressed ? "down" : "up", drc);
     return drc;
+}
+
+extern "C" void elden_buttons_s2idle_arm(uint32_t enable)
+{
+    if (!gPonWakeAttached || !gPonChnlBase || !gSpmi.pon_valid || gSpmi.poisoned) return;
+    if (enable) {
+        uint8_t r10 = 0, r11 = 0, r12 = 0, r13 = 0, r15 = 0, r18 = 0;
+        (void)elden_btn_spmi_read_byte(&gSpmi, gSpmi.pon_apid, ELDEN_BTN_PPID_PON, 0x10u, &r10);
+        (void)elden_btn_spmi_read_byte(&gSpmi, gSpmi.pon_apid, ELDEN_BTN_PPID_PON, 0x11u, &r11);
+        (void)elden_btn_spmi_read_byte(&gSpmi, gSpmi.pon_apid, ELDEN_BTN_PPID_PON, 0x12u, &r12);
+        (void)elden_btn_spmi_read_byte(&gSpmi, gSpmi.pon_apid, ELDEN_BTN_PPID_PON, 0x13u, &r13);
+        (void)elden_btn_spmi_read_byte(&gSpmi, gSpmi.pon_apid, ELDEN_BTN_PPID_PON, 0x15u, &r15);
+        (void)elden_btn_spmi_read_byte(&gSpmi, gSpmi.pon_apid, ELDEN_BTN_PPID_PON, 0x18u, &r18);
+        if (!gPonWakeLoggedInit) {
+            gPonWakeLoggedInit = true;
+            printf("ELDEN-BTNS-WAKE: init rt=%02x typ=%02x hi=%02x lo=%02x en=%02x lat=%02x\n",
+                   r10, r11, r12, r13, r15, r18);
+        }
+        /* Arm rising-edge KPDPWR_N (bit 7 = 0x80) while preserving bits 0..6. */
+        int wrc = 0;
+        if (!wrc) wrc = ponChanWrite8(0x11u, (uint8_t)(r11 | 0x80u));
+        if (!wrc) wrc = ponChanWrite8(0x12u, (uint8_t)(r12 | 0x80u));
+        if (!wrc) wrc = ponChanWrite8(0x13u, (uint8_t)(r13 & ~0x80u));
+        if (!wrc) wrc = ponChanWrite8(0x14u, 0x80u); /* clear stale latched */
+        if (!wrc) wrc = ponChanWrite8(0x15u, 0x80u); /* enable KPDPWR_N IRQ */
+        gPonWakeArmedCount = __atomic_load_n(&gPonWakeIrqCount, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&gPonWakeLastSt, 0u, __ATOMIC_RELEASE);
+        if (wrc == 0) {
+            ponChnlWr(0x108u, 0xffu);
+            ponChnlWr(0x100u, 1u);
+            if (armcpu_spi_mask) (void)armcpu_spi_mask(778u, false);
+        }
+        printf("ELDEN-BTNS-WAKE: arm=1 wrc=%d pic_en=%u pic_st=0x%x\n",
+               wrc, ponChnlRd(0x100u) & 1u, ponChnlRd(0x104u));
+    } else {
+        const uint32_t picSt = ponChnlRd(0x104u);
+        ponChnlWr(0x100u, 0u);
+        ponChnlWr(0x108u, 0xffu);
+        if (armcpu_spi_mask) (void)armcpu_spi_mask(778u, true);
+        uint8_t rt = 0, lat = 0;
+        (void)elden_btn_spmi_read_byte(&gSpmi, gSpmi.pon_apid, ELDEN_BTN_PPID_PON, 0x10u, &rt);
+        (void)elden_btn_spmi_read_byte(&gSpmi, gSpmi.pon_apid, ELDEN_BTN_PPID_PON, 0x18u, &lat);
+        (void)ponChanWrite8(0x16u, 0x80u); /* disable KPDPWR_N IRQ while awake */
+        (void)ponChanWrite8(0x14u, 0x80u); /* clear latched */
+        const uint32_t nowIrqs = __atomic_load_n(&gPonWakeIrqCount, __ATOMIC_ACQUIRE);
+        const uint32_t delta = nowIrqs - gPonWakeArmedCount;
+        const uint32_t isrSt = __atomic_load_n(&gPonWakeLastSt, __ATOMIC_ACQUIRE);
+        printf("ELDEN-BTNS-WAKE: arm=0 irqs=%u(+%u) isr_st=0x%x pic_st=0x%x rt=0x%02x lat=0x%02x\n",
+               nowIrqs, delta, isrSt, picSt, rt, lat);
+        /* If physical Power Button woke S2Idle and user already released before resume, inject a crisp tap! */
+        if ((delta > 0u || (lat & 0x80u)) && !(rt & 0x80u) && __atomic_load_n(&gHidService, __ATOMIC_ACQUIRE)) {
+            (void)elden_buttons_inject_usage(ELDEN_HID_USAGE_POWER, 1u);
+            IOSleep(30);
+            (void)elden_buttons_inject_usage(ELDEN_HID_USAGE_POWER, 0u);
+        }
+    }
 }
 
 extern "C" void elden_buttons_probe(void)

@@ -1,0 +1,85 @@
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -2335,15 +2335,19 @@
+ vnode_t
+ proc_getexecutablevnode(proc_t p)
+ {
+-	vnode_t tvp  = p->p_textvp;
+-
+-	if (tvp != NULLVP) {
+-		if (vnode_getwithref(tvp) == 0) {
+-			return tvp;
+-		}
+-	}
+-
+-	return NULLVP;
++	proc_lock(p);
++	vnode_t tvp = p->p_textvp;
++	if (tvp == NULLVP || vnode_ref(tvp) != 0) {
++		proc_unlock(p);
++		return NULLVP;
++	}
++	proc_unlock(p);
++
++	/* Blocking vnode acquisition can wait for reclaim. Keep the usecount
++	 * across that window so the process can still replace its text vnode. */
++	int error = vnode_getwithref(tvp);
++	vnode_rele(tvp);
++	return error == 0 ? tvp : NULLVP;
+ }
+ 
+ /*
+@@ -2353,15 +2357,18 @@
+ vnode_t
+ proc_getexecutablevnode_noblock(proc_t p)
+ {
+-	vnode_t tvp  = p->p_textvp;
+-
+-	if (tvp != NULLVP) {
+-		if (vnode_getwithref_noblock(tvp) == 0) {
+-			return tvp;
+-		}
+-	}
+-
+-	return NULLVP;
++	bool lock_proc = p != current_proc();
++	if (lock_proc) {
++		proc_lock(p);
++	}
++	vnode_t tvp = p->p_textvp;
++	if (tvp != NULLVP && vnode_getwithref_noblock(tvp) != 0) {
++		tvp = NULLVP;
++	}
++	if (lock_proc) {
++		proc_unlock(p);
++	}
++	return tvp;
+ }
+ 
+ int
+--- a/bsd/vfs/vfs_cluster.c
++++ b/bsd/vfs/vfs_cluster.c
+@@ -3917,16 +3917,20 @@
+ 	int error;
+ 
+ 	if (callback == NULL || offset < 0 || length < 0 || filesize < 0 ||
+-	    os_add_overflow(offset, length, &end) || (off_t)round_page_64(filesize) < end) {
++	    os_add_overflow(offset, length, &end) || round_page_64(filesize) < (uint64_t)end) {
+ 		return EINVAL;
+ 	}
+ 	if (length == 0) {
+ 		return 0;
+ 	}
++	uint64_t aligned_end = round_page_64(end);
++	if (aligned_end > INT64_MAX) {
++		return EINVAL;
++	}
+ 	start = trunc_page_64(offset);
+-	last = round_page_64(end);
++	last = (off_t)aligned_end;
+ 	while (start < last) {
+-		chunk = MIN(start + (off_t)CLUSTER_UPDATE_RANGE_CHUNK, last);
++		chunk = start + MIN(last - start, (off_t)CLUSTER_UPDATE_RANGE_CHUNK);
+ 		error = callback(vp, offset, length, filesize, start, chunk, callback_arg);
+ 		if (error) {
+ 			return error;

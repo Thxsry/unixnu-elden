@@ -72,6 +72,11 @@ def main() -> int:
         for sub, fname, size, sha, dev_path in expected:
             if dev_path.startswith('/vendor/firmware/'):
                 print(f'adb pull "{dev_path}" "{args.out_dir}/{fname}"  # {sub}, {size:,} B, sha256={sha[:16]}...')
+            elif fname == 'PmicDxeLA.efi':
+                print(f'# [{sub}] {fname} ({size:,} B, sha256={sha[:16]}...): {dev_path}')
+                print('#   Dump stock uefi_a (read-only) from your own TB322FC and extract the PmicDxeLA PE32 image')
+                print('#   from its Firmware Volume (FV) using UEFITool or uefi-firmware-parser, then copy to:')
+                print(f'#   "{args.out_dir}/{fname}" (and during EDK2 build: Platforms/PakalaPkg/Device/lenovo-y700g4/PatchedBinaries/{fname})')
             else:
                 print(f'# [{sub}] {fname} ({size:,} B, sha256={sha[:16]}...): {dev_path}')
         print('\n# Then verify all staged files:')

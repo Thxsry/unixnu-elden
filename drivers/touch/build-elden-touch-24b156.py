@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Elden NT36536 touch input for iPadOS 27.2.1 (24B156): adds the touch members to build/native-legacy-display/libNativeLegacyDisplay.late.a.
 
 Runs after build-legacy-display-24b156.py (board.toml kernel.archives order) and only when XNU_NATIVE_LEGACY_DISPLAY=1 (it extends that
@@ -78,7 +79,7 @@ def requalify_display_report(extra):
     report_path.write_text(json.dumps(report, indent=2) + '\n')
 
 
-MEMBERS = ['EldenTouchStub.o', 'EldenTouchHid.late.o', 'EldenTouchProbe.o', 'EldenNovatekSpi4.o', 'EldenNovatekTouch.o', 'EldenNovatekGsi.o', 'GeniSpi.o',
+MEMBERS = ['EldenTouchStub.o', 'EldenTouchHid.late.o', 'EldenTouchService.late.o', 'EldenTouchProbe.o', 'EldenNovatekSpi4.o', 'EldenNovatekTouch.o', 'EldenNovatekGsi.o', 'GeniSpi.o',
            'elden-hid-bindings.o', 'elden-hid-addresses.o', 'EldenTouchFirmware.o']
 members_remove(MEMBERS)
 if STUB_ONLY:
@@ -105,13 +106,25 @@ slide = int(abi['collection_slide'], 16)
 slots = [(int(t, 16), int(d, 16)) for t, d in abi['slots']]
 pure = set(abi['pure_slots'])
 family = range(*(int(x, 16) for x in abi['family_text']))
+SVC_ABI_PATH = Path(os.environ.get('ELDEN_HID_EVENT_SERVICE_ABI') or Path(__file__).resolve().with_name(f'hid-event-service-{BUILD}.json'))
+if not SVC_ABI_PATH.is_file():
+    SVC_ABI_PATH = ROOT / 'scripts' / f'hid-event-service-{BUILD}.json'
+require(SVC_ABI_PATH.is_file(), f'ABI fixture hid-event-service-{BUILD}.json missing (touch/fixture, copied to board/scripts)')
+svc_abi = json.loads(SVC_ABI_PATH.read_text())
+require(svc_abi['kernelcache_sha256'] == DONOR_KERNELCACHE_SHA256, f'{SVC_ABI_PATH}: not the 24B156 donor kernelcache')
+require(len(svc_abi['slots']) == 219 and svc_abi['instance_size'] == '0xc8', f'{SVC_ABI_PATH}: 219 slots, instance size 0xc8')
+svc_slots = [(int(t, 16), int(d, 16)) for t, d in svc_abi['slots']]
+svc_pure = set(svc_abi['pure_slots'])
+svc_family = range(*(int(x, 16) for x in svc_abi['family_text']))
 KITS = ROOT / 'kits/elden'
 TOUCH_DIR = DEVICE / 'drivers/EldenNovatekTouch'
 SOC_INCLUDE = DEVICE / 'soc/sm8750/include'
 GENI = Path(os.environ.get('ELDEN_GENI_SPI_DIR') or (ROOT / 'kits/XnuPrelink').resolve().parents[1] / 'drivers/QcomGeniSpi')
 HID_SOURCE = ROOT / 'refer/IOHIDFamily'
-for p in (HID_SOURCE / 'IOHIDFamily/IOHIDDevice.h', KITS / 'EldenTouchHid.cpp', KITS / 'EldenTouchProbe.cpp', TOUCH_DIR / 'EldenNovatekSpi4.c',
-          TOUCH_DIR / 'EldenNovatekTouch.c', TOUCH_DIR / 'EldenNovatekGsi.c', TOUCH_DIR / 'EldenNovatekGsi.h', SOC_INCLUDE / 'Sm8750Qup1Resources.h', GENI / 'GeniSpi.c'):
+for p in (HID_SOURCE / 'IOHIDFamily/IOHIDDevice.h', HID_SOURCE / 'IOHIDFamily/IOHIDEventService.h', HID_SOURCE / 'IOHIDFamily/IOHIDEvent.h',
+          KITS / 'EldenTouchHid.cpp', KITS / 'EldenTouchService.cpp', KITS / 'EldenTouchService.h', KITS / 'EldenTouchProbe.cpp',
+          TOUCH_DIR / 'EldenNovatekSpi4.c', TOUCH_DIR / 'EldenNovatekTouch.c', TOUCH_DIR / 'EldenNovatekGsi.c', TOUCH_DIR / 'EldenNovatekGsi.h',
+          SOC_INCLUDE / 'Sm8750Qup1Resources.h', GENI / 'GeniSpi.c'):
     require(p.is_file(), f'{p} missing')
 
 
@@ -149,6 +162,85 @@ for source_dir, relative in ((HID_SOURCE / 'IOHIDFamily', 'IOKit/hid'), (HID_SOU
     (HID_INCLUDE / relative).mkdir(parents=True, exist_ok=True)
     for header in sorted(source_dir.glob('*.h')):
         (HID_INCLUDE / relative / header.name).write_bytes(header.read_bytes())
+# Provide minimal HIDDriverKit/IOHIDEventService.h stub (prevents macOS SDK DriverKit header loop)
+# and 24B156-verified IOHIDEventTypes.h (field IDs extracted directly from 24B156 HID.framework + IOHIDFamily).
+(HID_INCLUDE / 'HIDDriverKit').mkdir(parents=True, exist_ok=True)
+(HID_INCLUDE / 'HIDDriverKit/IOHIDEventService.h').write_text(
+    '#ifndef _HIDDRIVERKIT_IOHIDEVENTSERVICE_H\n'
+    '#define _HIDDRIVERKIT_IOHIDEVENTSERVICE_H\n'
+    'class OSAction;\n'
+    'class IOBufferMemoryDescriptor;\n'
+    'class IOHIDEvent;\n'
+    '#define IOHIDEventService_Methods \\\n'
+    'public: \\\n'
+    '    virtual kern_return_t Dispatch(const IORPC rpc) APPLE_KEXT_OVERRIDE;\n'
+    '#define IOHIDEventService_KernelMethods\n'
+    '#endif\n'
+)
+(HID_INCLUDE / 'IOKit/hid/IOHIDEventTypes.h').write_text(
+    '#ifndef _IOKIT_HID_IOHIDEVENTTYPES_H\n'
+    '#define _IOKIT_HID_IOHIDEVENTTYPES_H\n'
+    '#include <stdint.h>\n'
+    'typedef uint32_t IOHIDEventType;\n'
+    'typedef uint32_t IOHIDEventField;\n'
+    'typedef uint32_t IOHIDEventPhaseBits;\n'
+    'typedef uint32_t IOHIDEventTimestampType;\n'
+    'typedef uint32_t IOHIDDigitizerTransducerType;\n'
+    'typedef double   IOHIDDouble;\n'
+    'typedef uint32_t IOHIDMotionType;\n'
+    'typedef uint32_t IOHIDMotionPath;\n'
+    'typedef uint32_t IOHIDProximityDetectionMask;\n'
+    'typedef uint32_t IOHIDPowerType;\n'
+    'typedef uint32_t IOHIDPowerSubType;\n'
+    'typedef uint32_t IOHIDBiometricEventType;\n'
+    'typedef uint32_t IOHIDUnicodeEncodingType;\n'
+    'typedef uint32_t IOHIDGenericGestureType;\n'
+    'enum {\n'
+    '    kIOHIDEventTypeNULL = 0,\n'
+    '    kIOHIDEventTypeKeyboard = 3,\n'
+    '    kIOHIDEventTypeDigitizer = 11,\n'
+    '};\n'
+    'enum {\n'
+    '    kIOHIDDigitizerTransducerTypeStylus = 0,\n'
+    '    kIOHIDDigitizerTransducerTypePuck = 1,\n'
+    '    kIOHIDDigitizerTransducerTypeFinger = 2,\n'
+    '    kIOHIDDigitizerTransducerTypeHand = 3,\n'
+    '};\n'
+    'enum {\n'
+    '    kIOHIDEventFieldDigitizerX = 0x000b0000,\n'
+    '    kIOHIDEventFieldDigitizerY = 0x000b0001,\n'
+    '    kIOHIDEventFieldDigitizerZ = 0x000b0002,\n'
+    '    kIOHIDEventFieldDigitizerButtonMask = 0x000b0003,\n'
+    '    kIOHIDEventFieldDigitizerType = 0x000b0004,\n'
+    '    kIOHIDEventFieldDigitizerIndex = 0x000b0005,\n'
+    '    kIOHIDEventFieldDigitizerIdentity = 0x000b0006,\n'
+    '    kIOHIDEventFieldDigitizerEventMask = 0x000b0007,\n'
+    '    kIOHIDEventFieldDigitizerRange = 0x000b0008,\n'
+    '    kIOHIDEventFieldDigitizerTouch = 0x000b0009,\n'
+    '    kIOHIDEventFieldDigitizerPressure = 0x000b000a,\n'
+    '    kIOHIDEventFieldDigitizerAuxiliaryPressure = 0x000b000b,\n'
+    '    kIOHIDEventFieldDigitizerTwist = 0x000b000c,\n'
+    '    kIOHIDEventFieldDigitizerTiltX = 0x000b000d,\n'
+    '    kIOHIDEventFieldDigitizerTiltY = 0x000b000e,\n'
+    '    kIOHIDEventFieldDigitizerAltitude = 0x000b000f,\n'
+    '    kIOHIDEventFieldDigitizerAzimuth = 0x000b0010,\n'
+    '    kIOHIDEventFieldDigitizerQuality = 0x000b0011,\n'
+    '    kIOHIDEventFieldDigitizerDensity = 0x000b0012,\n'
+    '    kIOHIDEventFieldDigitizerIrregularity = 0x000b0013,\n'
+    '    kIOHIDEventFieldDigitizerMajorRadius = 0x000b0014,\n'
+    '    kIOHIDEventFieldDigitizerMinorRadius = 0x000b0015,\n'
+    '    kIOHIDEventFieldDigitizerCollection = 0x000b0016,\n'
+    '    kIOHIDEventFieldDigitizerRoll = 0x000b0017,\n'
+    '    kIOHIDEventFieldDigitizerChildEventMask = 0x000b0018,\n'
+    '    kIOHIDEventFieldDigitizerIsDisplayIntegrated = 0x000b0019,\n'
+    '    kIOHIDEventFieldDigitizerQualityRadiiAccuracy = 0x000b001a,\n'
+    '    kIOHIDEventFieldDigitizerGenerationCount = 0x000b001b,\n'
+    '    kIOHIDEventFieldDigitizerWillUpdateMask = 0x000b001c,\n'
+    '    kIOHIDEventFieldDigitizerDidUpdateMask = 0x000b001d,\n'
+    '    kIOHIDEventFieldDigitizerOrientationType = 0x000b001f,\n'
+    '};\n'
+    '#endif\n'
+)
 # The macOS SDK's Kernel.framework supplies the generated/auxiliary headers the public IOHIDFamily headers need (IOKit/graphics/...,
 # TargetConditionals.h); xnu's own headers keep precedence (-idirafter), as in build-sheng-source-drivers.py.
 SDK_KERNEL = Path(run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()) / 'System/Library/Frameworks/Kernel.framework/Versions/A/Headers'
@@ -231,20 +323,20 @@ def object_vtable(data, found, name, count):
 
 
 compile_cpp(KITS / 'EldenTouchHid.cpp', TOUCH / 'EldenTouchHid.o')
+compile_cpp(KITS / 'EldenTouchService.cpp', TOUCH / 'EldenTouchService.o')
 compile_cpp(KITS / 'EldenTouchProbe.cpp', TOUCH / 'EldenTouchProbe.o')
 compile_c(TOUCH_DIR / 'EldenNovatekSpi4.c', TOUCH / 'EldenNovatekSpi4.o')
 compile_c(TOUCH_DIR / 'EldenNovatekTouch.c', TOUCH / 'EldenNovatekTouch.o')
 compile_c(TOUCH_DIR / 'EldenNovatekGsi.c', TOUCH / 'EldenNovatekGsi.o')
 compile_c(GENI / 'GeniSpi.c', TOUCH / 'GeniSpi.o')
 
-# ---------------------------------------------------------------- the owned vtable against the fixture
+# ---------------------------------------------------------------- the owned vtables against their fixtures
 raw = (TOUCH / 'EldenTouchHid.o').read_bytes()
 found = object_symbols(raw)
 vt_name = next(n for n, _, k in found if n == '__ZTV13EldenTouchHid' and k != 1)
 compiled, extra = object_vtable(raw, found, vt_name, 207)
 require(all(compiled) and extra is None, 'Exact owned 207-entry vtable')
 bindings = {n: int(v, 16) + slide for n, v in abi['bindings'].items()}
-slot_name = {}
 owned, original, native = [], [], []
 for i, (name, word) in enumerate(compiled):
     require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == slots[i][1],
@@ -270,7 +362,39 @@ for name, entry in abi['introduced_imports'].items():
 undefined = {n for n, _, k in found if k == 1 and '11IOHIDDevice' in n}
 require(undefined <= set(bindings), 'Every original-class import is bound: ' + ', '.join(sorted(undefined - set(bindings))))
 
-DATA = {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice'}
+# Audit EldenTouchService (219-entry PAC vtable against hid-event-service-24B156.json)
+svc_raw = (TOUCH / 'EldenTouchService.o').read_bytes()
+svc_found = object_symbols(svc_raw)
+svc_vt_name = next(n for n, _, k in svc_found if n == '__ZTV17EldenTouchService' and k != 1)
+svc_compiled, svc_extra = object_vtable(svc_raw, svc_found, svc_vt_name, 219)
+require(all(svc_compiled) and svc_extra is None, 'Exact owned 219-entry EldenTouchService vtable')
+for n, v in svc_abi['bindings'].items():
+    va = int(v, 16) + slide
+    require(bindings.get(n, va) == va, f'Conflicting binding for {n}')
+    bindings[n] = va
+svc_owned, svc_original, svc_native = [], [], []
+for i, (name, word) in enumerate(svc_compiled):
+    require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == svc_slots[i][1],
+            f'IOHIDEventService slot {i} ({name}) signed with IA, address diversity and original diversity {svc_slots[i][1]:#x} (got {(word >> 32) & 0xffff:#x})')
+    if '17EldenTouchService' in name:
+        svc_owned.append(i)
+    elif '17IOHIDEventService' in name:
+        require(i not in svc_pure, f'IOHIDEventService slot {i} ({name}): abstract slot must be implemented')
+        require(bindings.get(name, svc_slots[i][0] + slide) == svc_slots[i][0] + slide, f'One original address per name ({name})')
+        bindings[name] = svc_slots[i][0] + slide
+        svc_original.append(i)
+    else:
+        require(i < svc_abi['base_slots'] and svc_slots[i][0] not in svc_family,
+                f'IOHIDEventService slot {i} ({name}) is an IOHIDFamily override in the original class but compiled header inherited native entry')
+        svc_native.append(i)
+for name, entry in svc_abi['introduced_imports'].items():
+    slot = entry['slot']
+    require(svc_slots[slot][1] == int(entry['diversity'], 16) and svc_slots[slot][0] in svc_family, f'{name}: slot {slot} is an original IOHIDEventService override')
+    bindings[name] = svc_slots[slot][0] + slide
+svc_undefined = {n for n, _, k in svc_found if k == 1 and ('17IOHIDEventService' in n or '10IOHIDEvent' in n)}
+require(svc_undefined <= set(bindings), 'Every IOHIDEventService/IOHIDEvent import is bound: ' + ', '.join(sorted(svc_undefined - set(bindings))))
+
+DATA = {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice', '__ZN17IOHIDEventService10gMetaClassE', '__ZTV17IOHIDEventService'}
 text, addresses = '.text\n.p2align 2\n', ''
 for name, va in sorted(bindings.items()):
     if name in DATA:
@@ -284,6 +408,8 @@ for stem in ('elden-hid-bindings', 'elden-hid-addresses'):
     run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', TOUCH / (stem + '.S'), '-o', TOUCH / (stem + '.o')])
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_EldenTouchHid.cpp',
      TOUCH / 'EldenTouchHid.o', TOUCH / 'EldenTouchHid.late.o'])
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_EldenTouchService.cpp',
+     TOUCH / 'EldenTouchService.o', TOUCH / 'EldenTouchService.late.o'])
 # the probe has no static initializers of its own (it would lose them with the section): refuse any
 probe_syms = {n for n, _, _ in object_symbols((TOUCH / 'EldenTouchProbe.o').read_bytes())}
 require('__GLOBAL__sub_I_EldenTouchProbe.cpp' not in probe_syms, 'EldenTouchProbe has a static initializer; the late archive does not run them')
@@ -309,18 +435,25 @@ else:
                       '.globl _elden_touch_firmware_size\n.p2align 2\n_elden_touch_firmware_size:\n.long 0\n')
 run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', fw_asm, '-o', TOUCH / 'EldenTouchFirmware.o'])
 
-run(['xcrun', 'ar', 'rcs', ARCHIVE, TOUCH / 'EldenTouchHid.late.o', TOUCH / 'EldenTouchProbe.o', TOUCH / 'EldenNovatekSpi4.o', TOUCH / 'EldenNovatekTouch.o',
-     TOUCH / 'EldenNovatekGsi.o', TOUCH / 'GeniSpi.o', TOUCH / 'elden-hid-bindings.o', TOUCH / 'elden-hid-addresses.o', TOUCH / 'EldenTouchFirmware.o'])
+run(['xcrun', 'ar', 'rcs', ARCHIVE, TOUCH / 'EldenTouchHid.late.o', TOUCH / 'EldenTouchService.late.o', TOUCH / 'EldenTouchProbe.o',
+     TOUCH / 'EldenNovatekSpi4.o', TOUCH / 'EldenNovatekTouch.o', TOUCH / 'EldenNovatekGsi.o', TOUCH / 'GeniSpi.o',
+     TOUCH / 'elden-hid-bindings.o', TOUCH / 'elden-hid-addresses.o', TOUCH / 'EldenTouchFirmware.o'])
 SOURCES0 = None
-sources = [KITS / 'EldenTouchHid.cpp', KITS / 'EldenTouchHid.h', KITS / 'EldenTouchProbe.cpp', KITS / 'EldenInputTest.h', HID_SOURCE / 'IOHIDFamily/IOHIDDevice.h', ABI_PATH,
+sources = [KITS / 'EldenTouchHid.cpp', KITS / 'EldenTouchHid.h', KITS / 'EldenTouchService.cpp', KITS / 'EldenTouchService.h',
+           KITS / 'EldenTouchProbe.cpp', KITS / 'EldenInputTest.h', HID_SOURCE / 'IOHIDFamily/IOHIDDevice.h',
+           HID_SOURCE / 'IOHIDFamily/IOHIDEventService.h', HID_SOURCE / 'IOHIDFamily/IOHIDEvent.h', ABI_PATH, SVC_ABI_PATH,
            TOUCH_DIR / 'EldenNovatekSpi4.c', TOUCH_DIR / 'EldenNovatekTouch.c', TOUCH_DIR / 'EldenNovatekGsi.c', TOUCH_DIR / 'EldenNovatekGsi.h',
            TOUCH_DIR / 'EldenNovatekSpi4.h', TOUCH_DIR / 'EldenNovatekTouch.h', GENI / 'GeniSpi.c']
-requalify_display_report({'mode': 'full', 'firmware': fw_state, 'abi_fixture_sha256': sha(ABI_PATH), 'members': MEMBERS[1:],
+requalify_display_report({'mode': 'full', 'firmware': fw_state, 'abi_fixture_sha256': sha(ABI_PATH),
+                          'svc_abi_fixture_sha256': sha(SVC_ABI_PATH), 'members': MEMBERS[1:],
                           'source_sha256': {str(p): sha(p) for p in sources}})
 (TOUCH / 'build-report.json').write_text(json.dumps(dict(
-    build=BUILD, abi_fixture=str(ABI_PATH), kernelcache_sha256=abi['kernelcache_sha256'], firmware=fw_state,
+    build=BUILD, abi_fixture=str(ABI_PATH), svc_abi_fixture=str(SVC_ABI_PATH),
+    kernelcache_sha256=abi['kernelcache_sha256'], firmware=fw_state,
     source_sha256={str(p): sha(p) for p in sources}, archive_sha256=sha(ARCHIVE),
     owned_slots=owned, original_slots=original, inherited_native_slots=native,
+    svc_owned_slots=svc_owned, svc_original_slots=svc_original, svc_inherited_native_slots=svc_native,
     bindings={n: hex(v) for n, v in bindings.items()}, original_instructions_modified=False), indent=2) + '\n')
-print(f'Elden touch members added to {ARCHIVE.name}: {len(owned)} owned, {len(original)} original, {len(native)} native vtable slots, '
+print(f'Elden touch members added to {ARCHIVE.name}: HID {len(owned)}/{len(original)}/{len(native)} + '
+      f'SVC {len(svc_owned)}/{len(svc_original)}/{len(svc_native)} (owned/orig/native), '
       f'{len(bindings)} original bindings, firmware {fw_state}')

@@ -1,0 +1,63 @@
+{
+  "inputs": {
+    "kernelcache_sha256": "26766ede824116440f25d3f21392e6a2882a02927643b9abdd7bf92215de2da4",
+    "entry": "com.apple.kernel"
+  },
+  "functions": [
+    {
+      "original": "0xfffffe000af26134",
+      "original_size": 44,
+      "original_sha256": "6f1744dde3598b03551a1ddb013d3ff04536b4a8cfb9bd4a14675c747b1e1027",
+      "native_symbol": "_absolutetime_to_microtime",
+      "evidence": "Recovered from certified 24B156 clean-XNU RELEASE-LTO map (ref 9b018dc6b21c, reference-symbol); shifted slightly in patched-tree RELEASE-LTO reference after v32 board patches."
+    },
+    {
+      "original": "0xfffffe000b2bcb68",
+      "original_size": 104,
+      "original_sha256": "1ea1a428ed8e4704b32423d7644604d476313a2ae05ebfd92586b00849737c34",
+      "native_symbol": "_proc_selfname",
+      "evidence": "Recovered from certified 24B156 clean-XNU RELEASE-LTO map (ref 9b018dc6b21c, reference-order); shifted slightly in patched-tree RELEASE-LTO reference after v32 board patches."
+    },
+    {
+      "original": "0xfffffe000b2cbea0",
+      "original_size": 16,
+      "original_sha256": "ba82899bf5d57b27612482b7c6182d43813e23d821340e707aa97fe9235c0b13",
+      "native_symbol": "_get_system_inshutdown",
+      "evidence": "Recovered from certified 24B156 clean-XNU RELEASE-LTO map (ref 9b018dc6b21c, reference-order); shifted slightly in patched-tree RELEASE-LTO reference after v32 board patches."
+    },
+    {
+      "original": "0xfffffe000b2f7b84",
+      "original_size": 80,
+      "original_sha256": "54ebb1b55252e319f0d2a70ae895291f0322661a17895c7d5e4f07f3b7c0efeb",
+      "native_symbol": "_microuptime",
+      "evidence": "Recovered from certified 24B156 clean-XNU RELEASE-LTO map (ref 9b018dc6b21c, reference-order); shifted slightly in patched-tree RELEASE-LTO reference after v32 board patches."
+    },
+    {
+      "original": "0xfffffe000b42be4c",
+      "original_size": 360,
+      "original_sha256": "4dc1c167a99d9dc48863cfda2de337ceaf39fdfa5bddd19f59840d02ef85b650",
+      "native_symbol": "_cdevsw_add_with_bdev",
+      "evidence": "Recovered from certified 24B156 clean-XNU RELEASE-LTO map (ref 9b018dc6b21c, reference-order); shifted slightly in patched-tree RELEASE-LTO reference after v32 board patches."
+    }
+  ],
+  "data": [
+    {
+      "original": "0xfffffe000b8e90b0",
+      "native_symbol": "_vnop_getnamedstream_desc",
+      "addend": 0,
+      "evidence": "Recovered from certified 24B156 clean-XNU RELEASE-LTO map (ref 9b018dc6b21c, reference-data); contiguous 0x40-byte vnodeop_desc struct in __DATA,__data."
+    },
+    {
+      "original": "0xfffffe000b8e90f0",
+      "native_symbol": "_vnop_makenamedstream_desc",
+      "addend": 0,
+      "evidence": "Recovered from certified 24B156 clean-XNU RELEASE-LTO map (ref 9b018dc6b21c, reference-data); contiguous 0x40-byte vnodeop_desc struct in __DATA,__data."
+    },
+    {
+      "original": "0xfffffe000b8e9130",
+      "native_symbol": "_vnop_removenamedstream_desc",
+      "addend": 0,
+      "evidence": "Recovered from certified 24B156 clean-XNU RELEASE-LTO map (ref 9b018dc6b21c, reference-data); contiguous 0x40-byte vnodeop_desc struct in __DATA,__data."
+    }
+  ]
+}

@@ -4,13 +4,15 @@
 
 ## 1. Host Prerequisites
 
-- **macOS** (Apple Silicon or Intel) with Xcode Command Line Tools (`iphoneos` & `macosx` SDKs)
-- **Homebrew LLVM 20** (`clang`, `lld`, `llvm-objcopy`), `python3` (3.11+), `dtc`, `mtools` (`mcopy`), `rustup` / `cargo` (for `metal2vulkan`), `meson` + `ninja` (for Mesa Turnip)
-- Upstream checkouts pinned in `gpu-metal/adreno-metal/UPSTREAM-PIN.json` and `UniXNU`:
-  - `UniXNU` (arm64e iPadOS 27.x build harness)
-  - `mu_wide_platforms` (EDK2 PakalaPkg UEFI base)
-  - `metal2vulkan` @ `46e7cc96`
+- **macOS** (Apple Silicon or Intel) with **Xcode 27.2** (`iPhoneOS27.2.sdk` & `MacOSX.sdk`, including `ld-classic` for arm64e kernel linking and `xcrun -sdk iphoneos metal`/`metallib` for Metal shaders)
+- **Homebrew LLVM 20** (`clang`, `lld`, `llvm-objcopy`, `llvm-ar`) + **LLVM 21+ `llvm-as`** (for AIR / bitcode assembly in `AdrenoMetal` / `NativeMetal`), `python3` (3.11+), `dtc`, `mtools` (`mcopy`), `bison` (3.7+), `glslang` (`glslangValidator`), `meson` + `ninja` (for Mesa Turnip)
+- **Rust `+1.98.0`** toolchain with **`rust-src`** component (`rustup component add rust-src`, required for `-Z build-std` arm64e iOS 27 `metal2vulkan` / `NativeMetal` builds)
+- Upstream checkouts pinned in [`manifests/upstream-pins.json`](../manifests/upstream-pins.json), [`configs/unixnu.lock`](../configs/unixnu.lock), and `gpu-metal/adreno-metal/UPSTREAM-PIN.json`:
+  - `UniXNU` @ `563595ab` (arm64e iPadOS 27.x build harness + `xnu-patches/unixnu-harness/`)
+  - `mu_wide_platforms` @ `3e1d0520` (EDK2 PakalaPkg UEFI base) + `edk2` (`microsoft/mu_basecore` @ `cfb93724`)
+  - `AdrenoMetal` @ `c9ebd2fb` + `metal2vulkan` @ `46e7cc96`
   - `mesa` @ `85fda3b36405bcaea8bffc64aa4f2651dc90770d`
+  - `Ath12kWifi` @ `28de7b91` (with PR #9/#13/`61c3fac` + PR #14)
 
 ## 2. Prepare Your Local Inputs (Git-Ignored)
 
@@ -44,6 +46,17 @@ Optional AW88461 profile regeneration/verification from `aw882xx_acf.bin`:
 python3 tools/gen-firmware-headers.py   --aw88461-acf "$ELDEN_FW_DIR/aw882xx_acf.bin"   --verify-aw88461 drivers/audio/EldenAw88461Profile.h
 ```
 
+Optional sensors `SSCPACK1` pack assembly from your own TB322FC Android `/vendor/etc/sensors/`, `/mnt/vendor/persist/sensors/`, `/vendor/dsp/adsp/`, and `/sys/devices/soc0/`:
+
+```bash
+python3 tools/pack-sensors-sscpack.py \
+  --vendor-sensors /path/to/vendor-etc-sensors \
+  --persist-sensors /path/to/persist-sensors \
+  --adsp-dsp /path/to/vendor-dsp-adsp \
+  --soc0 /path/to/soc0 \
+  --out "$ELDEN_FW_DIR/pack.bin"
+```
+
 ## 3. Configure `local.toml` and Defconfig
 
 1. Copy `local.toml.example` → `local.toml` and populate your local directories.
@@ -51,8 +64,8 @@ python3 tools/gen-firmware-headers.py   --aw88461-acf "$ELDEN_FW_DIR/aw882xx_acf
 
 ## 4. Build Userspace GPU Stack (`gpu-metal/`)
 
-1. Apply all 49 `gpu-metal/mesa-patches/*.patch` patches (including `turnip-r35b-a830-errata-and-fixes.patch`) onto Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d` (validated by `mesa_patch_identity.py`) and build `libvulkan_freedreno.dylib` via `build-turnip-darwin.py --target ios`.
-2. Compile `gpu-metal/adreno-metal/shaders/scanout_scale.metal` to `ScanoutScaleMetallib.h` using `xcrun -sdk iphoneos metal`.
+1. Apply all 49 `gpu-metal/mesa-patches/*.patch` patches listed in `gpu-metal/mesa-patches/adreno-compiler-inputs.json` (including `turnip-r35b-a830-errata-and-fixes.patch`) onto Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d` (validated by `mesa_patch_identity.py`) and build `libvulkan_freedreno.dylib` via `build-turnip-darwin.py --target ios27`.
+2. Compile `gpu-metal/adreno-metal/shaders/scanout_scale.metal` to `ScanoutScaleMetallib.h` via `tools/gen-scanout-metallib-header.sh` (`xcrun -sdk iphoneos metal` → `metallib` → `kScanoutScaleMetallib[]`).
 3. Apply `gpu-metal/adreno-metal/bridge/patches/0065..0117` (51 patches) on top of `metal2vulkan` (`46e7cc96` + upstream `0063`–`0064`) and build `NativeAdrenoMetal.bundle` via `build-adreno-metal-bridge.py` and `build-adreno-metal-plugin.py` (production default `USE_GPU_V2=0`).
 4. Optional next-wave GPU tracks:
    - **`AdrenoMetal` Runtime v2 portrait prototype (`gpu-metal/adreno-metal-v2/`):** see `READINESS-REPORT.md`, `build-v2-stage.py`, and `patches/` (`USE_GPU_V2=1` opt-in; portrait `rotation == 0` verified, landscape awaiting upstream `rotation != 0`).

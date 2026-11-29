@@ -1,0 +1,95 @@
+--- a/iokit/DriverKit/IOService.iig
++++ b/iokit/DriverKit/IOService.iig
+@@ -591,6 +591,15 @@
+ 	virtual kern_return_t
+ 	ReleasePMAssertion(uint64_t assertionID);
+ 
++#if DRIVERKIT_PRIVATE
++	virtual kern_return_t
++	CallPlatformFunction(
++		OSString * functionName,
++		bool waitForFunction,
++		OSDictionary * arguments,
++		OSDictionary ** result);
++#endif
++
+ private:
+ 	virtual void
+ 	Stop_async(
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -284,6 +284,7 @@
+ extern const OSSymbol *         gIODTPHandleKey;
+ 
+ const OSSymbol *                gIOPlatformFunctionHandlerSet;
++const OSSymbol *                gIOUserPlatformFunctionHandlerGet;
+ 
+ 
+ static IOLock *                 gIOConsoleUsersLock;
+@@ -607,6 +608,7 @@
+ 	gIOAllCPUInitializedKey                 = OSSymbol::withCStringNoCopy( kIOAllCPUInitializedKey );
+ 
+ 	gIOPlatformFunctionHandlerSet               = OSSymbol::withCStringNoCopy(kIOPlatformFunctionHandlerSet);
++	gIOUserPlatformFunctionHandlerGet = OSSymbol::withCStringNoCopy("IOUserPlatformFunctionHandlerGet");
+ 	sCPULatencyFunctionName[kCpuDelayBusStall]  = OSSymbol::withCStringNoCopy(kIOPlatformFunctionHandlerMaxBusDelay);
+ #if defined(__x86_64__)
+ 	sCPULatencyFunctionName[kCpuDelayInterrupt] = OSSymbol::withCStringNoCopy(kIOPlatformFunctionHandlerMaxInterruptDelay);
+--- a/iokit/Kernel/IOUserServer.cpp
++++ b/iokit/Kernel/IOUserServer.cpp
+@@ -104,6 +104,7 @@
+ #endif /* DEBUG || DEVELOPMENT */
+ 
+ extern bool restore_boot;
++extern const OSSymbol * gIOUserPlatformFunctionHandlerGet;
+ 
+ static OSString       * gIOSystemStateSleepDescriptionKey;
+ static const OSSymbol * gIOSystemStateSleepDescriptionReasonKey;
+@@ -614,6 +615,48 @@
+ 	OSDictionary ** properties)
+ {
+ 	return CopyProperties_Local(properties);
++}
++
++using IOUserPlatformFunctionHandler = IOReturn (*)(
++    IOService *, const OSSymbol *, bool, OSDictionary *, OSDictionary **);
++
++kern_return_t
++IOService::CallPlatformFunction_Impl(
++    OSString *functionName, bool waitForFunction,
++    OSDictionary *arguments, OSDictionary **result)
++{
++	if (functionName == nullptr) {
++		return kIOReturnBadArgument;
++	}
++
++	IOUserServer *server = static_cast<IOUserServer *>(thread_iokit_tls_get(0));
++	if (server == nullptr || !server->isPlatformDriver()) {
++		return kIOReturnUnsupported;
++	}
++	if (reserved && reserved->uvars && reserved->uvars->userServer != server) {
++		return CallPlatformFunction(functionName, waitForFunction, arguments, result);
++	}
++
++	IOUserPlatformFunctionHandler handler = nullptr;
++	IOReturn status = callPlatformFunction(gIOUserPlatformFunctionHandlerGet, true,
++	    &handler, nullptr, nullptr, nullptr);
++	if (status != kIOReturnSuccess || handler == nullptr) {
++		return kIOReturnUnsupported;
++	}
++
++	using PlatformFunctionMethod = IOReturn (IOService::*)(
++		const OSSymbol *, bool, void *, void *, void *, void *);
++	if (handler == OSMemberFunctionCast(IOUserPlatformFunctionHandler, this,
++	    static_cast<PlatformFunctionMethod>(&IOService::callPlatformFunction))) {
++		IOLog("callPlatformFunction disallowed for user platform function: service %s, 0x%llx\n",
++		    getName(), getRegistryEntryID());
++		return kIOReturnUnsupported;
++	}
++
++	const OSSymbol *functionSymbol = OSSymbol::withString(functionName);
++	status = handler(this, functionSymbol, waitForFunction, arguments, result);
++	OSSafeReleaseNULL(functionSymbol);
++	return status;
+ }
+ 
+ kern_return_t

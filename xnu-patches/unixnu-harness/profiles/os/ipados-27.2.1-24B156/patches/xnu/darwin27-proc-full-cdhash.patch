@@ -1,0 +1,180 @@
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -94,6 +94,7 @@
+ #include <sys/sysctl.h>
+ #include <sys/sysproto.h>
+ #include <sys/kauth.h>
++#include <sys/code_signing.h>
+ #include <sys/codesign.h>
+ #include <sys/kernel_types.h>
+ #include <sys/ubc.h>
+@@ -2225,6 +2226,37 @@
+ 	*length = CS_CDHASH_LEN;
+ 	if (cdhash) {
+ 		memcpy(cdhash, hash, CS_CDHASH_LEN);
++	}
++	return 0;
++}
++
++/*
++ * The Darwin 27 KPI returns the complete digest from the validated
++ * CodeDirectory. The older proc_getcdhash KPIs still use the legacy CDHash.
++ */
++int
++proc_getcdhash_with_length_and_type(proc_t p, unsigned char *cdhash,
++    uint8_t *length, uint8_t *hash_type)
++{
++	cs_cdhash_ext_t digest;
++	int error;
++
++	if (p == kernproc) {
++		return EINVAL;
++	}
++	error = ubc_cs_getcdhash_full(p->p_textvp, p->p_textoff, &digest, hash_type);
++	if (error) {
++		return error;
++	}
++	if (length == NULL) {
++		panic("proc_getcdhash_with_length_and_type: NULL length parameter");
++	}
++	if (*length < digest.length) {
++		return ERANGE;
++	}
++	*length = (uint8_t)digest.length;
++	if (cdhash != NULL) {
++		memcpy(cdhash, digest.hash, digest.length);
+ 	}
+ 	return 0;
+ }
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -4131,6 +4131,9 @@
+ 		blob->csb_hashtype->cs_final(hash, &mdctx);
+ 
+ 		memcpy(blob->csb_cdhash, hash, CS_CDHASH_LEN);
++		/* Preserve the original digest across CodeDirectory reconstitution. */
++		blob->csb_full_cdhash.length = blob->csb_hashtype->cs_digest_size;
++		memcpy(blob->csb_full_cdhash.hash, hash, blob->csb_full_cdhash.length);
+ 
+ #if CONFIG_SUPPLEMENTAL_SIGNATURES
+ 		blob->csb_linkage_hashtype = NULL;
+@@ -6520,6 +6523,24 @@
+ 	return;
+ }
+ 
++/* The caller must hold the vnode lock until it has copied the result. */
++static const struct cs_blob *
++ubc_cs_digest_blob_locked(vnode_t vp, off_t offset)
++{
++	struct cs_blob *blob;
++	off_t rel_offset;
++
++	for (blob = ubc_get_cs_blobs(vp); blob != NULL; blob = blob->csb_next) {
++		rel_offset = offset - blob->csb_base_offset;
++		if (rel_offset >= blob->csb_start_offset &&
++		    rel_offset < blob->csb_end_offset) {
++			return blob;
++		}
++	}
++
++	return NULL;
++}
++
+ int
+ ubc_cs_getcdhash(
+ 	vnode_t         vp,
+@@ -6527,24 +6548,12 @@
+ 	unsigned char   *cdhash,
+ 	uint8_t         *type)
+ {
+-	struct cs_blob  *blobs, *blob;
+-	off_t           rel_offset;
++	const struct cs_blob *blob;
+ 	int             ret;
+ 
+ 	vnode_lock(vp);
+ 
+-	blobs = ubc_get_cs_blobs(vp);
+-	for (blob = blobs;
+-	    blob != NULL;
+-	    blob = blob->csb_next) {
+-		/* compute offset relative to this blob */
+-		rel_offset = offset - blob->csb_base_offset;
+-		if (rel_offset >= blob->csb_start_offset &&
+-		    rel_offset < blob->csb_end_offset) {
+-			/* this blob does cover our "offset" ! */
+-			break;
+-		}
+-	}
++	blob = ubc_cs_digest_blob_locked(vp, offset);
+ 
+ 	if (blob == NULL) {
+ 		/* we didn't find a blob covering "offset" */
+@@ -6564,6 +6573,29 @@
+ 	vnode_unlock(vp);
+ 
+ 	return ret;
++}
++
++int
++ubc_cs_getcdhash_full(vnode_t vp, off_t offset, cs_cdhash_ext_t *digest,
++    uint8_t *type)
++{
++	const struct cs_blob *blob;
++	int error = EBADEXEC;
++
++	if (vp == NULLVP) {
++		return error;
++	}
++	vnode_lock(vp);
++	blob = ubc_cs_digest_blob_locked(vp, offset);
++	if (blob != NULL) {
++		*digest = blob->csb_full_cdhash;
++		if (type != NULL) {
++			*type = blob->csb_cd->hashType;
++		}
++		error = 0;
++	}
++	vnode_unlock(vp);
++	return error;
+ }
+ 
+ boolean_t
+diff --git a/bsd/sys/proc_private.h b/bsd/sys/proc_private.h
+--- a/bsd/sys/proc_private.h
++++ b/bsd/sys/proc_private.h
+@@ -141,6 +141,7 @@
+ extern uint32_t proc_getgid(proc_t);
+ extern int proc_getcdhash(proc_t, unsigned char *);
+ extern int proc_getcdhash_with_length(proc_t, unsigned char *, uint8_t *);
++extern int proc_getcdhash_with_length_and_type(proc_t, unsigned char *, uint8_t *, uint8_t *);
+ 
+ /*!
+  *  @function    proc_pidbackgrounded
+diff --git a/bsd/sys/ubc.h b/bsd/sys/ubc.h
+--- a/bsd/sys/ubc.h
++++ b/bsd/sys/ubc.h
+@@ -86,6 +86,8 @@
+ struct cs_blob;
+ struct cs_blob *ubc_cs_blob_get(vnode_t, cpu_type_t, cpu_subtype_t, off_t);
+ struct cs_blob *ubc_cs_blob_get_supplement(vnode_t, off_t);
++struct cs_cdhash_ext;
++int ubc_cs_getcdhash_full(vnode_t, off_t, struct cs_cdhash_ext *, uint8_t *);
+ 
+ /* apis to handle generation count for cs blob */
+ void cs_blob_reset_cache(void);
+diff --git a/bsd/sys/ubc_internal.h b/bsd/sys/ubc_internal.h
+--- a/bsd/sys/ubc_internal.h
++++ b/bsd/sys/ubc_internal.h
+@@ -169,6 +169,9 @@
+ 	const uint8_t   *csb_native4k_hashes;
+ 	vm_size_t       csb_native4k_hashes_size;
+ 	vm_size_t       csb_native4k_hash_count;
++
++	/* Full digest of the original validated CodeDirectory. */
++	cs_cdhash_ext_t csb_full_cdhash;
+ };
+ 
+ /*
