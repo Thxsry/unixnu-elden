@@ -1043,7 +1043,7 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
     /* Ring-locked policy snapshot: recent 4-sample window + 500 ms expiry (no lifetime peak branding).
      * - Proven-light non-focal UI helpers (4 recent samples <=4 ms, EMA <=2.5 ms, e.g. thumbnail builders)
      *   get an 8 ms discretionary wait ceiling while staying on RB1 with bounded depth & cross-ring ordering.
-     * - Super-heavy focal clients (>9 ms EMA or >=2 of last 4 samples >=14 ms) keep 150/48/80 ms ceilings.
+     * - Super-heavy focal clients (>9 ms EMA or >=2 of last 4 samples >=14 ms) keep 48 ms rotation / 550 ms scroll ceilings.
      * - Normal focal UI clients keep a 16 ms ceiling with zero heavy pacing. */
     const NativeAdrenoSubmit::ClientPolicy policy=g.submit
         ?g.submit->clientPolicySnapshot(client_id_,submit_began)
@@ -1054,7 +1054,7 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
     const bool touch_protect=!orient_active && (adreno830_dcvs_touch_active()!=0u);
     const uint64_t throttle_limit_us=!focal_ui
         ?(light_non_focal?8000u:(touch_protect?380000u:(orient_active?120000u:160000u)))
-        :(super_heavy_focal?(orient_active?150000u:550000u):16000u);
+        :(super_heavy_focal?(orient_active?48000u:550000u):16000u);
     uint32_t retry_wait_us=0;
     const IOReturn status=NativeAdrenoSubmitWithRetry(
         [&](uint32_t *retry_fence)->IOReturn {

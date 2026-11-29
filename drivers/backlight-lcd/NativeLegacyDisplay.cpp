@@ -3560,7 +3560,7 @@ public:
     // Family slots whose IOMobileFramebufferLegacy code answers kIOReturnUnsupported and that macOS's display clients call to bring
     // the display up, implemented as the virtual-machine display does. The mode is the one color and timing element published
     // above; the active size stays the GOP mode the backend scans out.
-    uint32_t colorRemapMode=6;   // what the family's get_color_remap_mode answers before any change
+    uint32_t colorRemapMode=0;   // kIOMFBColorRemapModeNormal (0); returning invalid sentinel 6 disables QuartzCore GPU clone copy (Screen Recording)
     IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {
         if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;
         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
@@ -3588,7 +3588,7 @@ public:
     int64_t axMatrix[9]={kOne,0,0,0,kOne,0,0,0,kOne},axPre[3]={},axPost[3]={};
     int64_t locMatrix[4][9]={};bool locSet[4]={};
     uint64_t matrixScale=0x10000;
-    uint32_t remapMode=6,edrBits=0,colorTest=0,colorCalls=0,colorWrites=0;
+    uint32_t remapMode=0,edrBits=0,colorTest=0,colorCalls=0,colorWrites=0; // 0 = kIOMFBColorRemapModeNormal (6 disables QuartzCore GPU clone copy)
     uint32_t pccConstShift=17;   // offset encoding under test: value>>shift (1.0 = 0x8000 at 17)
     uint8_t gammaTable[0xc0c]={};bool gammaSet=false;
     static int64_t fixMul(int64_t a,int64_t b) {return int64_t((__int128)a*b>>32);}

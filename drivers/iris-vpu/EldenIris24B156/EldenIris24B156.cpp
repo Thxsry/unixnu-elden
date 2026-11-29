@@ -3458,6 +3458,12 @@ extern "C" void elden_iris_pm_command(const char *args)
     printf("ELDEN-IRIS-PM: cmds: status | suspend [mask] | resume | mm1 <0|1> | mmcx <hlvl> | mxc <hlvl> | auto <0|1>\n");
 }
 
+static bool irisDimsValid(uint32_t w, uint32_t h)
+{
+    return w >= 64u && h >= 64u && w <= 4096u && h <= 4096u &&
+           static_cast<uint64_t>(w) * static_cast<uint64_t>(h) <= 4096ULL * 2304ULL;
+}
+
 extern "C" int elden_iris_dec_open(uint32_t codec_fourcc, uint32_t width, uint32_t height,
                                    const uint8_t *extradata, uint32_t extradata_len, uint8_t nal_len_size,
                                    const EldenIrisDecodeCallbacks *cbs, void *cb_ctx,
@@ -3474,7 +3480,7 @@ extern "C" int elden_iris_dec_open(uint32_t codec_fourcc, uint32_t width, uint32
     else if (codec_fourcc == kVtpvHevcFourCC) hfiCodec = IRIS_HFI_CODEC_DEC_HEVC;
     else return -95;
 
-    if (width < 64u || height < 64u || width > 4096u || height > 2304u) return -22;
+    if (!irisDimsValid(width, height)) return -22;
     if (nal_len_size == 0u || nal_len_size > 4u) nal_len_size = 4u;
 
     auto *s = static_cast<EldenIrisDecSession *>(IOMallocData(sizeof(EldenIrisDecSession)));
@@ -4137,7 +4143,7 @@ extern "C" int elden_iris_encode_open(const EldenIrisEncConfig *cfg,
     else if (cfg->codec == ELDEN_IRIS_ENC_CODEC_HEVC) hfiCodec = IRIS_HFI_CODEC_ENC_HEVC;
     else return -95;
 
-    if (cfg->width < 64u || cfg->height < 64u || cfg->width > 4096u || cfg->height > 2304u)
+    if (!irisDimsValid(cfg->width, cfg->height))
         return -22;
 
     EldenIrisEncBufSizes sz;

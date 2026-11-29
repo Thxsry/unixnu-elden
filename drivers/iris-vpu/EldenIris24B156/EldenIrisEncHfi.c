@@ -18,6 +18,14 @@ static uint32_t enc_max_u32(uint32_t a, uint32_t b)
     return a > b ? a : b;
 }
 
+/* Allow landscape (up to 4096x2304) and portrait (up to 2304x4096, e.g. 1904x3040)
+ * within the SM8750P VPU35 4K macroblock area budget (36,864 MBs = 4096*2304 px). */
+static int enc_dims_valid(uint32_t w, uint32_t h)
+{
+    return (w >= 64u && h >= 64u && w <= 4096u && h <= 4096u &&
+            (uint64_t)w * (uint64_t)h <= 4096ULL * 2304ULL);
+}
+
 static void enc_wr_be16(uint8_t *p, uint16_t v)
 {
     p[0] = (uint8_t)((v >> 8) & 0xffu);
@@ -231,7 +239,7 @@ int elden_iris_vpu35_enc_buf_sizes(uint32_t hfi_codec, uint32_t width, uint32_t 
     memset(out, 0, sizeof(*out));
     if (hfi_codec != IRIS_HFI_CODEC_ENC_AVC && hfi_codec != IRIS_HFI_CODEC_ENC_HEVC)
         return -22;
-    if (width < 64u || height < 64u || width > 4096u || height > 2304u)
+    if (!enc_dims_valid(width, height))
         return -22;
 
     const int is_hevc = (hfi_codec == IRIS_HFI_CODEC_ENC_HEVC);
@@ -314,15 +322,20 @@ uint32_t elden_iris_enc_default_level(uint32_t codec, uint32_t width, uint32_t h
 {
     const uint64_t pixels = (uint64_t)width * (uint64_t)height;
     const uint32_t fps = (fps_num && fps_den) ? (fps_num / fps_den) : 30u;
+    const uint32_t max_dim = enc_max_u32(width, height);
 
     if (codec == ELDEN_IRIS_ENC_CODEC_HEVC) {
-        /* V4L2/HFI HEVC level enum: 3=3.0, 4=3.1, 5=4.0, 6=4.1, 7=5.0, 8=5.1, 9=5.2 */
-        if (pixels > 1920ULL * 1088ULL) return (fps > 30u) ? 8u : 7u; /* 5.1 / 5.0 */
-        if (pixels > 1280ULL * 736ULL)  return (fps > 30u) ? 6u : 5u; /* 4.1 / 4.0 */
+        /* V4L2/HFI HEVC level enum: 3=3.0, 4=3.1, 5=4.0, 6=4.1, 7=5.0, 8=5.1, 9=5.2, 10=6.0 */
+        if (pixels > 4096ULL * 2176ULL) return 10u; /* 6.0 (exceeds L5.x MaxLumaPs 8,912,896) */
+        if (pixels > 1920ULL * 1088ULL || max_dim > 2048u) {
+            if (fps > 60u) return 9u; /* 5.2 (e.g. 120 Hz portrait 1904x3040) */
+            return (fps > 30u) ? 8u : 7u; /* 5.1 / 5.0 */
+        }
+        if (pixels > 1280ULL * 736ULL) return (fps > 30u) ? 6u : 5u; /* 4.1 / 4.0 */
         return 4u; /* 3.1 */
     }
     /* V4L2/HFI H.264 level enum: 8=3.0, 9=3.1, 10=3.2, 11=4.0, 12=4.1, 13=4.2, 14=5.0, 15=5.1, 16=5.2 */
-    if (pixels > 1920ULL * 1088ULL) return (fps > 30u) ? 16u : 15u; /* 5.2 / 5.1 */
+    if (pixels > 1920ULL * 1088ULL || max_dim > 2048u) return (fps > 30u) ? 16u : 15u; /* 5.2 / 5.1 */
     if (pixels > 1280ULL * 736ULL)  return (fps > 30u) ? 13u : 12u; /* 4.2 / 4.1 */
     return 9u; /* 3.1 */
 }
@@ -419,7 +432,7 @@ uint32_t elden_iris_enc_hfi_build_port_raw(EldenIrisHfi *hfi, uint32_t session_i
                                            void *buf, uint32_t cap)
 {
     if (!hfi || !cfg || !buf || !session_id) return 0u;
-    if (cfg->width < 64u || cfg->height < 64u || cfg->width > 4096u || cfg->height > 2304u)
+    if (!enc_dims_valid(cfg->width, cfg->height))
         return 0u;
     if (nv12_stride < cfg->width || nv12_scan_y < cfg->height)
         return 0u;
@@ -461,7 +474,7 @@ uint32_t elden_iris_enc_hfi_build_port_bitstream(EldenIrisHfi *hfi, uint32_t ses
     if (!hfi || !cfg || !buf || !session_id) return 0u;
     if (cfg->codec != ELDEN_IRIS_ENC_CODEC_H264 && cfg->codec != ELDEN_IRIS_ENC_CODEC_HEVC)
         return 0u;
-    if (cfg->width < 64u || cfg->height < 64u || cfg->width > 4096u || cfg->height > 2304u)
+    if (!enc_dims_valid(cfg->width, cfg->height))
         return 0u;
     if (cap < sizeof(IrisHfiHeader)) return 0u;
 

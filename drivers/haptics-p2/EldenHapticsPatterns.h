@@ -6,7 +6,7 @@
  *   - Supports stereo L/R balance (-100 = full Left .. 0 = center .. +100 = full Right) and
  *     percentage intensity scaling (0 = default 100%, 1..100).
  *   - Enforces all physical hardware safety invariants:
- *       * <= 7.0 V boost cap (re-asserted inside elden_aw86937_cont_start / ram_start)
+ *       * <= 8.5 V boost cap (stock TB322FC DT aw8693x_bst_vol_default; re-asserted inside arm)
  *       * Mandatory AW86937 2-step STOP + GLBRD5 standby check after every pulse & on abort
  *       * Bounded steps (<= 4), per-step active duration (<= 45 ms), total active time (<= 90 ms),
  *         total wall time (<= 350 ms), RAM loops (<= 4), CONT gain (<= 0x7f), RAM gain (<= 0x80)
@@ -34,7 +34,7 @@ extern "C" {
 #define ELDEN_HAPTICS_MAX_ACTIVE_MS     90u
 #define ELDEN_HAPTICS_MAX_TOTAL_MS      350u
 #define ELDEN_HAPTICS_MAX_RAM_LOOPS     4u
-#define ELDEN_HAPTICS_MAX_BOOST_MV      7000u
+#define ELDEN_HAPTICS_MAX_BOOST_MV      8500u
 
 /* Sliding-window thermal / duty-cycle budget (25% max duty over 1000 ms, 15 ms min cooldown). */
 #define ELDEN_HAPTICS_BUDGET_WINDOW_MS  1000u
@@ -79,8 +79,8 @@ typedef struct {
     uint8_t  intensity;       /* 0 = pattern default (100%), 1..100 = percentage scale */
     int8_t   balance;         /* -100 = full Left .. 0 = center .. +100 = full Right */
     uint8_t  channel_mask;    /* 0 = pattern default, else bit0=L | bit1=R */
-    uint8_t  custom_gain;     /* For ELDEN_HAPTIC_CUSTOM: 1..0x7f (0 = default 0x58) */
-    uint8_t  custom_ms;       /* For ELDEN_HAPTIC_CUSTOM: 5..45 ms (0 = default 18 ms) */
+    uint8_t  custom_gain;     /* For ELDEN_HAPTIC_CUSTOM: 1..0x7f (0 = default 0x70) */
+    uint8_t  custom_ms;       /* For ELDEN_HAPTIC_CUSTOM: 5..45 ms (0 = default 20 ms) */
     uint8_t  play_mode;       /* For ELDEN_HAPTIC_CMD_SET_PLAY: 0..2 */
 } EldenHapticsRequest;
 
@@ -89,7 +89,7 @@ typedef struct {
     uint8_t  gain_l;          /* 0 = Left off, 1..0x7f (CONT) / 1..0x80 (RAM) */
     uint8_t  gain_r;          /* 0 = Right off, 1..0x7f (CONT) / 1..0x80 (RAM) */
     uint8_t  duration_ms;     /* Clamped 5..45 ms */
-    uint8_t  ram_loops;       /* Clamped 0..4 (played as loops+1 cycles @ 4.25 ms/cycle) */
+    uint8_t  ram_loops;       /* Clamped 0..4 (played as loops+1 cycles @ 5.875 ms/cycle, 170.2 Hz) */
     uint8_t  gap_after_ms;    /* Inter-step silence, clamped 0..150 ms (0 on final step) */
     uint8_t  prefer_ram;      /* 1 if crisp RAM waveform is preferred when SRAM is loaded */
 } EldenHapticsStep;

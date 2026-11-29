@@ -1055,6 +1055,12 @@ static void enableCaDebugOption(const char *envName) {
 
 __attribute__((constructor)) static void tripleBufferFromBootArgs() {
     if (!nativeIsRenderServer()) return;
+    // SM8750P has no AppleM2ScalerCSCDriver (CA::ScalerUtil::get_io_service() == 0), while
+    // AppleDisplay::update_display_limits() sets _supports_display_scaling = 1 on virtual displays
+    // (wireless0..4). Without CA_DISABLE_DISPLAY_SCALING, IOMFBDisplay::clone_update clears bit 0x400
+    // (allow_gpu_copy) so IOMFBDisplay::copy_surface skips both HW scaler and Metal rgb_to_420f,
+    // dropping every Screen Recording clone frame.
+    enableCaDebugOption("CA_DISABLE_DISPLAY_SCALING");
     const bool triple = publish::chosenU32("elden-triple-buffer") != 0 ||
                         publish::chosenU32("ca-triple-buffer") != 0 ||
                         publish::bootArgSet("ca-triple-buffer=1");

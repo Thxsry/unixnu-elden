@@ -26,10 +26,13 @@ typedef struct {
     unsigned play_cont_count;
     unsigned play_ram_count;
     uint8_t  last_cont_gain;
+    uint8_t  last_cont_drv2;
+    uint8_t  last_cont_drv1_time;
+    bool     last_cont_track_en;
     uint8_t  last_ram_gain;
     uint8_t  last_ram_loops;
     bool     saw_illegal_playcfg4_stop_bit;
-    bool     saw_boost_over_7v;
+    bool     saw_boost_over_max;
     uint8_t  inject_fault_on_go;
     unsigned active_ticks;
     bool     playing;
@@ -43,6 +46,7 @@ typedef struct {
     unsigned          sleep_calls;
     unsigned          cancel_after_sleeps;
     volatile uint32_t cancel_flag;
+    bool              saw_right_armed_on_left_go;
 } MockBus;
 
 static void mock_chip_reset(MockChip *c, uint16_t id, uint8_t rev)
@@ -92,8 +96,8 @@ static int mock_write8(void *ctx, uint8_t addr, uint8_t reg, uint8_t val)
         mock_chip_reset(c, id, rev);
         return 0;
     }
-    if (reg == AW86937_REG_PLAYCFG1 && (val & AW86937_PLAYCFG1_BST_VOUT_MASK) > AW86937_PLAYCFG1_BST_7000MV) {
-        c->saw_boost_over_7v = true;
+    if (reg == AW86937_REG_PLAYCFG1 && (val & AW86937_PLAYCFG1_BST_VOUT_MASK) > AW86937_PLAYCFG1_BST_MAX) {
+        c->saw_boost_over_max = true;
     }
     if (reg == AW86937_REG_RAMADDRH) {
         c->regs[reg] = val;
@@ -123,7 +127,14 @@ static int mock_write8(void *ctx, uint8_t addr, uint8_t reg, uint8_t val)
                 ++c->play_cont_count;
                 c->playing = true;
                 c->play_mode = mode;
-                c->last_cont_gain = c->regs[AW86937_REG_CONTCFG6];
+                c->last_cont_track_en = ((c->regs[AW86937_REG_CONTCFG6] & AW86937_CONTCFG6_TRACK_EN_MASK) != 0u);
+                c->last_cont_gain = (uint8_t)(c->regs[AW86937_REG_CONTCFG6] & AW86937_CONTCFG6_DRV1_LVL_MASK);
+                c->last_cont_drv2 = c->regs[AW86937_REG_CONTCFG7];
+                c->last_cont_drv1_time = c->regs[AW86937_REG_CONTCFG8];
+                if (addr == ELDEN_AW86937_LEFT_ADDR &&
+                    (b->ch[1].regs[AW86937_REG_PLAYCFG3] & AW86937_PLAYCFG3_PLAY_MODE_MASK) == AW86937_PLAYCFG3_MODE_CONT) {
+                    b->saw_right_armed_on_left_go = true;
+                }
                 c->regs[AW86937_REG_GLBRD5] = 0x06u;
                 if (c->inject_fault_on_go) {
                     c->regs[AW86937_REG_SYSINT] |= c->inject_fault_on_go;
@@ -135,6 +146,11 @@ static int mock_write8(void *ctx, uint8_t addr, uint8_t reg, uint8_t val)
                 c->play_mode = mode;
                 c->last_ram_gain = c->regs[AW86937_REG_PLAYCFG2];
                 c->last_ram_loops = (uint8_t)((c->regs[AW86937_REG_WAVCFG9] >> 4) & 0x0fu);
+                if (addr == ELDEN_AW86937_LEFT_ADDR &&
+                    (b->ch[1].regs[AW86937_REG_PLAYCFG3] & AW86937_PLAYCFG3_PLAY_MODE_MASK) == AW86937_PLAYCFG3_MODE_RAM &&
+                    (b->ch[1].regs[AW86937_REG_PLAYCFG3] & AW86937_PLAYCFG3_AUTO_BST_MASK) != 0u) {
+                    b->saw_right_armed_on_left_go = true;
+                }
                 c->active_ticks = (unsigned)c->last_ram_loops + 1u;
                 c->regs[AW86937_REG_GLBRD5] = 0x07u;
                 if (c->inject_fault_on_go) {
@@ -290,30 +306,30 @@ static void test_stereo_balance_intensity_and_custom(void)
     req.pattern = ELDEN_HAPTIC_IMPACT_MEDIUM;
     req.balance = -100;
     CHECK(elden_haptics_build_sequence(&req, &seq) == 0);
-    CHECK(seq.steps[0].gain_l == 0x58u && seq.steps[0].gain_r == 0u);
+    CHECK(seq.steps[0].gain_l == 0x70u && seq.steps[0].gain_r == 0u);
 
     /* Full Right pan (+100) must silence Left completely. */
     req.balance = 100;
     CHECK(elden_haptics_build_sequence(&req, &seq) == 0);
-    CHECK(seq.steps[0].gain_l == 0u && seq.steps[0].gain_r == 0x58u);
+    CHECK(seq.steps[0].gain_l == 0u && seq.steps[0].gain_r == 0x70u);
 
     /* Partial pan (-50) attenuates Right to ~50% while Left stays 100%. */
     req.balance = -50;
     CHECK(elden_haptics_build_sequence(&req, &seq) == 0);
-    CHECK(seq.steps[0].gain_l == 0x58u && seq.steps[0].gain_r == 0x2cu);
+    CHECK(seq.steps[0].gain_l == 0x70u && seq.steps[0].gain_r == 0x38u);
 
-    /* 50% intensity + +50 pan -> Right = 50% of 0x58 (0x2c), Left = 25% of 0x58 (0x16). */
+    /* 50% intensity + +50 pan -> Right = 50% of 0x70 (0x38), Left = 25% of 0x70 (0x1c). */
     req.intensity = 50u;
     req.balance = 50;
     CHECK(elden_haptics_build_sequence(&req, &seq) == 0);
-    CHECK(seq.steps[0].gain_r == 0x2cu && seq.steps[0].gain_l == 0x16u);
+    CHECK(seq.steps[0].gain_r == 0x38u && seq.steps[0].gain_l == 0x1cu);
 
     /* Explicit channel mask LEFT overrides balance to mute Right. */
     req.intensity = 100u;
     req.balance = 0;
     req.channel_mask = ELDEN_HAPTICS_CH_LEFT;
     CHECK(elden_haptics_build_sequence(&req, &seq) == 0);
-    CHECK(seq.steps[0].gain_l == 0x58u && seq.steps[0].gain_r == 0u);
+    CHECK(seq.steps[0].gain_l == 0x70u && seq.steps[0].gain_r == 0u);
 
     /* Contradictory mask + hard pan (LEFT only + full RIGHT pan) rejects cleanly with -22. */
     req.balance = 100;
@@ -416,29 +432,38 @@ static void test_dual_sequence_playback_and_safety(void)
     EldenAw86937 left, right;
     init_mock_pair(&bus, &left, &right, true);
 
-    /* 1. Play 3-step Notification Error in AUTO/RAM mode on both motors. */
+    /* 1. Play 3-step Notification Error in AUTO/RAM mode on both motors (verify phase-aligned arm-then-GO). */
     EldenHapticsRequest req;
     EldenHapticsSequence seq;
+    bus.saw_right_armed_on_left_go = false;
     CHECK(elden_haptics_parse_cmd("error", 5, &req) == 0);
     CHECK(elden_haptics_build_sequence(&req, &seq) == 0);
     CHECK(elden_haptics_play_sequence(&left, &right, &seq, ELDEN_HAPTICS_PLAY_AUTO_CONT,
                                       mock_sleep_ms, &bus, NULL) == 0);
+    CHECK(bus.saw_right_armed_on_left_go);
     CHECK(bus.ch[0].play_ram_count == 3u && bus.ch[1].play_ram_count == 3u);
     CHECK(bus.ch[0].play_cont_count == 0u && bus.ch[1].play_cont_count == 0u);
     CHECK(!bus.ch[0].playing && !bus.ch[1].playing);
-    CHECK(!bus.ch[0].saw_boost_over_7v && !bus.ch[1].saw_boost_over_7v);
+    CHECK(!bus.ch[0].saw_boost_over_max && !bus.ch[1].saw_boost_over_max);
     CHECK(!bus.ch[0].saw_illegal_playcfg4_stop_bit && !bus.ch[1].saw_illegal_playcfg4_stop_bit);
-    CHECK((bus.ch[0].regs[AW86937_REG_PLAYCFG1] & 0x7fu) == AW86937_PLAYCFG1_BST_7000MV);
-    CHECK((bus.ch[1].regs[AW86937_REG_PLAYCFG1] & 0x7fu) == AW86937_PLAYCFG1_BST_7000MV);
+    CHECK((bus.ch[0].regs[AW86937_REG_PLAYCFG1] & 0x7fu) == AW86937_PLAYCFG1_BST_MAX);
+    CHECK((bus.ch[1].regs[AW86937_REG_PLAYCFG1] & 0x7fu) == AW86937_PLAYCFG1_BST_MAX);
     CHECK(bus.ch[0].stop_2step_count >= 6u && bus.ch[1].stop_2step_count >= 6u);
 
-    /* 2. Force CONT mode with asymmetric stereo balance (-50 -> L=0x58, R=0x2c). */
+    /* 2. Force CONT mode with asymmetric stereo balance (-50 -> L=0x70, R=0x38), TRACK_EN, DRV2, DRV1_TIME. */
+    bus.saw_right_armed_on_left_go = false;
     CHECK(elden_haptics_parse_cmd("medium:100:-50", 14, &req) == 0);
     CHECK(elden_haptics_build_sequence(&req, &seq) == 0);
     CHECK(elden_haptics_play_sequence(&left, &right, &seq, ELDEN_HAPTICS_PLAY_FORCE_CONT,
                                       mock_sleep_ms, &bus, NULL) == 0);
+    CHECK(bus.saw_right_armed_on_left_go);
     CHECK(bus.ch[0].play_cont_count == 1u && bus.ch[1].play_cont_count == 1u);
-    CHECK(bus.ch[0].last_cont_gain == 0x58u && bus.ch[1].last_cont_gain == 0x2cu);
+    CHECK(bus.ch[0].last_cont_gain == 0x70u && bus.ch[1].last_cont_gain == 0x38u);
+    CHECK(bus.ch[0].last_cont_track_en && bus.ch[1].last_cont_track_en);
+    CHECK(bus.ch[0].last_cont_drv2 == (0x70u >> AW86937_CONT_DRV2_SHIFT));
+    CHECK(bus.ch[1].last_cont_drv2 == (0x38u >> AW86937_CONT_DRV2_SHIFT));
+    CHECK(bus.ch[0].last_cont_drv1_time == AW86937_CONT_DRV1_TIME_DEFAULT);
+    CHECK(bus.ch[1].last_cont_drv1_time == AW86937_CONT_DRV1_TIME_DEFAULT);
     CHECK(!bus.ch[0].playing && !bus.ch[1].playing);
 
     /* 3. Stereo sweep fires Left once then Right once (independently!). */
@@ -484,7 +509,7 @@ static void test_dual_sequence_playback_and_safety(void)
     CHECK(right.faulted && !left.faulted);
     CHECK(bus.ch[0].play_cont_count == l_before + 1u); /* Remaining 2 steps aborted! */
     CHECK(!bus.ch[0].playing && !bus.ch[1].playing);
-    CHECK(!bus.ch[0].saw_boost_over_7v && !bus.ch[1].saw_boost_over_7v);
+    CHECK(!bus.ch[0].saw_boost_over_max && !bus.ch[1].saw_boost_over_max);
     CHECK(!bus.ch[0].saw_illegal_playcfg4_stop_bit && !bus.ch[1].saw_illegal_playcfg4_stop_bit);
 }
 

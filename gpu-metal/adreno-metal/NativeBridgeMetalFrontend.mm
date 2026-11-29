@@ -2113,9 +2113,34 @@ static bool b3a8Planes(IOSurfaceRef surface,size_t allocation,size_t planes[4]) 
  gSurfaceB3a8++;
  return true;
 }
+// QuartzCore's MetalContext::get_surface(dst='420f', is_dest=true) wraps two-plane YCbCr capture
+// targets with pixelFormat=500 (YCBCR8_420_2P), framebufferOnly=YES, usage=ShaderRead|RenderTarget,
+// and rotation=3 in Landscape (width/height swapped relative to the IOSurface planes) only so
+// MetalContext::copy_surface can fetch [tex iosurface] and dispatch rgb_to_420f onto plane 0
+// (R8Unorm, ShaderWrite) + plane 1 (RG8Unorm, ShaderWrite). metal2vulkan refuses rotated YCbCr
+// textures (buffer_texture.rs) and allocates an unused ~30 MiB R16G16B16A16_SFLOAT converted shadow
+// when RenderTarget is set. Un-rotate to the physical IOSurface plane dimensions (and pass ShaderRead
+// in the render server so planes_alone avoids dead VRAM while lazily materializing if ever rendered),
+// preserving the caller's requested width/height/rotation/usage on the ObjC NBTexture descriptor.
+static bool isYCbCrDestWrapper(const NmbTextureDescriptor &d,NSUInteger plane) {
+ return d.format==500 && plane==0 && d.framebuffer_only!=0 && (d.usage&MTLTextureUsageRenderTarget)!=0;
+}
 // A texture over a two-plane surface: the runtime reads plane 1 from the surface's own layout (two-plane RGB and YCbCr formats).
 static NBTexture *textureOnSurface(NBBuffer *buffer,MTLTextureDescriptor *d,IOSurfaceRef surface,NSUInteger plane,NSUInteger offset,NSUInteger row) {
  NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
+ const bool ycbcrDest=isYCbCrDestWrapper(descriptor,plane);
+ const uint64_t askedWidth=descriptor.width,askedHeight=descriptor.height,
+                askedRotation=descriptor.rotation,askedUsage=descriptor.usage;
+ if(ycbcrDest) {
+  if(askedRotation!=0) {
+   descriptor.rotation=0;
+   if((askedRotation==1 || askedRotation==3 || askedRotation==4) &&
+      descriptor.width==IOSurfaceGetHeight(surface) && descriptor.height==IOSurfaceGetWidth(surface)) {
+    std::swap(descriptor.width,descriptor.height);
+   }
+  }
+  if(isRenderServer())descriptor.usage=MTLTextureUsageShaderRead;
+ }
  const uint64_t base=(uintptr_t)IOSurfaceGetBaseAddress(surface),chroma=(uintptr_t)IOSurfaceGetBaseAddressOfPlane(surface,1);
  uint64_t chromaOffset=chroma>=base?chroma-base:0,chromaRow=IOSurfaceGetBytesPerRowOfPlane(surface,1);
  size_t computed[4];   // myron: a 'b3a8' surface without plane rows
@@ -2123,7 +2148,12 @@ static NBTexture *textureOnSurface(NBBuffer *buffer,MTLTextureDescriptor *d,IOSu
  NmbTexture *handle=nmb_texture_new_on_surface(buffer.handle,&descriptor,offset,row,IOSurfaceGetPixelFormat(surface),plane,
   IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),chromaOffset,chromaRow);
  if(!handle){NBLOG(@"native-metal: texture over surface refused: %@",lastError());return nil;}
- NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+ NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);
+ if(ycbcrDest) {
+  descriptor.width=askedWidth;descriptor.height=askedHeight;
+  descriptor.rotation=askedRotation;descriptor.usage=askedUsage;
+ }
+ texture.descriptor=descriptor;
  texture.buffer=buffer;texture.offset=offset;texture.rowBytes=row;return texture;
 }
 // Textures over host pages whose rows or offset are not whole 64-byte steps, which no linear image of this GPU lays out (fd6_layout: a
@@ -7670,7 +7700,7 @@ static uint64_t sandboxSafePhysicalMemory() {
   if(n<=8){char tag[24];snprintf(tag,sizeof tag,"otex#%u",n);kernelPlane(tag,surface,plane,(uint32_t)d.pixelFormat);}
  }
  gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);texture.surfacePlane=plane;
- if(texture.descriptor.framebuffer_only && texture.descriptor.rotation!=0) {
+ if(texture.descriptor.framebuffer_only && texture.descriptor.rotation!=0 && !isYCbCrDestWrapper(texture.descriptor,plane)) {
   nmb_texture_enable_external_standing(texture.handle);
   texture->_externalStanding=true;
   texture->_standingState.store((1ull<<32)|IOSurfaceGetSeed(surface),std::memory_order_release);

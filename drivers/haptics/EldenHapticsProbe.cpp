@@ -6,7 +6,7 @@
  *   2. Zero static C++ constructors (__GLOBAL__sub_I_); zero FP/SIMD (-mgeneral-regs-only).
  *   3. All runtime state heap-allocated via IOMallocZeroData (kernel __DATA stays near zero).
  *   4. GCC+0x52008 vote serialized via exact shared weak sm8750_gcc_vote_owner (tag 'HAPT').
- *   5. Boost voltage hard-capped at 7.0 V (PLAYCFG1 = 0x09); mandatory 2-step STOP after every pulse. */
+ *   5. Boost voltage hard-capped at 8.5 V (PLAYCFG1 = 0x0f, stock TB322FC DT); mandatory 2-step STOP. */
 
 #include "EldenHapticsProbe.h"
 #include "EldenAw86937.h"
@@ -185,8 +185,9 @@ static int runTapLocked(HapticsState *st, unsigned mask, unsigned gain, bool log
                         (!useL || st->left.ram_loaded) &&
                         (!useR || st->right.ram_loaded);
 
+    const uint8_t maxLvl = useRam ? AW86937_RAM_GAIN_MAX : AW86937_CONT_DRV1_LVL_MAX;
     uint8_t lvl = (gain == 0u) ? (useRam ? AW86937_RAM_GAIN_DEFAULT : AW86937_CONT_DRV1_LVL_DEFAULT)
-                               : (uint8_t)(gain > 0x7fu ? 0x7fu : gain);
+                               : (uint8_t)(gain > maxLvl ? maxLvl : gain);
 
     uint8_t preGlbL = 0, preIntL = 0, preGlbR = 0, preIntR = 0;
     if (useL) (void)elden_aw86937_check_status(&st->left,  &preGlbL, &preIntL);
@@ -194,11 +195,15 @@ static int runTapLocked(HapticsState *st, unsigned mask, unsigned gain, bool log
 
     int rcL = 0, rcR = 0;
     if (useRam) {
-        if (useL) rcL = elden_aw86937_ram_start(&st->left,  lvl, 2u);
-        if (useR) rcR = elden_aw86937_ram_start(&st->right, lvl, 2u);
+        if (useL) rcL = elden_aw86937_ram_arm(&st->left,  lvl, 2u);
+        if (useR) rcR = elden_aw86937_ram_arm(&st->right, lvl, 2u);
     } else {
-        if (useL) rcL = elden_aw86937_cont_start(&st->left,  lvl);
-        if (useR) rcR = elden_aw86937_cont_start(&st->right, lvl);
+        if (useL) rcL = elden_aw86937_cont_arm(&st->left,  lvl);
+        if (useR) rcR = elden_aw86937_cont_arm(&st->right, lvl);
+    }
+    if ((!useL || rcL == 0) && (!useR || rcR == 0)) {
+        if (useL) rcL = elden_aw86937_go(&st->left);
+        if (useR) rcR = elden_aw86937_go(&st->right);
     }
 
     uint8_t midGlbL = 0, midIntL = 0, midGlbR = 0, midIntR = 0;

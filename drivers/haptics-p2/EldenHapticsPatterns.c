@@ -20,72 +20,73 @@ typedef struct {
 } PatternSpec;
 
 /* All pattern tables live strictly in read-only __TEXT,__const.
- * Every step obeys: gain <= 0x78, duration_ms <= 30, ram_loops <= 3, total_active <= 60 ms. */
+ * Tuned for the 170.2 Hz resonant inline RAM waveform (5.875 ms/cycle) and default 75% user strength:
+ * every step obeys gain <= 0x7f, duration_ms <= 30, ram_loops <= 4, total_active <= 58 ms. */
 static const PatternSpec kPatterns[ELDEN_HAPTIC_PATTERN_COUNT] = {
     [ELDEN_HAPTIC_NONE] = { "none", 0u, {{0}} },
     [ELDEN_HAPTIC_SELECTION] = {
         "selection", 1u, {
-            { 0x30u, 10u, 0u,  0u, ELDEN_HAPTICS_CH_BOTH, 1u },
+            { 0x58u, 12u, 1u,  0u, ELDEN_HAPTICS_CH_BOTH, 1u },
         }
     },
     [ELDEN_HAPTIC_IMPACT_LIGHT] = {
         "light", 1u, {
-            { 0x3cu, 12u, 1u,  0u, ELDEN_HAPTICS_CH_BOTH, 1u },
+            { 0x64u, 14u, 1u,  0u, ELDEN_HAPTICS_CH_BOTH, 1u },
         }
     },
     [ELDEN_HAPTIC_IMPACT_MEDIUM] = {
         "medium", 1u, {
-            { 0x58u, 18u, 2u,  0u, ELDEN_HAPTICS_CH_BOTH, 1u },
+            { 0x70u, 20u, 2u,  0u, ELDEN_HAPTICS_CH_BOTH, 1u },
         }
     },
     [ELDEN_HAPTIC_IMPACT_HEAVY] = {
         "heavy", 1u, {
-            { 0x74u, 28u, 3u,  0u, ELDEN_HAPTICS_CH_BOTH, 1u },
+            { 0x7fu, 30u, 4u,  0u, ELDEN_HAPTICS_CH_BOTH, 1u },
         }
     },
     [ELDEN_HAPTIC_IMPACT_RIGID] = {
         "rigid", 1u, {
-            { 0x70u, 10u, 1u,  0u, ELDEN_HAPTICS_CH_BOTH, 1u },
+            { 0x7fu, 14u, 1u,  0u, ELDEN_HAPTICS_CH_BOTH, 1u },
         }
     },
     [ELDEN_HAPTIC_IMPACT_SOFT] = {
         "soft", 1u, {
-            { 0x44u, 22u, 2u,  0u, ELDEN_HAPTICS_CH_BOTH, 0u },
+            { 0x68u, 24u, 3u,  0u, ELDEN_HAPTICS_CH_BOTH, 0u },
         }
     },
     [ELDEN_HAPTIC_NOTIFY_SUCCESS] = {
         "success", 2u, {
-            { 0x48u, 14u, 1u, 65u, ELDEN_HAPTICS_CH_BOTH, 1u },
-            { 0x70u, 22u, 2u,  0u, ELDEN_HAPTICS_CH_BOTH, 1u },
+            { 0x64u, 14u, 1u, 65u, ELDEN_HAPTICS_CH_BOTH, 1u },
+            { 0x7fu, 24u, 3u,  0u, ELDEN_HAPTICS_CH_BOTH, 1u },
         }
     },
     [ELDEN_HAPTIC_NOTIFY_WARNING] = {
         "warning", 2u, {
-            { 0x64u, 20u, 2u, 90u, ELDEN_HAPTICS_CH_BOTH, 1u },
-            { 0x50u, 16u, 1u,  0u, ELDEN_HAPTICS_CH_BOTH, 1u },
+            { 0x78u, 20u, 2u, 90u, ELDEN_HAPTICS_CH_BOTH, 1u },
+            { 0x64u, 14u, 1u,  0u, ELDEN_HAPTICS_CH_BOTH, 1u },
         }
     },
     [ELDEN_HAPTIC_NOTIFY_ERROR] = {
         "error", 3u, {
-            { 0x58u, 16u, 1u, 45u, ELDEN_HAPTICS_CH_BOTH, 1u },
-            { 0x5cu, 16u, 1u, 45u, ELDEN_HAPTICS_CH_BOTH, 1u },
-            { 0x78u, 28u, 3u,  0u, ELDEN_HAPTICS_CH_BOTH, 1u },
+            { 0x6cu, 14u, 1u, 45u, ELDEN_HAPTICS_CH_BOTH, 1u },
+            { 0x72u, 14u, 1u, 45u, ELDEN_HAPTICS_CH_BOTH, 1u },
+            { 0x7fu, 30u, 4u,  0u, ELDEN_HAPTICS_CH_BOTH, 1u },
         }
     },
     [ELDEN_HAPTIC_TAP_LEFT] = {
         "left", 1u, {
-            { 0x60u, 18u, 2u,  0u, ELDEN_HAPTICS_CH_LEFT, 1u },
+            { 0x78u, 20u, 2u,  0u, ELDEN_HAPTICS_CH_LEFT, 1u },
         }
     },
     [ELDEN_HAPTIC_TAP_RIGHT] = {
         "right", 1u, {
-            { 0x60u, 18u, 2u,  0u, ELDEN_HAPTICS_CH_RIGHT, 1u },
+            { 0x78u, 20u, 2u,  0u, ELDEN_HAPTICS_CH_RIGHT, 1u },
         }
     },
     [ELDEN_HAPTIC_STEREO_SWEEP] = {
         "sweep", 2u, {
-            { 0x58u, 16u, 2u, 55u, ELDEN_HAPTICS_CH_LEFT,  1u },
-            { 0x58u, 16u, 2u,  0u, ELDEN_HAPTICS_CH_RIGHT, 1u },
+            { 0x74u, 20u, 2u, 55u, ELDEN_HAPTICS_CH_LEFT,  1u },
+            { 0x74u, 20u, 2u,  0u, ELDEN_HAPTICS_CH_RIGHT, 1u },
         }
     },
     [ELDEN_HAPTIC_CUSTOM] = { "custom", 0u, {{0}} },
@@ -181,9 +182,9 @@ int elden_haptics_build_sequence(const EldenHapticsRequest *req, EldenHapticsSeq
     uint16_t wall_ms = 0u;
 
     if (req->pattern == ELDEN_HAPTIC_CUSTOM) {
-        uint8_t gain = (req->custom_gain == 0u) ? 0x58u : req->custom_gain;
+        uint8_t gain = (req->custom_gain == 0u) ? 0x70u : req->custom_gain;
         if (gain > AW86937_CONT_DRV1_LVL_MAX) gain = AW86937_CONT_DRV1_LVL_MAX;
-        uint8_t dur = (req->custom_ms == 0u) ? 18u : req->custom_ms;
+        uint8_t dur = (req->custom_ms == 0u) ? 20u : req->custom_ms;
         if (dur < ELDEN_HAPTICS_MIN_STEP_MS) dur = ELDEN_HAPTICS_MIN_STEP_MS;
         if (dur > ELDEN_HAPTICS_MAX_STEP_MS) dur = ELDEN_HAPTICS_MAX_STEP_MS;
 
@@ -192,12 +193,12 @@ int elden_haptics_build_sequence(const EldenHapticsRequest *req, EldenHapticsSeq
                              req->intensity, req->balance, &s->gain_l, &s->gain_r);
         if (s->gain_l == 0u && s->gain_r == 0u) return -22;
         s->duration_ms = dur;
-        /* Approximate 4.25 ms/cycle for RAM loops (bounded 0..4). */
-        unsigned loops = (dur > 5u) ? ((unsigned)(dur - 1u) / 5u) : 0u;
+        /* Approximate 5.875 ms/cycle (170.2 Hz) for RAM loops (bounded 0..4). */
+        unsigned loops = (dur >= 12u) ? ((unsigned)dur / 6u - 1u) : 0u;
         if (loops > ELDEN_HAPTICS_MAX_RAM_LOOPS) loops = ELDEN_HAPTICS_MAX_RAM_LOOPS;
         s->ram_loops = (uint8_t)loops;
         s->gap_after_ms = 0u;
-        s->prefer_ram = (dur <= 22u) ? 1u : 0u;
+        s->prefer_ram = (dur <= 24u) ? 1u : 0u;
         out->step_count = 1u;
         out->total_active_ms = dur;
         out->total_wall_ms = dur;
@@ -527,28 +528,42 @@ int elden_haptics_play_sequence(EldenAw86937 *left,
                              (!use_r || right->ram_loaded);
 
         int rc_l = 0, rc_r = 0;
+        bool armed_l = false, armed_r = false;
         bool started_l = false, started_r = false;
 
+        /* Phase 1: Arm active motors first so all I2C register setup finishes before GO. */
         if (use_ram) {
             if (use_l) {
                 uint8_t g = (st->gain_l > AW86937_RAM_GAIN_MAX) ? AW86937_RAM_GAIN_MAX : st->gain_l;
-                rc_l = elden_aw86937_ram_start(left, g, loops);
-                started_l = (rc_l == 0);
+                rc_l = elden_aw86937_ram_arm(left, g, loops);
+                armed_l = (rc_l == 0);
             }
             if (use_r) {
                 uint8_t g = (st->gain_r > AW86937_RAM_GAIN_MAX) ? AW86937_RAM_GAIN_MAX : st->gain_r;
-                rc_r = elden_aw86937_ram_start(right, g, loops);
-                started_r = (rc_r == 0);
+                rc_r = elden_aw86937_ram_arm(right, g, loops);
+                armed_r = (rc_r == 0);
             }
         } else {
             if (use_l) {
                 uint8_t g = (st->gain_l > AW86937_CONT_DRV1_LVL_MAX) ? AW86937_CONT_DRV1_LVL_MAX : st->gain_l;
-                rc_l = elden_aw86937_cont_start(left, g);
-                started_l = (rc_l == 0);
+                rc_l = elden_aw86937_cont_arm(left, g);
+                armed_l = (rc_l == 0);
             }
             if (use_r) {
                 uint8_t g = (st->gain_r > AW86937_CONT_DRV1_LVL_MAX) ? AW86937_CONT_DRV1_LVL_MAX : st->gain_r;
-                rc_r = elden_aw86937_cont_start(right, g);
+                rc_r = elden_aw86937_cont_arm(right, g);
+                armed_r = (rc_r == 0);
+            }
+        }
+
+        /* Phase 2: Issue PLAYCFG4 GO back-to-back (~0.1 ms L/R skew = ~6 deg at 170 Hz). */
+        if ((!use_l || armed_l) && (!use_r || armed_r)) {
+            if (armed_l) {
+                rc_l = elden_aw86937_go(left);
+                started_l = (rc_l == 0);
+            }
+            if (armed_r) {
+                rc_r = elden_aw86937_go(right);
                 started_r = (rc_r == 0);
             }
         }

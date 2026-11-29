@@ -783,13 +783,14 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                     const bool outside_post_hi_window=!last_high_complete_us_ || eff_now_us<last_high_complete_us_ ||
                         (eff_now_us-last_high_complete_us_)>NativeAdrenoSubmitPostHighWindowUs;
                     /* Zero-whitelist Level-0 isolation:
-                     * - Active orientation transition: 120 ms pacing + <=2.5 ms post-hi slot so
-                     *   lock-screen rotation keeps smooth wallpaper/clock lockstep.
+                     * - Active orientation transition: 28 ms pacing + <=2.5 ms post-hi slot so
+                     *   lock-screen rotation keeps smooth ~30-35 fps wallpaper/clock lockstep
+                     *   (restored from R32L's 120 ms regression which starved rotation to 2-3 frames).
                      * - All other active 120 Hz animations (Notification Center / Spotlight / CC /
-                     *   App gestures): defer unpreemptible >14 ms L0 RB1 jobs up to 450 ms so
+                     *   App gestures): defer unpreemptible >14 ms L0 RB1 jobs up to 550 ms so
                      *   17 ms indivisible wallpaper draws never inject paired 21-29 ms spikes into
                      *   120 Hz compositor swipes; resumes immediately (~120 ms) when motion stops. */
-                    const uint64_t sh_pace_us=orient_active?120000u:550000u;
+                    const uint64_t sh_pace_us=orient_active?28000u:550000u;
                     const bool within_sh_pace=last_super_heavy_submit_us_ && eff_now_us>=last_super_heavy_submit_us_ &&
                         (eff_now_us-last_super_heavy_submit_us_)<sh_pace_us;
                     const bool active_gesture=hi_animating || (!orient_active && touch_protect);

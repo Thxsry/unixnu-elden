@@ -284,6 +284,12 @@ static bool getParaWxh(const uint8_t *msg, size_t len, uint32_t key, uint32_t *o
     return true;
 }
 
+static bool vtpvDimsValid(uint32_t w, uint32_t h)
+{
+    return w >= 64u && h >= 64u && w <= 4096u && h <= 4096u &&
+           static_cast<uint64_t>(w) * static_cast<uint64_t>(h) <= 4096ULL * 2304ULL;
+}
+
 static bool getParaCmTime(const uint8_t *msg, size_t len, uint32_t key, EldenIrisCmTime *out)
 {
     const uint8_t *p = nullptr;
@@ -871,6 +877,8 @@ struct VtpvEncSession {
     EldenIrisEncConfig cfg = {};
     EldenIrisEncSession *iris = nullptr;
     uint64_t encodedCount = 0u;
+    uint32_t submittedCount = 0u;
+    uint32_t errLogCount = 0u;
     uint8_t lastConfig[512] = {};
     uint32_t lastConfigLen = 0u;
 
@@ -1089,6 +1097,7 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     char mProcName[24] = {};
     volatile uint32_t mClosing = 0u;
     volatile uint64_t mNextReplyId = 0x1000ULL;
+    uint32_t mEstaFailCount = 0u;
 
     VtpvReplyWaiter mWaiters[kMaxPendingWaiters];
     VtpvSession mSessions[kMaxSessionsPerClient];
@@ -1727,10 +1736,21 @@ void AppleVideoToolboxParavirtualizationUserClient::encWorkerLoop(VtpvEncSession
                     (void)sendH2GEemt(uuidSnap, item.frameId, 0, 1u /* kVTEncodeInfo_Asynchronous */,
                                       relUui, sbufBuf, sbufLen, es);
                 } else {
+                    if (es->errLogCount < 8u) {
+                        es->errLogCount++;
+                        IOLog("ELDEN-VTPV: 'Eemt' sbuf fail proc=%s out=%u cfg=%u\n",
+                              mProcName, fout.outLen, useCfgLen);
+                    }
                     (void)sendH2GEemt(uuidSnap, item.frameId, kVTVideoEncoderMalfunctionErr,
                                       3u /* async|dropped */, relUui, nullptr, 0u, es);
                 }
             } else {
+                if (es->errLogCount < 8u) {
+                    es->errLogCount++;
+                    IOLog("ELDEN-VTPV: 'Eemt' enc fail proc=%s erc=%d out=%u pl=%u str=%llu\n",
+                          mProcName, erc, fout.outLen, item.fin.planes,
+                          (unsigned long long)item.fin.p0Stride);
+                }
                 (void)sendH2GEemt(uuidSnap, item.frameId, kVTVideoEncoderMalfunctionErr,
                                   3u /* async|dropped */, relUui, nullptr, 0u, es);
             }
@@ -2593,7 +2613,7 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
                      "%s<dict><key>SupportedProfiles</key><array>%s</array><key>MaxLevel</key><integer>%u</integer></dict>%s",
                      kXmlHead,
                      avc ? "<integer>66</integer><integer>77</integer><integer>100</integer>" : "<integer>1</integer>",
-                     avc ? 51u : 153u, kXmlTail);
+                     avc ? 52u : 180u, kXmlTail);
             wr.addPls(kKeyDca, capXml);
         } else {
             wr.addS32(kKeyErr, kVTCouldNotFindVideoDecoderErr);
@@ -3277,8 +3297,8 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
     case kMsgEsta: {
         uint32_t fw = 0u, fh = 0u;
         int32_t err = kVTParameterErr;
-        if (getParaWxh(msg, msgLen, kKeyVdi, &fw, &fh) &&
-            fw >= 64u && fh >= 64u && fw <= 4096u && fh <= 2304u) {
+        const bool gotWxh = getParaWxh(msg, msgLen, kKeyVdi, &fw, &fh);
+        if (gotWxh && vtpvDimsValid(fw, fh)) {
             bool found = false;
             IOLockLock(mSessLock);
             VtpvEncSession *es = findEncSessionLocked(guestUUID);
@@ -3309,6 +3329,13 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
                 }
                 if (pktBuf) IOFreeData(pktBuf, 2048u);
                 if (pbaXml) IOFreeData(pbaXml, 1024u);
+            }
+        }
+        if (err != 0) {
+            const uint32_t n = ++mEstaFailCount;
+            if (n <= 8u || (n & (n - 1u)) == 0u) {
+                IOLog("ELDEN-VTPV: 'esta' FAIL proc=%s ok=%u %ux%u err=%d n=%u\n",
+                      mProcName, gotWxh ? 1u : 0u, fw, fh, err, n);
             }
         }
         wr.begin(kMsgEsta, kFlagH2GIsReply, guestUUID, replyId);
@@ -3356,6 +3383,8 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
 
         int32_t err = kVTVideoEncoderMalfunctionErr;
         uint32_t infoFlags = 0u;
+        uint32_t subN = 0u, planes = 0u;
+        uint64_t p0Str = 0u, p1Str = 0u, totB = 0u;
         if (es && ensureEncIrisOpen(es) && surf0 != 0u && mOwner) {
             OSObject *root = mOwner->getSurfaceRoot();
             OSObject *surf = root ? native_legacy_surface_lookup(root, surf0, mTask) : nullptr;
@@ -3378,6 +3407,10 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
                 item.fin.p1Offset = (item.fin.planes >= 2u) ? native_legacy_surface_plane_offset(surf, 1u) : 0u;
                 item.fin.p1Stride = (item.fin.planes >= 2u) ? native_legacy_surface_plane_stride(surf, 1u) : 0u;
                 item.fin.totalBytes = mem->getLength();
+                planes = item.fin.planes;
+                p0Str = item.fin.p0Stride;
+                p1Str = item.fin.p1Stride;
+                totB = item.fin.totalBytes;
                 if ((pts.flags & 1u) && pts.timescale > 0 && pts.value >= 0)
                     item.fin.ptsNs = (static_cast<uint64_t>(pts.value) * 1000000000ULL) /
                                      static_cast<uint64_t>(pts.timescale);
@@ -3392,6 +3425,7 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
                     es->pending[es->pendTail] = item;
                     es->pendTail = (es->pendTail + 1u) % kEncPendingCap;
                     es->pendCount++;
+                    subN = ++es->submittedCount;
                     thread_wakeup((event_t)&es->workerEv);
                     queued = true;
                 }
@@ -3404,6 +3438,12 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
                 }
             }
             if (surf) surf->release();
+        }
+        if (err != 0 || subN == 1u) {
+            IOLog("ELDEN-VTPV: 'efrm' proc=%s f=%u surf=%u pl=%u str=%llu/%llu tot=%llu err=%d\n",
+                  mProcName, subN, surf0, planes,
+                  (unsigned long long)p0Str, (unsigned long long)p1Str,
+                  (unsigned long long)totB, err);
         }
 
         wr.begin(kMsgEfrm, kFlagH2GIsReply, guestUUID, replyId);

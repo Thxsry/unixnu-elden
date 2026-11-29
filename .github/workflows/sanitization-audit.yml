@@ -65,7 +65,9 @@ jobs:
 
           run_test sdcard -Idrivers/sdcard             drivers/sdcard/EldenSdhciCore.c drivers/sdcard/EldenSdHw.c drivers/sdcard/host_tests/test_sdhci.c
           run_test buttons -Idrivers/buttons             drivers/buttons/EldenButtonsCore.c drivers/buttons/test_buttons.c
+          run_test haptics-aw86937 -Idrivers/haptics -Idrivers/backlight-lcd/backlight             drivers/backlight-lcd/backlight/GeniI2c.c drivers/haptics/EldenAw86937.c drivers/haptics/EldenHapticsHw.c drivers/haptics/host_tests/test_aw86937.c
           run_test haptics-p2 -Idrivers/haptics-p2 -Idrivers/haptics -Idrivers/backlight-lcd/backlight             drivers/haptics/EldenAw86937.c drivers/haptics-p2/EldenHapticsPatterns.c drivers/haptics-p2/tests/test_haptics_p2.c
+          run_test iris-enc -Idrivers/iris-vpu/EldenIris24B156             drivers/iris-vpu/EldenIris24B156/EldenIrisHfi.c drivers/iris-vpu/EldenIris24B156/EldenIrisEncHfi.c drivers/iris-vpu/tests/test_iris_enc.c
           run_test dp-altmode -Idrivers/dp-altmode             drivers/dp-altmode/EldenDpPhy.c drivers/dp-altmode/EldenDpAux.c drivers/dp-altmode/EldenDpLink.c drivers/dp-altmode/tests/test_dp_altmode.c
           run_test camera-p1 -Idrivers/camera             drivers/camera/EldenWl2868c.c drivers/camera/EldenCamCci.c drivers/camera/EldenCamSensor.c drivers/camera/tests/test_camera.c
           run_test camera-p2 -Idrivers/camera-p2 -Idrivers/camera             drivers/camera/EldenCamCci.c drivers/camera-p2/EldenCamModes.c drivers/camera-p2/EldenCamCsiphy.c drivers/camera-p2/EldenCamIfeRdi.c drivers/camera-p2/tests/test_camera_p2.c

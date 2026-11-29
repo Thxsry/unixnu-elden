@@ -774,7 +774,7 @@ static void test_fault_bounds(void)
     CHECK(elden_iris_enc_build_sbuf(&sp, out, sizeof(out)) == 0u); /* cap too small */
 
     EldenIrisEemtChunker ch;
-    const uint8_t u[16] = {};
+    const uint8_t u[16] = {0};
     CHECK(elden_iris_enc_eemt_init(&ch, u, 1u, 0, 0u, NULL, NULL, 100u) < 0);
     CHECK(elden_iris_enc_eemt_init(&ch, u, 1u, 0, 0u, u, ok_h264, sizeof(ok_h264)) == 0);
     CHECK(elden_iris_enc_eemt_next(&ch, 1u, out, sizeof(out), NULL) == 0u); /* out_cap too small */
@@ -789,6 +789,125 @@ static void test_fault_bounds(void)
     CHECK(elden_iris_enc_hfi_build_port_raw(&hfi, 1u, &cfg, 1280u, 736u, out, 16u) == 0u);
     CHECK(elden_iris_enc_hfi_build_port_bitstream(&hfi, 1u, &cfg, out, 16u) == 0u);
     CHECK(elden_iris_enc_hfi_build_dyn_param(&hfi, 1u, 999u, 1u, out, 16u) == 0u);
+}
+
+/* ---------------- Test 7: Portrait (1904x3040 / 2304x4096) & 120 fps HEVC L5.2/6.0 ---------------- */
+
+static void test_portrait_and_high_fps_levels(void)
+{
+    EldenIrisHfi hfi;
+    memset(&hfi, 0, sizeof(hfi));
+    uint8_t pkt[4096];
+
+    /* 7a. Native TB322FC portrait 1904x3040 (H.264 & HEVC) buffer sizing + 120 fps HEVC L5.2 */
+    EldenIrisEncBufSizes sz_hevc, sz_avc;
+    CHECK(elden_iris_vpu35_enc_buf_sizes(IRIS_HFI_CODEC_ENC_HEVC, 1904u, 3040u,
+                                         IRIS_HFI_STAGE_2, ELDEN_IRIS_ENC_RC_VBR_CFR, &sz_hevc) == 0);
+    CHECK(sz_hevc.coded_w == 1920u && sz_hevc.coded_h == 3040u);
+    CHECK(sz_hevc.nv12_stride == 2048u && sz_hevc.nv12_scan_y == 3040u && sz_hevc.nv12_scan_uv == 1520u);
+    CHECK(sz_hevc.bin > 0u && sz_hevc.dpb > 0u && sz_hevc.bitstream > 0u);
+    CHECK((sz_hevc.bitstream & 4095u) == 0u && (sz_hevc.nv12_size & 4095u) == 0u);
+
+    CHECK(elden_iris_vpu35_enc_buf_sizes(IRIS_HFI_CODEC_ENC_AVC, 1904u, 3040u,
+                                         IRIS_HFI_STAGE_2, ELDEN_IRIS_ENC_RC_VBR_CFR, &sz_avc) == 0);
+    CHECK(sz_avc.coded_w == 1904u && sz_avc.coded_h == 3040u);
+
+    /* Level ladder for portrait 1904x3040: HEVC 30/60/120 fps -> L5.0(7) / L5.1(8) / L5.2(9) */
+    CHECK(elden_iris_enc_default_level(ELDEN_IRIS_ENC_CODEC_HEVC, 1904u, 3040u, 30u, 1u) == 7u);
+    CHECK(elden_iris_enc_default_level(ELDEN_IRIS_ENC_CODEC_HEVC, 1904u, 3040u, 60u, 1u) == 8u);
+    CHECK(elden_iris_enc_default_level(ELDEN_IRIS_ENC_CODEC_HEVC, 1904u, 3040u, 120u, 1u) == 9u);
+    CHECK(elden_iris_enc_default_level(ELDEN_IRIS_ENC_CODEC_H264, 1904u, 3040u, 30u, 1u) == 15u);
+    CHECK(elden_iris_enc_default_level(ELDEN_IRIS_ENC_CODEC_H264, 1904u, 3040u, 60u, 1u) == 16u);
+    CHECK(elden_iris_enc_default_level(ELDEN_IRIS_ENC_CODEC_H264, 1904u, 3040u, 120u, 1u) == 16u);
+
+    EldenIrisEncConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.codec = ELDEN_IRIS_ENC_CODEC_HEVC;
+    cfg.width = 1904u;
+    cfg.height = 3040u;
+    cfg.fpsNum = 120u;
+    cfg.fpsDen = 1u;
+    cfg.bitrate = 15000000u;
+    cfg.rcMode = ELDEN_IRIS_ENC_RC_VBR_CFR;
+
+    uint32_t n = elden_iris_enc_hfi_build_port_raw(&hfi, 11u, &cfg, sz_hevc.nv12_stride, sz_hevc.nv12_scan_y,
+                                                   pkt, sizeof(pkt));
+    CHECK(n > 0u);
+    FoundProp fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_RAW_RESOLUTION);
+    CHECK(fp.found && fp.u0 == ((1904u << 16) | 3040u));
+
+    n = elden_iris_enc_hfi_build_port_bitstream(&hfi, 11u, &cfg, pkt, sizeof(pkt));
+    CHECK(n > 0u);
+    fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_BITSTREAM_RES);
+    CHECK(fp.found && fp.u0 == ((1920u << 16) | 3040u));
+    fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_CROP_OFFSETS);
+    CHECK(fp.found && fp.u0 == 0u && fp.u1 == (16u << 16)); /* 1920 - 1904 = 16 right crop */
+    fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_FRAME_RATE);
+    CHECK(fp.found && fp.u0 == (120u << 16));
+    fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_LEVEL);
+    CHECK(fp.found && fp.u0 == 9u); /* HEVC L5.2 */
+
+    /* 7b. Max portrait 2304x4096 & max landscape 4096x2304 -> HEVC L6.0 (10) */
+    EldenIrisEncBufSizes sz_p4k, sz_l4k;
+    CHECK(elden_iris_vpu35_enc_buf_sizes(IRIS_HFI_CODEC_ENC_HEVC, 2304u, 4096u,
+                                         IRIS_HFI_STAGE_2, ELDEN_IRIS_ENC_RC_VBR_CFR, &sz_p4k) == 0);
+    CHECK(sz_p4k.coded_w == 2304u && sz_p4k.coded_h == 4096u);
+    CHECK(elden_iris_vpu35_enc_buf_sizes(IRIS_HFI_CODEC_ENC_AVC, 2304u, 4096u,
+                                         IRIS_HFI_STAGE_2, ELDEN_IRIS_ENC_RC_VBR_CFR, &sz_avc) == 0);
+    CHECK(sz_avc.coded_w == 2304u && sz_avc.coded_h == 4096u);
+    CHECK(elden_iris_vpu35_enc_buf_sizes(IRIS_HFI_CODEC_ENC_HEVC, 4096u, 2304u,
+                                         IRIS_HFI_STAGE_2, ELDEN_IRIS_ENC_RC_VBR_CFR, &sz_l4k) == 0);
+    CHECK(sz_l4k.coded_w == 4096u && sz_l4k.coded_h == 2304u);
+
+    /* Exceeds HEVC L5.x MaxLumaPs (8,912,896 = 4096*2176) -> L6.0 (10) regardless of fps */
+    CHECK(elden_iris_enc_default_level(ELDEN_IRIS_ENC_CODEC_HEVC, 2304u, 4096u, 30u, 1u) == 10u);
+    CHECK(elden_iris_enc_default_level(ELDEN_IRIS_ENC_CODEC_HEVC, 2304u, 4096u, 60u, 1u) == 10u);
+    CHECK(elden_iris_enc_default_level(ELDEN_IRIS_ENC_CODEC_HEVC, 2304u, 4096u, 120u, 1u) == 10u);
+    CHECK(elden_iris_enc_default_level(ELDEN_IRIS_ENC_CODEC_HEVC, 4096u, 2304u, 60u, 1u) == 10u);
+
+    cfg.width = 2304u;
+    cfg.height = 4096u;
+    cfg.fpsNum = 60u;
+    cfg.fpsDen = 1u;
+    n = elden_iris_enc_hfi_build_port_raw(&hfi, 12u, &cfg, sz_p4k.nv12_stride, sz_p4k.nv12_scan_y,
+                                          pkt, sizeof(pkt));
+    CHECK(n > 0u);
+    fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_RAW_RESOLUTION);
+    CHECK(fp.found && fp.u0 == ((2304u << 16) | 4096u));
+    n = elden_iris_enc_hfi_build_port_bitstream(&hfi, 12u, &cfg, pkt, sizeof(pkt));
+    CHECK(n > 0u);
+    fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_BITSTREAM_RES);
+    CHECK(fp.found && fp.u0 == ((2304u << 16) | 4096u));
+    fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_CROP_OFFSETS);
+    CHECK(fp.found && fp.u0 == 0u && fp.u1 == 0u);
+    fp = find_hfi_prop(pkt, n, IRIS_HFI_PROP_LEVEL);
+    CHECK(fp.found && fp.u0 == 10u); /* HEVC L6.0 */
+
+    /* 7c. Slim tall frame (720x2560: area <= 1080p, but max_dim > 2048 -> L5.0/5.1/5.2) */
+    CHECK(elden_iris_enc_default_level(ELDEN_IRIS_ENC_CODEC_HEVC, 720u, 2560u, 30u, 1u) == 7u);
+    CHECK(elden_iris_enc_default_level(ELDEN_IRIS_ENC_CODEC_HEVC, 720u, 2560u, 60u, 1u) == 8u);
+    CHECK(elden_iris_enc_default_level(ELDEN_IRIS_ENC_CODEC_HEVC, 720u, 2560u, 120u, 1u) == 9u);
+    CHECK(elden_iris_enc_default_level(ELDEN_IRIS_ENC_CODEC_H264, 720u, 2560u, 30u, 1u) == 15u);
+    CHECK(elden_iris_enc_default_level(ELDEN_IRIS_ENC_CODEC_H264, 720u, 2560u, 60u, 1u) == 16u);
+
+    /* 7d. Reject dimensions exceeding VPU35 4K area budget (4096*2304) or >4096 side */
+    const struct { uint32_t w, h; } bad_dims[] = {
+        { 2305u, 4096u },
+        { 4096u, 2305u },
+        { 3040u, 3200u },
+        { 1904u, 4128u },
+        { 4128u, 1904u },
+    };
+    for (unsigned i = 0u; i < sizeof(bad_dims) / sizeof(bad_dims[0]); ++i) {
+        CHECK(elden_iris_vpu35_enc_buf_sizes(IRIS_HFI_CODEC_ENC_HEVC, bad_dims[i].w, bad_dims[i].h,
+                                             IRIS_HFI_STAGE_2, ELDEN_IRIS_ENC_RC_VBR_CFR, &sz_hevc) == -22);
+        cfg.width = bad_dims[i].w;
+        cfg.height = bad_dims[i].h;
+        CHECK(elden_iris_enc_hfi_build_port_raw(&hfi, 13u, &cfg,
+                                                ref_align(cfg.width, 256u), ref_align(cfg.height, 32u),
+                                                pkt, sizeof(pkt)) == 0u);
+        CHECK(elden_iris_enc_hfi_build_port_bitstream(&hfi, 13u, &cfg, pkt, sizeof(pkt)) == 0u);
+    }
 }
 
 int main(void)
@@ -806,6 +925,8 @@ int main(void)
     printf("[PASS] 5. 'Eemt' 16 KiB fragmentation & reassembly (0B/512B/boundary/>64KiB)\n");
     test_fault_bounds();
     printf("[PASS] 6. Fault & malformed input bounds/overflow guards\n");
+    test_portrait_and_high_fps_levels();
+    printf("[PASS] 7. Portrait 1904x3040 / 2304x4096 & 120 fps HEVC L5.2/6.0 regression\n");
     printf("ALL HOST TESTS PASSED (%d assertions)\n", g_checks);
     return 0;
 }

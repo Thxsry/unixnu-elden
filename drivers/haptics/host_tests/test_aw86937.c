@@ -105,7 +105,7 @@ static int mock_write8(void *ctx, uint8_t addr, uint8_t reg, uint8_t val)
         return 0;
     }
     if (reg == AW86937_REG_PLAYCFG1) {
-        if ((val & AW86937_PLAYCFG1_BST_VOUT_MASK) > AW86937_PLAYCFG1_BST_7000MV) {
+        if ((val & AW86937_PLAYCFG1_BST_VOUT_MASK) > AW86937_PLAYCFG1_BST_MAX) {
             c->saw_boost_over_7v = true;
         }
     }
@@ -234,13 +234,18 @@ static void test_probe_valid_invalid_nack(void)
     CHECK(left.rev_id == 0x02u);
     CHECK(bus.ch[0].reset_pulses == 1u);
     CHECK(bus.ch[0].soft_resets == 1u);
-    /* Verify 7.0 V boost limit & 2-bit bypass mask cleared (dirty reset value was 0x51 -> must be 0x09!) */
-    CHECK((bus.ch[0].regs[AW86937_REG_PLAYCFG1] & 0x7fu) == AW86937_PLAYCFG1_BST_7000MV);
+    /* Verify 8.5 V stock boost cap & 2-bit bypass mask cleared (dirty reset value was 0x51 -> must be 0x0f!) */
+    CHECK((bus.ch[0].regs[AW86937_REG_PLAYCFG1] & 0x7fu) == AW86937_PLAYCFG1_BST_MAX);
     CHECK(!bus.ch[0].saw_boost_over_7v);
     CHECK(!bus.ch[0].saw_illegal_playcfg4_stop_bit);
     CHECK(bus.ch[0].regs[AW86937_REG_TMCFG] == AW86937_TMCFG_LOCK);
     CHECK(bus.ch[0].regs[AW86937_REG_ANACFG10] == 0x1cu);
     CHECK(bus.ch[0].regs[AW86937_REG_ANACFG24] == 0x41u);
+    CHECK(bus.ch[0].regs[AW86937_REG_CONTCFG2] == AW86937_CONTCFG2_F_PRE_170HZ);
+    CHECK((bus.ch[0].regs[AW86937_REG_CONTCFG5] & AW86937_CONTCFG5_BRK_GAIN_MASK) == AW86937_CONTCFG5_BRK_GAIN_DEFAULT);
+    CHECK(bus.ch[0].regs[AW86937_REG_CONTCFG10] == AW86937_CONTCFG10_BRK_TIME_DEFAULT);
+    CHECK((bus.ch[0].regs[AW86937_REG_CONTCFG11] & AW86937_CONTCFG11_TRACK_MARGIN_MASK) == AW86937_CONTCFG11_TRACK_MARGIN_DEF);
+    CHECK((bus.ch[0].regs[AW86937_REG_DETCFG2] & AW86937_DETCFG2_D2S_GAIN_MASK) == AW86937_DETCFG2_D2S_GAIN_DEFAULT);
     CHECK(bus.ch[0].stop_2step_count >= 1u);
     CHECK((left.last_glbrd5 & AW86937_GLBRD5_STATE_MASK) == AW86937_GLBRD5_STANDBY);
 
@@ -282,11 +287,12 @@ static void test_cont_pulse_and_2step_stop(void)
     CHECK(bus.ch[0].stop_2step_count >= stops_before + 2u); /* pre-stop + post-stop */
     CHECK(!bus.ch[0].saw_illegal_playcfg4_stop_bit);
     CHECK(!bus.ch[0].saw_boost_over_7v);
-    CHECK(bus.ch[0].regs[AW86937_REG_CONTCFG6] == 0x7fu);
-    CHECK(bus.ch[0].regs[AW86937_REG_CONTCFG7] == AW86937_CONT_DRV1_TIME_DEFAULT);
+    CHECK(bus.ch[0].regs[AW86937_REG_CONTCFG6] == (uint8_t)(AW86937_CONT_TRACK_DEFAULT | 0x7fu));
+    CHECK(bus.ch[0].regs[AW86937_REG_CONTCFG7] == (uint8_t)(0x7fu >> AW86937_CONT_DRV2_SHIFT));
+    CHECK(bus.ch[0].regs[AW86937_REG_CONTCFG8] == AW86937_CONT_DRV1_TIME_DEFAULT);
     CHECK(bus.ch[0].regs[AW86937_REG_CONTCFG9] == AW86937_CONT_CFG9_DEFAULT);
     CHECK((bus.ch[0].regs[AW86937_REG_VBATCTRL] & AW86937_VBATCTRL_VBAT_MODE_MASK) == AW86937_VBATCTRL_VBAT_MODE_HW);
-    CHECK((bus.ch[0].regs[AW86937_REG_PLAYCFG1] & 0x7fu) == AW86937_PLAYCFG1_BST_7000MV);
+    CHECK((bus.ch[0].regs[AW86937_REG_PLAYCFG1] & 0x7fu) == AW86937_PLAYCFG1_BST_MAX);
     CHECK((bus.ch[0].regs[AW86937_REG_GLBRD5] & AW86937_GLBRD5_STATE_MASK) == AW86937_GLBRD5_STANDBY);
     CHECK(!bus.ch[0].playing);
 }
@@ -310,16 +316,16 @@ static void test_ram_waveform_load_verify_and_play(void)
     /* Playing RAM click before load succeeded must fail with -19 */
     CHECK(elden_aw86937_play_ram_click(&dev, 0x60u, 2u) == -19);
 
-    /* Clean load & full 107-byte readback verify */
+    /* Clean load & full 146-byte readback verify (5 B header + 141 B 170.2 Hz sine) */
     bus.ch[0].corrupt_sram_readback = false;
     CHECK(elden_aw86937_load_ram_waveform(&dev) == 0);
     CHECK(dev.ram_loaded);
     CHECK((bus.ch[0].regs[AW86937_REG_SYSCTRL3] & AW86937_SYSCTRL3_EN_RAMINIT_MASK) == 0u);
-    /* Verify SRAM header at 0x0800..0x0804: version=1, start=0x0805, end=0x086A */
+    /* Verify SRAM header at 0x0800..0x0804: version=1, start=0x0805, end=0x0891 */
     CHECK(bus.ch[0].sram[0x0800] == 0x01u);
     CHECK(bus.ch[0].sram[0x0801] == 0x08u && bus.ch[0].sram[0x0802] == 0x05u);
-    CHECK(bus.ch[0].sram[0x0803] == 0x08u && bus.ch[0].sram[0x0804] == 0x6au);
-    CHECK(bus.ch[0].sram[0x086a] == 0xfbu);
+    CHECK(bus.ch[0].sram[0x0803] == 0x08u && bus.ch[0].sram[0x0804] == 0x91u);
+    CHECK(bus.ch[0].sram[0x0891] == 0xfbu);
 
     /* Play RAM click (clamped loops=15 -> 7, gain=0xff -> 0x80) */
     CHECK(elden_aw86937_play_ram_click(&dev, 0xffu, 15u) == 0);
@@ -382,12 +388,15 @@ static void test_dual_lr_independent_channels(void)
     /* Trigger Right only -> Left untouched */
     CHECK(elden_aw86937_play_cont_pulse(&right, 0x66u, 20u) == 0);
     CHECK(bus.ch[0].play_cont_count == 1u && bus.ch[1].play_cont_count == 1u);
-    CHECK(bus.ch[0].regs[AW86937_REG_CONTCFG6] == 0x55u);
-    CHECK(bus.ch[1].regs[AW86937_REG_CONTCFG6] == 0x66u);
+    CHECK(bus.ch[0].regs[AW86937_REG_CONTCFG6] == (uint8_t)(AW86937_CONT_TRACK_DEFAULT | 0x55u));
+    CHECK(bus.ch[1].regs[AW86937_REG_CONTCFG6] == (uint8_t)(AW86937_CONT_TRACK_DEFAULT | 0x66u));
 
-    /* Simultaneous Dual L+R start & stop */
-    CHECK(elden_aw86937_cont_start(&left,  0x60u) == 0);
-    CHECK(elden_aw86937_cont_start(&right, 0x60u) == 0);
+    /* Phase-aligned Dual L+R arm-then-GO start & stop */
+    CHECK(elden_aw86937_cont_arm(&left,  0x7fu) == 0);
+    CHECK(elden_aw86937_cont_arm(&right, 0x7fu) == 0);
+    CHECK(!bus.ch[0].playing && !bus.ch[1].playing);
+    CHECK(elden_aw86937_go(&left) == 0);
+    CHECK(elden_aw86937_go(&right) == 0);
     CHECK(bus.ch[0].playing && bus.ch[1].playing);
     CHECK(elden_aw86937_stop(&left) == 0);
     CHECK(!bus.ch[0].playing && bus.ch[1].playing);
