@@ -20,7 +20,7 @@ flags = ["-std=gnu11", "-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-f
 for directory in ("shim/include", "include", "src", "out/pinned", "out"):
     flags += ["-I", str(root / directory)]
 excluded = {"src/nw_wifi.c", "src/nw_mainline.c", "src/nw_debug.c", "src/nw_mhi.c", "src/nw_pci.c", "src/nw_qrtr.c",
-    "src/nw_qrtr_mhi.c", "shim/src/mhi_hook.c"}
+    "src/nw_qrtr_mhi.c", "shim/src/mhi_hook.c", "mac80211:pm.c"}
 jobs = []
 for line in ["tests/mainline_runtime_test.c", *(root / "tools/sources.txt").read_text().splitlines()]:
     line = line.strip()

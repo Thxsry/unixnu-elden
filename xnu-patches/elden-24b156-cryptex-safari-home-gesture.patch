@@ -1,6 +1,6 @@
 --- a/bsd/kern/EldenSystemGpuStart.inc
 +++ b/bsd/kern/EldenSystemGpuStart.inc
-@@ -137,7 +137,212 @@
+@@ -137,7 +137,211 @@
  	    (unsigned)(sizeof(jobs) / sizeof(jobs[0])), merged, len, error);
  }
  
@@ -154,10 +154,9 @@
 +static void
 +elden_home_gesture_policy(proc_t p, user_addr_t scratch)
 +{
-+	unsigned enabled = 1;
++	unsigned enabled = 0;
 +	(void)PE_parse_boot_argn("elden-home-gesture", &enabled, sizeof(enabled));
 +	if (!enabled) {
-+		printf("ELDEN-HOME-GESTURE: disabled by boot-arg\n");
 +		return;
 +	}
 +	static const char *const dirs[] = {

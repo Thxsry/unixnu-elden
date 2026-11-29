@@ -15,12 +15,20 @@ enum {
     NoteRefusedCmd,
     NoteInitSlow,
     NoteGuard,
+    NoteLeMask,
 };
 
 enum {
-    kRingMask = PbBridgeRingBytes - 1,
+    kRingMask            = PbBridgeRingBytes - 1,
     kOpReadSupportedCmds = 0x1002u,
+    kOpLeSetEventMask    = 0x2001u,
 };
+
+/* Standard BLE 4.1-5.1 LE meta-event mask matching UniXNU/QcaBluetooth#6 (279e1ca):
+ * bits 0-6 (4.0 base + Remote Conn Param Req + Data Length Change), bit 9 (Enhanced Conn Complete),
+ * bits 11-15 (PHY Update, Extended Adv Report, Periodic Adv Sync/Report/Lost),
+ * bits 17-18 (Adv Set Terminated / Scan Req Received), bit 23 (PAST Received). */
+#define kBle5LeEventMask UINT64_C(0x0086fa7f)
 
 static void lock(PbBridge *b) { b->io->lock(b->io->ctx, 1); }
 static void unlock(PbBridge *b) { b->io->lock(b->io->ctx, 0); }
@@ -70,15 +78,18 @@ static void note(PbBridge *b, uint32_t kind, uint32_t a, uint32_t c)
 static void say(PbBridge *b, const PbBridgeNote *n)
 {
     if (!b->io->log) return;
-    static const char kTags[] = "crgvurxig"; /* compact tag per note kind */
+    static const char kTags[] = "crgvurxigm"; /* compact tag per note kind */
     char line[128];
     PbText t;
     pb_text_start(&t, line, sizeof(line));
     pb_text_str(&t, "BTB:");
-    pb_text_char(&t, n->kind < 9u ? kTags[n->kind] : '?');
+    pb_text_char(&t, n->kind < 10u ? kTags[n->kind] : '?');
     if (n->kind == NoteVsc || n->kind == NoteRefusedCmd) {
         pb_text_kx(&t, "op", n->a);
         pb_text_kx(&t, "v", n->b);
+    } else if (n->kind == NoteLeMask) {
+        pb_text_kx(&t, "a", n->a);
+        pb_text_kx(&t, "b", n->b);
     } else {
         pb_text_kd(&t, "a", n->a);
         pb_text_kd(&t, "b", n->b);
@@ -184,7 +195,7 @@ static int is_explicit_qca_vsc(uint16_t op)
 
 static void from_client_packet(PbBridge *b)
 {
-    const uint8_t *p = b->from_client.buf;
+    uint8_t *p = b->from_client.buf;
     const uint32_t bytes = b->from_client.have;
     uint8_t reply[16];
     uint32_t reply_bytes = 0;
@@ -193,6 +204,20 @@ static void from_client_packet(PbBridge *b)
     if (p[0] == PbH4Cmd) {
         const uint16_t op = (uint16_t)(p[1] | ((uint16_t)p[2] << 8));
         b->recent[b->recent_count++ % PbBridgeRecent] = op;
+        if (op == kOpLeSetEventMask && bytes == 12u && p[3] == 8u) {
+            uint64_t mask = 0;
+            for (unsigned i = 0; i < 8u; ++i)
+                mask |= (uint64_t)p[4u + i] << (8u * i);
+            const uint64_t expanded = mask | kBle5LeEventMask;
+            if (expanded != mask) {
+                for (unsigned i = 0; i < 8u; ++i)
+                    p[4u + i] = (uint8_t)(expanded >> (8u * i));
+                if (!b->le_mask_noted) {
+                    b->le_mask_noted = 1u;
+                    note(b, NoteLeMask, (uint32_t)mask, (uint32_t)expanded);
+                }
+            }
+        }
         if (b->pass_qca_vsc && is_explicit_qca_vsc(op)) {
             if (b->link == PbLinkDead) {
                 b->tx_dropped++;
@@ -363,7 +388,7 @@ int pb_bridge_connect(PbBridge *b, uint32_t unit, int pid)
         b->client = 1u;
         b->unit = unit;
         b->pid = pid;
-        b->ready = b->ready_noted = b->init_slow_noted = b->saw_reset = 0u;
+        b->ready = b->ready_noted = b->init_slow_noted = b->saw_reset = b->le_mask_noted = 0u;
         b->connected_at = now_ms(b);
         b->connections++;
         pb_h4_tx_reset(&b->from_client);

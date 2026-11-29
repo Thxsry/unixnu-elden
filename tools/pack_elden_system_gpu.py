@@ -31,8 +31,8 @@ def digest(file):
 def pack(candidate, kernel_dir, wallpaper_class_d=False, gallery_diagnostics=False, wide_gpu=False,
          gallery_addon=None, display_profile=None, gpu_opp=None, about_overlay=None, reserve_dpu_buffer=False,
          bonded_plugin=None, turnip_sha256=None, extra_args=(), text_fixups=(), wifi_overlay=None, product_p3=False,
-         appsync_overlay=None, iris_fw=None, chosen_u32=(), product_u32=(), chosen_str=(), chosen_hex=(),
-         reserve_audio_dma=False, sensors_pack=None, bt_adt=False):
+         appsync_overlay=None, iris_fw=None, chosen_u32=(), product_u32=(), product_str=(), chosen_str=(), chosen_hex=(),
+         reserve_audio_dma=False, sensors_pack=None, bt_adt=False, no_wallpaper_png=False):
     base = ROOT / 'elden-upstream-board/out/24b156-a830-metal-dt/payload.img'
     file = candidate / 'payload.img'
     assert not file.exists()
@@ -97,7 +97,8 @@ def pack(candidate, kernel_dir, wallpaper_class_d=False, gallery_diagnostics=Fal
         sensors_data = sensors_pack.read_bytes()
         assert sensors_data[:8] == b'SSCPACK1', f'invalid sensors pack magic: {sensors_pack}'
         sensors_entries.append(('sensors/pack.bin', 0o644, sensors_data))
-    assert len(entries) == 27 + len(about_entries) + len(wifi_entries) + len(appsync_entries) + len(iris_entries) + len(sensors_entries)
+    base_asset_count = 6 if no_wallpaper_png else 27
+    assert len(entries) == base_asset_count + len(about_entries) + len(wifi_entries) + len(appsync_entries) + len(iris_entries) + len(sensors_entries)
     base_plugin = addon_io['read'](ROOT / 'elden-upstream-board/out/24b156-a830-glass-trace/glass-plugin-only.gpuaddon')
     if bonded_plugin:
         assert reserve_dpu_buffer and gallery_addon and display_profile == 'gpu-120'
@@ -121,9 +122,10 @@ def pack(candidate, kernel_dir, wallpaper_class_d=False, gallery_diagnostics=Fal
         expected_plugin = base_plugin
     assert entries[:6] == expected_plugin
     expected_assets = []
-    for directory, prefix in (('ipados27-background', 'wallpaper'), ('ipados27-floating', 'wallpaper-floating')):
-        expected_assets.extend((f'{prefix}/{asset.name}', 0o644, asset.read_bytes())
-                               for asset in sorted((baseline_addon.parent / directory).iterdir()))
+    if not no_wallpaper_png:
+        for directory, prefix in (('ipados27-background', 'wallpaper'), ('ipados27-floating', 'wallpaper-floating')):
+            expected_assets.extend((f'{prefix}/{asset.name}', 0o644, asset.read_bytes())
+                                   for asset in sorted((baseline_addon.parent / directory).iterdir()))
     assert entries[6:] == expected_assets + about_entries + wifi_entries + appsync_entries + iris_entries + sensors_entries
     signatures = audit.verify_signatures({name: (mode, data) for name, mode, data in expected_plugin}, smoke=False)
     signatures.update(about_signatures)
@@ -257,6 +259,13 @@ def pack(candidate, kernel_dir, wallpaper_class_d=False, gallery_diagnostics=Fal
         product = audit.adt_child(adt, 'product')
         assert name and len(name) < 32 and name not in product.properties, item
         product.properties[name] = struct.pack('<I', int(value, 0))
+    for item in product_str:
+        name, value = item.split('=', 1)
+        product = audit.adt_child(adt, 'product')
+        data = value.encode('ascii') + b'\0'
+        assert name and len(name) < 32 and name not in product.properties, item
+        assert 1 < len(data) <= 128 and b'\0' not in data[:-1], item
+        product.properties[name] = data
     encoded = audit.encode_adt(adt)
     original_menu = audit.read_image_file(base, audit.MENU_PATH).decode()
     document = tomllib.loads(original_menu)
@@ -294,13 +303,17 @@ def pack(candidate, kernel_dir, wallpaper_class_d=False, gallery_diagnostics=Fal
     if gpu_opp is not None:
         assert display_profile and 1 <= gpu_opp <= (9 if bonded_plugin else 7)
         entry['args'] += f' elden-a830-opp={gpu_opp}'
-    if about_overlay:
-        # The AES probe requires an explicit value of 1. Reclaim its disabled
-        # token so the payload fits the existing 1024-byte argument field.
-        tokens = entry['args'].split()
+    # The AES probe requires an explicit value of 1. Reclaim its disabled
+    # token so the payload fits the existing 1024-byte argument field.
+    tokens = entry['args'].split()
+    if 'elden-software-aes=0' in tokens:
         assert tokens.count('elden-software-aes=0') == 1
         tokens.remove('elden-software-aes=0')
-        entry['args'] = ' '.join(tokens + ['elden-about=1'])
+        if about_overlay:
+            tokens.append('elden-about=1')
+        entry['args'] = ' '.join(tokens)
+    elif about_overlay:
+        entry['args'] += ' elden-about=1'
     if bonded_plugin:
         entry['args'] += ' elden-flip=1'
         tree = kernel_dir.parent / 'tree'
@@ -354,6 +367,10 @@ def pack(candidate, kernel_dir, wallpaper_class_d=False, gallery_diagnostics=Fal
         manifest['chosen_hex'] = list(chosen_hex)
     if product_u32:
         manifest['product_u32'] = list(product_u32)
+    if product_str:
+        manifest['product_str'] = list(product_str)
+    if no_wallpaper_png:
+        manifest['no_wallpaper_png'] = True
     if reserve_dpu_buffer:
         manifest['scanout_test_reservation'] = {'pa': hex(scanout_pa), 'bytes': scanout_size}
     if bonded_plugin:
@@ -392,6 +409,10 @@ if __name__ == '__main__':
                         help='add one raw hex byte blob (<= 128 bytes) to the ADT /chosen (refuses an existing name)')
     parser.add_argument('--product-u32', action='append', default=[], metavar='NAME=VALUE',
                         help='add one u32 property to the ADT /product, e.g. udid-version=2 (refuses an existing name)')
+    parser.add_argument('--product-str', action='append', default=[], metavar='NAME=VALUE',
+                        help='add one NUL-terminated ASCII string (<= 127 chars) to the ADT /product (refuses an existing name)')
+    parser.add_argument('--no-wallpaper-png', action='store_true',
+                        help='omit 21-file PNG wallpaper overlay from system.gpuaddon so stock Apple HEIC wallpapers render')
     parser.add_argument('--iris-fw', type=Path, help='signed stock vpu35_4v.mbn firmware staged into vpu/vpu35_4v.mbn')
     parser.add_argument('--sensors-pack', type=Path, help='stock SSCPACK1 pack.bin staged into sensors/pack.bin')
     parser.add_argument('--reserve-audio-dma', action='store_true', help='reserve 64 KiB <4GiB audio DMA carveout at 0xbcc30000')
@@ -402,5 +423,6 @@ if __name__ == '__main__':
          options.reserve_dpu_buffer, options.bonded_plugin, options.turnip_sha256, tuple(options.extra_arg),
          tuple(options.text_fixup), options.wifi_overlay, options.product_p3, options.appsync_overlay, options.iris_fw,
          chosen_u32=tuple(options.chosen_u32), product_u32=tuple(options.product_u32),
-         chosen_str=tuple(options.chosen_str), chosen_hex=tuple(options.chosen_hex),
-         reserve_audio_dma=options.reserve_audio_dma, sensors_pack=options.sensors_pack, bt_adt=options.bt_adt)
+         product_str=tuple(options.product_str), chosen_str=tuple(options.chosen_str), chosen_hex=tuple(options.chosen_hex),
+         reserve_audio_dma=options.reserve_audio_dma, sensors_pack=options.sensors_pack, bt_adt=options.bt_adt,
+         no_wallpaper_png=options.no_wallpaper_png)

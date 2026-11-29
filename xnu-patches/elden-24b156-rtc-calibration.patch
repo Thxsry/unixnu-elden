@@ -1,6 +1,6 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -9174,6 +9174,10 @@
+@@ -9107,6 +9107,10 @@
  }
  #endif
  
@@ -11,14 +11,15 @@
  static int
  native_owner_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -9241,6 +9245,9 @@
- 		int tz_error = elden_data_store_qualified() ? elden_timezone_shanghai(p, scratch, data_mount) : EPERM;
- 		printf("ELDEN_TZ zone=Asia/Shanghai status=%d\n", tz_error);
- 	}
+@@ -9169,5 +9173,10 @@
+ #if DEVELOPMENT || DEBUG
+ 	if (!error) elden_data_rw_probe(p, scratch, data_mount);
+ #endif
++#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
 +	if (!error && elden_data_store_qualified()) {
 +		elden_rtc_cal_prepare(p, scratch, data_root, data_mount);
 +	}
- #endif
++#endif
  	if (!error) native_gpu_addon_prepare(p, scratch);
  	if (!error) {
 --- a/iokit/Kernel/IOPlatformExpert.cpp

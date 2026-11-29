@@ -8,18 +8,20 @@
  
  	do {
  		/* if EAGAIN, reset output cursor */
-@@ -2227,6 +2228,17 @@
+@@ -2227,6 +2228,19 @@
  		}
  
  		error = sysctl_root(FALSE, string_is_canonical, namestring, namestringlen, name, namelen, &req2);
 +		if (error == EAGAIN) {
-+			const unsigned int max_retries = (namestring && strncmp(namestring, "security.mac.image4.nonce.", 26) == 0) ? 2u : 8u;
++			const bool is_img4_nonce = (namestring && strncmp(namestring, "security.mac.image4.nonce.", 26) == 0);
++			const unsigned int max_retries = is_img4_nonce ? 1u : 8u;
 +			if (++eagain_retries >= max_retries) {
 +				static uint32_t elden_eagain_breaks = 0;
 +				if (__atomic_fetch_add(&elden_eagain_breaks, 1u, __ATOMIC_RELAXED) < 16u) {
 +					printf("ELDEN_SYSCTL: breaking EAGAIN loop on '%s' after %u retries\n",
 +					    (namestring && namestring[0]) ? namestring : "<unnamed>", eagain_retries);
 +				}
++				if (is_img4_nonce) { error = ENOTSUP; }
 +				break;
 +			}
 +		}

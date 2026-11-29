@@ -44,10 +44,15 @@ extern "C" {
 #define ELDEN_S5KJNS_PIXEL_RATE_HZ          558933333u
 #define ELDEN_S5KJNS_EXPOSURE_MIN           2u
 #define ELDEN_S5KJNS_EXPOSURE_MARGIN        10u
-#define ELDEN_S5KJNS_EXPOSURE_DEFAULT       0x0100u
+/* 3008 lines = 31.43 ms @ HTS=5840 / PCLK=558.933 MHz (94.5% of VTS=3184, 30.06 fps).
+ * Previous 0x0100 (256 lines = 2.67 ms) + 1.0x gain produced pedestal-only frames
+ * (min=59 max=75, y=0) indoors; 3008 lines @ 8.0x yields ~94x higher Frame-0 signal
+ * while remaining safely inside [2, VTS-10=3174] and [32..2048] (1x..64x). */
+#define ELDEN_S5KJNS_EXPOSURE_DEFAULT       0x0bc0u /* 3008 lines (31.43 ms) */
 #define ELDEN_S5KJNS_GAIN_MIN               32u     /* 1.0x (1/32 steps) */
 #define ELDEN_S5KJNS_GAIN_MAX               2048u   /* 64.0x */
-#define ELDEN_S5KJNS_GAIN_DEFAULT           32u
+#define ELDEN_S5KJNS_GAIN_DEFAULT           256u    /* 8.0x (8 * 32) */
+#define ELDEN_S5KJNS_DIG_GAIN_UNITY         0x0100u /* 1.0x Q8.8 digital gain */
 #define ELDEN_S5KJNS_RESET_DELAY_US         13000u
 
 /* S5KJNS control registers (under page 0x6028 = 0x4000). */
@@ -57,6 +62,7 @@ extern "C" {
 #define ELDEN_S5KJNS_REG_GROUP_HOLD         0x0104u
 #define ELDEN_S5KJNS_REG_EXPOSURE           0x0202u
 #define ELDEN_S5KJNS_REG_ANALOG_GAIN        0x0204u
+#define ELDEN_S5KJNS_REG_DIG_GAIN_GR        0x020eu
 #define ELDEN_S5KJNS_REG_VTS                0x0340u
 #define ELDEN_S5KJNS_REG_TEST_PATTERN       0x0601u
 
@@ -194,6 +200,18 @@ int elden_cam_mode_set_analog_gain(EldenCamCci *cci, const EldenCamModeDesc *mod
  * Clamps to [height + exposure_margin, 0xffff]. */
 int elden_cam_mode_set_vts(EldenCamCci *cci, const EldenCamModeDesc *mode,
                            uint32_t vts, uint32_t *applied_out);
+
+/* Atomically program exposure, analog gain, and optional VTS (if vts_opt != 0) inside a single
+ * sensor group-parameter hold (0x0104) window so exposure & gain always latch on the same frame. */
+int elden_cam_mode_set_exposure_gain(EldenCamCci *cci, const EldenCamModeDesc *mode,
+                                     uint32_t vts_opt, uint32_t lines, uint32_t gain_code,
+                                     uint32_t *applied_vts_out,
+                                     uint32_t *applied_exp_out,
+                                     uint32_t *applied_gain_out);
+
+/* Read back current exposure lines and analog gain code over CCI (diagnostic / verification). */
+int elden_cam_mode_read_exposure_gain(EldenCamCci *cci, const EldenCamModeDesc *mode,
+                                      uint16_t *exp_out, uint16_t *gain_out);
 
 /* Enable or disable sensor internal test pattern generator (supported on S5KJNS). */
 int elden_cam_mode_set_test_pattern(EldenCamCci *cci, const EldenCamModeDesc *mode,

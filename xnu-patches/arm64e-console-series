@@ -1,7 +1,6 @@
 # Shared by the arm64e native bootstrap; the older diagnostic series is arm64-only.
 elden-gop-console.patch
 elden-24b156-root-policies-readonly.patch
-elden-24b156-trustcache-bypass.patch
 elden-24b156-cpu-affinity.patch
 # Polled USB CDC console + return to fastboot (all boot-arg gated, default off).
 elden-24b156-usb-console.patch
@@ -79,8 +78,6 @@ elden-24b156-persistent-data-trial.patch
 elden-24b156-staged-apps-migration.patch
 # Keep the chosen GOP text suppression at startup screen acquire.
 elden-24b156-startup-console-acquire.patch
-# Install the Shanghai timezone on the verified persistent Data volume.
-elden-24b156-timezone-shanghai.patch
 # Resume a read-only PMK8550 counter with the UTC offset on qualified persistent Data.
 elden-24b156-rtc-calibration.patch
 # Mount the authenticated stock AppOS image on its native Preboot path.

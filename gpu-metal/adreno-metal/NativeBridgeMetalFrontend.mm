@@ -3261,6 +3261,8 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  uint32_t rotKGatePubUs,rotKGatePendUs;
  BOOL rotKGateDeclined;
  std::vector<WatchedSource> watched;
+ std::mutex surfaceUseLock;
+ std::vector<IOSurfaceRef> countedSurfaces;
  std::mutex _tier2Lock;
  NSMutableSet<NBResidencySet *> *_residencySets;
  std::atomic<uint64_t> _residencyMutation;
@@ -5589,21 +5591,30 @@ static char kUserDictionaryKey;
  if(_resourceOwners.count!=before) {
   if([(NBObject *)resource purgeHold:YES])noteLateUse();
   if(gCountsSurfaceUse && [resource isKindOfClass:[NBTexture class]]) {
-   IOSurfaceRef s=((NBTexture *)resource).surface;
-   if(s)IOSurfaceIncrementUseCount(s);
+   IOSurfaceRef surface=((NBTexture *)resource).surface;
+   if(surface) {
+    std::lock_guard<std::mutex> guard(surfaceUseLock);
+    if(std::find(countedSurfaces.begin(),countedSurfaces.end(),surface)==countedSurfaces.end()) {
+     countedSurfaces.push_back((IOSurfaceRef)CFRetain(surface));
+     IOSurfaceIncrementUseCount(surface);
+    }
+   }
   }
  }
 }
 // The resources go: the command buffer completed, was refused, or was released without a commit.
 - (void)disown {
- for(NBObject *resource in _resourceOwners) {
-  if(gCountsSurfaceUse && [resource isKindOfClass:[NBTexture class]]) {
-   IOSurfaceRef s=((NBTexture *)resource).surface;
-   if(s)IOSurfaceDecrementUseCount(s);
-  }
-  [resource purgeHold:NO];
- }
+ for(NBObject *resource in _resourceOwners)[resource purgeHold:NO];
  [_resourceOwners removeAllObjects];
+ std::vector<IOSurfaceRef> releaseSurfaces;
+ {
+  std::lock_guard<std::mutex> guard(surfaceUseLock);
+  releaseSurfaces.swap(countedSurfaces);
+ }
+ for(IOSurfaceRef surface:releaseSurfaces) {
+  IOSurfaceDecrementUseCount(surface);
+  CFRelease(surface);
+ }
 }
 - (void)watchTexture:(NBTexture *)texture {
  const uint8_t *bytes=texture.surface?(const uint8_t *)IOSurfaceGetBaseAddress(texture.surface):(const uint8_t *)texture.buffer.wrapped;

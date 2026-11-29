@@ -106,6 +106,7 @@ typedef struct {
     uint8_t  own_reset;
     uint8_t  pass_qca_vsc;          /* Default 0: reject all OGF 0x3f locally; 1: allow explicit QCA EDL opcodes */
     uint8_t  saw_reset;
+    uint8_t  le_mask_noted;         /* Logged once per connection when 0x2001 LE Event Mask is expanded */
     uint32_t unit;
     int      pid;
     int      kill_pid;

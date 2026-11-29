@@ -339,8 +339,9 @@ static const EldenCamReg16 kS5kjns4080x3072Regs[] = {
     { 0x0340u, 0x0c70u }, /* VTS = 3184 */
     { 0x0342u, 0x16d0u }, /* HTS = 5840 */
     { 0x0702u, 0x0000u },
-    { 0x0202u, 0x0100u }, /* Exposure = 256 */
+    { 0x0202u, 0x0bc0u }, /* Exposure = 3008 lines (31.43 ms @ 30 fps) */
     { 0x0200u, 0x0100u },
+    { 0x0204u, 0x0100u }, /* Analog gain = 256 (8.0x, 1/32 steps) committed before 0x6226=0 */
     { 0x0d00u, 0x0101u },
     { 0x0d02u, 0x0101u },
     { 0x0d04u, 0x0102u },
@@ -796,9 +797,9 @@ int elden_cam_mode_apply(EldenCamCci *cci, const EldenCamModeDesc *mode,
         }
     }
 
-    int rc = elden_cam_mode_set_exposure(cci, mode, mode->vts, mode->exposure_default, NULL);
-    if (rc != 0) return rc;
-    return elden_cam_mode_set_analog_gain(cci, mode, mode->gain_default, NULL);
+    return elden_cam_mode_set_exposure_gain(cci, mode, mode->vts,
+                                            mode->exposure_default, mode->gain_default,
+                                            NULL, NULL, NULL);
 }
 
 int elden_cam_mode_set_stream(EldenCamCci *cci, const EldenCamModeDesc *mode, bool enable)
@@ -885,6 +886,121 @@ int elden_cam_mode_set_vts(EldenCamCci *cci, const EldenCamModeDesc *mode,
     int rc = write_grouped_u16(cci, mode, reg, (uint16_t)clamped);
     if (rc == 0 && applied_out) *applied_out = clamped;
     return rc;
+}
+
+int elden_cam_mode_set_exposure_gain(EldenCamCci *cci, const EldenCamModeDesc *mode,
+                                     uint32_t vts_opt, uint32_t lines, uint32_t gain_code,
+                                     uint32_t *applied_vts_out,
+                                     uint32_t *applied_exp_out,
+                                     uint32_t *applied_gain_out)
+{
+    if (!cci || !mode || !cci->initialized) return -22;
+
+    const uint32_t min_vts = mode->height + mode->exposure_margin;
+    uint32_t eff_vts = mode->vts;
+    bool write_vts = false;
+    if (vts_opt != 0u) {
+        eff_vts = vts_opt;
+        if (eff_vts < min_vts) eff_vts = min_vts;
+        if (eff_vts > 0xffffu) eff_vts = 0xffffu;
+        write_vts = true;
+    }
+
+    uint32_t max_exp = (eff_vts > mode->exposure_margin)
+                           ? (eff_vts - mode->exposure_margin)
+                           : mode->exposure_min;
+    if (max_exp > 0xffffu) max_exp = 0xffffu;
+    if (max_exp < mode->exposure_min) max_exp = mode->exposure_min;
+
+    uint32_t clamped_exp = lines;
+    if (clamped_exp < mode->exposure_min) clamped_exp = mode->exposure_min;
+    if (clamped_exp > max_exp) clamped_exp = max_exp;
+
+    uint32_t clamped_gain = gain_code;
+    if (clamped_gain < mode->gain_min) clamped_gain = mode->gain_min;
+    if (clamped_gain > mode->gain_max) clamped_gain = mode->gain_max;
+    if (clamped_gain > 0xffffu) clamped_gain = 0xffffu;
+
+    int rc = 0;
+    if (mode->sensor_id == EldenCamSensorRearS5kjns) {
+        rc = elden_cci_write_reg16_val16(cci, mode->cci_master, mode->i2c_addr,
+                                         ELDEN_S5KJNS_REG_PAGE_SEL, ELDEN_S5KJNS_PAGE_DIRECT);
+        if (rc != 0) return rc;
+    }
+
+    const uint16_t gh_reg = (mode->sensor_id == EldenCamSensorRearS5kjns)
+                                ? ELDEN_S5KJNS_REG_GROUP_HOLD
+                                : ELDEN_GC08A8_REG_GROUP_HOLD;
+    const uint16_t vts_reg = (mode->sensor_id == EldenCamSensorRearS5kjns)
+                                 ? ELDEN_S5KJNS_REG_VTS
+                                 : ELDEN_GC08A8_REG_VTS_HI;
+    const uint16_t exp_reg = (mode->sensor_id == EldenCamSensorRearS5kjns)
+                                 ? ELDEN_S5KJNS_REG_EXPOSURE
+                                 : ELDEN_GC08A8_REG_EXPOSURE_HI;
+    const uint16_t gain_reg = (mode->sensor_id == EldenCamSensorRearS5kjns)
+                                  ? ELDEN_S5KJNS_REG_ANALOG_GAIN
+                                  : ELDEN_GC08A8_REG_ANALOG_GAIN_HI;
+
+    rc = elden_cci_write_reg16_val8(cci, mode->cci_master, mode->i2c_addr, gh_reg, 0x01u);
+    if (rc == 0 && write_vts) {
+        rc = elden_cci_write_reg16_val8(cci, mode->cci_master, mode->i2c_addr,
+                                        vts_reg, (uint8_t)(eff_vts >> 8));
+        if (rc == 0) {
+            rc = elden_cci_write_reg16_val8(cci, mode->cci_master, mode->i2c_addr,
+                                            (uint16_t)(vts_reg + 1u), (uint8_t)(eff_vts & 0xffu));
+        }
+    }
+    if (rc == 0) {
+        rc = elden_cci_write_reg16_val8(cci, mode->cci_master, mode->i2c_addr,
+                                        exp_reg, (uint8_t)(clamped_exp >> 8));
+    }
+    if (rc == 0) {
+        rc = elden_cci_write_reg16_val8(cci, mode->cci_master, mode->i2c_addr,
+                                        (uint16_t)(exp_reg + 1u), (uint8_t)(clamped_exp & 0xffu));
+    }
+    if (rc == 0) {
+        rc = elden_cci_write_reg16_val8(cci, mode->cci_master, mode->i2c_addr,
+                                        gain_reg, (uint8_t)(clamped_gain >> 8));
+    }
+    if (rc == 0) {
+        rc = elden_cci_write_reg16_val8(cci, mode->cci_master, mode->i2c_addr,
+                                        (uint16_t)(gain_reg + 1u), (uint8_t)(clamped_gain & 0xffu));
+    }
+    /* Always release group hold even if a write failed. */
+    const int release_rc = elden_cci_write_reg16_val8(cci, mode->cci_master, mode->i2c_addr,
+                                                      gh_reg, 0x00u);
+    if (rc == 0 && release_rc == 0) {
+        if (applied_vts_out) *applied_vts_out = eff_vts;
+        if (applied_exp_out) *applied_exp_out = clamped_exp;
+        if (applied_gain_out) *applied_gain_out = clamped_gain;
+    }
+    return (rc != 0) ? rc : release_rc;
+}
+
+int elden_cam_mode_read_exposure_gain(EldenCamCci *cci, const EldenCamModeDesc *mode,
+                                      uint16_t *exp_out, uint16_t *gain_out)
+{
+    if (!cci || !mode || !cci->initialized) return -22;
+    if (mode->sensor_id == EldenCamSensorRearS5kjns) {
+        int rc = elden_cci_write_reg16_val16(cci, mode->cci_master, mode->i2c_addr,
+                                             ELDEN_S5KJNS_REG_PAGE_SEL, ELDEN_S5KJNS_PAGE_DIRECT);
+        if (rc != 0) return rc;
+    }
+    const uint16_t exp_reg = (mode->sensor_id == EldenCamSensorRearS5kjns)
+                                 ? ELDEN_S5KJNS_REG_EXPOSURE
+                                 : ELDEN_GC08A8_REG_EXPOSURE_HI;
+    const uint16_t gain_reg = (mode->sensor_id == EldenCamSensorRearS5kjns)
+                                  ? ELDEN_S5KJNS_REG_ANALOG_GAIN
+                                  : ELDEN_GC08A8_REG_ANALOG_GAIN_HI;
+    if (exp_out) {
+        int rc = elden_cci_read_reg16_val16(cci, mode->cci_master, mode->i2c_addr, exp_reg, exp_out);
+        if (rc != 0) return rc;
+    }
+    if (gain_out) {
+        int rc = elden_cci_read_reg16_val16(cci, mode->cci_master, mode->i2c_addr, gain_reg, gain_out);
+        if (rc != 0) return rc;
+    }
+    return 0;
 }
 
 int elden_cam_mode_set_test_pattern(EldenCamCci *cci, const EldenCamModeDesc *mode,

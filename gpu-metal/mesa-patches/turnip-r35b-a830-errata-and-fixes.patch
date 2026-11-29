@@ -1,0 +1,942 @@
+diff --git a/src/freedreno/common/freedreno_dev_info.h b/src/freedreno/common/freedreno_dev_info.h
+index 4302b8a..e9b8525 100644
+--- a/src/freedreno/common/freedreno_dev_info.h
++++ b/src/freedreno/common/freedreno_dev_info.h
+@@ -475,6 +475,12 @@ struct fd_dev_info {
+        */
+       bool has_salu_int_narrowing_quirk;
+ 
++      /* Hw calculates pvtmem address using wave128, so driver needs
++       * to account for this by doubling the pvtmem size in per-wave
++       * layout (QCTDD10982019).
++       */
++      bool QCTDD10982019_double_pvtmem_size;
++
+       /* Whether the device supports the image processing opcode */
+       bool has_image_processing;
+ 
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+index f74587c..62958d7 100644
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -1300,7 +1300,9 @@ a8xx_gen1 = GPUProps(
+         gmem_ccu_depth_cache_fraction = CCUColorCacheFraction.FULL.value,
+         gmem_per_ccu_depth_cache_size = 256 * 1024,
+ 
+-        has_salu_int_narrowing_quirk = True
++        has_salu_int_narrowing_quirk = True,
++
++        QCTDD10982019_double_pvtmem_size = True,
+ )
+ 
+ a8xx_gen2 = GPUProps(
+@@ -1321,7 +1323,9 @@ a8xx_gen2 = GPUProps(
+         gmem_per_ccu_depth_cache_size = 256 * 1024,
+         has_fs_tex_prefetch = False,
+ 
+-        has_salu_int_narrowing_quirk = True
++        has_salu_int_narrowing_quirk = True,
++
++        QCTDD10982019_double_pvtmem_size = False,
+ )
+ 
+ add_gpus([
+diff --git a/src/freedreno/fdl/fd6_view.cc b/src/freedreno/fdl/fd6_view.cc
+index b053245..8efd267 100644
+--- a/src/freedreno/fdl/fd6_view.cc
++++ b/src/freedreno/fdl/fd6_view.cc
+@@ -196,9 +196,37 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
+    }
+ 
+    view->offset = fdl_surface_offset(layout, args->base_miplevel, args->base_array_layer);
+-   uint64_t base_addr = args->iova + view->offset;
+-   uint64_t ubwc_addr = args->iova +
+-      fdl_ubwc_offset(layout, args->base_miplevel, args->base_array_layer);
++
++   bool multi_plane = args->format == PIPE_FORMAT_R8_G8B8_420_UNORM ||
++                      args->format == PIPE_FORMAT_G8_B8R8_420_UNORM ||
++                      args->format == PIPE_FORMAT_G8_B8_R8_420_UNORM;
++
++   bool ubwc_enabled = fdl_ubwc_enabled(layout, args->base_miplevel);
++
++   /* For single-plane RGB, base_addr[1] is the ubwc addr, otherwise for
++    * multi-plane descriptors, base_addr[n] is the per-plane addr of pixel
++    * or combined ubwc+pixel data:
++    */
++   uint64_t base_addr[3] = {0};
++
++   if (multi_plane) {
++      if (ubwc_enabled) {
++         /* no separate ubwc base, image must have the expected layout */
++         for (uint32_t i = 0; i < 3; i++) {
++            base_addr[i] = args->iova +
++               fdl_ubwc_offset(layouts[i], args->base_miplevel, args->base_array_layer);
++         }
++      } else {
++         for (uint32_t i = 0; i < 3; i++) {
++            base_addr[i] = args->iova +
++               fdl_surface_offset(layouts[i], args->base_miplevel, args->base_array_layer);
++         }
++      }
++   } else {
++      base_addr[0] = args->iova + view->offset;
++      base_addr[1] = args->iova +
++         fdl_ubwc_offset(layout, args->base_miplevel, args->base_array_layer);
++   }
+ 
+    uint32_t pitch = fdl_pitch(layout, args->base_miplevel);
+    uint32_t ubwc_pitch = fdl_ubwc_pitch(layout, args->base_miplevel);
+@@ -211,8 +239,6 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
+       fd6_texture_swap(args->format, (enum a6xx_tile_mode)layout->tile_mode, layout->is_mutable);
+    enum a6xx_tile_mode tile_mode = (enum a6xx_tile_mode)fdl_tile_mode(layout, args->base_miplevel);
+ 
+-   bool ubwc_enabled = fdl_ubwc_enabled(layout, args->base_miplevel);
+-
+    bool is_d24s8 = (args->format == PIPE_FORMAT_Z24_UNORM_S8_UINT ||
+                     args->format == PIPE_FORMAT_Z24X8_UNORM ||
+                     args->format == PIPE_FORMAT_X24S8_UINT);
+@@ -265,8 +291,8 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
+          A6XX_TEX_MEMOBJ_2_PITCH(pitch) |
+          A6XX_TEX_MEMOBJ_2_TYPE(fdl6_tex_type(args->type, false));
+       view->descriptor[3] = A6XX_TEX_MEMOBJ_3_ARRAY_PITCH(layer_size);
+-      view->descriptor[4] = base_addr;
+-      view->descriptor[5] = (base_addr >> 32) | A6XX_TEX_MEMOBJ_5_DEPTH(depth);
++      view->descriptor[4] = base_addr[0];
++      view->descriptor[5] = (base_addr[0] >> 32) | A6XX_TEX_MEMOBJ_5_DEPTH(depth);
+       if (args->filter_width) {
+          view->descriptor[6] = A6XX_TEX_MEMOBJ_6_LOG2_PHASES(
+                                   util_logbase2_ceil(args->filter_num_phases) / 2) |
+@@ -278,9 +304,7 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
+       if (layout->tile_all)
+          view->descriptor[3] |= A6XX_TEX_MEMOBJ_3_TILE_ALL;
+ 
+-      if (args->format == PIPE_FORMAT_R8_G8B8_420_UNORM ||
+-          args->format == PIPE_FORMAT_G8_B8R8_420_UNORM ||
+-          args->format == PIPE_FORMAT_G8_B8_R8_420_UNORM) {
++      if (multi_plane) {
+          /* chroma offset re-uses MIPLVLS bits */
+          assert(args->level_count == 1);
+          if (args->chroma_offsets[0] == FDL_CHROMA_LOCATION_MIDPOINT)
+@@ -288,24 +312,10 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
+          if (args->chroma_offsets[1] == FDL_CHROMA_LOCATION_MIDPOINT)
+             view->descriptor[0] |= A6XX_TEX_MEMOBJ_0_CHROMA_MIDPOINT_Y;
+ 
+-         uint64_t base_addr[3];
+-
+          if (ubwc_enabled) {
+             view->descriptor[3] |= A6XX_TEX_MEMOBJ_3_FLAG;
+-            /* no separate ubwc base, image must have the expected layout */
+-            for (uint32_t i = 0; i < 3; i++) {
+-               base_addr[i] = args->iova +
+-                  fdl_ubwc_offset(layouts[i], args->base_miplevel, args->base_array_layer);
+-            }
+-         } else {
+-            for (uint32_t i = 0; i < 3; i++) {
+-               base_addr[i] = args->iova +
+-                  fdl_surface_offset(layouts[i], args->base_miplevel, args->base_array_layer);
+-            }
+          }
+ 
+-         view->descriptor[4] = base_addr[0];
+-         view->descriptor[5] |= base_addr[0] >> 32;
+          view->descriptor[6] =
+             A6XX_TEX_MEMOBJ_6_PLANE_PITCH(fdl_pitch(layouts[1], args->base_miplevel));
+          view->descriptor[7] = base_addr[1];
+@@ -329,8 +339,8 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
+          fdl6_get_ubwc_blockwidth(layout, &block_width, &block_height);
+ 
+          view->descriptor[3] |= A6XX_TEX_MEMOBJ_3_FLAG;
+-         view->descriptor[7] = ubwc_addr;
+-         view->descriptor[8] = ubwc_addr >> 32;
++         view->descriptor[7] = base_addr[1];
++         view->descriptor[8] = base_addr[1] >> 32;
+          view->descriptor[9] |= A6XX_TEX_MEMOBJ_9_FLAG_BUFFER_ARRAY_PITCH(layout->ubwc_layer_size >> 2);
+          view->descriptor[10] |=
+             A6XX_TEX_MEMOBJ_10_FLAG_BUFFER_PITCH(ubwc_pitch) |
+@@ -347,10 +357,9 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
+ 
+       assert(!args->filter_width); /* Need descriptor fields defined. */
+ 
+-      descriptor[0] = A8XX_TEX_MEMOBJ_0_BASE_LO(base_addr);
+-      descriptor[1] = A8XX_TEX_MEMOBJ_1_BASE_HI(base_addr >> 32) |
+-                      A8XX_TEX_MEMOBJ_1_TYPE(fdl6_tex_type(args->type, false)) |
+-                      A8XX_TEX_MEMOBJ_1_DEPTH(depth);
++      descriptor[0] = A8XX_TEX_MEMOBJ_0_BASE_LO(base_addr[0]);
++      descriptor[1] = A8XX_TEX_MEMOBJ_1_BASE_HI(base_addr[0] >> 32) |
++                      A8XX_TEX_MEMOBJ_1_TYPE(fdl6_tex_type(args->type, false));
+       descriptor[2] = A8XX_TEX_MEMOBJ_2_WIDTH(width) |
+                       A8XX_TEX_MEMOBJ_2_HEIGHT(height) |
+                       A8XX_TEX_MEMOBJ_2_SAMPLES((enum a3xx_msaa_samples)util_logbase2(layout->nr_samples));
+@@ -359,40 +368,19 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
+                       fdl6_texswiz<CHIP>(args, has_z24uint_s8uint);
+       descriptor[4] = A8XX_TEX_MEMOBJ_4_TILE_MODE(tile_mode) |
+                       /* A8XX_TEX_MEMOBJ_4_PRT_EN ? */
+-                      COND(layout->tile_all, A8XX_TEX_MEMOBJ_4_TILE_ALL) |
++                      COND(!multi_plane && layout->tile_all, A8XX_TEX_MEMOBJ_4_TILE_ALL) |
+                       COND(util_format_is_srgb(args->format), A8XX_TEX_MEMOBJ_4_SRGB);
+       descriptor[5] = COND(is_mutable, A8XX_TEX_MEMOBJ_5_MUTABLEEN);
+       descriptor[6] = A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET(pitch * 8) |   /* in bits */
+-                      A8XX_TEX_MEMOBJ_6_MIN_LINE_OFFSET(layout->pitchalign - 6) |
+                       A8XX_TEX_MEMOBJ_6_MIPLVLS(args->level_count - 1);
+ 
+-      if (args->format == PIPE_FORMAT_R8_G8B8_420_UNORM ||
+-          args->format == PIPE_FORMAT_G8_B8R8_420_UNORM ||
+-          args->format == PIPE_FORMAT_G8_B8_R8_420_UNORM) {
+-         uint64_t base_addr[3];
+-
+-         descriptor[4] &= ~A8XX_TEX_MEMOBJ_4_TILE_ALL;
++      if (multi_plane) {
+          if (ubwc_enabled) {
+             descriptor[4] |= A8XX_TEX_MEMOBJ_4_FLAG;
+             descriptor[5] |= A8XX_TEX_MEMOBJ_5_FLAG_BUFFER_PITCH(
+                fdl_ubwc_pitch(layouts[0], args->base_miplevel));
+-            /* no separate ubwc base, image must have the expected layout */
+-            for (uint32_t i = 0; i < 3; i++) {
+-               base_addr[i] = args->iova +
+-                  fdl_ubwc_offset(layouts[i], args->base_miplevel, args->base_array_layer);
+-            }
+-         } else {
+-            for (uint32_t i = 0; i < 3; i++) {
+-               base_addr[i] = args->iova +
+-                  fdl_surface_offset(layouts[i], args->base_miplevel, args->base_array_layer);
+-            }
+          }
+ 
+-         descriptor[0] = A8XX_TEX_MEMOBJ_0_BASE_LO(base_addr[0]);
+-         descriptor[1] = A8XX_TEX_MEMOBJ_1_BASE_HI(base_addr[0] >> 32) |
+-                         A8XX_TEX_MEMOBJ_1_TYPE(fdl6_tex_type(args->type, false)) |
+-                         A8XX_TEX_MEMOBJ_1_DEPTH(depth);
+-
+          descriptor[4] |= A8XX_TEX_MEMOBJ_4_BASE_U_LO(base_addr[1]);
+          descriptor[5] |= A8XX_TEX_MEMOBJ_5_BASE_U_HI(base_addr[1] >> 32);
+ 
+@@ -406,11 +394,15 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
+                           A8XX_TEX_MEMOBJ_9_UV_PITCH(fdl_pitch(layouts[1], args->base_miplevel));
+ 
+          return;
+-      } else if (args->filter_width) {
+-         descriptor[5] |= A8XX_TEX_MEMOBJ_5_FILTER_SIZE_X(args->filter_width) |
+-                          A8XX_TEX_MEMOBJ_5_FILTER_SIZE_Y(args->filter_height) |
+-                          A8XX_TEX_MEMOBJ_5_FILTER_OFFSET_X(args->filter_center_x) |
+-                          A8XX_TEX_MEMOBJ_5_FILTER_OFFSET_Y(args->filter_center_y);
++      } else {
++         descriptor[1] |= A8XX_TEX_MEMOBJ_1_DEPTH(depth);
++         descriptor[6] |= A8XX_TEX_MEMOBJ_6_MIN_LINE_OFFSET(layout->pitchalign - 6);
++         if (args->filter_width) {
++            descriptor[5] |= A8XX_TEX_MEMOBJ_5_FILTER_SIZE_X(args->filter_width) |
++                           A8XX_TEX_MEMOBJ_5_FILTER_SIZE_Y(args->filter_height) |
++                           A8XX_TEX_MEMOBJ_5_FILTER_OFFSET_X(args->filter_center_x) |
++                           A8XX_TEX_MEMOBJ_5_FILTER_OFFSET_Y(args->filter_center_y);
++         }
+       }
+ 
+       descriptor[7] = A8XX_TEX_MEMOBJ_7_ARRAY_SLICE_OFFSET(layer_size);
+@@ -429,8 +421,8 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
+          fdl6_get_ubwc_blockwidth(layout, &block_width, &block_height);
+ 
+          descriptor[4] |= A8XX_TEX_MEMOBJ_4_FLAG |
+-                          A8XX_TEX_MEMOBJ_4_FLAG_LO(ubwc_addr);
+-         descriptor[5] |= A8XX_TEX_MEMOBJ_5_FLAG_HI(ubwc_addr >> 32) |
++                          A8XX_TEX_MEMOBJ_4_FLAG_LO(base_addr[1]);
++         descriptor[5] |= A8XX_TEX_MEMOBJ_5_FLAG_HI(base_addr[1] >> 32) |
+                           A8XX_TEX_MEMOBJ_5_FLAG_BUFFER_PITCH(ubwc_pitch);
+          descriptor[8] |= A8XX_TEX_MEMOBJ_8_FLAG_ARRAY_PITCH(layout->ubwc_layer_size) |
+                           A8XX_TEX_MEMOBJ_8_FLAG_BUFFER_LOGW(util_logbase2_ceil(DIV_ROUND_UP(width, block_width))) |
+@@ -475,8 +467,8 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
+          A6XX_GRAS_LRZ_VIEW_INFO_BASE_MIP_LEVEL(args->base_miplevel);
+    }
+ 
+-   view->base_addr = base_addr;
+-   view->ubwc_addr = ubwc_addr;
++   view->base_addr = base_addr[0];
++   view->ubwc_addr = base_addr[1];
+    view->layer_size = layer_size;
+    view->ubwc_layer_size = layout->ubwc_layer_size;
+ 
+@@ -498,8 +490,8 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
+          A6XX_TEX_MEMOBJ_2_PITCH(pitch) |
+          A6XX_TEX_MEMOBJ_2_TYPE(fdl6_tex_type(args->type, true));
+       view->storage_descriptor[3] = view->descriptor[3];
+-      view->storage_descriptor[4] = base_addr;
+-      view->storage_descriptor[5] = (base_addr >> 32) | A6XX_TEX_MEMOBJ_5_DEPTH(storage_depth);
++      view->storage_descriptor[4] = base_addr[0];
++      view->storage_descriptor[5] = (base_addr[0] >> 32) | A6XX_TEX_MEMOBJ_5_DEPTH(storage_depth);
+       for (unsigned i = 6; i <= 10; i++)
+          view->storage_descriptor[i] = view->descriptor[i];
+    } else if (CHIP >= A8XX) {
+@@ -507,7 +499,7 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
+ 
+       uint32_t *descriptor = view->storage_descriptor;
+ 
+-      descriptor[1] = A8XX_TEX_MEMOBJ_1_BASE_HI(base_addr >> 32) |
++      descriptor[1] = A8XX_TEX_MEMOBJ_1_BASE_HI(base_addr[0] >> 32) |
+                       A8XX_TEX_MEMOBJ_1_TYPE(fdl6_tex_type(args->type, true)) |
+                       A8XX_TEX_MEMOBJ_1_DEPTH(storage_depth);
+       descriptor[3] = A8XX_TEX_MEMOBJ_3_FMT(storage_format) |
+@@ -641,9 +633,7 @@ fdl6_buffer_view_init(uint32_t *descriptor, enum pipe_format format,
+       descriptor[1] = A8XX_TEX_MEMOBJ_1_BASE_HI(iova >> 32) |
+                       A8XX_TEX_MEMOBJ_1_TYPE(A6XX_TEX_BUFFER) |
+                       A8XX_TEX_MEMOBJ_1_STRUCTSIZETEXELS(struct_size_texels);
+-      descriptor[2] = A8XX_TEX_MEMOBJ_2_WIDTH(elements & ((1 << 15) - 1)) |
+-                      A8XX_TEX_MEMOBJ_2_HEIGHT(elements >> 15) |
+-                      A8XX_TEX_MEMOBJ_2_SAMPLES(MSAA_ONE);
++      descriptor[2] = A8XX_TEX_MEMOBJ_2_NUM_ELEMENTS(elements);
+       descriptor[3] = A8XX_TEX_MEMOBJ_3_FMT(fd6_texture_format(buffer_format, TILE6_LINEAR, false)) |
+                       A8XX_TEX_MEMOBJ_3_SWAP(fd6_texture_swap(buffer_format, TILE6_LINEAR, false)) |
+                       fdl6_texswiz<CHIP>(&args, false);
+diff --git a/src/freedreno/fdl/freedreno_lrz_layout.h b/src/freedreno/fdl/freedreno_lrz_layout.h
+index 5e8070d..b624665 100644
+--- a/src/freedreno/fdl/freedreno_lrz_layout.h
++++ b/src/freedreno/fdl/freedreno_lrz_layout.h
+@@ -162,7 +162,7 @@ fdl6_lrz_layout_init(struct fdl_lrz_layout *lrz_layout,
+          DIV_ROUND_UP(layout->height0 + extra_height, lrz_block->height);
+ 
+       lrz_layout->lrz_pitch =
+-         align(surface_width_in_blocks * per_slice_block_width_in_tiles, 64);
++         align(surface_width_in_blocks * per_slice_block_width_in_tiles, 32);
+ 
+       /* Construct a "fake" height to use for fallback lrz clear on
+        * the blitter.  Since we use lrz_pitch as the width, this is
+@@ -190,10 +190,23 @@ fdl6_lrz_layout_init(struct fdl_lrz_layout *lrz_layout,
+    lrz_layout->lrz_offset = lrz_offset;
+    lrz_layout->lrz_buffer_size = lrz_layout->lrz_layer_size * array_layers;
+ 
+-   /* Fast-clear buffer is 1bit/block */
+-   lrz_layout->lrz_fc_size = fdl6_lrz_get_fc_size<CHIP>(
+-      layout->width0 + extra_width, layout->height0 + extra_height,
+-      layout->nr_samples, array_layers);
++   /* Fast-clear buffer is 1bit/block. On A8XX each LRZ slice has its own
++    * fast-clear bits (2 bits per 256-byte block, padded to 256 bits per slice
++    * and 64 bytes per layer); disable fast-clear if the padded layout exceeds
++    * the hardware flag RAM so trailing slices never read uninitialized flags.
++    */
++   if constexpr (CHIP >= A8XX) {
++      uint32_t fc_slice_pitch = align(lrz_layout->lrz_slice_pitch * 2 / 256, 256) / 8;
++      uint32_t fc_layer_pitch = align(fc_slice_pitch * dev_info->num_slices, 64);
++      uint32_t lrz_fc_size = fc_layer_pitch * array_layers;
++      if (lrz_fc_size > fd_lrzfc_layout<CHIP>::FC_SIZE)
++         lrz_fc_size = 0;
++      lrz_layout->lrz_fc_size = lrz_fc_size;
++   } else {
++      lrz_layout->lrz_fc_size = fdl6_lrz_get_fc_size<CHIP>(
++         layout->width0 + extra_width, layout->height0 + extra_height,
++         layout->nr_samples, array_layers);
++   }
+ 
+    if (!dev_info->props.enable_lrz_fast_clear) {
+       lrz_layout->lrz_fc_size = 0;
+diff --git a/src/freedreno/ir3/ir3_array_to_ssa.c b/src/freedreno/ir3/ir3_array_to_ssa.c
+index dacd516..cb69f0d 100644
+--- a/src/freedreno/ir3/ir3_array_to_ssa.c
++++ b/src/freedreno/ir3/ir3_array_to_ssa.c
+@@ -161,10 +161,11 @@ remove_trivial_phi(struct ir3_instruction *phi)
+ static struct ir3_register *
+ lookup_value(struct ir3_register *reg)
+ {
+-   if (!reg)
+-      return NULL;
+-   if (reg->instr->opc == OPC_META_PHI)
+-      return reg->instr->data;
++   /* A removed phi can resolve to another phi that was removed later, so
++    * follow the chain until we reach a definition that is kept.
++    */
++   while (reg && reg->instr->opc == OPC_META_PHI && reg->instr->data != reg)
++      reg = reg->instr->data;
+    return reg;
+ }
+ 
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 5d5573c..c96bfda 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -1205,10 +1205,13 @@ r3d_common(struct tu_cmd_buffer *cmd, struct tu_cs *cs, enum r3d_type type,
+          .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
+          .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,));
+ 
+-   with_crb (cs, 2 * 5 + 2 * 12) {
++   with_crb (cs, 2 * 5 + 2 * 12 + 2 * 3) {
+       tu6_emit_xs_config<CHIP>(crb, { .vs = vs, .fs = fs });
+       struct tu_pvtmem_config pvtmem = {};
+       tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_VERTEX, vs, &pvtmem, vs_iova);
++      tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_TESS_CTRL, NULL, &pvtmem, 0);
++      tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_TESS_EVAL, NULL, &pvtmem, 0);
++      tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_GEOMETRY, NULL, &pvtmem, 0);
+       tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_FRAGMENT, fs, &pvtmem, fs_iova);
+    }
+ 
+@@ -6095,6 +6098,12 @@ store_3d_blit(struct tu_cmd_buffer *cmd,
+               uint32_t gmem_offset,
+               uint32_t cpp)
+ {
++   /* sync GMEM writes with CACHE. */
++   tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
++
++   /* Wait for CACHE_INVALIDATE to land. Without a WFI, CP_REG_TO_SCRATCH may read stale values. */
++   tu_cs_emit_wfi(cs);
++
+    /* RB_CNTL/GRAS_SC_BIN_CNTL are normally only set once and they
+     * aren't set until we know whether we're HW binning or not, and we want to
+     * avoid a dependence on that here to be able to store attachments before
+@@ -6129,12 +6138,6 @@ store_3d_blit(struct tu_cmd_buffer *cmd,
+ 
+    r3d_src_gmem<CHIP>(cmd, cs, src_iview, src_format, dst_format, gmem_offset, cpp);
+ 
+-   /* sync GMEM writes with CACHE. */
+-   tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
+-
+-   /* Wait for CACHE_INVALIDATE to land */
+-   tu_cs_emit_wfi(cs);
+-
+    r3d_run(cmd, cs);
+ 
+    r3d_teardown<CHIP>(cmd, cs);
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 79f92aa..2fe868d 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -386,10 +386,14 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
+    if (flushes & TU_CMD_FLAG_CACHE_INVALIDATE)
+       tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_CACHE_INVALIDATE);
+    if (flushes & TU_CMD_FLAG_BINDLESS_DESCRIPTOR_INVALIDATE) {
+-      tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
+-            .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
+-            .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,
+-      ));
++      if (CHIP < A8XX) {
++         tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
++               .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
++               .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,
++         ));
++      }
++      tu_cs_emit_regs(cs, A6XX_SP_CS_BINDLESS_INVALIDATE(1));
++      tu_cs_emit_regs(cs, A6XX_SP_GFX_BINDLESS_INVALIDATE(1));
+    }
+    if (CHIP >= A7XX && flushes & TU_CMD_FLAG_BLIT_CACHE_CLEAN)
+       /* On A7XX, blit cache flushes are required to ensure blit writes are visible
+@@ -5558,6 +5562,9 @@ tu_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer,
+       tu_cs_emit_qw(cs, vk_buffer_address(&buf->vk, counter_buffer_offset));
+ 
+       if (offset) {
++         /* Without a WFI, CP_REG_RMW may read a stale value. */
++         tu_cs_emit_wfi(cs);
++
+          tu_cs_emit_pkt7(cs, CP_REG_RMW, 3);
+          tu_cs_emit(cs, CP_REG_RMW_0_DST_REG(VPC_SO_BUFFER_OFFSET(CHIP, idx).reg) |
+                         CP_REG_RMW_0_SRC1_ADD);
+@@ -9338,6 +9345,21 @@ draw_wfm(struct tu_cmd_buffer *cmd)
+    cmd->state.renderpass_cache.pending_flush_bits &= ~TU_CMD_FLAG_WAIT_FOR_ME;
+ }
+ 
++template <chip CHIP>
++static uint32_t
++tu_indirect_draw_max_count(uint32_t stride)
++{
++   if (CHIP < A8XX)
++      return UINT32_MAX;
++
++   if (stride == 0)
++      return UINT32_MAX;
++
++   const uint32_t max_fetch_size = ((1 << 20) - 1) * 4;
++   /* Emit at least one draw per packet, even when stride exceeds max_fetch_size. */
++   return MAX2(max_fetch_size / stride, 1);
++}
++
+ template <chip CHIP>
+ VKAPI_ATTR void VKAPI_CALL
+ tu_CmdDrawIndirect(VkCommandBuffer commandBuffer,
+@@ -9357,13 +9379,24 @@ tu_CmdDrawIndirect(VkCommandBuffer commandBuffer,
+ 
+    tu6_draw_common<CHIP>(cmd, cs, false, 0);
+ 
+-   tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 6);
+-   tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_AUTO_INDEX));
+-   tu_cs_emit(cs, A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_NORMAL) |
+-                  A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(vs_params_offset(cmd)));
+-   tu_cs_emit(cs, drawCount);
+-   tu_cs_emit_qw(cs, vk_buffer_address(&buf->vk, offset));
+-   tu_cs_emit(cs, stride);
++   const uint32_t dst_off = vs_params_offset(cmd);
++   const uint32_t limit = tu_indirect_draw_max_count<CHIP>(stride);
++   uint32_t remaining = drawCount;
++   uint64_t indirect_va = vk_buffer_address(&buf->vk, offset);
++   do {
++      uint32_t chunk = MIN2(remaining, limit);
++
++      tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 6);
++      tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_AUTO_INDEX));
++      tu_cs_emit(cs, A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_NORMAL) |
++                     A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(dst_off));
++      tu_cs_emit(cs, chunk);
++      tu_cs_emit_qw(cs, indirect_va);
++      tu_cs_emit(cs, stride);
++
++      remaining -= chunk;
++      indirect_va += (uint64_t)chunk * stride;
++   } while (remaining > 0);
+ 
+    trace_end_draw(&cmd->rp_trace, cs);
+ }
+@@ -9388,20 +9421,148 @@ tu_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer,
+ 
+    tu6_draw_common<CHIP>(cmd, cs, true, 0);
+ 
+-   tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 9);
+-   tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_DMA));
+-   tu_cs_emit(cs, A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_INDEXED) |
+-                  A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(vs_params_offset(cmd)));
+-   tu_cs_emit(cs, drawCount);
+-   tu_cs_emit_qw(cs, cmd->state.index_va);
+-   tu_cs_emit(cs, cmd->state.max_index_count);
+-   tu_cs_emit_qw(cs, vk_buffer_address(&buf->vk, offset));
+-   tu_cs_emit(cs, stride);
++   const uint32_t dst_off = vs_params_offset(cmd);
++   const uint32_t limit = tu_indirect_draw_max_count<CHIP>(stride);
++   uint32_t remaining = drawCount;
++   uint64_t indirect_va = vk_buffer_address(&buf->vk, offset);
++   do {
++      uint32_t chunk = MIN2(remaining, limit);
++
++      tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 9);
++      tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_DMA));
++      tu_cs_emit(cs, A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_INDEXED) |
++                     A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(dst_off));
++      tu_cs_emit(cs, chunk);
++      tu_cs_emit_qw(cs, cmd->state.index_va);
++      tu_cs_emit(cs, cmd->state.max_index_count);
++      tu_cs_emit_qw(cs, indirect_va);
++      tu_cs_emit(cs, stride);
++
++      remaining -= chunk;
++      indirect_va += (uint64_t)chunk * stride;
++   } while (remaining > 0);
+ 
+    trace_end_draw(&cmd->rp_trace, cs);
+ }
+ TU_GENX(tu_CmdDrawIndexedIndirect);
+ 
++/* Split an *IndirectCount draw into multiple CP_DRAW_INDIRECT_MULTI packets,
++ * each processing at most `limit` draws.
++ *
++ * The hardware reads the actual draw count from a GPU-side count buffer and
++ * clamps it to the application's max_draw_count. Since the final count is
++ * only known at execution time, per-packet counts are computed on the GPU:
++ *
++ *   slot[0] = min(count_buffer_value, max_draw_count)
++ *   slot[i] = max(slot[0] - i * limit, 0)
++ *
++ * Each packet then uses INDIRECT_OP_INDIRECT_COUNT with slot[i] as its count
++ * buffer and `limit` as the packet's maxDrawCount, so the hardware executes
++ * min(slot[i], limit) draws from the corresponding slice of the indirect buffer.
++ */
++template <chip CHIP>
++static void
++tu6_emit_indirect_count_split(struct tu_cmd_buffer *cmd,
++                              struct tu_cs *cs,
++                              enum a6xx_draw_indirect_opcode opcode,
++                              uint32_t draw_initiator,
++                              uint64_t indirect_va,
++                              uint64_t count_va,
++                              uint32_t stride,
++                              uint32_t max_draw_count,
++                              uint32_t limit,
++                              uint32_t dst_off)
++{
++   assert(CHIP >= A8XX);
++   if constexpr (CHIP < A8XX)
++      return;
++
++   max_draw_count = MIN2(max_draw_count, UINT32_MAX - limit);
++
++   const uint32_t packets = max_draw_count ? 1 + (max_draw_count - 1) / limit : 0;
++   const bool indexed = opcode == INDIRECT_OP_INDIRECT_COUNT_INDEXED;
++
++   tu_cs_set_writeable(&cmd->sub_cs, true);
++   struct tu_cs_memory counts;
++   VkResult result = tu_cs_alloc(&cmd->sub_cs, packets, 1, &counts);
++   tu_cs_set_writeable(&cmd->sub_cs, false);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd->vk, result);
++      return;
++   }
++
++   const uint32_t pipe_scratch_reg = CP_SCRATCH_PIPE_REG(CHIP, 0).reg;
++
++   /* Slot 0 = min(count, max_draw_count). */
++   tu_cs_emit_pkt7(cs, CP_MEM_TO_REG, 3);
++   tu_cs_emit(cs, CP_MEM_TO_REG_0_REG(pipe_scratch_reg));
++   tu_cs_emit_qw(cs, count_va);
++
++   tu_cs_emit_pkt7(cs, CP_COND_WRITE5, 8);
++   tu_cs_emit(cs, CP_COND_WRITE5_0_FUNCTION(WRITE_GT) |
++                  CP_COND_WRITE5_0_POLL(POLL_REGISTER));
++   tu_cs_emit(cs, pipe_scratch_reg);
++   tu_cs_emit(cs, 0);
++   tu_cs_emit(cs, CP_COND_WRITE5_3_REF(max_draw_count));
++   tu_cs_emit(cs, CP_COND_WRITE5_4_MASK(~0u));
++   tu_cs_emit(cs, pipe_scratch_reg);
++   tu_cs_emit(cs, 0);
++   tu_cs_emit(cs, CP_COND_WRITE5_7_WRITE_DATA(max_draw_count));
++
++   tu_cs_emit_pkt7(cs, CP_REG_TO_MEM, 3);
++   tu_cs_emit(cs, CP_REG_TO_MEM_0_REG(pipe_scratch_reg));
++   tu_cs_emit_qw(cs, counts.iova);
++
++   /* Slots 1.. hold max(clamped_count - i*limit, 0). */
++   for (uint32_t i = 1; i < packets; i++) {
++      const uint64_t slot_va = counts.iova + (uint64_t)i * sizeof(uint32_t);
++
++      tu_cs_emit_pkt7(cs, CP_REG_RMW, 3);
++      tu_cs_emit(cs, CP_REG_RMW_0_DST_REG(pipe_scratch_reg) |
++                     CP_REG_RMW_0_SRC1_ADD);
++      tu_cs_emit(cs, 0xffffffffu);
++      tu_cs_emit(cs, 0u - limit);
++
++      /* Underflow wraps above max_draw_count, so reset it to 0. */
++      tu_cs_emit_pkt7(cs, CP_COND_WRITE5, 8);
++      tu_cs_emit(cs, CP_COND_WRITE5_0_FUNCTION(WRITE_GT) |
++                     CP_COND_WRITE5_0_POLL(POLL_REGISTER));
++      tu_cs_emit(cs, pipe_scratch_reg);
++      tu_cs_emit(cs, 0);
++      tu_cs_emit(cs, CP_COND_WRITE5_3_REF(max_draw_count));
++      tu_cs_emit(cs, CP_COND_WRITE5_4_MASK(~0u));
++      tu_cs_emit(cs, pipe_scratch_reg);
++      tu_cs_emit(cs, 0);
++      tu_cs_emit(cs, CP_COND_WRITE5_7_WRITE_DATA(0));
++
++      tu_cs_emit_pkt7(cs, CP_REG_TO_MEM, 3);
++      tu_cs_emit(cs, CP_REG_TO_MEM_0_REG(pipe_scratch_reg));
++      tu_cs_emit_qw(cs, slot_va);
++   }
++
++   /* Ensure count writes are visible before indirect draws read them. */
++   tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
++   tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
++
++   for (uint32_t i = 0; i < packets; i++) {
++      const uint64_t slot_va = counts.iova + (uint64_t)i * sizeof(uint32_t);
++      const uint64_t indirect_slice_va = indirect_va + (uint64_t)i * limit * stride;
++
++      tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, indexed ? 11 : 8);
++      tu_cs_emit(cs, draw_initiator);
++      tu_cs_emit(cs, A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(opcode) |
++                     A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(dst_off));
++      tu_cs_emit(cs, limit);
++      if (indexed) {
++         tu_cs_emit_qw(cs, cmd->state.index_va);
++         tu_cs_emit(cs, cmd->state.max_index_count);
++      }
++      tu_cs_emit_qw(cs, indirect_slice_va);
++      tu_cs_emit_qw(cs, slot_va);
++      tu_cs_emit(cs, stride);
++   }
++}
++
+ template <chip CHIP>
+ VKAPI_ATTR void VKAPI_CALL
+ tu_CmdDrawIndirectCount(VkCommandBuffer commandBuffer,
+@@ -9428,14 +9589,27 @@ tu_CmdDrawIndirectCount(VkCommandBuffer commandBuffer,
+ 
+    tu6_draw_common<CHIP>(cmd, cs, false, 0);
+ 
+-   tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 8);
+-   tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_AUTO_INDEX));
+-   tu_cs_emit(cs, A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_INDIRECT_COUNT) |
+-                  A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(vs_params_offset(cmd)));
+-   tu_cs_emit(cs, drawCount);
+-   tu_cs_emit_qw(cs, vk_buffer_address(&buf->vk, offset));
+-   tu_cs_emit_qw(cs, vk_buffer_address(&count_buf->vk, countBufferOffset));
+-   tu_cs_emit(cs, stride);
++   const uint32_t dst_off = vs_params_offset(cmd);
++   const uint32_t limit = tu_indirect_draw_max_count<CHIP>(stride);
++   const uint64_t indirect_va = vk_buffer_address(&buf->vk, offset);
++   const uint64_t count_va = vk_buffer_address(&count_buf->vk, countBufferOffset);
++
++   if (limit < drawCount) {
++      tu6_emit_indirect_count_split<CHIP>(cmd, cs,
++                                    INDIRECT_OP_INDIRECT_COUNT,
++                                    tu_draw_initiator(cmd, DI_SRC_SEL_AUTO_INDEX),
++                                    indirect_va, count_va, stride, drawCount,
++                                    limit, dst_off);
++   } else {
++      tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 8);
++      tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_AUTO_INDEX));
++      tu_cs_emit(cs, A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_INDIRECT_COUNT) |
++                     A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(dst_off));
++      tu_cs_emit(cs, drawCount);
++      tu_cs_emit_qw(cs, indirect_va);
++      tu_cs_emit_qw(cs, count_va);
++      tu_cs_emit(cs, stride);
++   }
+ 
+    trace_end_draw(&cmd->rp_trace, cs);
+ }
+@@ -9462,16 +9636,29 @@ tu_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer,
+ 
+    tu6_draw_common<CHIP>(cmd, cs, true, 0);
+ 
+-   tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 11);
+-   tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_DMA));
+-   tu_cs_emit(cs, A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_INDIRECT_COUNT_INDEXED) |
+-                  A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(vs_params_offset(cmd)));
+-   tu_cs_emit(cs, drawCount);
+-   tu_cs_emit_qw(cs, cmd->state.index_va);
+-   tu_cs_emit(cs, cmd->state.max_index_count);
+-   tu_cs_emit_qw(cs, vk_buffer_address(&buf->vk, offset));
+-   tu_cs_emit_qw(cs, vk_buffer_address(&count_buf->vk, countBufferOffset));
+-   tu_cs_emit(cs, stride);
++   const uint32_t dst_off = vs_params_offset(cmd);
++   const uint32_t limit = tu_indirect_draw_max_count<CHIP>(stride);
++   const uint64_t indirect_va = vk_buffer_address(&buf->vk, offset);
++   const uint64_t count_va = vk_buffer_address(&count_buf->vk, countBufferOffset);
++
++   if (limit < drawCount) {
++      tu6_emit_indirect_count_split<CHIP>(cmd, cs,
++                                    INDIRECT_OP_INDIRECT_COUNT_INDEXED,
++                                    tu_draw_initiator(cmd, DI_SRC_SEL_DMA),
++                                    indirect_va, count_va, stride, drawCount,
++                                    limit, dst_off);
++   } else {
++      tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 11);
++      tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_DMA));
++      tu_cs_emit(cs, A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_INDIRECT_COUNT_INDEXED) |
++                     A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(dst_off));
++      tu_cs_emit(cs, drawCount);
++      tu_cs_emit_qw(cs, cmd->state.index_va);
++      tu_cs_emit(cs, cmd->state.max_index_count);
++      tu_cs_emit_qw(cs, indirect_va);
++      tu_cs_emit_qw(cs, count_va);
++      tu_cs_emit(cs, stride);
++   }
+ 
+    trace_end_draw(&cmd->rp_trace, cs);
+ }
+@@ -9853,11 +10040,15 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+          tu_cs_emit(cs, CP_SCRATCH_WRITE_0_SCRATCH(0));
+          tu_cs_emit(cs, ~0u);
+ 
+-         /* CP_REG_RMW and CP_REG_TO_SCRATCH implicitly do a CP_WAIT_FOR_IDLE
+-          * *and* CP_WAIT_FOR_ME, which is a full pipeline stall that we don't
+-          * want, so manually wait for the CP_MEM_TO_REG write to land and
+-          * then skip waiting below with SKIP_WAIT_FOR_ME.
++         /* CP_REG_RMW and CP_REG_TO_SCRATCH implicitly do a CP_WAIT_FOR_ME
++          * and on A750 CP_WAIT_FOR_IDLE (which is a full pipeline stall) that
++          * we don't want, so manually wait for the CP_MEM_TO_REG write to land
++          * and then skip waiting below with SKIP_WAIT_FOR_ME.
++          *
++          * On A8XX, the RMWs may still read a stale SP_CS_NDRANGE_1 without a WFI.
+           */
++         if (CHIP >= A8XX)
++            tu_cs_emit_wfi(cs);
+          tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+ 
+          /* scratch0 = ((scratch0 & CS_NDRANGE_1) + -1
+diff --git a/src/freedreno/vulkan/tu_descriptor_set.cc b/src/freedreno/vulkan/tu_descriptor_set.cc
+index 2ff6826..7d9530a 100644
+--- a/src/freedreno/vulkan/tu_descriptor_set.cc
++++ b/src/freedreno/vulkan/tu_descriptor_set.cc
+@@ -41,6 +41,38 @@ pool_base(struct tu_descriptor_pool *pool)
+    return pool->host_bo ?: (uint8_t *) pool->bo->map;
+ }
+ 
++/* util_vma_heap uses 0 for a failed allocation, so heap offsets start at TU_POOL_HEAP_START instead of 0.
++ * TU_POOL_HEAP_START is intentionally huge, to quickly detect any leaks of it, and it is a multiple of
++ * TU_DESCRIPTOR_SET_ALIGNMENT, so an aligned heap offset is an aligned BO offset.
++ */
++#define TU_POOL_HEAP_START 0xc0ffee0000000000ull
++
++static void
++tu_descriptor_pool_heap_init(struct tu_descriptor_pool *pool, uint64_t size)
++{
++   util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_START, size);
++   pool->bo_heap.alloc_high = false;
++}
++
++static VkResult
++tu_descriptor_pool_heap_alloc(struct tu_descriptor_pool *pool, uint32_t size, uint32_t *offset)
++{
++   uint64_t addr = util_vma_heap_alloc(&pool->bo_heap, size, TU_DESCRIPTOR_SET_ALIGNMENT);
++   if (!addr) {
++      return pool->bo_heap.free_size >= size ? VK_ERROR_FRAGMENTED_POOL : VK_ERROR_OUT_OF_POOL_MEMORY;
++   }
++
++   assert(addr >= TU_POOL_HEAP_START && addr + size <= TU_POOL_HEAP_START + pool->size);
++   *offset = addr - TU_POOL_HEAP_START;
++   return VK_SUCCESS;
++}
++
++static void
++tu_descriptor_pool_heap_free(struct tu_descriptor_pool *pool, uint32_t offset, uint32_t size)
++{
++   util_vma_heap_free(&pool->bo_heap, TU_POOL_HEAP_START + offset, size);
++}
++
+ static uint32_t
+ descriptor_size(struct tu_device *dev,
+                 const VkDescriptorSetLayoutBinding *binding,
+@@ -654,14 +686,12 @@ tu_descriptor_set_create(struct tu_device *device,
+       uint64_t current_offset = pool->current_offset;
+ 
+       if (!pool->host_memory_base) {
+-         uint64_t pool_vma_offset =
+-            util_vma_heap_alloc(&pool->bo_heap, set->size, 1);
+-         if (!pool_vma_offset)
+-            return VK_ERROR_FRAGMENTED_POOL;
+-
+-         assert(pool_vma_offset >= TU_POOL_HEAP_OFFSET &&
+-                pool_vma_offset <= pool->size + TU_POOL_HEAP_OFFSET);
+-         set->offset = pool_vma_offset - TU_POOL_HEAP_OFFSET;
++         VkResult result = tu_descriptor_pool_heap_alloc(pool, set->size, &set->offset);
++         if (result != VK_SUCCESS) {
++            vk_object_free(&device->vk, NULL, set);
++            return result;
++         }
++
+          current_offset = set->offset;
+       } else {
+          if (current_offset + set->size > pool->size)
+@@ -670,6 +700,7 @@ tu_descriptor_set_create(struct tu_device *device,
+          pool->current_offset += set->size;
+       }
+ 
++      assert(current_offset % TU_DESCRIPTOR_SET_ALIGNMENT == 0);
+       set->mapped_ptr = (uint32_t*)(pool_base(pool) + current_offset);
+       set->va = pool->host_bo ? 0 : pool->bo->iova + current_offset;
+    }
+@@ -709,11 +740,8 @@ tu_descriptor_set_destroy(struct tu_device *device,
+ {
+    assert(!pool->host_memory_base);
+ 
+-   if (set->size) {
+-      util_vma_heap_free(&pool->bo_heap,
+-                         (uint64_t) set->offset + TU_POOL_HEAP_OFFSET,
+-                         set->size);
+-   }
++   if (set->size)
++      tu_descriptor_pool_heap_free(pool, set->offset, set->size);
+ 
+    pool->entry_count--;
+    vk_object_free(&device->vk, NULL, set);
+@@ -800,11 +828,8 @@ tu_CreateDescriptorPool(VkDevice _device,
+       pool->host_memory_ptr = pool->host_memory_base;
+       pool->host_memory_end = (uint8_t*)pool + size;
+    } else {
+-      if (bo_size) {
+-         util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET,
+-                            bo_size + TU_POOL_HEAP_OFFSET);
+-         pool->bo_heap.alloc_high = false;
+-      }
++      if (bo_size)
++         tu_descriptor_pool_heap_init(pool, bo_size);
+    }
+ 
+    if (bo_size) {
+@@ -898,8 +923,7 @@ tu_ResetDescriptorPool(VkDevice _device,
+ 
+    if (!pool->host_memory_base && pool->size) {
+       util_vma_heap_finish(&pool->bo_heap);
+-      util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET,
+-                         pool->size + TU_POOL_HEAP_OFFSET);
++      tu_descriptor_pool_heap_init(pool, pool->size);
+    }
+ 
+    pool->entry_count = 0;
+diff --git a/src/freedreno/vulkan/tu_descriptor_set.h b/src/freedreno/vulkan/tu_descriptor_set.h
+index 880366a..7cee509 100644
+--- a/src/freedreno/vulkan/tu_descriptor_set.h
++++ b/src/freedreno/vulkan/tu_descriptor_set.h
+@@ -28,11 +28,10 @@
+  */
+ #define MAX_SET_SIZE ((1 << 28) * 4)
+ 
+-/* The vma heap reserves 0 to mean NULL; we have to offset by some amount to
+- * ensure we can allocate the entire BO without hitting zero. The actual
+- * amount doesn't matter.
++/* The bindless base address of a descriptor set must be 64-byte aligned.
++ * Otherwise the hardware reads descriptors from the wrong place.
+  */
+-#define TU_POOL_HEAP_OFFSET 32
++#define TU_DESCRIPTOR_SET_ALIGNMENT (4 * FDL6_TEX_CONST_DWORDS)
+ 
+ struct tu_descriptor_set_binding_layout
+ {
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index 7387f2d..6e70a02 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -820,7 +820,12 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
+    image->max_tile_h_constraint_fdm = ~0;
+ 
+    const struct util_format_description *desc = util_format_description(image->layout[0].format);
+-   if (util_format_has_depth(desc) && device->use_lrz) {
++
++   /* Disable LRZ for images with externally-provided plane layouts (AHB,
++    * explicit DMA-BUF imports). The external allocator doesn't reserve space
++    * for LRZ, so appending it would overflow past the allocation.
++    */
++   if (util_format_has_depth(desc) && device->use_lrz && !plane_layouts) {
+       /* If FDM offset is enabled, then the LRZ image will be shifted over. We
+        * have to overallocate it, but we have no idea how large the tiles it's
+        * used with will be. Try to calculate a maximum size of tile that would
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index d99d55c..d72f76e 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -1882,6 +1882,28 @@ tu6_emit_xs(struct tu_crb &crb,
+ {
+    if (!xs) {
+       /* shader stage disabled */
++      if (CHIP >= A8XX) {
++         switch (stage) {
++         case MESA_SHADER_VERTEX:
++            crb.add(A6XX_SP_VS_BASE());
++            break;
++         case MESA_SHADER_TESS_CTRL:
++            crb.add(A6XX_SP_HS_BASE());
++            break;
++         case MESA_SHADER_TESS_EVAL:
++            crb.add(A6XX_SP_DS_BASE());
++            break;
++         case MESA_SHADER_GEOMETRY:
++            crb.add(A6XX_SP_GS_BASE());
++            break;
++         case MESA_SHADER_FRAGMENT:
++            crb.add(A6XX_SP_PS_BASE());
++            break;
++         case MESA_SHADER_COMPUTE:
++            crb.add(A6XX_SP_CS_BASE());
++            break;
++         }
++      }
+       return;
+    }
+ 
+@@ -2878,6 +2900,8 @@ tu_setup_pvtmem(struct tu_device *dev,
+          align(pvtmem_bo->per_fiber_size *
+                   dev->physical_device->info->fibers_per_sp,
+                1 << 12);
++      if (per_wave && dev->physical_device->info->props.QCTDD10982019_double_pvtmem_size)
++         pvtmem_bo->per_sp_size *= 2;
+       uint32_t total_size =
+          dev->physical_device->info->num_sp_cores * pvtmem_bo->per_sp_size;
+ 
+@@ -3111,6 +3135,9 @@ tu_shader_init(struct tu_device *dev, const void *key_data, size_t key_size)
+    shader->const_state.inline_uniforms_ubo.idx = -1;
+    shader->const_state.bindless_base_addrs_ubo.idx = -1;
+ 
++   for (unsigned i = 0; i < MAX_SETS; i++)
++      shader->dynamic_descriptor_sizes[i] = -1;
++
+    return shader;
+ }
+ 
+@@ -3855,9 +3882,6 @@ tu_empty_fs_create(struct tu_device *dev, struct tu_shader **shader,
+    if (fragment_density_map && dev->physical_device->info->chip < 7)
+       (*shader)->fs.lrz.status = TU_LRZ_FORCE_DISABLE_LRZ;
+ 
+-   for (unsigned i = 0; i < MAX_SETS; i++)
+-      (*shader)->dynamic_descriptor_sizes[i] = -1;
+-
+    struct ir3_shader_variant *cached =
+       dev->builtin_variants[GLOBAL_SH_COUNT + fragment_density_map];
+    if (cached) {

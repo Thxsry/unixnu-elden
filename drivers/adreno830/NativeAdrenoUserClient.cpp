@@ -574,7 +574,7 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
     NativeAdrenoAbiBoMapReply *reply)
 {
     if(!request || !reply)return kIOReturnBadArgument;reply->iova=0;
-    if(!open_)return kIOReturnNotReady;
+    if(!open_ || !vm_)return kIOReturnNotReady;
     if(!(request->permissions&1) || (request->permissions&~3u) || request->writeback>1 ||
         (request->shareability!=2 && request->shareability!=3) || request->reserved ||
         (request->iova&4095))return kIOReturnBadArgument;
@@ -620,7 +620,7 @@ static void noteFreeRefused(bool imported,uint64_t handle,IOReturn status)
 IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
 {
     if(!request)return kIOReturnBadArgument;
-    if(!open_)return kIOReturnNotReady;
+    if(!open_ || !vm_ || !submit_)return kIOReturnNotReady;
     Entry *entry=find(request->handle);
     if(!entry)return kIOReturnBadArgument;
     if(entry->unreleasable || entry->mapping_leases) {noteFreeRefused(entry->imported,entry->handle,kIOReturnBusy);return kIOReturnBusy;}
@@ -649,7 +649,7 @@ IOReturn NativeAdrenoUserClient::detachBo(const NativeAdrenoAbiBoFree *request,N
 {
     if(out_token)*out_token=0;
     if(!request || !out_mem)return kIOReturnBadArgument;
-    if(!open_)return kIOReturnNotReady;
+    if(!open_ || !vm_ || !submit_)return kIOReturnNotReady;
     Entry *entry=find(request->handle);
     if(!entry)return kIOReturnBadArgument;
     if(entry->unreleasable || entry->mapping_leases) {noteFreeRefused(entry->imported,entry->handle,kIOReturnBusy);return kIOReturnBusy;}
@@ -679,7 +679,7 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
 {
     if(!request || !reply)return kIOReturnBadArgument;
     reply->fence=0;retry_fence_=0;retry_wait_us_=0;
-    if(!open_)return kIOReturnNotReady;
+    if(!open_ || !vm_ || !submit_)return kIOReturnNotReady;
     if(!request->buffer_count || request->buffer_count>NativeAdrenoAbiMaxBuffers ||
         request->reserved)return kIOReturnBadArgument;
     if(request->queue>=NativeAdrenoAbiMaxQueues || !queues_[request->queue].active)

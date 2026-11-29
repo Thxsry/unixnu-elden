@@ -44,6 +44,7 @@ USBH_P1_DIR = ARTIFACTS_24B156 / 'usbc-host'
 USBH_P2_DIR = ARTIFACTS_24B156 / 'usbc-host-p2'
 CAM_P1_DIR = ARTIFACTS_24B156 / 'camera'
 CAM_P2_DIR = ARTIFACTS_24B156 / 'camera-p2'
+CAM_P3_DIR = ARTIFACTS_24B156 / 'camera-p3'
 DP_DIR = ARTIFACTS_24B156 / 'dp-altmode'
 BACKLIGHT_DIR = ARTIFACTS_24B156 / 'backlight'
 PMIC_DIR = DEVICE / 'package/EldenBattery24B156/pmic'
@@ -184,9 +185,10 @@ usbh_inc = ['-I', str(USBH_P2_DIR), '-I', str(USBH_P1_DIR),
             '-I', str(ROOT / '.cache/xnu-work/osfmk'),
             '-I', str(ROOT / '.cache/xnu-work/libkern'),
             '-idirafter', str(sdk_kernel)]
-cam_inc = ['-I', str(CAM_P2_DIR), '-I', str(CAM_P1_DIR), '-I', str(BACKLIGHT_DIR),
-           '-I', '<ELDEN_REPO>/drivers/a830-board-build/src/platform/sm8750',
+cam_inc = ['-I', str(CAM_P3_DIR), '-I', str(CAM_P2_DIR), '-I', str(CAM_P1_DIR), '-I', str(BACKLIGHT_DIR),
+           '-I', os.environ.get('ELDEN_SM8750_PLAT_INC', './soc/sm8750/include'),
            '-I', str(ROOT / '.cache/xnu-work/osfmk'),
+           '-I', str(ROOT / '.cache/xnu-work/bsd'),
            '-I', str(ROOT / '.cache/xnu-work/libkern'),
            '-idirafter', str(sdk_kernel)]
 dp_inc = ['-I', str(DP_DIR),

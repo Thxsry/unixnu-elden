@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnablePressuredExit</key>
+	<true/>
+	<key>Label</key>
+	<string>com.apple.cmio.eldencamassistant</string>
+	<key>LaunchEvents</key>
+	<dict>
+		<key>com.apple.cmio.registerassistantservice.system-extensions.matching</key>
+		<dict>
+			<key>com.apple.cmio.eldencamassistant</key>
+			<dict>
+				<key>CMIOExtensionBundleIdentifier</key>
+				<string>com.apple.cmio.eldencamassistant</string>
+			</dict>
+		</dict>
+	</dict>
+	<key>MachServices</key>
+	<dict>
+		<key>com.apple.cmio.eldencamassistant</key>
+		<true/>
+	</dict>
+	<key>POSIXSpawnType</key>
+	<string>Interactive</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/libexec/EldenCamAssistant</string>
+	</array>
+</dict>
+</plist>

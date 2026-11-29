@@ -11,6 +11,7 @@
  *      and strict reverse teardown of sensor / CSID / IFE / CSIPHY / PMIC / clocks / DMA. */
 
 #include "EldenCamP2Probe.h"
+#include "EldenCamWire.h"
 #include "EldenCamCsiphy.h"
 #include "EldenCamIfeRdi.h"
 #include "EldenCamModes.h"
@@ -24,14 +25,19 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
 #include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include <sys/kauth.h>
+#include <sys/sysctl.h>
 #include <string.h>
 
 extern "C" {
 __attribute__((weak)) volatile uint32_t sm8750_gcc_vote_owner;
+__attribute__((weak_import)) int elden_disp_mm0_set(int active);
 void elden_bind_ncc0(unsigned core);
 }
 
@@ -120,7 +126,6 @@ constexpr uint32_t kCamCcDrvAhbCbcr            = 0x113c4u;
 constexpr uint32_t kSmmuGr0Idr0                = 0x0020u;
 constexpr uint32_t kSmmuGr0Idr1                = 0x0024u;
 constexpr uint32_t kSmmuGr0Idr2                = 0x0028u;
-constexpr uint32_t kSmmuGr0Gfsr                = 0x0048u;
 constexpr uint32_t kSmmuGr0SmrBase             = 0x0800u;
 constexpr uint32_t kSmmuGr0S2crBase            = 0x0c00u;
 constexpr uint32_t kSmmuGr1CbarBase            = 0x1000u;
@@ -133,8 +138,6 @@ constexpr uint32_t kSmmuCbTcr                  = 0x030u;
 constexpr uint32_t kSmmuCbMair0                = 0x038u;
 constexpr uint32_t kSmmuCbMair1                = 0x03cu;
 constexpr uint32_t kSmmuCbFsr                  = 0x058u;
-constexpr uint32_t kSmmuCbFar                  = 0x060u;
-constexpr uint32_t kSmmuCbFsynr0               = 0x068u;
 constexpr uint32_t kSmmuCbTlbiasid             = 0x610u;
 constexpr uint32_t kSmmuCbTlbsync              = 0x7f0u;
 constexpr uint32_t kSmmuCbTlbstatus            = 0x7f4u;
@@ -175,9 +178,6 @@ constexpr uint32_t kTlmmEgpioEnable            = 1u << 12;
 constexpr uint32_t kTlmmI2cPull                = 1u << 13;
 constexpr uint32_t kTlmmOwnedMask              = 0x3fffu;
 constexpr uint32_t kTlmmIoOut                  = 1u << 1;
-
-constexpr uint32_t kDiagCropW                  = 64u;
-constexpr uint32_t kDiagCropH                  = 48u;
 
 enum P2Win {
     P2WinGcc = 0,
@@ -792,7 +792,8 @@ static int camssVoteRpmh(void)
         const Sm8750RpmhCmd bcm1[1] = { { mm1Addr, Sm8750BcmCommand(1, 1, (uint32_t)vote, (uint32_t)vote) } };
         (void)Sm8750RpmhWriteActive(&rscIo, bcm1, 1u, 0x1u, &res);
     }
-    if (hasMm0) {
+    const int mm0ArbRc = (elden_disp_mm0_set != nullptr) ? elden_disp_mm0_set(1) : -19;
+    if (mm0ArbRc != 0 && hasMm0) {
         uint64_t peak = (15000000ULL * mm0Width) / 32ULL;
         uint64_t vote = (peak * 1000ULL) / mm0Unit;
         if (vote < 1ULL) vote = 1ULL;
@@ -1134,8 +1135,8 @@ static int camssClocksBringUp(P2ProbeState *st, enum EldenCciClkProfile *profile
 
 static void camssClocksTearDown(P2ProbeState *st)
 {
-    /* Match hardware-proven v31 teardown: gate functional CBCRs and collapse TFE_0 GDSC,
-     * leaving CAM_CC_PLL0/PLL3, CORE_AHB, and shared RCGs parked safely so CAMNOC/AHB never SError. */
+    /* Strict reverse teardown of functional CAM_CC CBCRs, TFE0 GDSC, GCC camera HF/SF AXI,
+     * and TITAN_TOP GDSC so MM0 / mmcx can cleanly collapse during display dark standby. */
     disableCbcr(st, P2WinCamBist, kCamBistMclk3Cbcr);
     disableCbcr(st, P2WinCamBist, kCamBistMclk4Cbcr);
     disableCbcr(st, P2WinCamCc, kCamCcCsiphy3Cbcr);
@@ -1145,15 +1146,25 @@ static void camssClocksTearDown(P2ProbeState *st)
     disableCbcr(st, P2WinCamCc, kCamCcCsidCsiphyRxCbcr);
     disableCbcr(st, P2WinCamCc, kCamCcCsidCbcr);
     disableCbcr(st, P2WinCamCc, kCamCcCamnocRtTfe0MainCbcr);
+    disableCbcr(st, P2WinCamCc, kCamCcCamnocRtTfe1MainCbcr);
+    disableCbcr(st, P2WinCamCc, kCamCcCamnocRtTfe2MainCbcr);
     disableCbcr(st, P2WinCamCc, kCamCcTfe0MainFastAhbCbcr);
     disableCbcr(st, P2WinCamCc, kCamCcTfe0MainCbcr);
     disableCbcr(st, P2WinCamCc, kCamCcCamnocRtAxiCbcr);
     disableCbcr(st, P2WinCamCc, kCamCcCamnocNrtAxiCbcr);
+    disableCbcr(st, P2WinCamCc, kCamCcCamnocDcdXoCbcr);
+    disableCbcr(st, P2WinCamCc, kCamCcCamnocXoCbcr);
+    disableCbcr(st, P2WinCamCc, kCamCcQdssDebugXoCbcr);
     disableCbcr(st, P2WinCamCc, kCamCcCci0Cbcr);
     disableCbcr(st, P2WinCamCc, kCamCcCci1Cbcr);
     disableCbcr(st, P2WinCamCc, kCamCcCamTopFastAhbCbcr);
     disableCbcr(st, P2WinCamCc, kCamCcCamTopAhbCbcr);
     disableGdsc(st, kCamCcTfe0Gdscr);
+    IODelay(100);
+    disableCbcr(st, P2WinGcc, kGccCameraHfAxiCbcr);
+    disableCbcr(st, P2WinGcc, kGccCameraSfAxiCbcr);
+    IODelay(200);
+    disableGdsc(st, kCamCcTitanTopGdscr);
 
     (void)applyTlmmPin(st, P2WinGpioCci0Sda, 0u, 2u, kTlmmPullDown, false, false);
     (void)applyTlmmPin(st, P2WinGpioCci0Scl, 0u, 2u, kTlmmPullDown, false, false);
@@ -1222,8 +1233,21 @@ static int camssSmmuSetup(P2ProbeState *st)
             const uint32_t mask = (smr >> 16) & 0x7fffu;
             const uint32_t id   = smr & 0x7fffu;
             if (((id ^ ELDEN_CAMSS_SMMU_SID) & 0x7fffu & ~mask) == 0u) {
+                const uint32_t s2cr = mmioRd(st, P2WinAppsSmmu, kSmmuGr0S2crBase + 4u * slot);
+                const uint32_t cb = s2cr & 0xffu;
+                if (slot >= kSmmuMinSlot && mask == 0u && id == ELDEN_CAMSS_SMMU_SID &&
+                    (s2cr & 0x30000u) == 0u && cb >= kSmmuMinCb && cb < numCb) {
+                    const uint32_t off = cb0Off + cb * stride;
+                    if (mmioRd(st, P2WinAppsSmmu, off + kSmmuCbSctlr) & 1u) {
+                        st->smmu.active = true;
+                        st->smmu.slot   = slot;
+                        st->smmu.cb     = cb;
+                        st->smmu.cbOff  = off;
+                        return 0;
+                    }
+                }
                 printf("ELDEN-CAM-P2: smmu sid 0x1c00 overlap slot=%u smr=%#x s2cr=%#x\n",
-                       slot, smr, mmioRd(st, P2WinAppsSmmu, kSmmuGr0S2crBase + 4u * slot));
+                       slot, smr, s2cr);
                 return -16;
             }
         } else if (slot >= kSmmuMinSlot && chosenSlot == UINT32_MAX) {
@@ -1450,6 +1474,139 @@ static int sensorSetMclk(void *ctx, uint8_t mclkId, bool enable, uint32_t hz)
     return enableCbcr(st, P2WinCamBist, cbcrOff);
 }
 
+/* ==================== Shared Sensor + CSIPHY + IFE RDI + DMA Bring-Up ==================== */
+
+struct CamActiveStream {
+    EldenCamSensor *sensor;
+    EldenCamCci *cci;
+    const EldenCamModeDesc *mode;
+    uint32_t stride;
+    uint32_t frameBytes;
+    uint16_t chipId;
+    IOBufferMemoryDescriptor *dmaDesc[ELDEN_CAM_INIT_BUF_COUNT];
+    EldenCamDmaBuf dmaBuf[ELDEN_CAM_INIT_BUF_COUNT];
+    uint8_t *dmaVirt[ELDEN_CAM_INIT_BUF_COUNT];
+    bool sensorPowered;
+    bool phyEnabled;
+    bool ifeStarted;
+    bool sensorStreaming;
+};
+
+static void camStreamHwStop(P2ProbeState *st, CamActiveStream *a)
+{
+    if (a->sensorStreaming) (void)elden_cam_mode_set_stream(a->cci, a->mode, false);
+    if (a->ifeStarted) (void)elden_cam_ife_stop(&st->ife);
+    if (a->phyEnabled) (void)elden_csiphy_disable(&st->csiphy);
+    if (a->sensorPowered) (void)elden_cam_sensor_power_off(a->sensor);
+    for (uint32_t i = 0u; i < ELDEN_CAM_INIT_BUF_COUNT; ++i) {
+        if (a->dmaDesc[i]) {
+            a->dmaDesc[i]->complete(kIODirectionInOut);
+            OSSafeReleaseNULL(a->dmaDesc[i]);
+        }
+    }
+    a->sensorStreaming = a->ifeStarted = a->phyEnabled = a->sensorPowered = false;
+}
+
+static int camStreamHwStart(P2ProbeState *st, EldenCamSensor *sensor, EldenCamCci *cci,
+                            enum EldenCamModeId modeId, CamActiveStream *a)
+{
+    memset(a, 0, sizeof(*a));
+    a->sensor = sensor;
+    a->cci = cci;
+    a->mode = elden_cam_mode_get(modeId);
+    if (!a->mode) return -22;
+    a->stride = elden_cam_raw10_stride(a->mode->width);
+    a->frameBytes = elden_cam_raw10_frame_bytes(a->mode->width, a->mode->height);
+    if (!a->stride || !a->frameBytes) return -22;
+
+    int rc = 0;
+    do {
+        for (uint32_t i = 0u; i < ELDEN_CAM_INIT_BUF_COUNT; ++i) {
+            const IOOptionBits dmaOpts = static_cast<IOOptionBits>(kIODirectionInOut) |
+                                         static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
+            a->dmaDesc[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+                kernel_task, dmaOpts, a->frameBytes, 0x0000000fffffff00ULL);
+            if (!a->dmaDesc[i] || a->dmaDesc[i]->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+                rc = -12;
+                break;
+            }
+            IOByteCount segLen = 0;
+            const addr64_t phys = a->dmaDesc[i]->getPhysicalSegment(0, &segLen, 0);
+            a->dmaVirt[i] = static_cast<uint8_t *>(a->dmaDesc[i]->getBytesNoCopy());
+            if (!phys || !a->dmaVirt[i] || segLen < a->frameBytes ||
+                (phys & (ELDEN_CAM_DMA_ALIGN_BYTES - 1u)) != 0u ||
+                phys < (2ULL << 30) || phys + a->frameBytes > (64ULL << 30)) {
+                rc = -12;
+                break;
+            }
+            memset(a->dmaVirt[i], 0, a->frameBytes);
+            cleanInvalidateDcacheRange(a->dmaVirt[i], a->frameBytes);
+            a->dmaBuf[i].iova = static_cast<uint64_t>(phys);
+            a->dmaBuf[i].size = a->frameBytes;
+            a->dmaBuf[i].cookie = i;
+        }
+        if (rc != 0) break;
+
+        rc = elden_cam_sensor_power_on(sensor);
+        if (rc != 0) break;
+        a->sensorPowered = true;
+
+        rc = elden_cam_sensor_read_chip_id(sensor, &a->chipId);
+        if (rc != 0) break;
+
+        rc = elden_cam_mode_apply(cci, a->mode, delayUs, nullptr);
+        if (rc != 0) break;
+
+        WinCtx *phyCtx = (a->mode->csiphy_id == 3u) ? &st->phy3Ctx : &st->phy4Ctx;
+        const EldenCsiphyIo phyIo = { phyCtx, winMmioRd, winMmioWr, delayUs };
+        rc = elden_csiphy_init(&st->csiphy, a->mode->csiphy_id, &phyIo);
+        if (rc != 0) break;
+
+        EldenCsiphyConfig phyCfg;
+        phyCfg.csiphy_id = a->mode->csiphy_id;
+        phyCfg.phase = EldenCsiphyMode2PhGen2;
+        phyCfg.num_data_lanes = a->mode->num_data_lanes;
+        for (uint8_t i = 0u; i < 4u; ++i) phyCfg.sensor_lanes[i] = a->mode->sensor_lanes[i];
+        phyCfg.link_freq_hz = a->mode->link_freq_hz;
+        phyCfg.timer_clk_hz = st->timerClkHz;
+        phyCfg.enable_skew_cal = false;
+
+        rc = elden_csiphy_enable(&st->csiphy, &phyCfg);
+        if (rc != 0) break;
+        a->phyEnabled = true;
+        (void)elden_csiphy_clear_irqs(&st->csiphy, nullptr);
+
+        const EldenCamIfeIo ifeIo = { st, ifeCsidRd, ifeCsidWr, ifeVfeRd, ifeVfeWr, delayUs };
+        rc = elden_cam_ife_init(&st->ife, false, &ifeIo);
+        if (rc != 0) break;
+        for (uint32_t i = 0u; i < ELDEN_CAM_INIT_BUF_COUNT; ++i) {
+            rc = elden_cam_ife_queue_buf(&st->ife, &a->dmaBuf[i]);
+            if (rc != 0) break;
+        }
+        if (rc != 0) break;
+
+        EldenCamIfeStreamCfg ifeCfg;
+        memset(&ifeCfg, 0, sizeof(ifeCfg));
+        ifeCfg.csiphy_id = a->mode->csiphy_id;
+        ifeCfg.rdi_index = 0u;
+        ifeCfg.num_data_lanes = a->mode->num_data_lanes;
+        ifeCfg.lane_assign = st->csiphy.lane_map.csid_lane_assign;
+        ifeCfg.csi2_dt = a->mode->csi2_dt;
+        ifeCfg.width = a->mode->width;
+        ifeCfg.height = a->mode->height;
+        rc = elden_cam_ife_start(&st->ife, &ifeCfg);
+        if (rc != 0) break;
+        a->ifeStarted = true;
+
+        rc = elden_cam_mode_set_stream(cci, a->mode, true);
+        if (rc != 0) break;
+        a->sensorStreaming = true;
+    } while (false);
+
+    if (rc != 0) camStreamHwStop(st, a);
+    return rc;
+}
+
 /* ==================== Bounded 4-Frame RDI Capture Test ==================== */
 
 static void runBoundedCaptureTest(P2ProbeState *st, EldenCamSensor *sensor, EldenCamCci *cci,
@@ -1458,252 +1615,97 @@ static void runBoundedCaptureTest(P2ProbeState *st, EldenCamSensor *sensor, Elde
     res->attempted = 1u;
     res->passed = 0u;
 
-    const EldenCamModeDesc *mode = elden_cam_mode_get(modeId);
-    if (!mode) {
-        res->rc = -22;
-        return;
-    }
-
-    const uint32_t stride = elden_cam_raw10_stride(mode->width);
-    const uint32_t frameBytes = elden_cam_raw10_frame_bytes(mode->width, mode->height);
-    if (stride == 0u || frameBytes == 0u) {
-        res->rc = -22;
-        return;
-    }
-
-    /* 1. Allocate 2 contiguous 256-byte aligned DMA ping-pong frame buffers. */
-    IOBufferMemoryDescriptor *dmaDesc[ELDEN_CAM_INIT_BUF_COUNT] = { nullptr, nullptr };
-    EldenCamDmaBuf dmaBuf[ELDEN_CAM_INIT_BUF_COUNT];
-    uint8_t *dmaVirt[ELDEN_CAM_INIT_BUF_COUNT] = { nullptr, nullptr };
-
-    for (uint32_t i = 0u; i < ELDEN_CAM_INIT_BUF_COUNT; ++i) {
-        const IOOptionBits dmaOpts = static_cast<IOOptionBits>(kIODirectionInOut) |
-                                     static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
-        /* 36-bit physical mask (256-byte aligned, < 64 GiB) matches APPS SMMU 1:1 identity range. */
-        dmaDesc[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-            kernel_task, dmaOpts, frameBytes, 0x0000000fffffff00ULL);
-        if (!dmaDesc[i] || dmaDesc[i]->prepare(kIODirectionInOut) != kIOReturnSuccess) {
-            res->rc = -12;
-            goto cleanup_dma;
-        }
-        IOByteCount segLen = 0;
-        const addr64_t phys = dmaDesc[i]->getPhysicalSegment(0, &segLen, 0);
-        if (!phys || segLen < frameBytes || (phys & (ELDEN_CAM_DMA_ALIGN_BYTES - 1u)) != 0u ||
-            phys < (2ULL << 30) || phys + frameBytes > (64ULL << 30)) {
-            res->rc = -12;
-            goto cleanup_dma;
-        }
-        dmaVirt[i] = static_cast<uint8_t *>(dmaDesc[i]->getBytesNoCopy());
-        if (!dmaVirt[i]) {
-            res->rc = -12;
-            goto cleanup_dma;
-        }
-        memset(dmaVirt[i], 0, frameBytes);
-        cleanInvalidateDcacheRange(dmaVirt[i], frameBytes);
-        dmaBuf[i].iova = static_cast<uint64_t>(phys);
-        dmaBuf[i].size = frameBytes;
-        dmaBuf[i].cookie = i;
-    }
-
-    {
-        bool sensorPowered = false;
-        bool sensorStreaming = false;
-        bool phyEnabled = false;
-        bool ifeStarted = false;
-        int rc = 0;
-
-        do {
-            /* 2. Power on sensor & verify chip ID via Phase 1 driver. */
-            rc = elden_cam_sensor_power_on(sensor);
-            if (rc != 0) break;
-            sensorPowered = true;
-
-            rc = elden_cam_sensor_read_chip_id(sensor, &res->chip_id);
-            if (rc != 0) break;
-
-            /* 3. Program verified streaming mode registers over CCI. */
-            rc = elden_cam_mode_apply(cci, mode, delayUs, nullptr);
-            if (rc != 0) break;
-
-            /* 4. Configure & enable SM8750 CSIPHY (3=rear, 4=front). */
-            WinCtx *phyCtx = (mode->csiphy_id == 3u) ? &st->phy3Ctx : &st->phy4Ctx;
-            const EldenCsiphyIo phyIo = { phyCtx, winMmioRd, winMmioWr, delayUs };
-            rc = elden_csiphy_init(&st->csiphy, mode->csiphy_id, &phyIo);
-            if (rc != 0) break;
-            res->csiphy_hw_ver = st->csiphy.hw_version;
-
-            EldenCsiphyConfig phyCfg;
-            phyCfg.csiphy_id = mode->csiphy_id;
-            phyCfg.phase = EldenCsiphyMode2PhGen2;
-            phyCfg.num_data_lanes = mode->num_data_lanes;
-            for (uint8_t i = 0u; i < 4u; ++i) phyCfg.sensor_lanes[i] = mode->sensor_lanes[i];
-            phyCfg.link_freq_hz = mode->link_freq_hz;
-            phyCfg.timer_clk_hz = st->timerClkHz;
-            phyCfg.enable_skew_cal = false;
-
-            rc = elden_csiphy_enable(&st->csiphy, &phyCfg);
-            if (rc != 0) break;
-            phyEnabled = true;
-            res->csiphy_settle = st->csiphy.settle_cnt;
-            /* Clear any power-up status latches before sensor stream-on so diagnostics reflect live MIPI traffic. */
-            (void)elden_csiphy_clear_irqs(&st->csiphy, nullptr);
-
-            /* 5. Initialize CSID-980 + VFE-gen4 IFE0 RDI0, queue ping-pong DMA buffers, start RDI. */
-            const EldenCamIfeIo ifeIo = { st, ifeCsidRd, ifeCsidWr, ifeVfeRd, ifeVfeWr, delayUs };
-            rc = elden_cam_ife_init(&st->ife, false, &ifeIo);
-            if (rc != 0) break;
-            res->csid_hw_ver = st->ife.csid_hw_version;
-
-            for (uint32_t i = 0u; i < ELDEN_CAM_INIT_BUF_COUNT; ++i) {
-                rc = elden_cam_ife_queue_buf(&st->ife, &dmaBuf[i]);
-                if (rc != 0) break;
-            }
-            if (rc != 0) break;
-
-            EldenCamIfeStreamCfg ifeCfg;
-            memset(&ifeCfg, 0, sizeof(ifeCfg));
-            ifeCfg.csiphy_id = mode->csiphy_id;
-            ifeCfg.rdi_index = 0u;
-            ifeCfg.num_data_lanes = mode->num_data_lanes;
-            ifeCfg.lane_assign = st->csiphy.lane_map.csid_lane_assign;
-            ifeCfg.csi2_dt = mode->csi2_dt;
-            ifeCfg.virtual_channel = 0u;
-            ifeCfg.width = mode->width;
-            ifeCfg.height = mode->height;
-            ifeCfg.crop_enable = false;
-
-            rc = elden_cam_ife_start(&st->ife, &ifeCfg);
-            if (rc != 0) break;
-            ifeStarted = true;
-
-            /* 6. Start sensor MIPI streaming and run bounded 4-frame capture poll loop. */
-            rc = elden_cam_mode_set_stream(cci, mode, true);
-            if (rc != 0) break;
-            sensorStreaming = true;
-
-            uint32_t captured = 0u;
-            uint32_t lastBufIdx = 0u;
-            /* Hard cap: 800 ms total across 4 frames (~133 ms nominal @ 30 fps) -> never hangs. */
-            for (unsigned poll = 0u; poll < 800u && captured < ELDEN_CAM_P2_CAPTURE_FRAMES; ++poll) {
-                EldenCamIfeIrqEvent ev;
-                const int prc = elden_cam_ife_poll_irq(&st->ife, &ev);
-                if (prc == -5 && ev.overflow) {
-                    (void)elden_cam_ife_recover_overflow(&st->ife);
-                }
-                EldenCamFrameDone done;
-                while (elden_cam_ife_dequeue_frame(&st->ife, &done) == 0) {
-                    if (!done.error && done.buf.cookie < ELDEN_CAM_INIT_BUF_COUNT) {
-                        captured++;
-                        lastBufIdx = done.buf.cookie;
-                    }
-                    if (captured < ELDEN_CAM_P2_CAPTURE_FRAMES) {
-                        (void)elden_cam_ife_queue_buf(&st->ife, &done.buf);
-                    }
-                }
-                IOSleep(1);
-            }
-
-            res->sof_count = st->ife.sof_count;
-            res->frames_done = captured;
-            res->overflows = st->ife.overflows;
-            res->recoveries = st->ife.recoveries;
-
-            /* 6b. Capture live register diagnostics while sensor/CSIPHY/CSID/VFE are still active. */
-            {
-                uint16_t streamReg = 0xffffu;
-                uint16_t frameCnt = 0xffffu;
-                if (mode->sensor_id == EldenCamSensorRearS5kjns) {
-                    (void)elden_cci_write_reg16_val16(cci, mode->cci_master, mode->i2c_addr,
-                                                      ELDEN_S5KJNS_REG_PAGE_SEL, ELDEN_S5KJNS_PAGE_DIRECT);
-                    (void)elden_cci_read_reg16_val16(cci, mode->cci_master, mode->i2c_addr,
-                                                     ELDEN_S5KJNS_REG_STREAM, &streamReg);
-                    uint8_t fc8 = 0xffu;
-                    if (elden_cci_read_reg16_val8(cci, mode->cci_master, mode->i2c_addr, 0x0005u, &fc8) == 0) {
-                        frameCnt = fc8;
-                    }
-                } else {
-                    uint8_t sr8 = 0xffu;
-                    if (elden_cci_read_reg16_val8(cci, mode->cci_master, mode->i2c_addr,
-                                                  ELDEN_GC08A8_REG_STREAM, &sr8) == 0) {
-                        streamReg = sr8;
-                    }
-                }
-                EldenCsiphyDiag pDiag;
-                memset(&pDiag, 0, sizeof(pDiag));
-                (void)elden_csiphy_read_diag(&st->csiphy, &pDiag);
-                EldenCamIfeDiag iDiag;
-                memset(&iDiag, 0, sizeof(iDiag));
-                (void)elden_cam_ife_read_diag(&st->ife, &iDiag);
-                const uint32_t gfsr   = mmioRd(st, P2WinAppsSmmu, kSmmuGr0Gfsr);
-                const uint32_t cbFsr  = st->smmu.active ? mmioRd(st, P2WinAppsSmmu, st->smmu.cbOff + kSmmuCbFsr) : 0u;
-                const uint64_t cbFar  = st->smmu.active ? mmioRd64(st, P2WinAppsSmmu, st->smmu.cbOff + kSmmuCbFar) : 0ULL;
-                const uint32_t cbSyn  = st->smmu.active ? mmioRd(st, P2WinAppsSmmu, st->smmu.cbOff + kSmmuCbFsynr0) : 0u;
-                printf("ELDEN-CAM-P2: diag1[%s] settle=%u sreg=%#x fcnt=%#x "
-                       "phy(or=%#x s0=%#x s1=%#x mipi=%#x) csid(rx0=%#x rdi0=%#x ctrl=%#x)\n",
-                       mode->name, static_cast<unsigned>(st->csiphy.settle_cnt),
-                       static_cast<unsigned>(streamReg), static_cast<unsigned>(frameCnt),
-                       pDiag.status_or, pDiag.common_status[0], pDiag.common_status[1], pDiag.mipi_status,
-                       iDiag.rx_cfg0, iDiag.rdi_cfg0, iDiag.rdi_ctrl);
-                printf("ELDEN-CAM-P2: diag2[%s] irq(top=%#x rx=%#x bd=%#x rdi=%#x) "
-                       "cnt(sof=%u eof=%u rup=%u frames=%u err=%u) vfe(cfg=%#x addr=%#x) "
-                       "smmu(gfsr=%#x fsr=%#x far=%#llx syn=%#x)\n",
-                       mode->name, iDiag.top_irq_seen, iDiag.rx_irq_seen, iDiag.bd_irq_seen, iDiag.rdi_irq_seen,
-                       st->ife.sof_count, st->ife.eof_count, iDiag.rup_count, captured, st->ife.frames_error,
-                       iDiag.wm_cfg, iDiag.wm_addr,
-                       gfsr, cbFsr, static_cast<unsigned long long>(cbFar), cbSyn);
-            }
-
-            if (captured < ELDEN_CAM_P2_CAPTURE_FRAMES) {
-                rc = -110;
-                break;
-            }
-
-            /* 7. Invalidate CPU cache lines on completed DMA frame before Bayer stats & NV12 check. */
-            cleanInvalidateDcacheRange(dmaVirt[lastBufIdx], frameBytes);
-            EldenCamBayerStats stats;
-            rc = elden_cam_raw10_bayer_stats(dmaVirt[lastBufIdx], mode->width, mode->height,
-                                             stride, &stats);
-            if (rc == 0) {
-                res->bayer_min = stats.min_val;
-                res->bayer_max = stats.max_val;
-                res->bayer_variance_q8 = stats.variance_q8;
-
-                const size_t yBytes = (size_t)kDiagCropW * (size_t)kDiagCropH;
-                const size_t uvBytes = yBytes / 2u;
-                auto *nv12 = static_cast<uint8_t *>(IOMallocZeroData(yBytes + uvBytes));
-                if (nv12) {
-                    const uint32_t cropY = (mode->height - kDiagCropH) / 2u;
-                    const uint8_t *cropPtr = dmaVirt[lastBufIdx] + (size_t)cropY * (size_t)stride;
-                    if (elden_cam_raw10_to_nv12(cropPtr, kDiagCropW, kDiagCropH, stride,
-                                                mode->bayer_order, EldenColorBt601Full,
-                                                mode->black_level_10b,
-                                                nv12, kDiagCropW, nv12 + yBytes, kDiagCropW) == 0) {
-                        res->nv12_center_y = nv12[(kDiagCropH / 2u) * kDiagCropW + (kDiagCropW / 2u)];
-                    }
-                    IOFreeData(nv12, yBytes + uvBytes);
-                }
-
-                if (stats.variance_q8 == 0ULL || stats.nonzero_count == 0ULL) {
-                    rc = -42; /* Flat / zero frame */
-                }
-            }
-        } while (false);
-
-        if (sensorStreaming) (void)elden_cam_mode_set_stream(cci, mode, false);
-        if (ifeStarted) (void)elden_cam_ife_stop(&st->ife);
-        if (phyEnabled) (void)elden_csiphy_disable(&st->csiphy);
-        if (sensorPowered) (void)elden_cam_sensor_power_off(sensor);
+    CamActiveStream act;
+    int rc = camStreamHwStart(st, sensor, cci, modeId, &act);
+    res->chip_id = act.chipId;
+    res->csiphy_hw_ver = st->csiphy.hw_version;
+    res->csiphy_settle = st->csiphy.settle_cnt;
+    res->csid_hw_ver = st->ife.csid_hw_version;
+    if (rc != 0) {
         res->rc = rc;
-        res->passed = (rc == 0) ? 1u : 0u;
+        return;
     }
 
-cleanup_dma:
-    for (uint32_t i = 0u; i < ELDEN_CAM_INIT_BUF_COUNT; ++i) {
-        if (dmaDesc[i]) {
-            dmaDesc[i]->complete(kIODirectionInOut);
-            OSSafeReleaseNULL(dmaDesc[i]);
+    uint32_t captured = 0u;
+    uint32_t lastBufIdx = 0u;
+    for (unsigned poll = 0u; poll < 800u && captured < ELDEN_CAM_P2_CAPTURE_FRAMES; ++poll) {
+        EldenCamIfeIrqEvent ev;
+        if (elden_cam_ife_poll_irq(&st->ife, &ev) == -5 && ev.overflow) {
+            (void)elden_cam_ife_recover_overflow(&st->ife);
+        }
+        EldenCamFrameDone done;
+        while (elden_cam_ife_dequeue_frame(&st->ife, &done) == 0) {
+            if (!done.error && done.buf.cookie < ELDEN_CAM_INIT_BUF_COUNT) {
+                captured++;
+                lastBufIdx = done.buf.cookie;
+            }
+            if (captured < ELDEN_CAM_P2_CAPTURE_FRAMES) {
+                (void)elden_cam_ife_queue_buf(&st->ife, &done.buf);
+            }
+        }
+        IOSleep(1);
+    }
+
+    res->sof_count = st->ife.sof_count;
+    res->frames_done = captured;
+    res->overflows = st->ife.overflows;
+    res->recoveries = st->ife.recoveries;
+
+    if (captured < ELDEN_CAM_P2_CAPTURE_FRAMES) {
+        rc = -110;
+    } else {
+        cleanInvalidateDcacheRange(act.dmaVirt[lastBufIdx], act.frameBytes);
+        EldenCamBayerStats stats;
+        rc = elden_cam_raw10_bayer_stats(act.dmaVirt[lastBufIdx], act.mode->width, act.mode->height,
+                                         act.stride, &stats);
+        if (rc == 0) {
+            res->bayer_min = stats.min_val;
+            res->bayer_max = stats.max_val;
+            res->bayer_variance_q8 = stats.variance_q8;
+            if (stats.variance_q8 == 0ULL || stats.nonzero_count == 0ULL) rc = -42;
         }
     }
+
+    camStreamHwStop(st, &act);
+    res->rc = rc;
+    res->passed = (rc == 0) ? 1u : 0u;
+}
+
+static int camHwPowerUp(P2ProbeState *st, enum EldenCciClkProfile *clkProfOut)
+{
+    if (!mapWindows(st)) return -12;
+    const EldenWl2868cIo pmicIo = { st, pmicI2cRead8, pmicI2cWrite8, pmicSetReset, delayUs };
+    int rc = elden_wl2868c_init(&st->pmic, &pmicIo, ELDEN_WL2868C_I2C_ADDR, false);
+    if (rc != 0) {
+        unmapWindows(st);
+        return rc;
+    }
+    elden_wl2868c_apply_tb322fc_limits(&st->pmic);
+    rc = camssClocksBringUp(st, clkProfOut);
+    if (rc != 0) {
+        (void)elden_wl2868c_shutdown_all(&st->pmic, false);
+        unmapWindows(st);
+        return rc;
+    }
+    rc = camssSmmuSetup(st);
+    if (rc != 0) {
+        (void)elden_wl2868c_shutdown_all(&st->pmic, false);
+        camssClocksTearDown(st);
+        unmapWindows(st);
+        return rc;
+    }
+    st->cci0Ctx = { st, P2WinCci0 };
+    st->cci1Ctx = { st, P2WinCci1 };
+    st->phy3Ctx = { st, P2WinCsiphy3 };
+    st->phy4Ctx = { st, P2WinCsiphy4 };
+    return 0;
+}
+
+static void camHwPowerDown(P2ProbeState *st)
+{
+    (void)elden_wl2868c_shutdown_all(&st->pmic, false);
+    camssClocksTearDown(st);
+    unmapWindows(st);
 }
 
 static void cameraP2ProbeThread(void *arg, wait_result_t)
@@ -1714,58 +1716,24 @@ static void cameraP2ProbeThread(void *arg, wait_result_t)
     /* Wait for display backlight qualification on shared I2C10 to settle. */
     IOSleep(3500);
 
-    if (!mapWindows(st)) {
-        st->status.pmic_rc = -12;
-        printf("ELDEN-CAM-P2: mmio map failed mode=%u\n", st->mode);
+    enum EldenCciClkProfile clkProf = EldenCciClk37p5MHz;
+    const int upRc = camHwPowerUp(st, &clkProf);
+    st->status.pmic_id = st->pmic.chip_id;
+    st->status.pmic_ok = (upRc == 0) ? 1u : 0u;
+    st->status.pmic_rc = upRc;
+    if (upRc != 0) {
+        st->status.rear.rc = upRc;
+        st->status.front.rc = upRc;
+        printf("ELDEN-CAM-P2: hw up failed rc=%d mode=%u\n", upRc, st->mode);
         goto done;
     }
 
     {
-        const EldenWl2868cIo pmicIo = { st, pmicI2cRead8, pmicI2cWrite8, pmicSetReset, delayUs };
-        const int pmicRc = elden_wl2868c_init(&st->pmic, &pmicIo, ELDEN_WL2868C_I2C_ADDR, false);
-        st->status.pmic_rc = pmicRc;
-        st->status.pmic_id = st->pmic.chip_id;
-        st->status.pmic_ok = (pmicRc == 0) ? 1u : 0u;
-        if (pmicRc != 0) {
-            printf("ELDEN-CAM-P2: wl2868c init failed rc=%d id=%#x\n",
-                   pmicRc, static_cast<unsigned>(st->pmic.chip_id));
-            goto cleanup_unmap;
-        }
-        elden_wl2868c_apply_tb322fc_limits(&st->pmic);
-
-        enum EldenCciClkProfile clkProf = EldenCciClk37p5MHz;
-        const int clkRc = camssClocksBringUp(st, &clkProf);
-        if (clkRc != 0) {
-            st->status.rear.rc = clkRc;
-            st->status.front.rc = clkRc;
-            printf("ELDEN-CAM-P2: camss clocks failed rc=%d\n", clkRc);
-            (void)elden_wl2868c_shutdown_all(&st->pmic, false);
-            goto cleanup_unmap;
-        }
-
-        const int smmuRc = camssSmmuSetup(st);
-        if (smmuRc != 0) {
-            st->status.rear.rc = smmuRc;
-            st->status.front.rc = smmuRc;
-            printf("ELDEN-CAM-P2: camss smmu failed rc=%d\n", smmuRc);
-            (void)elden_wl2868c_shutdown_all(&st->pmic, false);
-            camssClocksTearDown(st);
-            goto cleanup_unmap;
-        }
-
-        st->cci0Ctx = { st, P2WinCci0 };
-        st->cci1Ctx = { st, P2WinCci1 };
-        st->phy3Ctx = { st, P2WinCsiphy3 };
-        st->phy4Ctx = { st, P2WinCsiphy4 };
-
         const EldenCciIo cci0Io = { &st->cci0Ctx, winMmioRd, winMmioWr, delayUs };
         const EldenCciIo cci1Io = { &st->cci1Ctx, winMmioRd, winMmioWr, delayUs };
         const EldenCamSensorOps sOps = { st, sensorSetReset, sensorSetMclk, delayUs };
 
-        const bool runRear  = (st->mode == 3u || st->mode >= 5u);
-        const bool runFront = (st->mode == 4u || st->mode >= 5u);
-
-        if (runRear) {
+        if (st->mode == 3u || st->mode >= 5u) {
             const int cci0Rc = elden_cci_init(&st->cci0, &cci0Io, clkProf);
             if (cci0Rc == 0) {
                 const EldenCamSensorSpec rearSpec = elden_cam_sensor_s5kjns_spec();
@@ -1778,7 +1746,7 @@ static void cameraP2ProbeThread(void *arg, wait_result_t)
             }
         }
 
-        if (runFront) {
+        if (st->mode == 4u || st->mode >= 5u) {
             const int cci1Rc = elden_cci_init(&st->cci1, &cci1Io, clkProf);
             if (cci1Rc == 0) {
                 const EldenCamSensorSpec frontSpec = elden_cam_sensor_gc08a8_spec();
@@ -1791,41 +1759,615 @@ static void cameraP2ProbeThread(void *arg, wait_result_t)
             }
         }
 
-        (void)elden_wl2868c_shutdown_all(&st->pmic, false);
-        /* Keep APPS SMMU CB78 + SMR20 (4 KiB 1:1 identity table for SID 0x1c00) resident just like
-         * Iris/Wi-Fi/Sensors/XHCI: avoids tearing down CBAR/SMR registers and stays ready for Phase 3. */
-        camssClocksTearDown(st);
-
-        printf("ELDEN-CAM-P2: done mode=%u pmic_id=0x%02x rear(ok=%u rc=%d id=0x%04x phy=%08x csid=%08x frames=%u sof=%u min=%u max=%u var=%llu y=%u) "
-               "front(ok=%u rc=%d id=0x%04x phy=%08x csid=%08x frames=%u sof=%u min=%u max=%u var=%llu y=%u)\n",
-               st->mode, static_cast<unsigned>(st->status.pmic_id),
-               static_cast<unsigned>(st->status.rear.passed), st->status.rear.rc,
-               static_cast<unsigned>(st->status.rear.chip_id),
-               st->status.rear.csiphy_hw_ver, st->status.rear.csid_hw_ver,
-               st->status.rear.frames_done, st->status.rear.sof_count,
-               static_cast<unsigned>(st->status.rear.bayer_min),
-               static_cast<unsigned>(st->status.rear.bayer_max),
-               static_cast<unsigned long long>(st->status.rear.bayer_variance_q8),
-               static_cast<unsigned>(st->status.rear.nv12_center_y),
-               static_cast<unsigned>(st->status.front.passed), st->status.front.rc,
-               static_cast<unsigned>(st->status.front.chip_id),
-               st->status.front.csiphy_hw_ver, st->status.front.csid_hw_ver,
-               st->status.front.frames_done, st->status.front.sof_count,
-               static_cast<unsigned>(st->status.front.bayer_min),
-               static_cast<unsigned>(st->status.front.bayer_max),
-               static_cast<unsigned long long>(st->status.front.bayer_variance_q8),
-               static_cast<unsigned>(st->status.front.nv12_center_y));
+        camHwPowerDown(st);
+        printf("ELDEN-CAM-P2: done mode=%u rear(ok=%u rc=%d f=%u) front(ok=%u rc=%d f=%u)\n",
+               st->mode,
+               static_cast<unsigned>(st->status.rear.passed), st->status.rear.rc, st->status.rear.frames_done,
+               static_cast<unsigned>(st->status.front.passed), st->status.front.rc, st->status.front.frames_done);
     }
 
-cleanup_unmap:
-    unmapWindows(st);
 done:
     st->completed = true;
     __atomic_store_n(&gP2State, st, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
 }
 
+/* ==================== Phase 3: On-Demand Dual Camera Sysctl & Streaming Engine ==================== */
+
+constexpr uint64_t kCamP3IdleTimeoutNs = 30ULL * 1000000000ULL;
+constexpr uint32_t kCamP3SnapFrames    = 10u;
+
+struct CamP3Runtime {
+    IOLock *ctlLock;
+    IOLock *frameLock;
+    P2ProbeState hw;
+
+    volatile uint32_t stopReq;
+    volatile uint32_t workerRunning;
+    uint32_t targetFrames;
+    uint32_t reqSensor;
+    uint32_t activeSensor;
+
+    volatile uint32_t manualAe;
+    volatile uint32_t reqExp;
+    volatile uint32_t reqGain;
+    volatile uint32_t reqExpGen;
+
+    uint8_t *bufA;
+    uint8_t *bufB;
+    uint8_t *pubBuf;
+    uint8_t *scratchBuf;
+    uint32_t pubBytes;
+    uint32_t readers;
+    bool     frameValid;
+
+    uint32_t seq;
+    uint32_t width;
+    uint32_t height;
+    uint32_t curExp;
+    uint32_t curGain;
+    uint32_t bayerMin;
+    uint32_t bayerMax;
+    uint32_t bayerMean;
+    uint32_t sofCount;
+    uint32_t errCount;
+    int32_t  lastRc;
+    uint64_t lastReadNs;
+};
+
+static volatile uint32_t gP3InitState;
+static CamP3Runtime *gP3;
+
+static uint64_t camP3NowNs(void)
+{
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
+static bool camP3ParseU32(const char *s, const char **endOut, uint32_t *valOut)
+{
+    if (!s || *s < '0' || *s > '9') return false;
+    uint32_t v = 0u;
+    while (*s >= '0' && *s <= '9') {
+        if (v > 400000000u) return false;
+        v = v * 10u + static_cast<uint32_t>(*s - '0');
+        ++s;
+    }
+    if (endOut) *endOut = s;
+    if (valOut) *valOut = v;
+    return true;
+}
+
+static CamP3Runtime *camP3GetRuntime(bool create)
+{
+    if (__atomic_load_n(&gP3InitState, __ATOMIC_ACQUIRE) == 2u) {
+        return gP3;
+    }
+    if (!create) return nullptr;
+
+    uint32_t expected = 0u;
+    if (__atomic_compare_exchange_n(&gP3InitState, &expected, 1u, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        auto *rt = static_cast<CamP3Runtime *>(IOMallocZeroData(sizeof(CamP3Runtime)));
+        if (rt) {
+            rt->ctlLock = IOLockAlloc();
+            rt->frameLock = IOLockAlloc();
+            rt->hw.lock = IOLockAlloc();
+            if (!rt->ctlLock || !rt->frameLock || !rt->hw.lock) {
+                if (rt->ctlLock) IOLockFree(rt->ctlLock);
+                if (rt->frameLock) IOLockFree(rt->frameLock);
+                if (rt->hw.lock) IOLockFree(rt->hw.lock);
+                IOFreeData(rt, sizeof(*rt));
+                rt = nullptr;
+            }
+        }
+        if (rt) {
+            gP3 = rt;
+            __atomic_store_n(&gP3InitState, 2u, __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&gP3InitState, 0u, __ATOMIC_RELEASE);
+        }
+        return rt;
+    }
+
+    for (unsigned i = 0u; i < 500u; ++i) {
+        const uint32_t st = __atomic_load_n(&gP3InitState, __ATOMIC_ACQUIRE);
+        if (st == 2u) return gP3;
+        if (st == 0u) return nullptr;
+        IOSleep(1);
+    }
+    return nullptr;
+}
+
+static inline void unpackRaw10Group4(const uint8_t *p, uint32_t *evenSum, uint32_t *oddSum)
+{
+    const uint32_t lsb = p[4];
+    const uint32_t p0 = (static_cast<uint32_t>(p[0]) << 2) | (lsb & 3u);
+    const uint32_t p1 = (static_cast<uint32_t>(p[1]) << 2) | ((lsb >> 2) & 3u);
+    const uint32_t p2 = (static_cast<uint32_t>(p[2]) << 2) | ((lsb >> 4) & 3u);
+    const uint32_t p3 = (static_cast<uint32_t>(p[3]) << 2) | ((lsb >> 6) & 3u);
+    *evenSum += p0 + p2;
+    *oddSum  += p1 + p3;
+}
+
+/* Pure-integer 4x4 MIPI RAW10 -> packed R10G10B10 downsampler (zero FP/SIMD, zero divisions).
+ * Uses all 16 pixels per 4x4 Bayer quad (4 R + 8 G + 4 B averaged) for clean low-noise imagery. */
+static void extractRgb10Quad(const uint8_t *raw10, uint32_t srcW, uint32_t srcH, uint32_t stride,
+                             enum EldenCamBayerOrder bayer, uint32_t *dstRgb10,
+                             uint32_t *minOut, uint32_t *maxOut, uint32_t *meanOut)
+{
+    const uint32_t outW = srcW >> 2;
+    const uint32_t outH = srcH >> 2;
+    uint32_t minG = 1023u, maxG = 0u;
+    uint64_t sumG = 0ULL;
+
+    for (uint32_t oy = 0u; oy < outH; ++oy) {
+        const size_t baseRow = static_cast<size_t>(oy * 4u) * stride;
+        const uint8_t *r0 = raw10 + baseRow;
+        const uint8_t *r1 = r0 + stride;
+        const uint8_t *r2 = r1 + stride;
+        const uint8_t *r3 = r2 + stride;
+        uint32_t *outRow = dstRgb10 + static_cast<size_t>(oy) * outW;
+
+        for (uint32_t ox = 0u; ox < outW; ++ox) {
+            const size_t bx = static_cast<size_t>(ox) * 5u;
+            uint32_t e0 = 0u, e1 = 0u, o0 = 0u, o1 = 0u;
+            unpackRaw10Group4(r0 + bx, &e0, &e1);
+            unpackRaw10Group4(r2 + bx, &e0, &e1);
+            unpackRaw10Group4(r1 + bx, &o0, &o1);
+            unpackRaw10Group4(r3 + bx, &o0, &o1);
+
+            uint32_t R10, G10, B10;
+            if (bayer == EldenBayerGRBG) {
+                R10 = (e1 + 2u) >> 2;
+                G10 = (e0 + o1 + 4u) >> 3;
+                B10 = (o0 + 2u) >> 2;
+            } else { /* EldenBayerRGGB */
+                R10 = (e0 + 2u) >> 2;
+                G10 = (e1 + o0 + 4u) >> 3;
+                B10 = (o1 + 2u) >> 2;
+            }
+            if (R10 > 1023u) R10 = 1023u;
+            if (G10 > 1023u) G10 = 1023u;
+            if (B10 > 1023u) B10 = 1023u;
+
+            outRow[ox] = (R10 << 20) | (G10 << 10) | B10;
+            if (G10 < minG) minG = G10;
+            if (G10 > maxG) maxG = G10;
+            sumG += G10;
+        }
+    }
+
+    const uint64_t total = static_cast<uint64_t>(outW) * static_cast<uint64_t>(outH);
+    if (minOut) *minOut = minG;
+    if (maxOut) *maxOut = maxG;
+    if (meanOut) *meanOut = total ? static_cast<uint32_t>(sumG / total) : 0u;
+}
+
+static void camP3RunAe(EldenCamCci *cci, const EldenCamModeDesc *mode,
+                       uint32_t mean10, uint32_t *curExp, uint32_t *curGain)
+{
+    /* Target 10-bit mean ~260 (196 DN above pedestal 64) with [215..315] hysteresis deadband. */
+    if (mean10 >= 215u && mean10 <= 315u) return;
+
+    const uint32_t ped = mode->black_level_10b;
+    const uint32_t sig = (mean10 > ped + 2u) ? (mean10 - ped) : 2u;
+    constexpr uint32_t kTargetSig = 196u;
+    uint32_t ratioQ8 = (kTargetSig << 8) / sig;
+    if (ratioQ8 < 128u) ratioQ8 = 128u; /* 0.5x min per step */
+    if (ratioQ8 > 512u) ratioQ8 = 512u; /* 2.0x max per step */
+    const uint32_t stepQ8 = (256u + 3u * ratioQ8) >> 2;
+
+    const uint64_t curProd = static_cast<uint64_t>(*curExp) * static_cast<uint64_t>(*curGain);
+    uint64_t newProd = (curProd * stepQ8) >> 8;
+    const uint32_t maxExp = (mode->vts > mode->exposure_margin)
+                                ? (mode->vts - mode->exposure_margin)
+                                : mode->exposure_min;
+    const uint64_t minProd = static_cast<uint64_t>(mode->exposure_min) * mode->gain_min;
+    const uint64_t maxProd = static_cast<uint64_t>(maxExp) * mode->gain_max;
+    if (newProd < minProd) newProd = minProd;
+    if (newProd > maxProd) newProd = maxProd;
+
+    /* Exposure-first split: maximize integration up to maxExp (30 fps) before raising gain. */
+    uint32_t nextExp = static_cast<uint32_t>(newProd / mode->gain_min);
+    uint32_t nextGain = mode->gain_min;
+    if (nextExp > maxExp) {
+        nextExp = maxExp;
+        nextGain = static_cast<uint32_t>(newProd / maxExp);
+    }
+    if (nextExp < mode->exposure_min) nextExp = mode->exposure_min;
+    if (nextGain < mode->gain_min) nextGain = mode->gain_min;
+    if (nextGain > mode->gain_max) nextGain = mode->gain_max;
+    if (nextExp == *curExp && nextGain == *curGain) return;
+
+    uint32_t appliedExp = *curExp, appliedGain = *curGain;
+    if (elden_cam_mode_set_exposure_gain(cci, mode, 0u, nextExp, nextGain,
+                                         nullptr, &appliedExp, &appliedGain) == 0) {
+        *curExp = appliedExp;
+        *curGain = appliedGain;
+    }
+}
+
+static void camP3WorkerThread(void *arg, wait_result_t)
+{
+    auto *rt = static_cast<CamP3Runtime *>(arg);
+    elden_bind_ncc0(2);
+
+    const uint32_t sensorId = rt->reqSensor;
+    const bool isRear = (sensorId == ELDEN_CAM_SENSOR_REAR);
+    const enum EldenCamModeId modeId = isRear ? EldenCamModeS5kjns4080x3072 : EldenCamModeGc08a8_3264x2448;
+    const EldenCamModeDesc *mode = elden_cam_mode_get(modeId);
+    if (!mode) {
+        rt->lastRc = -22;
+        __atomic_store_n(&rt->workerRunning, 0u, __ATOMIC_RELEASE);
+        thread_terminate(current_thread());
+        return;
+    }
+
+    const uint32_t outW = mode->width >> 2;
+    const uint32_t outH = mode->height >> 2;
+    const uint32_t payloadBytes = outW * outH * 4u;
+
+    P2ProbeState *st = &rt->hw;
+    IOLock *savedLock = st->lock;
+    memset(st, 0, sizeof(*st));
+    st->lock = savedLock;
+
+    CamActiveStream act;
+    memset(&act, 0, sizeof(act));
+    bool hwUp = false, streamUp = false;
+    int rc = 0;
+
+    EldenCamSensor *sensor = isRear ? &st->rearSensor : &st->frontSensor;
+    EldenCamCci *cci = isRear ? &st->cci0 : &st->cci1;
+
+    do {
+        enum EldenCciClkProfile clkProf = EldenCciClk37p5MHz;
+        rc = camHwPowerUp(st, &clkProf);
+        if (rc != 0) break;
+        hwUp = true;
+
+        const EldenCciIo cciIo = { isRear ? &st->cci0Ctx : &st->cci1Ctx, winMmioRd, winMmioWr, delayUs };
+        const EldenCamSensorOps sOps = { st, sensorSetReset, sensorSetMclk, delayUs };
+
+        rc = elden_cci_init(cci, &cciIo, clkProf);
+        if (rc != 0) break;
+        const EldenCamSensorSpec spec = isRear ? elden_cam_sensor_s5kjns_spec() : elden_cam_sensor_gc08a8_spec();
+        rc = elden_cam_sensor_init(sensor, &spec, &st->pmic, cci, &sOps);
+        if (rc != 0) break;
+
+        rc = camStreamHwStart(st, sensor, cci, modeId, &act);
+        if (rc != 0) break;
+        streamUp = true;
+
+        uint32_t curExp = mode->exposure_default;
+        uint32_t curGain = mode->gain_default;
+        uint32_t appliedExpGen = __atomic_load_n(&rt->reqExpGen, __ATOMIC_ACQUIRE);
+        uint32_t localFrames = 0u;
+        uint32_t stallMs = 0u;
+        rt->activeSensor = sensorId;
+        rt->curExp = curExp;
+        rt->curGain = curGain;
+
+        printf("ELDEN-CAM-P3: stream ON sensor=%s id=0x%04x out=%ux%u target=%u\n",
+               isRear ? "rear" : "front", static_cast<unsigned>(act.chipId), outW, outH, rt->targetFrames);
+
+        while (!__atomic_load_n(&rt->stopReq, __ATOMIC_ACQUIRE)) {
+            const uint64_t now = camP3NowNs();
+            if (rt->targetFrames == 0u) {
+                IOLockLock(rt->frameLock);
+                const uint64_t lastRd = rt->lastReadNs;
+                IOLockUnlock(rt->frameLock);
+                if (now > lastRd && (now - lastRd) > kCamP3IdleTimeoutNs) {
+                    printf("ELDEN-CAM-P3: idle timeout 30s sensor=%s -> closing\n", isRear ? "rear" : "front");
+                    break;
+                }
+            }
+
+            const uint32_t expGen = __atomic_load_n(&rt->reqExpGen, __ATOMIC_ACQUIRE);
+            if (expGen != appliedExpGen) {
+                appliedExpGen = expGen;
+                uint32_t aExp = curExp, aGain = curGain;
+                if (elden_cam_mode_set_exposure_gain(cci, mode, 0u, rt->reqExp, rt->reqGain,
+                                                     nullptr, &aExp, &aGain) == 0) {
+                    curExp = aExp;
+                    curGain = aGain;
+                }
+            }
+
+            EldenCamIfeIrqEvent ev;
+            if (elden_cam_ife_poll_irq(&st->ife, &ev) == -5 && ev.overflow) {
+                rt->errCount++;
+                (void)elden_cam_ife_recover_overflow(&st->ife);
+            }
+
+            bool gotAny = false;
+            EldenCamFrameDone done;
+            while (elden_cam_ife_dequeue_frame(&st->ife, &done) == 0) {
+                if (!done.error && done.buf.cookie < ELDEN_CAM_INIT_BUF_COUNT) {
+                    gotAny = true;
+                    stallMs = 0u;
+                    localFrames++;
+                    const uint32_t idx = done.buf.cookie;
+                    cleanInvalidateDcacheRange(act.dmaVirt[idx], act.frameBytes);
+
+                    uint32_t bMin = 0u, bMax = 0u, bMean = 0u;
+                    auto *hdr = reinterpret_cast<EldenCamFrameHdr *>(rt->scratchBuf);
+                    auto *pix = reinterpret_cast<uint32_t *>(rt->scratchBuf + sizeof(EldenCamFrameHdr));
+                    extractRgb10Quad(act.dmaVirt[idx], mode->width, mode->height, act.stride,
+                                     mode->bayer_order, pix, &bMin, &bMax, &bMean);
+
+                    hdr->magic = ELDEN_CAM_FRAME_MAGIC;
+                    hdr->version = ELDEN_CAM_FRAME_VERSION;
+                    hdr->seq = rt->seq + 1u;
+                    hdr->sensor_id = sensorId;
+                    hdr->width = outW;
+                    hdr->height = outH;
+                    hdr->rotation_deg = mode->rotation_deg;
+                    hdr->black_level = mode->black_level_10b;
+                    hdr->bayer_min = bMin;
+                    hdr->bayer_max = bMax;
+                    hdr->bayer_mean = bMean;
+                    hdr->exp_lines = curExp;
+                    hdr->gain_code = curGain;
+                    hdr->payload_bytes = payloadBytes;
+                    hdr->timestamp_ns = camP3NowNs();
+
+                    const bool mustPublish = (rt->targetFrames > 0u && localFrames >= rt->targetFrames);
+                    for (unsigned tries = 0u; tries < (mustPublish ? 40u : 1u); ++tries) {
+                        IOLockLock(rt->frameLock);
+                        if (rt->readers == 0u) {
+                            uint8_t *tmp = rt->pubBuf;
+                            rt->pubBuf = rt->scratchBuf;
+                            rt->scratchBuf = tmp;
+                            rt->pubBytes = static_cast<uint32_t>(sizeof(EldenCamFrameHdr)) + payloadBytes;
+                            rt->frameValid = true;
+                            rt->seq = hdr->seq;
+                            rt->width = outW;
+                            rt->height = outH;
+                            rt->curExp = curExp;
+                            rt->curGain = curGain;
+                            rt->bayerMin = bMin;
+                            rt->bayerMax = bMax;
+                            rt->bayerMean = bMean;
+                            rt->sofCount = st->ife.sof_count;
+                            IOLockUnlock(rt->frameLock);
+                            break;
+                        }
+                        IOLockUnlock(rt->frameLock);
+                        if (mustPublish) IOSleep(1);
+                    }
+
+                    if (!__atomic_load_n(&rt->manualAe, __ATOMIC_ACQUIRE) &&
+                        (localFrames == 2u || localFrames == 5u || localFrames == 8u ||
+                         (localFrames > 8u && (localFrames & 3u) == 0u))) {
+                        camP3RunAe(cci, mode, bMean, &curExp, &curGain);
+                    }
+                }
+                if (rt->targetFrames == 0u || localFrames < rt->targetFrames) {
+                    (void)elden_cam_ife_queue_buf(&st->ife, &done.buf);
+                }
+            }
+
+            if (rt->targetFrames > 0u && localFrames >= rt->targetFrames) {
+                break;
+            }
+            if (!gotAny && ++stallMs > 1800u) {
+                rc = -110;
+                break;
+            }
+            IOSleep(1);
+        }
+    } while (false);
+
+    if (streamUp) camStreamHwStop(st, &act);
+    if (hwUp) camHwPowerDown(st);
+
+    IOLockLock(rt->frameLock);
+    rt->activeSensor = ELDEN_CAM_SENSOR_NONE;
+    rt->lastRc = rc;
+    IOLockUnlock(rt->frameLock);
+    printf("ELDEN-CAM-P3: stream OFF sensor=%s rc=%d seq=%u exp=%u gain=%u mean=%u min=%u max=%u\n",
+           isRear ? "rear" : "front", rc, rt->seq, rt->curExp, rt->curGain,
+           rt->bayerMean, rt->bayerMin, rt->bayerMax);
+
+    __atomic_store_n(&rt->workerRunning, 0u, __ATOMIC_RELEASE);
+    thread_terminate(current_thread());
+}
+
+static void camP3StopLocked(CamP3Runtime *rt)
+{
+    __atomic_store_n(&rt->stopReq, 1u, __ATOMIC_RELEASE);
+    for (unsigned i = 0u; i < 300u && __atomic_load_n(&rt->workerRunning, __ATOMIC_ACQUIRE) != 0u; ++i) {
+        IOSleep(10);
+    }
+}
+
+static int camP3StartLocked(CamP3Runtime *rt, uint32_t sensorId, uint32_t targetFrames)
+{
+    /* If already streaming the requested sensor and caller asked for a snap, wait 1 frame & return. */
+    if (targetFrames > 0u &&
+        __atomic_load_n(&rt->workerRunning, __ATOMIC_ACQUIRE) != 0u &&
+        rt->activeSensor == sensorId) {
+        const uint32_t s0 = rt->seq;
+        for (unsigned i = 0u; i < 30u && rt->seq == s0; ++i) IOSleep(10);
+        return rt->frameValid ? 0 : EAGAIN;
+    }
+
+    camP3StopLocked(rt);
+    if (__atomic_load_n(&rt->workerRunning, __ATOMIC_ACQUIRE) != 0u) {
+        return EBUSY;
+    }
+
+    if (!rt->bufA) {
+        rt->bufA = static_cast<uint8_t *>(IOMallocZeroData(ELDEN_CAM_MAX_FRAME_BYTES));
+        rt->bufB = static_cast<uint8_t *>(IOMallocZeroData(ELDEN_CAM_MAX_FRAME_BYTES));
+        if (!rt->bufA || !rt->bufB) {
+            if (rt->bufA) { IOFreeData(rt->bufA, ELDEN_CAM_MAX_FRAME_BYTES); rt->bufA = nullptr; }
+            if (rt->bufB) { IOFreeData(rt->bufB, ELDEN_CAM_MAX_FRAME_BYTES); rt->bufB = nullptr; }
+            return ENOMEM;
+        }
+        rt->pubBuf = rt->bufA;
+        rt->scratchBuf = rt->bufB;
+    }
+
+    IOLockLock(rt->frameLock);
+    const uint32_t prevSeq = rt->seq;
+    rt->lastReadNs = camP3NowNs();
+    rt->lastRc = 0;
+    IOLockUnlock(rt->frameLock);
+
+    rt->reqSensor = sensorId;
+    rt->targetFrames = targetFrames;
+    __atomic_store_n(&rt->manualAe, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&rt->stopReq, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&rt->workerRunning, 1u, __ATOMIC_RELEASE);
+
+    thread_t thr = THREAD_NULL;
+    if (kernel_thread_start(camP3WorkerThread, rt, &thr) != KERN_SUCCESS || thr == THREAD_NULL) {
+        __atomic_store_n(&rt->workerRunning, 0u, __ATOMIC_RELEASE);
+        return ENOMEM;
+    }
+    thread_deallocate(thr);
+
+    if (targetFrames > 0u) {
+        for (unsigned i = 0u; i < 450u && __atomic_load_n(&rt->workerRunning, __ATOMIC_ACQUIRE) != 0u; ++i) {
+            IOSleep(10);
+        }
+        const int rc = rt->lastRc;
+        if (rc != 0) return (rc < 0) ? -rc : rc;
+        return (rt->seq > prevSeq) ? 0 : ETIMEDOUT;
+    }
+
+    for (unsigned i = 0u; i < 250u; ++i) {
+        if (rt->seq > prevSeq) return 0;
+        if (__atomic_load_n(&rt->workerRunning, __ATOMIC_ACQUIRE) == 0u) {
+            const int rc = rt->lastRc;
+            return (rc < 0) ? -rc : (rc ? rc : EIO);
+        }
+        IOSleep(10);
+    }
+    return ETIMEDOUT;
+}
+
+static int sysctlCamCtl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+    char status[224];
+    CamP3Runtime *rt = camP3GetRuntime(false);
+    int slen = 0;
+    if (!rt) {
+        slen = snprintf(status, sizeof(status),
+                        "v=3 state=idle sensor=none seq=0 w=0 h=0 exp=0 gain=0 min=0 max=0 mean=0 sof=0 err=0 rc=0");
+    } else {
+        IOLockLock(rt->frameLock);
+        const bool streaming = (__atomic_load_n(&rt->workerRunning, __ATOMIC_ACQUIRE) != 0u);
+        const char *sname = (rt->activeSensor == ELDEN_CAM_SENSOR_REAR) ? "rear"
+                          : (rt->activeSensor == ELDEN_CAM_SENSOR_FRONT) ? "front" : "none";
+        slen = snprintf(status, sizeof(status),
+                        "v=3 state=%s sensor=%s seq=%u w=%u h=%u exp=%u gain=%u min=%u max=%u mean=%u sof=%u err=%u rc=%d",
+                        streaming ? "streaming" : "idle", sname,
+                        rt->seq, rt->width, rt->height, rt->curExp, rt->curGain,
+                        rt->bayerMin, rt->bayerMax, rt->bayerMean,
+                        rt->sofCount, rt->errCount, rt->lastRc);
+        IOLockUnlock(rt->frameLock);
+    }
+    if (slen < 0) return EIO;
+    size_t outLen = ((size_t)slen < sizeof(status)) ? (size_t)slen + 1u : sizeof(status);
+    status[sizeof(status) - 1u] = '\0';
+
+    int error = SYSCTL_OUT(req, status, outLen);
+    if (error || req->newptr == USER_ADDR_NULL) {
+        return error;
+    }
+    if (!kauth_cred_issuser(kauth_cred_get())) {
+        return EPERM;
+    }
+    if (req->newlen == 0u || req->newlen > 63u) {
+        return EINVAL;
+    }
+
+    char cmd[64];
+    memset(cmd, 0, sizeof(cmd));
+    error = SYSCTL_IN(req, cmd, req->newlen);
+    if (error) return error;
+    size_t n = req->newlen;
+    while (n > 0u && (cmd[n - 1u] == '\0' || cmd[n - 1u] == '\n' || cmd[n - 1u] == '\r' || cmd[n - 1u] == ' ')) {
+        cmd[--n] = '\0';
+    }
+    if (n == 0u) return EINVAL;
+
+    rt = camP3GetRuntime(true);
+    if (!rt) return ENOMEM;
+
+    IOLockLock(rt->ctlLock);
+    int rc = EINVAL;
+    if (strcmp(cmd, "open:rear") == 0) {
+        rc = camP3StartLocked(rt, ELDEN_CAM_SENSOR_REAR, 0u);
+    } else if (strcmp(cmd, "open:front") == 0) {
+        rc = camP3StartLocked(rt, ELDEN_CAM_SENSOR_FRONT, 0u);
+    } else if (strcmp(cmd, "snap:rear") == 0) {
+        rc = camP3StartLocked(rt, ELDEN_CAM_SENSOR_REAR, kCamP3SnapFrames);
+    } else if (strcmp(cmd, "snap:front") == 0) {
+        rc = camP3StartLocked(rt, ELDEN_CAM_SENSOR_FRONT, kCamP3SnapFrames);
+    } else if (strcmp(cmd, "close") == 0) {
+        camP3StopLocked(rt);
+        rc = 0;
+    } else if (strncmp(cmd, "exp:", 4) == 0) {
+        const char *p = cmd + 4;
+        uint32_t lines = 0u, gain = 0u;
+        if (camP3ParseU32(p, &p, &lines) && *p == ':' && camP3ParseU32(p + 1, &p, &gain) && *p == '\0') {
+            rt->reqExp = lines;
+            rt->reqGain = gain;
+            __atomic_store_n(&rt->manualAe, 1u, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&rt->reqExpGen, 1u, __ATOMIC_ACQ_REL);
+            rc = 0;
+        }
+    }
+    IOLockUnlock(rt->ctlLock);
+    return rc;
+}
+
+static int sysctlCamFrame SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+    if (!kauth_cred_issuser(kauth_cred_get())) {
+        return EPERM;
+    }
+    CamP3Runtime *rt = camP3GetRuntime(false);
+    if (!rt) return EAGAIN;
+
+    IOLockLock(rt->frameLock);
+    if (!rt->frameValid || !rt->pubBuf || rt->pubBytes < sizeof(EldenCamFrameHdr)) {
+        IOLockUnlock(rt->frameLock);
+        return EAGAIN;
+    }
+    rt->lastReadNs = camP3NowNs();
+    const uint8_t *buf = rt->pubBuf;
+    const uint32_t bytes = rt->pubBytes;
+    rt->readers++;
+    IOLockUnlock(rt->frameLock);
+
+    const int err = SYSCTL_OUT(req, buf, bytes);
+
+    IOLockLock(rt->frameLock);
+    rt->readers--;
+    IOLockUnlock(rt->frameLock);
+    return err;
+}
+
 } // namespace
+
+SYSCTL_PROC(_kern, OID_AUTO, elden_cam_ctl,
+            CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
+            nullptr, 0, sysctlCamCtl, "A",
+            "camera-ctl");
+
+SYSCTL_PROC(_kern, OID_AUTO, elden_cam_frame,
+            CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
+            nullptr, 0, sysctlCamFrame, "-",
+            "camera-frame");
 
 extern "C" void elden_cam_p2_probe(void)
 {

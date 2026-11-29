@@ -1,6 +1,6 @@
 --- a/bsd/kern/elden_rtc_calibration_policy.h
 +++ b/bsd/kern/elden_rtc_calibration_policy.h
-@@ -174,4 +174,265 @@
+@@ -174,4 +174,64 @@
      *utc = current_utc;
      return true;
  }
@@ -41,9 +41,6 @@
 +}
 +
 +#define ELDEN_RTC_CAL_MAX_COUNTER_SKEW UINT64_C(120)
-+#define ELDEN_RTC_CAL_CF_EPOCH_UNIX UINT64_C(978307200)
-+#define ELDEN_RTC_CAL_FUTURE_DATE_TOLERANCE UINT64_C(300)
-+#define ELDEN_RTC_CAL_CLAMP_BACKOFF UINT64_C(60)
 +
 +static inline bool
 +elden_rtc_cal_counter_sane(bool has_boot_counter, uint32_t boot_counter,
@@ -67,216 +64,17 @@
 +        (elapsed_rtc - elapsed_up) : (elapsed_up - elapsed_rtc);
 +    return diff <= ELDEN_RTC_CAL_MAX_COUNTER_SKEW;
 +}
-+
-+static inline uint64_t
-+elden_bplist_read_be(const uint8_t *p, uint8_t width)
-+{
-+    uint64_t v = 0;
-+    for (uint8_t i = 0; i < width; ++i) {
-+        v = (v << 8) | (uint64_t)p[i];
-+    }
-+    return v;
-+}
-+
-+static inline void
-+elden_bplist_write_be64(uint8_t *p, uint64_t v)
-+{
-+    for (int i = 7; i >= 0; --i) {
-+        p[i] = (uint8_t)(v & 0xFFu);
-+        v >>= 8;
-+    }
-+}
-+
-+/* Pure integer IEEE 754 binary64 decode/encode (zero FP/NEON register usage in kernel). */
-+static inline bool
-+elden_bplist_f64_bits_to_u64(uint64_t bits, uint64_t *sec_out)
-+{
-+    if (!sec_out || (bits >> 63) != 0u) {
-+        return false;
-+    }
-+    uint32_t exp_raw = (uint32_t)((bits >> 52) & 0x7FFu);
-+    if (exp_raw == 0x7FFu) {
-+        return false;
-+    }
-+    if (exp_raw < 1023u) {
-+        *sec_out = 0;
-+        return true;
-+    }
-+    uint32_t exp = exp_raw - 1023u;
-+    if (exp >= 62u) {
-+        *sec_out = UINT64_MAX / 4u;
-+        return true;
-+    }
-+    uint64_t mant = (UINT64_C(1) << 52) | (bits & ((UINT64_C(1) << 52) - 1u));
-+    *sec_out = exp >= 52u ? (mant << (exp - 52u)) : (mant >> (52u - exp));
-+    return true;
-+}
-+
-+static inline uint64_t
-+elden_bplist_u64_to_f64_bits(uint64_t val)
-+{
-+    if (val == 0u) {
-+        return 0u;
-+    }
-+    uint32_t msb = 63u - (uint32_t)__builtin_clzll(val);
-+    uint64_t exp_raw = (uint64_t)(msb + 1023u);
-+    uint64_t mant = msb <= 52u ? (val << (52u - msb)) : (val >> (msb - 52u));
-+    uint64_t frac = mant & ((UINT64_C(1) << 52) - 1u);
-+    return (exp_raw << 52) | frac;
-+}
-+
-+static inline bool
-+elden_bplist_obj_offset(const uint8_t *buf, uint64_t otable_off, uint8_t off_size,
-+    uint64_t num_objs, uint64_t obj_ref, uint64_t *off_out)
-+{
-+    if (obj_ref >= num_objs) {
-+        return false;
-+    }
-+    uint64_t off = elden_bplist_read_be(buf + otable_off + obj_ref * off_size, off_size);
-+    if (off < 8u || off >= otable_off) {
-+        return false;
-+    }
-+    *off_out = off;
-+    return true;
-+}
-+
-+static inline bool
-+elden_bplist_read_count(const uint8_t *buf, uint64_t limit, uint64_t pos,
-+    uint8_t low_nibble, uint64_t *count_out, uint64_t *after_out)
-+{
-+    if (low_nibble < 0x0Fu) {
-+        *count_out = low_nibble;
-+        *after_out = pos;
-+        return true;
-+    }
-+    if (pos >= limit) {
-+        return false;
-+    }
-+    uint8_t int_marker = buf[pos];
-+    if ((int_marker & 0xF0u) != 0x10u) {
-+        return false;
-+    }
-+    uint8_t exp_bytes = int_marker & 0x0Fu;
-+    if (exp_bytes > 3u) {
-+        return false;
-+    }
-+    uint8_t int_len = (uint8_t)(1u << exp_bytes);
-+    if (int_len > limit - pos - 1u) {
-+        return false;
-+    }
-+    *count_out = elden_bplist_read_be(buf + pos + 1u, int_len);
-+    *after_out = pos + 1u + int_len;
-+    return true;
-+}
-+
-+/*
-+ * Locate top-level ASCII dictionary key in a bplist00 buffer; if its 0x33 Date
-+ * value lies more than 300 s ahead of now_utc, clamp those 8 bytes in-place to
-+ * (now_utc - 60) and return true. Leaves healthy or unrecognised plists untouched.
-+ */
-+static inline bool
-+elden_rtc_cal_clamp_bplist_future_date(uint8_t *buf, size_t len, const char *key,
-+    uint32_t now_utc, int64_t *skew_out)
-+{
-+    if (!buf || len < 40u || !key ||
-+        now_utc <= ELDEN_RTC_CAL_CF_EPOCH_UNIX + 3600u ||
-+        memcmp(buf, "bplist00", 8) != 0) {
-+        return false;
-+    }
-+    size_t key_len = strlen(key);
-+    if (key_len == 0u) {
-+        return false;
-+    }
-+    const uint8_t *trailer = buf + (len - 32u);
-+    uint8_t off_size = trailer[6];
-+    uint8_t ref_size = trailer[7];
-+    if ((off_size != 1u && off_size != 2u && off_size != 4u && off_size != 8u) ||
-+        (ref_size != 1u && ref_size != 2u && ref_size != 4u && ref_size != 8u)) {
-+        return false;
-+    }
-+    uint64_t num_objs = elden_bplist_read_be(trailer + 8, 8);
-+    uint64_t top_obj = elden_bplist_read_be(trailer + 16, 8);
-+    uint64_t otable_off = elden_bplist_read_be(trailer + 24, 8);
-+    uint64_t trailer_off = (uint64_t)(len - 32u);
-+    if (num_objs == 0u || num_objs > 4096u || top_obj >= num_objs ||
-+        otable_off < 8u || otable_off >= trailer_off ||
-+        num_objs > (trailer_off - otable_off) / off_size) {
-+        return false;
-+    }
-+
-+    uint64_t root_off = 0;
-+    if (!elden_bplist_obj_offset(buf, otable_off, off_size, num_objs, top_obj, &root_off)) {
-+        return false;
-+    }
-+    uint8_t root_marker = buf[root_off];
-+    if ((root_marker & 0xF0u) != 0xD0u) {
-+        return false;
-+    }
-+    uint64_t dict_cnt = 0, entries_pos = 0;
-+    if (!elden_bplist_read_count(buf, otable_off, root_off + 1u,
-+        root_marker & 0x0Fu, &dict_cnt, &entries_pos) ||
-+        dict_cnt == 0u || dict_cnt > 2048u ||
-+        dict_cnt > (otable_off - entries_pos) / (2u * (uint64_t)ref_size)) {
-+        return false;
-+    }
-+
-+    uint64_t now_cf = (uint64_t)now_utc - ELDEN_RTC_CAL_CF_EPOCH_UNIX;
-+    for (uint64_t i = 0; i < dict_cnt; ++i) {
-+        uint64_t key_ref = elden_bplist_read_be(buf + entries_pos + i * ref_size, ref_size);
-+        uint64_t key_off = 0;
-+        if (!elden_bplist_obj_offset(buf, otable_off, off_size, num_objs, key_ref, &key_off)) {
-+            return false;
-+        }
-+        uint8_t km = buf[key_off];
-+        if ((km & 0xF0u) != 0x50u) {
-+            continue;
-+        }
-+        uint64_t slen = 0, spos = 0;
-+        if (!elden_bplist_read_count(buf, otable_off, key_off + 1u,
-+            km & 0x0Fu, &slen, &spos)) {
-+            continue;
-+        }
-+        if (slen != key_len || slen > otable_off - spos ||
-+            memcmp(buf + spos, key, key_len) != 0) {
-+            continue;
-+        }
-+        uint64_t val_ref = elden_bplist_read_be(
-+            buf + entries_pos + (dict_cnt + i) * ref_size, ref_size);
-+        uint64_t val_off = 0;
-+        if (!elden_bplist_obj_offset(buf, otable_off, off_size, num_objs, val_ref, &val_off) ||
-+            9u > otable_off - val_off || buf[val_off] != 0x33u) {
-+            return false;
-+        }
-+        uint64_t raw_bits = elden_bplist_read_be(buf + val_off + 1u, 8);
-+        uint64_t date_cf = 0;
-+        if (!elden_bplist_f64_bits_to_u64(raw_bits, &date_cf)) {
-+            return false;
-+        }
-+        if (date_cf <= now_cf + ELDEN_RTC_CAL_FUTURE_DATE_TOLERANCE) {
-+            return false;
-+        }
-+        uint64_t clamped_cf = now_cf - ELDEN_RTC_CAL_CLAMP_BACKOFF;
-+        elden_bplist_write_be64(buf + val_off + 1u, elden_bplist_u64_to_f64_bits(clamped_cf));
-+        if (skew_out) {
-+            uint64_t skew_u = date_cf - now_cf;
-+            *skew_out = skew_u > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)skew_u;
-+        }
-+        return true;
-+    }
-+    return false;
-+}
  #endif
 --- a/bsd/kern/elden_rtc_calibration.inc
 +++ b/bsd/kern/elden_rtc_calibration.inc
-@@ -1,5 +1,7 @@
+@@ -1,5 +1,6 @@
  /* SPDX-License-Identifier: BSD-2-Clause-Patent */
  #include <kern/clock.h>
-+#include <kern/kalloc.h>
 +#include <kern/thread_call.h>
  #include <pexpert/boot.h>
  #include <sys/stdio.h>
  #include "elden_rtc_calibration_policy.h"
-@@ -8,6 +10,285 @@
+@@ -8,6 +9,222 @@
  
  static const char elden_rtc_cal_path[] = "/private/var";
  static const char elden_rtc_cal_name[] = ".elden-rtc-offset-v1";
@@ -285,8 +83,6 @@
 +static mount_t elden_rtc_cal_mount = NULL;
 +static thread_call_t elden_rtc_cal_call = NULL;
 +static bool elden_rtc_cal_ready = false;
-+static const char elden_rtc_cal_assetsd_prefs[] =
-+	"/private/var/mobile/Library/Preferences/com.apple.assetsd.plist";
 +static bool elden_rtc_cal_has_active = false;
 +static bool elden_rtc_cal_has_boot_counter = false;
 +static uint32_t elden_rtc_cal_boot_counter = 0;
@@ -349,67 +145,6 @@
 +	elden_rtc_cal_boot_counter = counter;
 +	elden_rtc_cal_boot_uptime_sec = up;
 +	elden_rtc_cal_unlock();
-+}
-+
-+static void
-+elden_rtc_cal_sanitize_future_prefs(mount_t data_mount, uint32_t now_utc)
-+{
-+	if (!data_mount || now_utc < ELDEN_RTC_CAL_EARLIEST ||
-+	    now_utc >= ELDEN_RTC_CAL_END) {
-+		return;
-+	}
-+	vfs_context_t ctx = vfs_context_kernel();
-+	vnode_t vp = NULLVP;
-+	int error = vnode_open(elden_rtc_cal_assetsd_prefs,
-+	    FREAD | FWRITE | O_NOFOLLOW, 0, 0, &vp, ctx);
-+	if (error) {
-+		return;
-+	}
-+	if (vnode_mount(vp) != data_mount || vnode_vtype(vp) != VREG) {
-+		(void)vnode_close(vp, FREAD | FWRITE, ctx);
-+		return;
-+	}
-+	struct vnode_attr va = {0};
-+	VATTR_INIT(&va);
-+	VATTR_WANTED(&va, va_data_size);
-+	VATTR_WANTED(&va, va_nlink);
-+	error = vnode_getattr(vp, &va, ctx);
-+	if (error || !VATTR_IS(&va, va_nlink, 1) ||
-+	    !VATTR_IS_SUPPORTED(&va, va_data_size) ||
-+	    va.va_data_size < 40u || va.va_data_size > 65536u) {
-+		(void)vnode_close(vp, FREAD | FWRITE, ctx);
-+		return;
-+	}
-+	size_t size = (size_t)va.va_data_size;
-+	uint8_t *buf = kalloc_data(size, Z_WAITOK);
-+	if (!buf) {
-+		(void)vnode_close(vp, FREAD | FWRITE, ctx);
-+		return;
-+	}
-+	int resid = (int)size;
-+	error = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)size, 0,
-+	    UIO_SYSSPACE, IO_NOCACHE, vfs_context_ucred(ctx),
-+	    &resid, vfs_context_proc(ctx));
-+	if (!error && resid == 0) {
-+		int64_t skew = 0;
-+		if (elden_rtc_cal_clamp_bplist_future_date(buf, size,
-+		    "PLSyndicationLastUpdateDate", now_utc, &skew)) {
-+			resid = (int)size;
-+			error = vn_rdwr(UIO_WRITE, vp, (caddr_t)buf, (int)size, 0,
-+			    UIO_SYSSPACE, IO_NOCACHE | IO_SYNC | IO_UNIT,
-+			    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
-+			if (!error && resid != 0) {
-+				error = EIO;
-+			}
-+			if (!error) {
-+				error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
-+			}
-+			printf("ELDEN_RTC_CAL: clamped future PLSyndicationLastUpdateDate (+%llds) in com.apple.assetsd.plist status=%d\n",
-+			    (long long)skew, error);
-+		}
-+	}
-+	kfree_data(buf, size);
-+	(void)vnode_close(vp, FREAD | FWRITE, ctx);
 +}
 +
 +static int
@@ -562,7 +297,7 @@
  
  static int
  elden_rtc_cal_check_file(vnode_t file, mount_t data_mount, uint64_t size, vfs_context_t ctx,
-@@ -262,21 +543,35 @@
+@@ -262,21 +479,35 @@
  		printf("ELDEN_RTC_CAL: Data root ownership or mode refused status=%d\n", error);
  		return;
  	}
@@ -601,7 +336,7 @@
  		printf("ELDEN_RTC_CAL: raw counter unavailable\n");
  		return;
  	}
-@@ -286,14 +581,21 @@
+@@ -286,14 +517,21 @@
  	}
  	uint32_t anchor = create ? request.minimum : record.anchor;
  	if (first < anchor) {
@@ -629,7 +364,7 @@
  	}
  	if (elden_rtc_cal_hardware_usable(hardware_utc, floor)) {
  		printf("ELDEN_RTC_CAL: hardware UTC usable\n");
-@@ -303,6 +605,7 @@
+@@ -303,6 +541,7 @@
  	uint32_t utc;
  	if ((create && !elden_rtc_cal_create(&request, counter, floor, &record)) ||
  	    !elden_rtc_cal_resume(&record, counter, floor, &utc)) {
@@ -637,7 +372,7 @@
  		printf("ELDEN_RTC_CAL: offset or record outside bounds counter=%u\n", counter);
  		return;
  	}
-@@ -310,6 +613,7 @@
+@@ -310,6 +549,7 @@
  		const char *stage;
  		error = elden_rtc_cal_save(p, scratch, data_root, data_mount, ctx, &record, &stage);
  		if (error) {
@@ -645,13 +380,10 @@
  			printf("ELDEN_RTC_CAL: record commit refused stage=%s status=%d\n", stage, error);
  			return;
  		}
-@@ -330,6 +634,14 @@
+@@ -330,6 +570,11 @@
  		/* This platform sample is available only with its platform clock setter disabled. */
  		clock_set_calendar_microtime(utc, 0);
  	}
-+	uint32_t effective_utc = (current > utc && current < ELDEN_RTC_CAL_END) ?
-+	    (uint32_t)current : utc;
-+	elden_rtc_cal_sanitize_future_prefs(data_mount, effective_utc);
 +	elden_rtc_cal_lock();
 +	elden_rtc_cal_active = record;
 +	elden_rtc_cal_has_active = true;

@@ -1,6 +1,6 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8883,12 +8883,58 @@
+@@ -8883,12 +8883,59 @@
  		kfree_data(pending.pool, NATIVE_STAGED_APPS_POOL);
  	}
  }
@@ -11,8 +11,9 @@
 +static bool
 +elden_data_store_qualified(void)
 +{
-+	return native_data_persist_first_lba == UINT64_C(10017666) &&
-+	       native_owner_data_seed_size == UINT64_C(978178801664) &&
++	return native_data_persist_first_lba != 0 &&
++	       native_owner_data_seed_size >= (UINT64_C(1) << 30) &&
++	       (native_owner_data_seed_size & UINT64_C(4095)) == 0 &&
 +	       (native_data_persist_state == 2 || native_data_persist_state == 3);
 +}
 +#endif

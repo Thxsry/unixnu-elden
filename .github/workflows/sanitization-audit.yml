@@ -69,7 +69,10 @@ jobs:
           run_test dp-altmode -Idrivers/dp-altmode             drivers/dp-altmode/EldenDpPhy.c drivers/dp-altmode/EldenDpAux.c drivers/dp-altmode/EldenDpLink.c drivers/dp-altmode/tests/test_dp_altmode.c
           run_test camera-p1 -Idrivers/camera             drivers/camera/EldenWl2868c.c drivers/camera/EldenCamCci.c drivers/camera/EldenCamSensor.c drivers/camera/tests/test_camera.c
           run_test camera-p2 -Idrivers/camera-p2 -Idrivers/camera             drivers/camera/EldenCamCci.c drivers/camera-p2/EldenCamModes.c drivers/camera-p2/EldenCamCsiphy.c drivers/camera-p2/EldenCamIfeRdi.c drivers/camera-p2/tests/test_camera_p2.c
+          run_test camera-p3-ring -Idrivers/camera-p3/kernel             drivers/camera-p3/kernel/EldenCamRing.c drivers/camera-p3/kernel/tests/test_camera_ring.c
+          run_test camera-p3-vcm -Idrivers/camera-p3/vcm -Idrivers/camera             drivers/camera/EldenWl2868c.c drivers/camera/EldenCamCci.c drivers/camera-p3/vcm/EldenGt9764.c drivers/camera-p3/vcm/tests/test_gt9764.c
           run_test usbc-host-p1 -Idrivers/usbc-host             drivers/usbc-host/EldenUsbHostHw.c drivers/usbc-host/tests/test_usbc_host.c
           run_test usbc-host-p2 -Idrivers/usbc-host-p2 -Idrivers/usbc-host             drivers/usbc-host/EldenUsbHostHw.c drivers/usbc-host-p2/EldenUsbTypecRole.c drivers/usbc-host-p2/EldenUsbXhciSmmu.c drivers/usbc-host-p2/tests/test_usbc_host_p2.c
           run_test bt-p2-ibs -Idrivers/bluetooth-p2/kernel -Idrivers/bluetooth             drivers/bluetooth-p2/kernel/BtIbs.c drivers/bluetooth-p2/tests/test_bt_ibs.c
+          run_test bt-p2-bridge -Idrivers/bluetooth-p2/kernel -Idrivers/bluetooth             drivers/bluetooth/BtH4.c drivers/bluetooth/BtTlv.c drivers/bluetooth-p2/kernel/BtIbs.c drivers/bluetooth-p2/kernel/BtBridge.c drivers/bluetooth-p2/tests/test_bt_bridge.c
           run_test bt-p2-bluetool -Idrivers/bluetooth-p2/kernel -Idrivers/bluetooth-p2/userland             drivers/bluetooth-p2/userland/elden_bluetool_reply.c drivers/bluetooth-p2/tests/test_bluetool_reply.c

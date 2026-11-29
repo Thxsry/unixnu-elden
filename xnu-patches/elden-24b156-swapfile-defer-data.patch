@@ -82,5 +82,5 @@
 +		printf("ELDEN_SWAP_READY: dir_ok=%d err=%d\n", vm_ok ? 1 : 0, vm_err);
 +	}
  #if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
- 	unsigned tz = 0;
- 	if (!error && PE_parse_boot_argn("elden-tz-shanghai", &tz, sizeof(tz)) && tz == 1) {
+ 	if (!error && elden_data_store_qualified()) {
+ 		elden_rtc_cal_prepare(p, scratch, data_root, data_mount);

@@ -28,7 +28,7 @@ LINUX_ARCHIVE = WIFI_ROOT / 'linux-runtime-export/linux.tar.gz'
 SUPPLICANT_ARCHIVE = WIFI_ROOT / 'wpa_supplicant-2.12.tar.gz'
 BACKPORT_DIR = WIFI_ROOT / 'prepared-peach'
 LLVM_BIN = Path('/opt/homebrew/opt/llvm/bin')
-KERNEL_REF = Path('<ELDEN_REPO>/drivers/.24b156-home-direct.v3/out/elden/ipados-27.2.1-24B156/elden-ufs_ipados27_display/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf')
+KERNEL_REF = Path(os.environ.get('ELDEN_KERNEL_REF', './build/kernel/mach.development.bcm2837.unstripped.noctf'))
 TRIPLE = 'arm64e-apple-ios27.0'
 
 
@@ -812,8 +812,28 @@ def stage_component(out: Path) -> Path:
     assert wmi_txt.count(wmi_wake_target) == 1, 'wmi wow wakeup log target mismatch'
     wmi_txt = wmi_txt.replace(
         wmi_wake_target,
-        '\t\tath12k_info(ab, "wow wakeup host reason %d %s\\n",\n'
-        '\t\t\t    arg->wake_reason, wow_reason(arg->wake_reason));',
+        '\t\tath12k_info(ab, "wow wakeup host reason %d %s vdev=%u flag=0x%x dlen=%u\\n",\n'
+        '\t\t\t    arg->wake_reason, wow_reason(arg->wake_reason),\n'
+        '\t\t\t    le32_to_cpu(param->vdev_id), le32_to_cpu(param->flag),\n'
+        '\t\t\t    le32_to_cpu(param->data_len));',
+        1,
+    )
+    wmi_pf_target = (
+        '\t\t\tath12k_dbg(ab, ATH12K_DBG_WMI, "wow_reason_page_fault len %d\\n",\n'
+        '\t\t\t\t   pf_len);'
+    )
+    assert wmi_txt.count(wmi_pf_target) == 1, 'wmi wow page fault log target mismatch'
+    wmi_txt = wmi_txt.replace(
+        wmi_pf_target,
+        '\t\t\t{\n'
+        '\t\t\t\tchar hx[97];\n'
+        '\t\t\t\tint n = pf_len > 32 ? 32 : pf_len;\n'
+        '\t\t\t\tint pos = 0;\n'
+        '\t\t\t\tfor (int k = 0; k < n && pos + 3 < (int)sizeof(hx); ++k)\n'
+        '\t\t\t\t\tpos += snprintf(hx + pos, sizeof(hx) - pos, "%02x%s", pf_param->data[k], ((k & 3) == 3 && k + 1 < n) ? " " : "");\n'
+        '\t\t\t\thx[pos] = 0;\n'
+        '\t\t\t\tath12k_info(ab, "wow_pg_fault len=%d hex=[%s]\\n", pf_len, hx);\n'
+        '\t\t\t}',
         1,
     )
     # Round 24C4: Pass WMI_WOW_FLAG_SEND_PM_PME (0x2 by default, tunable via elden_wow_enable_flags)
@@ -992,7 +1012,7 @@ def stage_component(out: Path) -> Path:
         'static volatile int g_wifi_pm_suspended;\n'
         'volatile uint32_t elden_wow_enable_flags = 0x2u; /* WMI_WOW_FLAG_SEND_PM_PME */\n'
         'volatile uint32_t elden_wow_extra_events = 0u;\n'
-        'static volatile uint32_t g_wifi_wow_pat_mask = 0x3u; /* bit0=dst_mac(6B), bit1=ipv4_dst(nonQoS+QoS) */\n'
+        'static volatile uint32_t g_wifi_wow_pat_mask = 0x7u; /* bit0=dst_mac(6B), bit1=ipv4_dst(nonQoS+QoS), bit2=magic_pkt */\n'
         'void cfg80211_report_wowlan_wakeup(struct wireless_dev *wdev, struct cfg80211_wowlan_wakeup *wakeup, gfp_t gfp) {\n'
         '  (void)wdev; (void)wakeup; (void)gfp;\n'
         '}\n'
@@ -1064,6 +1084,9 @@ def stage_component(out: Path) -> Path:
         '      pats[npat].pkt_offset = 32;\n'
         '      npat++;\n'
         '    }\n'
+        '    if (pmask & 4u) {\n'
+        '      wowlan.magic_pkt = true;\n'
+        '    }\n'
         '    if (npat > 0) {\n'
         '      wowlan.patterns = pats;\n'
         '      wowlan.n_patterns = npat;\n'
@@ -1073,8 +1096,8 @@ def stage_component(out: Path) -> Path:
         '  wiphy_unlock(g_hw->wiphy);\n'
         '  if (rc == 0) __atomic_store_n(&g_wifi_pm_suspended, 1, __ATOMIC_RELEASE);\n'
         '  struct mhi_controller *mc = ath12k_pci_priv(ar->ab)->mhi_ctrl;\n'
-        '  lx_log(6, "wifi: pm suspend rc=%d sta=%d wow_pat=%d ip4=%08x flg=0x%x ev=0x%x mhi_st=%d M0=%u M2=%u M3=%u wake=%d",\n'
-        '         rc, have_sta ? 1 : 0, wowlan.n_patterns, ip4,\n'
+        '  lx_log(6, "wifi: pm suspend rc=%d sta=%d wow_pat=%d magic=%d ip4=%08x flg=0x%x ev=0x%x mhi_st=%d M0=%u M2=%u M3=%u wake=%d",\n'
+        '         rc, have_sta ? 1 : 0, wowlan.n_patterns, wowlan.magic_pkt ? 1 : 0, ip4,\n'
         '         __atomic_load_n(&elden_wow_enable_flags, __ATOMIC_ACQUIRE),\n'
         '         __atomic_load_n(&elden_wow_extra_events, __ATOMIC_ACQUIRE),\n'
         '         mc ? (int)mc->dev_state : -1, mc ? mc->M0 : 0u, mc ? mc->M2 : 0u, mc ? mc->M3 : 0u,\n'
@@ -1187,10 +1210,13 @@ def build_kernel_runtime(module: Path, out: Path) -> Path:
 
     print(f'[compile] compiling {len(jobs)} C objects for {TRIPLE} ...')
 
+    hot_o2 = set()
+
     def compile_one(job):
         src, obj, extra = job
         raw_obj = raw_dir / obj.name
-        cmd = [clang, '-c', *extra, *flags, str(src), '-o', str(raw_obj)]
+        opt = ['-O2'] if src.name in hot_o2 else []
+        cmd = [clang, '-c', *extra, *flags, *opt, str(src), '-o', str(raw_obj)]
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode:
             raise RuntimeError(f'compile failed ({src}):\n{r.stderr[-4000:]}')
@@ -1202,10 +1228,11 @@ def build_kernel_runtime(module: Path, out: Path) -> Path:
     keep = {
         '_nw_wifi_start', '_nw_wifi_step', '_nw_wifi_stop', '_nw_wifi_stats', '_nw_wifi_set_events',
         '_nw_wifi_scan', '_nw_wifi_scan_frequencies', '_nw_wifi_abort_scan', '_nw_wifi_bss_count', '_nw_wifi_bss_get',
+        '_nw_wifi_supported_channels',
         '_nw_wifi_connect', '_nw_wifi_disconnect', '_nw_wifi_tx', '_nw_wifi_status_get', '_nw_wifi_where',
         '_nw_wifi_power', '_nw_wifi_set_power_save', '_nw_wifi_set_screen_off', '_nw_wifi_pm_stats',
         '_nw_wifi_set_ipv4', '_nw_wifi_pm_config', '_nw_wifi_pm_suspend', '_nw_wifi_pm_resume',
-        '_nw_wifi_tx_packet', '_nw_wifi_tx_packet_csum', '_nw_wifi_supported_channels', '_nw_wifi_link_state', '_nw_wifi_tx_reasons',
+        '_nw_wifi_tx_packet', '_nw_wifi_tx_packet_csum', '_nw_wifi_link_state', '_nw_wifi_tx_reasons',
         '_nw_wifi_buffer_stats_get', '_nw_wifi_buffer_pool_configure', '_nw_wifi_buffer_pool_trim',
         '_nw_wifi_irq_mode', '_nw_wifi_irq_pending', '_nw_wifi_wait_ms', '_nw_wifi_poll',
         '_nw_wifi_control_transport_set', '_nw_wifi_control_attach', '_nw_wifi_control_detach',

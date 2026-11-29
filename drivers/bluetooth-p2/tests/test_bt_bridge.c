@@ -261,6 +261,59 @@ int main(void)
         CHECK(pb_bridge_effective_sleep_ms(0, 1) == 0);
     }
 
+    /* 8. BLE 5.x HCI_LE_Set_Event_Mask (0x2001) expansion (UniXNU/QcaBluetooth#6, 0x0086fa7f) */
+    {
+        Harness h; init_up(&h);
+        const unsigned logs_before = h.logs;
+        /* Type-0 crippled mask 0x000000000000001f -> expanded to 0x000000000086fa7f, logged once */
+        const uint8_t crippled[12] = {
+            PbH4Cmd, 0x01, 0x20, 0x08,
+            0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        };
+        const uint8_t exp_ble5[12] = {
+            PbH4Cmd, 0x01, 0x20, 0x08,
+            0x7f, 0xfa, 0x86, 0x00, 0x00, 0x00, 0x00, 0x00
+        };
+        pb_bridge_write(&h.b, 1u, crippled, sizeof(crippled));
+        CHECK(pb_bridge_step(&h.b) >= 0);
+        CHECK(h.tx_last_len == sizeof(exp_ble5) && memcmp(h.tx_last, exp_ble5, sizeof(exp_ble5)) == 0);
+        CHECK(h.b.le_mask_noted == 1u && h.logs == logs_before + 1u);
+        push_cc(&h, 0x2001, 0);
+        CHECK(pb_bridge_step(&h.b) >= 0 && h.b.pending == 0);
+
+        /* Second call with partial upper bits preserves them and does NOT log again */
+        const uint8_t partial[12] = {
+            PbH4Cmd, 0x01, 0x20, 0x08,
+            0x1f, 0x10, 0x00, 0x00, 0xaa, 0x00, 0x00, 0x55
+        };
+        const uint8_t exp_partial[12] = {
+            PbH4Cmd, 0x01, 0x20, 0x08,
+            0x7f, 0xfa, 0x86, 0x00, 0xaa, 0x00, 0x00, 0x55
+        };
+        pb_bridge_write(&h.b, 1u, partial, sizeof(partial));
+        CHECK(pb_bridge_step(&h.b) >= 0);
+        CHECK(h.tx_last_len == sizeof(exp_partial) && memcmp(h.tx_last, exp_partial, sizeof(exp_partial)) == 0);
+        CHECK(h.logs == logs_before + 1u);
+        push_cc(&h, 0x2001, 0);
+        CHECK(pb_bridge_step(&h.b) >= 0 && h.b.pending == 0);
+
+        /* Fresh connection with already-complete superset mask -> passed untouched, no note */
+        pb_bridge_disconnect(&h.b, 1u);
+        CHECK(pb_bridge_step(&h.b) >= 0);
+        push_cc(&h, PbOpReset, 0);
+        CHECK(pb_bridge_step(&h.b) >= 0);
+        CHECK(pb_bridge_connect(&h.b, 1u, 102) == PbBridgeOk);
+        const unsigned logs_after_reconn = h.logs;
+        const uint8_t full[12] = {
+            PbH4Cmd, 0x01, 0x20, 0x08,
+            0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00
+        };
+        pb_bridge_write(&h.b, 1u, full, sizeof(full));
+        CHECK(pb_bridge_step(&h.b) >= 0);
+        CHECK(h.tx_last_len == sizeof(full) && memcmp(h.tx_last, full, sizeof(full)) == 0);
+        CHECK(h.b.le_mask_noted == 0u && h.logs == logs_after_reconn);
+    }
+
     printf("PASS BtBridge 24B156 Phase 2 tests (%u assertions)\n", checks);
     return 0;
 }

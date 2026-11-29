@@ -13,7 +13,6 @@ struct net_device *nw_cfg80211_primary(void);
 int nw_cfg80211_begin_attempt(void);
 int nw_cfg80211_set_power(int enabled);
 int nw_cfg80211_set_power_save(int enabled, int timeout_ms);
-void nw_cfg80211_set_scan_frequencies(const uint32_t *freqs, size_t count);
 void nw_cfg80211_abort_scan(void);
 int nw_cfg80211_event_begin(struct nw_control_builder *builder, void *bytes, size_t size, unsigned operation, int status);
 int nw_cfg80211_event_send(struct nw_control_builder *builder);

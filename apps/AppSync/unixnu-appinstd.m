@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Lightweight local HTTP/1.1 IPA installer daemon for UniXNU AppSync (24B156).
-// Loopback (127.0.0.1:8080) serves 1-tap on-device Safari/Files.app installs;
-// LAN connections require a random token (made once, kept in /private/var/db) printed to /dev/console each start.
+// HTTP/1.1 IPA installer & diagnostic daemon for UniXNU AppSync (24B156).
+// Bearer token (persisted in /private/var/db/unixnu-appinstd.token, 0600 root-only) is required on BOTH loopback
+// and LAN for all dangerous endpoints (/install, /uninstall, /input, /shot, /reboot-fastboot, /local/*, /pm, /klog, /cam/*).
+// GET /health, loopback POST /relay (capped), and loopback UDP 127.0.0.1:18081 haptics remain accessible.
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
@@ -144,8 +145,7 @@ static const char *kIndexHtml =
     "<p>选择未签名或自签名的 arm64 <code>.ipa</code> 文件，上传并由系统 <code>installd</code> 自动完成签名修复与安装。</p>"
     "<input id='f' type='file' accept='.ipa,application/octet-stream'>"
     "<button id='b'>上传并安装 / Install IPA</button>"
-    "<div id='st'></div><p id='tk'></p></div><script>"
-    "fetch('/token').then(r=>r.json()).then(j=>{if(j.token)document.getElementById('tk').textContent='电脑端令牌 (Mac token): '+j.token;}).catch(()=>{});"
+    "<div id='st'></div></div><script>"
     "const b=document.getElementById('b'),f=document.getElementById('f'),st=document.getElementById('st');"
     "const q=new URLSearchParams(location.search),tok=q.get('token')||'';"
     "b.onclick=()=>{"
@@ -532,12 +532,40 @@ static void *handleClient(void *arg) {
             headers[k] = v;
         }
 
+        // Unauthenticated liveness probe only (zero secrets, zero side effects).
+        if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/health"]) {
+            sendJson(fd, 200, "OK", @{@"ok": @YES, @"service": @"unixnu-appinstd", @"loopback": @(isLoopback)});
+            free(hdrBuf);
+            close(fd);
+            return NULL;
+        }
+
+        // Extract bearer token from X-Token, Authorization: Bearer <token>, or ?token=.
+        NSString *suppliedToken = headers[@"x-token"];
+        if (!suppliedToken.length) {
+            NSString *authHdr = headers[@"authorization"];
+            if (authHdr.length > 7 && [[authHdr substringToIndex:7] caseInsensitiveCompare:@"Bearer "] == NSOrderedSame) {
+                suppliedToken = [[authHdr substringFromIndex:7]
+                    stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            }
+        }
+        if (!suppliedToken.length) {
+            suppliedToken = queryParam(query, @"token");
+        }
+        bool hasValidToken = tokenEquals(suppliedToken.UTF8String);
+
         // Strictly loopback-only /local/* endpoints: ALWAYS reject non-loopback callers with 403
-        // even if they possess a valid LAN X-Token.
+        // even if they possess a valid LAN X-Token, AND require the bearer token even on loopback.
         if ([path isEqualToString:@"/local"] || [path hasPrefix:@"/local/"]) {
             if (!isLoopback) {
                 consoleLog("APPINSTD: blocked non-loopback %s %s", method.UTF8String, path.UTF8String);
                 sendJson(fd, 403, "Forbidden", @{@"ok": @NO, @"error": @"loopback_only"});
+                free(hdrBuf);
+                close(fd);
+                return NULL;
+            }
+            if (!hasValidToken) {
+                sendJson(fd, 401, "Unauthorized", @{@"ok": @NO, @"error": @"missing or invalid X-Token"});
                 free(hdrBuf);
                 close(fd);
                 return NULL;
@@ -574,8 +602,10 @@ static void *handleClient(void *arg) {
             return NULL;
         }
 
-        NSString *suppliedToken = headers[@"x-token"] ?: queryParam(query, @"token");
-        if (!isLoopback && !tokenEquals(suppliedToken.UTF8String)) {
+        // Require bearer token on ALL remaining endpoints (loopback AND LAN), except on-device
+        // loopback POST /relay telemetry writes from EldenGpuSuite (GET /relay still requires token).
+        bool allowLoopbackRelayWrite = (isLoopback && [method isEqualToString:@"POST"] && [path isEqualToString:@"/relay"]);
+        if (!hasValidToken && !allowLoopbackRelayWrite) {
             sendJson(fd, 401, "Unauthorized", @{@"ok": @NO, @"error": @"missing or invalid X-Token"});
             free(hdrBuf);
             close(fd);
@@ -584,19 +614,6 @@ static void *handleClient(void *arg) {
 
         if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/"]) {
             sendResponse(fd, 200, "OK", "text/html; charset=utf-8", kIndexHtml, strlen(kIndexHtml));
-            free(hdrBuf);
-            close(fd);
-            return NULL;
-        }
-        if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/health"]) {
-            sendJson(fd, 200, "OK", @{@"ok": @YES, @"service": @"unixnu-appinstd", @"loopback": @(isLoopback)});
-            free(hdrBuf);
-            close(fd);
-            return NULL;
-        }
-        if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/token"]) {
-            // Reached only from loopback or with the token already (the check above): the on-device page shows it for the Mac.
-            sendJson(fd, 200, "OK", @{@"ok": @YES, @"token": @(gBootToken)});
             free(hdrBuf);
             close(fd);
             return NULL;
@@ -639,14 +656,19 @@ static void *handleClient(void *arg) {
                     sendJson(fd, 400, "Bad Request", @{@"ok": @NO, @"error": @"relay body missing or too large"});
                 } else {
                     pthread_mutex_lock(&gRelayLock);
-                    int out = open(kRelayPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+                    bool relayOk = false;
+                    int out = open(kRelayPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0644);
                     if (out >= 0) {
-                        (void)write(out, body.bytes, body.length);
-                        if (((const char *)body.bytes)[body.length - 1] != '\n') (void)write(out, "\n", 1);
+                        struct stat rst;
+                        if (fstat(out, &rst) == 0 && rst.st_size + (off_t)body.length <= (16LL << 20)) {
+                            (void)write(out, body.bytes, body.length);
+                            if (((const char *)body.bytes)[body.length - 1] != '\n') (void)write(out, "\n", 1);
+                            relayOk = true;
+                        }
                         close(out);
                     }
                     pthread_mutex_unlock(&gRelayLock);
-                    sendJson(fd, out >= 0 ? 200 : 500, out >= 0 ? "OK" : "Internal Server Error", @{@"ok": @(out >= 0)});
+                    sendJson(fd, relayOk ? 200 : 507, relayOk ? "OK" : "Insufficient Storage", @{@"ok": @(relayOk)});
                 }
             } else if ([method isEqualToString:@"GET"]) {
                 unsigned long long since = strtoull(queryParam(query, @"since").UTF8String ?: "0", NULL, 10);

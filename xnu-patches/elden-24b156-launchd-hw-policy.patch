@@ -1,13 +1,14 @@
 --- a/bsd/kern/EldenSystemGpuStart.inc
 +++ b/bsd/kern/EldenSystemGpuStart.inc
-@@ -20,6 +20,124 @@
+@@ -20,6 +20,126 @@
  	return PE_parse_boot_argn("elden-a830-system", &system, sizeof(system)) && system == 232;
  }
  
 +/*
 + * Principled board launchd override policy (writable Data only, zero SystemOS edits,
 + * AMFI/SEP intact): disable hardware-absent daemons that otherwise respawn every 0-10s
-+ * forever because SM8750 lacks FairPlayIOKit/KeyDeliveryIOKit/AppleAVP/SEP and Apple AOP/AOP2.
++ * forever because SM8750 lacks FairPlayIOKit/KeyDeliveryIOKit/AppleAVP/SEP, Apple AOP/AOP2,
++ * and SEP PRNG seed hardware (prngseedd — avoids mutating stock launchd.plist).
 + * Opt-out via boot-arg elden-hw-policy=0.
 + */
 +static void
@@ -23,6 +24,7 @@
 +		"com.apple.lskdd",
 +		"com.apple.fairplayd.A2",
 +		"com.apple.aonsensed",
++		"com.apple.prngseedd",
 +	};
 +	static const char head[] =
 +	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"

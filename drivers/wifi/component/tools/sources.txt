@@ -34,6 +34,7 @@ crypto:aes-omac1.c
 crypto:aes-ctr.c
 crypto:aes-siv.c
 mac80211:main.c
+mac80211:pm.c
 mac80211:driver-ops.c
 mac80211:sta_info.c
 mac80211:scan.c
@@ -108,6 +109,7 @@ ath12k:peer.c
 ath12k:qmi.c
 ath12k:reg.c
 ath12k:wmi.c
+ath12k:wow.c
 ath12k:wifi7/ce.c
 ath12k:wifi7/core.c
 ath12k:wifi7/dp.c

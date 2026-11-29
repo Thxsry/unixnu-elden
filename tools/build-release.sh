@@ -10,10 +10,10 @@
 #   ELDEN_IPSW_DIR         Directory containing decompressed/kernelcache.im4p.decompressed
 #   ELDEN_FW_DIR           Directory containing verified TB322FC vendor firmware blobs
 #   ELDEN_UEFI_FD          Built SILICIUM_UEFI-release-v2.fd (from uefi/ + mu_wide_platforms)
-#   ELDEN_METAL_BUNDLE     Built NativeAdrenoMetal.bundle (v32-bundle)
-#   ELDEN_ABOUT_DIR        Optional built EldenAbout overlay directory
+#   ELDEN_METAL_BUNDLE     Built NativeAdrenoMetal.bundle (v35b-bundle)
+#   ELDEN_ABOUT_DIR        Optional legacy EldenAbout overlay directory (default off: native ADT /product/product-description)
 #   ELDEN_WIFI_OVERLAY     Optional path to wifi-overlay.json
-#   ELDEN_APPSYNC_OVERLAY  Optional path to appsync-overlay.json (masked/loopback-default)
+#   ELDEN_APPSYNC_OVERLAY  Optional path to appsync-overlay.json (v35b hardened token-auth)
 #   ELDEN_GPUADDON         Path to assembled system.gpuaddon (matching kernel SHA-256 pin)
 #   ELDEN_PHASE2_SCRIPTS   Directory containing build_phase2_image.py & verify_phase2_artifact.py
 #   ELDEN_DATA_UUID        Your TB322FC APFS Data volume UUID (never commit real UUIDs)
@@ -180,6 +180,9 @@ DP_MODE="${DP_MODE:-0}"
 SD_MODE="${SD_MODE:-0}"
 SEED_BUMP="${SEED_BUMP:-1}"
 A830_PWR="${A830_PWR:-11}"
+METAL_TABLE="${METAL_TABLE:-0}"
+NO_WALLPAPER_PNG="${NO_WALLPAPER_PNG:-1}"
+NO_ABOUT_OVERLAY="${NO_ABOUT_OVERLAY:-1}"
 
 BT_FIXUP_ARGS=()
 while IFS= read -r line; do
@@ -187,13 +190,17 @@ while IFS= read -r line; do
 done < <(python3 -c 'import json,sys; [print(f["dt_entry"]) for f in json.load(open(sys.argv[1]))["fixups"]]' \
   "${REPO_ROOT}/drivers/bluetooth-p2/bluetoothd-fixups-24b156.json")
 
+# Round 35b: 33/64 text-fixups (6 base + 20 bluetoothd + 7 UX; dropped 5 CallsDialer/CallsAppUI hacks),
+# native stock HEIC wallpapers (--no-wallpaper-png), native ADT product-description, and vmm-hide=<list>.
 PACK_ARGS=(
   --wallpaper-class-d --wide-gpu --display-profile gpu-120 --reserve-dpu-buffer --reserve-audio-dma --gpu-opp 7
   --bt-adt --product-p3
-  --chosen-u32 elden-metal-table=2
+  --chosen-u32 "elden-metal-table=${METAL_TABLE}"
   --chosen-u32 "elden-direct-flip=${DFLIP_MODE}"
   --chosen-u32 "elden-scanout-seed-bump=${SEED_BUMP}"
-  --chosen-u32 elden-ca-debug=16
+  --chosen-u32 "elden-triple-buffer=${TRIPLE_BUF:-1}"
+  --chosen-u32 "elden-a830-dyn=${A830_DYN:-2}"
+  --chosen-u32 "elden-data-wb=${DATA_WB:-1}"
   --chosen-u32 elden-btns=2
   --chosen-u32 elden-audio=3
   --chosen-u32 elden-audio-vol-max=960
@@ -220,8 +227,8 @@ PACK_ARGS=(
   --product-u32 ui-floating-live-app=1
   --product-u32 ui-pinned-app=1
   --product-u32 assistant=1
-  --product-u32 dictation=1
-  --product-u32 offline-dictation=1
+  --product-u32 dictation=0
+  --product-u32 offline-dictation=0
   --product-u32 display-mirroring=1
   --bonded-plugin "$PLUGIN"
   --turnip-sha256 "$(shasum -a 256 "${PLUGIN}/libvulkan_freedreno.dylib" | cut -d' ' -f1)"
@@ -233,11 +240,6 @@ PACK_ARGS=(
   --text-fixup dyld_shared_cache_arm64e.01,40e7308,80048052,c0008052
   --text-fixup dyld_shared_cache_arm64e.01,4009ec0,401af594,00008052
   --text-fixup dyld_shared_cache_arm64e.01,3fb1900,41010054,1f2003d5
-  --text-fixup dyld_shared_cache_arm64e.32,7924eec,e0179f1a,00008052
-  --text-fixup dyld_shared_cache_arm64e.32,781cb08,2810e8f2,8810e8f2
-  --text-fixup dyld_shared_cache_arm64e.32,781cb5c,2810e8f2,8810e8f2
-  --text-fixup dyld_shared_cache_arm64e.32,781cb78,2810e8f2,8810e8f2
-  --text-fixup dyld_shared_cache_arm64e.32,784bfa0,2810e8f2,8810e8f2
   "${BT_FIXUP_ARGS[@]}"
   --text-fixup dyld_shared_cache_arm64e.36,661937c,d5ca5d94,deffff17
   --text-fixup dyld_shared_cache_arm64e.01,3f4d0e4,08060037,1f2003d5
@@ -248,8 +250,13 @@ PACK_ARGS=(
   --text-fixup dyld_shared_cache_arm64e.38,463fd54,082141f9,081541f9
 )
 
+[ "$NO_WALLPAPER_PNG" = "1" ] && PACK_ARGS+=(--no-wallpaper-png)
+if [ "$NO_ABOUT_OVERLAY" = "1" ]; then
+  PACK_ARGS+=(--product-str "product-description=iPad Pro 13-inch (M5)")
+elif [ -n "${ELDEN_ABOUT_DIR:-}" ]; then
+  PACK_ARGS+=(--about-overlay "$ELDEN_ABOUT_DIR")
+fi
 [ -n "${ELDEN_GPUADDON:-}" ] && PACK_ARGS+=(--gallery-addon "$ELDEN_GPUADDON")
-[ -n "${ELDEN_ABOUT_DIR:-}" ] && PACK_ARGS+=(--about-overlay "$ELDEN_ABOUT_DIR")
 [ -n "${ELDEN_WIFI_OVERLAY:-}" ] && PACK_ARGS+=(--wifi-overlay "$ELDEN_WIFI_OVERLAY")
 [ -n "${ELDEN_APPSYNC_OVERLAY:-}" ] && PACK_ARGS+=(--appsync-overlay "$ELDEN_APPSYNC_OVERLAY")
 

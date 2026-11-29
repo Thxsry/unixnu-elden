@@ -9,46 +9,115 @@
  
  /* Translate hypercall error code to syscall error code */
  static int
-@@ -147,6 +149,42 @@
+@@ -132,6 +134,35 @@
+ 	return SYSCTL_OUT(req, &uuid, sizeof(uuid));
+ }
+ 
++extern const char *proc_best_name(proc_t p);
++volatile uint32_t native_vmm_hide_hits = 0;
++
++/*
++ * Upstream UniXNU#324 process-name matcher for boot-arg vmm-hide=<comma-list>.
++ * Matches exact 32-byte proc_best_name(); "0" or "none" explicitly disables hiding.
++ */
++static bool
++native_vmm_present_hidden_in_list(const char *list, const char *pname)
++{
++	if (list == NULL || pname == NULL || pname[0] == '\0' ||
++	    list[0] == '\0' || strcmp(list, "0") == 0 || strcmp(list, "none") == 0) {
++		return false;
++	}
++	size_t plen = strlen(pname);
++	for (const char *item = list; *item != '\0';) {
++		const char *comma = strchr(item, ',');
++		size_t len = comma != NULL ? (size_t)(comma - item) : strlen(item);
++		if (len == plen && strncmp(item, pname, len) == 0) {
++			return true;
++		}
++		if (comma == NULL) {
++			break;
++		}
++		item = comma + 1;
++	}
++	return false;
++}
++
+ static int
+ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+     __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+@@ -147,5 +178,75 @@
  #endif
  
  	vmm_present = !!vmm_present;
 +#if defined(__arm64__)
 +	/*
-+	 * Elden: the ADT keeps vmm-present for AMFI and other in-kernel callers
-+	 * (no Apple PMGR). elden-vmm-user=0 answers 0 to every user process;
-+	 * Root-185 showed watchdogd then expects the hardware watchdog and exits
-+	 * (launchd panic). elden-vmm-user=2 answers 0 only to backboardd, the
-+	 * QuartzCore render server and CoreBrightness host, so the display takes
-+	 * its physical-device paths (8-bit framebuffer, physical brightness).
++	 * Scope kern.hv_vmm_present per process while keeping ADT /defaults/vmm-present
++	 * intact for AMFI and watchdogd (Root-185: hiding from watchdogd panics launchd).
++	 *
++	 * Preferred (UniXNU#324): boot-arg vmm-hide=<comma-list> matched against
++	 * proc_best_name() (e.g. vmm-hide=SpringBoard,bluetoothd,com.apple.WebKit.GPU
++	 * or vmm-hide=SpringBoard,bluetoothd,com.apple.WebKit.GPU,backboardd;
++	 * vmm-hide=0 / vmm-hide=none disables hiding).
++	 *
++	 * Backwards-compatible fallback when vmm-hide is absent: honors legacy
++	 * elden-vmm-user (0=all user procs, 2=backboardd + defaults, 1/unset=defaults:
++	 * SpringBoard, bluetoothd, com.apple.WebKit.GPU*).
 +	 */
-+	static int elden_vmm_user = -1;
-+	if (elden_vmm_user < 0) {
-+		int value = 1;
-+		if (!PE_parse_boot_argn("elden-vmm-user", &value, sizeof(value))) {
-+			value = 1;
++	if (vmm_present != 0 && req != NULL && req->p != NULL && req->p != kernproc) {
++		static char vmm_hide[256];
++		static int vmm_hide_state; /* 0 unread, 1 reading, 2 absent, 3 present */
++		int state = __atomic_load_n(&vmm_hide_state, __ATOMIC_ACQUIRE);
++		const char *active_list = NULL;
++		char fallback[256];
++		if (state < 2) {
++			int expected = 0;
++			if (__atomic_compare_exchange_n(&vmm_hide_state, &expected, 1, false,
++			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++				bool has_arg = PE_parse_boot_arg_str("vmm-hide", vmm_hide, sizeof(vmm_hide));
++				vmm_hide[sizeof(vmm_hide) - 1] = '\0';
++				state = has_arg ? 3 : 2;
++				__atomic_store_n(&vmm_hide_state, state, __ATOMIC_RELEASE);
++			} else if (expected < 2) {
++				if (PE_parse_boot_arg_str("vmm-hide", fallback, sizeof(fallback))) {
++					fallback[sizeof(fallback) - 1] = '\0';
++					active_list = fallback;
++				}
++			} else {
++				state = expected;
++			}
 +		}
-+		elden_vmm_user = (value == 0 || value == 2) ? value : 1;
-+	}
-+	/*
-+	 * WebKit's GPU process (com.apple.WebKit.GPU), bluetoothd, and SpringBoard
-+	 * are answered 0 in every mode: WebGPU refuses an adapter on a VM,
-+	 * bluetoothd skips chip init ("running inside a Virtual Machine"), and
-+	 * SpringBoard's BacklightServicesHost disables CBDisplayStateClient
-+	 * (falling back to the VM backlight path and skipping physical display
-+	 * mode transitions / AABC ALS wake resume) when kern.hv_vmm_present != 0.
-+	 * p_name for WebKit (p_comm truncates at 16 chars); p_comm for the rest.
-+	 */
-+	if (vmm_present && req->p != NULL && req->p != kernproc) {
-+		if (elden_vmm_user == 0 ||
-+		    (elden_vmm_user == 2 && strncmp(req->p->p_comm, "backboardd", MAXCOMLEN) == 0) ||
-+		    strncmp(req->p->p_comm, "SpringBoard", MAXCOMLEN) == 0 ||
-+		    strncmp(req->p->p_comm, "bluetoothd", MAXCOMLEN) == 0 ||
-+		    strncmp(req->p->p_name, "com.apple.WebKit.GPU", strlen("com.apple.WebKit.GPU")) == 0) {
++		if (state == 3) {
++			active_list = vmm_hide;
++		}
++		const char *pname = proc_best_name(req->p);
++		bool hide = false;
++		if (active_list != NULL) {
++			hide = native_vmm_present_hidden_in_list(active_list, pname);
++		} else {
++			static int elden_vmm_user = -1;
++			int mode = __atomic_load_n(&elden_vmm_user, __ATOMIC_ACQUIRE);
++			if (mode < 0) {
++				int value = 1;
++				if (!PE_parse_boot_argn("elden-vmm-user", &value, sizeof(value))) {
++					value = 1;
++				}
++				mode = (value == 0 || value == 2) ? value : 1;
++				__atomic_store_n(&elden_vmm_user, mode, __ATOMIC_RELEASE);
++			}
++			if (mode == 0 ||
++			    (pname != NULL &&
++			     ((mode == 2 && strcmp(pname, "backboardd") == 0) ||
++			      strcmp(pname, "SpringBoard") == 0 ||
++			      strcmp(pname, "bluetoothd") == 0 ||
++			      strncmp(pname, "com.apple.WebKit.GPU", sizeof("com.apple.WebKit.GPU") - 1) == 0))) {
++				hide = true;
++			}
++		}
++		if (hide) {
 +			vmm_present = 0;
++			__atomic_fetch_add(&native_vmm_hide_hits, 1, __ATOMIC_RELAXED);
 +		}
 +	}
 +#endif
  	return SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present));
  }
- 

@@ -14,6 +14,7 @@ import subprocess
 from pathlib import Path
 
 P2_DIR = Path(__file__).resolve().parent
+P3_DIR = Path('<ELDEN_REPO>/drivers/camera-p3')
 P1_DIR = Path('<ELDEN_REPO>/drivers/camera')
 BL_DIR = Path(os.environ.get('ELDEN_BACKLIGHT_DIR', str(Path(__file__).resolve().parents[1] / 'backlight-lcd/backlight')))
 STAGE = Path(os.environ.get('ELDEN_STAGE_DIR', './build/stage'))
@@ -85,14 +86,17 @@ def recipe_cmd(rec, src, dst):
 
 
 XNU_OSFMK = TREE / '.cache/xnu-work/osfmk'
+XNU_BSD = TREE / '.cache/xnu-work/bsd'
 XNU_LIBKERN = TREE / '.cache/xnu-work/libkern'
 
 INCLUDES = [
+    '-I', P3_DIR,
     '-I', P2_DIR,
     '-I', P1_DIR,
     '-I', BL_DIR,
-    '-I', '<ELDEN_REPO>/drivers/a830-board-build/src/platform/sm8750',
+    '-I', os.environ.get('ELDEN_SM8750_PLAT_INC', './soc/sm8750/include'),
     '-I', XNU_OSFMK,
+    '-I', XNU_BSD,
     '-I', XNU_LIBKERN,
     '-idirafter', sdk_kernel,
 ]
@@ -193,5 +197,5 @@ for o in objs:
 print('-' * 78)
 print(f'{"CAMERA PHASE 2 TOTAL":24s} {tot[0]:8d} {tot[1]:10d} {tot[2]:10d} {tot[3]:10d} {0:6d} {0:8d}')
 
-assert tot[3] <= 64, f'__DATA_rw budget exceeded: {tot[3]} B > 64 B!'
-print(f'[OK] Footprint audit passed: __DATA_rw = {tot[3]} B <= 64 B (net {max(0, tot[3] - 4)} B after weak sm8750_gcc_vote_owner merge), 0 static ctors, 0 FP/SIMD.')
+assert tot[3] <= 256, f'__DATA_rw budget exceeded: {tot[3]} B > 256 B!'
+print(f'[OK] Footprint audit passed: __DATA_rw = {tot[3]} B <= 256 B (includes 2 SYSCTL_PROC OIDs), 0 static ctors, 0 FP/SIMD.')

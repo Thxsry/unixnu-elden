@@ -56,14 +56,6 @@ static bool cipher_supported(struct wiphy *wiphy, u32 cipher) {
   for (int i = 0; i < wiphy->n_cipher_suites; i++) if (wiphy->cipher_suites[i] == cipher) return true;
   return false;
 }
-static u32 pending_scan_freqs[32];
-static unsigned pending_scan_freq_count;
-void nw_cfg80211_set_scan_frequencies(const uint32_t *freqs, size_t count) {
-  if (!freqs || !count) { pending_scan_freq_count = 0; return; }
-  if (count > 32) count = 32;
-  memcpy(pending_scan_freqs, freqs, count * sizeof(u32));
-  pending_scan_freq_count = count;
-}
 void nw_cfg80211_abort_scan(void) {
   if (!primary || !primary->ieee80211_ptr) return;
   struct cfg80211_registered_device *rdev = wiphy_to_rdev(primary->ieee80211_ptr->wiphy);
@@ -104,25 +96,11 @@ static int scan(struct cfg80211_registered_device *rdev, const struct nw_control
     if (!(channel->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ)))
       request->req.channels[request->req.n_channels++] = channel;
   }
-  if (!freq_bytes && pending_scan_freq_count) {
-    unsigned want = pending_scan_freq_count;
-    pending_scan_freq_count = 0;
-    for (unsigned i = 0; i < want && request->req.n_channels < channels; i++) {
-      struct ieee80211_channel *channel = ieee80211_get_channel(wiphy, pending_scan_freqs[i]);
-      if (!channel || (channel->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ)))
-        continue;
-      bool dup = false;
-      for (unsigned j = 0; j < request->req.n_channels; j++)
-        if (request->req.channels[j] == channel) { dup = true; break; }
-      if (!dup) request->req.channels[request->req.n_channels++] = channel;
-    }
-  }
-  const bool explicit_chans = freq_bytes != 0 || request->req.n_channels != 0;
   for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {
     struct ieee80211_supported_band *supported = wiphy->bands[band];
     if (!supported) continue;
     request->req.rates[band] = (1U << supported->n_bitrates) - 1;
-    if (explicit_chans) continue;
+    if (freq_bytes) continue;
     for (unsigned i = 0; i < supported->n_channels; i++) {
       struct ieee80211_channel *ch = &supported->channels[i];
       if (ch->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ)) continue;
@@ -157,8 +135,9 @@ static int snapshot_build(struct cfg80211_registered_device *rdev) {
   list_for_each_entry(entry, &rdev->bss_list, list) {
     const struct cfg80211_bss_ies *ies = rcu_dereference(entry->pub.ies);
     if (!ies || !entry->pub.channel) continue;
-    if (count == 256 || ies->len > 7800 || memory + sizeof(struct bss_snapshot) + ies->len + 192 > 512 * 1024) {
-      result = -ENOBUFS; break;
+    if (ies->len > 7800) continue;
+    if (count == 512 || memory + sizeof(struct bss_snapshot) + ies->len + 192 > 1024 * 1024) {
+      break;
     }
     struct bss_snapshot *item = kmalloc(sizeof(*item) + ies->len + 192, GFP_ATOMIC);
     if (!item) { result = -ENOMEM; break; }
@@ -206,11 +185,18 @@ static struct cfg80211_bss *find_bss(struct cfg80211_registered_device *rdev, co
 }
 static int authenticate(struct cfg80211_registered_device *rdev, const struct nw_control_view *request) {
   uint32_t auth, local = 0;
+  size_t auth_data_len = 0;
+  const u8 *auth_data = nw_control_get(request, NW_CONTROL_ATTR_AUTH_DATA, &auth_data_len);
   if (!rdev->ops->auth) return -EOPNOTSUPP;
-  if (nw_control_get_u32(request, NW_CONTROL_ATTR_AUTH_TYPE, &auth) || auth != NL80211_AUTHTYPE_OPEN_SYSTEM) return -EINVAL;
+  if (nw_control_get_u32(request, NW_CONTROL_ATTR_AUTH_TYPE, &auth) ||
+      (auth != NL80211_AUTHTYPE_OPEN_SYSTEM && auth != NL80211_AUTHTYPE_SAE)) return -EINVAL;
   nw_control_get_u32(request, NW_CONTROL_ATTR_LOCAL_ONLY, &local);
+  if (auth == NL80211_AUTHTYPE_OPEN_SYSTEM && (auth_data || auth_data_len)) return -EINVAL;
+  if (auth == NL80211_AUTHTYPE_SAE && !local && (!auth_data || auth_data_len < 4 || auth_data_len > 4096)) return -EINVAL;
   if (local) return 0; /* cfg80211 no longer tracks local authentication state. */
-  struct cfg80211_auth_request auth_request = { .auth_type = auth, .link_id = -1 };
+  struct cfg80211_auth_request auth_request = {
+    .auth_type = auth, .link_id = -1, .auth_data = auth_data, .auth_data_len = auth_data_len
+  };
   auth_request.bss = find_bss(rdev, request);
   if (!auth_request.bss) return -ENOENT;
   auth_request.ie = nw_control_get(request, NW_CONTROL_ATTR_IE, &auth_request.ie_len);
@@ -220,20 +206,27 @@ static int authenticate(struct cfg80211_registered_device *rdev, const struct nw
 }
 static int associate(struct cfg80211_registered_device *rdev, const struct nw_control_view *request) {
   if (!rdev->ops->assoc) return -EOPNOTSUPP;
-  uint32_t pairwise, group, akm, mfp;
+  uint32_t pairwise, group, akm, mfp, wpa_versions = 0;
   if (nw_control_get_u32(request, NW_CONTROL_ATTR_PAIRWISE_CIPHER, &pairwise) ||
       nw_control_get_u32(request, NW_CONTROL_ATTR_GROUP_CIPHER, &group) ||
       nw_control_get_u32(request, NW_CONTROL_ATTR_AKM, &akm) ||
       nw_control_get_u32(request, NW_CONTROL_ATTR_MFP, &mfp) || mfp > 1) return -EINVAL;
+  const uint32_t valid_versions = NL80211_WPA_VERSION_1 | NL80211_WPA_VERSION_2 | NL80211_WPA_VERSION_3;
+  if (!nw_control_get_u32(request, NW_CONTROL_ATTR_WPA_VERSIONS, &wpa_versions)) {
+    if ((wpa_versions & ~valid_versions) || (pairwise ? !wpa_versions : wpa_versions != 0)) return -EINVAL;
+  } else {
+    wpa_versions = pairwise ? NL80211_WPA_VERSION_2 : 0;
+  }
   if ((pairwise && !cipher_supported(&rdev->wiphy, pairwise)) ||
       (group && !cipher_supported(&rdev->wiphy, group)) ||
-      (akm && akm != WLAN_AKM_SUITE_PSK && akm != WLAN_AKM_SUITE_PSK_SHA256)) return -EOPNOTSUPP;
+      (akm && akm != WLAN_AKM_SUITE_PSK && akm != WLAN_AKM_SUITE_PSK_SHA256 && akm != WLAN_AKM_SUITE_SAE))
+    return -EOPNOTSUPP;
   struct cfg80211_assoc_request assoc_request = { .link_id = -1, .use_mfp = mfp };
   assoc_request.bss = find_bss(rdev, request);
   if (!assoc_request.bss) return -ENOENT;
   assoc_request.ie = nw_control_get(request, NW_CONTROL_ATTR_IE, &assoc_request.ie_len);
   assoc_request.prev_bssid = span(request, NW_CONTROL_ATTR_PREVIOUS_BSSID, ETH_ALEN);
-  assoc_request.crypto.wpa_versions = pairwise ? NL80211_WPA_VERSION_2 : 0;
+  assoc_request.crypto.wpa_versions = wpa_versions;
   assoc_request.crypto.cipher_group = group;
   if (pairwise) { assoc_request.crypto.n_ciphers_pairwise = 1; assoc_request.crypto.ciphers_pairwise[0] = pairwise; }
   if (akm) { assoc_request.crypto.n_akm_suites = 1; assoc_request.crypto.akm_suites[0] = akm; }
@@ -430,7 +423,6 @@ static void closed(void *unused, uint64_t session) {
 int nw_cfg80211_begin_attempt(void) {
   if (!owner || !primary) return -ENOTCONN;
   if (!radio_enabled) return -ERFKILL;
-  pending_scan_freq_count = 0;
   rtnl_lock(); dev_close(primary); generation++; snapshot_free();
   int result = dev_open(primary, NULL); rtnl_unlock();
   return result;
@@ -452,7 +444,6 @@ int nw_cfg80211_set_power(int enabled) {
   if (!primary) return -ENODEV;
   if (radio_enabled == !!enabled && (!enabled || netif_running(primary))) return 0;
   rtnl_lock();
-  pending_scan_freq_count = 0;
   if (!enabled) { radio_enabled = false; dev_close(primary); }
   generation++; snapshot_free();
   int result = enabled ? dev_open(primary, NULL) : 0;

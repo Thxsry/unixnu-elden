@@ -161,10 +161,10 @@ static void test_sensor_modes_s5kjns_and_gc08a8(void)
     assert(rear_full->csiphy_id == 3u && rear_full->silicon_verified);
     assert(rear_full->reset_seq16_count == 6u);
     assert(rear_full->init_seq16_count == 42u);
-    assert(rear_full->mode_seq16_count == 277u);
+    assert(rear_full->mode_seq16_count == 278u);
 
     assert(elden_cam_mode_apply(&cci, rear_full, mock_cci_delay, &hw) == 0);
-    /* Reset(6) + Init(42) + Mode(277) + Exposure(page+gh+hi+lo+gh=5) + Gain(5) = 335 writes. */
+    /* Reset(6) + Init(42) + Mode(278) + Atomic(page+gh+vts2+exp2+gain2+gh=9) = 335 writes. */
     assert(hw.log_count == 335u);
     assert(hw.total_delay_us >= ELDEN_S5KJNS_RESET_DELAY_US);
     assert(hw.log[0].addr7 == ELDEN_S5KJNS_I2C_ADDR);
@@ -221,7 +221,7 @@ static void test_sensor_modes_s5kjns_and_gc08a8(void)
     assert(front_full->csiphy_id == 4u && front_full->silicon_verified);
     assert(front_full->init_seq8_count == 265u && front_full->mode_seq8_count == 173u);
     assert(elden_cam_mode_apply(&cci, front_full, mock_cci_delay, &hw) == 0);
-    /* Init(265) + Mode(173) + Exposure(gh+hi+lo+gh=4) + Gain(4) = 446 writes. */
+    /* Init(265) + Mode(173) + Atomic(gh+vts2+exp2+gain2+gh=8) = 446 writes. */
     assert(hw.log_count == 446u);
     assert(hw.log[0].addr7 == ELDEN_GC08A8_I2C_ADDR && hw.log[0].val_bytes == 1u);
     assert(elden_cam_mode_set_stream(&cci, front_full, true) == 0);

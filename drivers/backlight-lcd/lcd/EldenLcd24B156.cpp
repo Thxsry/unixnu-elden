@@ -92,6 +92,7 @@ static EldenBacklight backlight;
 static bool initialSampled, mapped, qualified, backlightPublished;
 static bool panelSleeping;
 static uint16_t savedLevel;
+static uint16_t lastAppliedLevel = 0xffffu;
 static volatile uint32_t pendingLevel;
 static uint32_t levelWrites, deferredLevelWrites;
 
@@ -500,6 +501,7 @@ static void handlePmRequest(unsigned lcdMode, unsigned dsiMode, EldenLcdPm::Requ
         if (panelSleeping)
             return;
         panelSleeping = true;
+        lastAppliedLevel = 0xffffu;
         // 0. Quiesce NT36536 TDDI touch BEFORE DSI 0x28/0x10 (Sleep In drops TDDI touch SRAM).
         elden_touch_suspend(dsiMode);
         // 1. Disable AW99706 LED output (0x0d = 0x78), keeping GPIO88 HWEN=1.
@@ -610,6 +612,8 @@ static void handlePmRequest(unsigned lcdMode, unsigned dsiMode, EldenLcdPm::Requ
                 IOLog("ELDEN_LCD mode=%u source=pm-wake op=on result=%d target=%u level=%u enabled=%u settled=%u\n",
                       lcdMode, rc, unsigned(savedLevel), unsigned(reading.level), unsigned(reading.enabled),
                       unsigned(diag.settled_attempted));
+                if (rc == 0)
+                    lastAppliedLevel = reading.level ? reading.level : savedLevel;
                 if (rc == 0 && backlightPublished &&
                     !(__atomic_load_n(&pendingLevel, __ATOMIC_ACQUIRE) & (1u << 31)))
                     elden_backlight_service_sync_level(reading.level ? reading.level : savedLevel);
@@ -691,12 +695,20 @@ static void runWorker(thread_call_param_t, thread_call_param_t)
                       d, unsigned(target), unsigned(savedLevel));
             }
         } else if (mapped && qualified && !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) {
+            if (target == lastAppliedLevel) {
+                if ((__atomic_load_n(&pendingLevel, __ATOMIC_ACQUIRE) & (1u << 31)) ||
+                    __atomic_load_n(&pending, __ATOMIC_ACQUIRE) != EldenLcdPm::None)
+                    scheduleWorker();
+                return;
+            }
             auto wait = [](void *, unsigned delayMs) {
                 IOSleep(delayMs);
                 return !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE);
             };
             EldenBacklightReading reading = {};
             const int rc = elden_24b156_backlight_set_level(&backlight, target, &reading, wait, nullptr);
+            if (rc == 0)
+                lastAppliedLevel = target;
             const auto &diag = backlight.diagnostics;
             const uint32_t n = ++levelWrites;
             if (rc != 0 || diag.settled_attempted) {
