@@ -23,6 +23,7 @@ HARNESS_HEADERS = {
     'IOKit/IOService.h': r'''#pragma once
 #include <cstddef>
 #include <cstdint>
+#include <new>
 
 using IOReturn = int;
 using IOOptionBits = unsigned;
@@ -35,11 +36,26 @@ constexpr IOReturn kIOReturnBadArgument = -536870206;
 constexpr IOReturn kIOReturnUnsupported = -536870201;
 constexpr IOReturn kIOReturnIOError = -536870186;
 
+extern size_t gLiveOsObjects;
+
 class OSSymbol;
 class OSObject {
 public:
   virtual ~OSObject() = default;
   virtual void release() { delete this; }
+  static void *operator new(size_t n) {
+    void *p = ::operator new(n);
+    ++gLiveOsObjects;
+    return p;
+  }
+  static void operator delete(void *p) noexcept {
+    if (p) --gLiveOsObjects;
+    ::operator delete(p);
+  }
+  static void operator delete(void *p, size_t) noexcept {
+    if (p) --gLiveOsObjects;
+    ::operator delete(p);
+  }
 };
 
 #define OSDeclareDefaultStructors(cls)
@@ -51,6 +67,10 @@ class OSData : public OSObject {
   size_t len_;
 public:
   OSData(const void *p, size_t n) : ptr_(static_cast<const uint8_t *>(p)), len_(n) {}
+  void reset(const void *p, size_t n) {
+    ptr_ = static_cast<const uint8_t *>(p);
+    len_ = n;
+  }
   size_t getLength() const { return len_; }
   const void *getBytesNoCopy() const { return ptr_; }
 };
@@ -269,6 +289,8 @@ size_t gCcClearIvCount = 0;
 size_t gKeyExpandCalls = 0;
 bool gInjectMallocFail = false;
 size_t gLiveAllocs = 0;
+size_t gLiveOsObjects = 0;
+size_t gLiveEvpCtxs = 0;
 IOReturn gInjectPrepareFailCount = 0;
 int gPrepareCountdown = 0;
 bool gInjectReadShort = false;
@@ -295,7 +317,10 @@ IORegistryEntry *IORegistryEntry::fromPath(const char *path, const IORegistryPla
 
 OSObject *IORegistryEntry::getProperty(const char *key) const {
   if (std::strcmp(key, "unique-chip-id") != 0 || gChipIdBytes.empty()) return nullptr;
-  return new OSData(gChipIdBytes.data(), gChipIdBytes.size());
+  // Real IOKit getProperty() returns a non-retained pointer owned by the registry entry.
+  static OSData sChipIdProp(nullptr, 0);
+  sChipIdProp.reset(gChipIdBytes.data(), gChipIdBytes.size());
+  return &sChipIdProp;
 }
 
 void IOService::setProperty(const char *key, bool val) {
@@ -370,6 +395,7 @@ static bool ref_aes_cbc(bool encrypt, const unsigned char *key, size_t key_len,
 
   EVP_CIPHER_CTX *cctx = EVP_CIPHER_CTX_new();
   if (!cctx) return false;
+  ++gLiveEvpCtxs;
   int ok = encrypt
     ? EVP_EncryptInit_ex(cctx, cipher, nullptr, key, iv)
     : EVP_DecryptInit_ex(cctx, cipher, nullptr, key, iv);
@@ -387,6 +413,7 @@ static bool ref_aes_cbc(bool encrypt, const unsigned char *key, size_t key_len,
       : EVP_DecryptFinal_ex(cctx, out + outl1, &outl2);
   }
   EVP_CIPHER_CTX_free(cctx);
+  --gLiveEvpCtxs;
   return ok == 1 && static_cast<size_t>(outl1 + outl2) == bytes;
 }
 
@@ -395,6 +422,7 @@ void SHA256_Init(SHA256_CTX *ctx) {
   std::memset(ctx->opaque, 0, sizeof(ctx->opaque));
   EVP_MD_CTX *m = EVP_MD_CTX_new();
   assert(m != nullptr);
+  ++gLiveEvpCtxs;
   assert(EVP_DigestInit_ex(m, EVP_sha256(), nullptr) == 1);
   std::memcpy(ctx->opaque, &m, sizeof(m));
 }
@@ -411,6 +439,7 @@ void SHA256_Final(unsigned char digest[SHA256_DIGEST_LENGTH], SHA256_CTX *ctx) {
   unsigned int dlen = 0;
   assert(EVP_DigestFinal_ex(m, digest, &dlen) == 1 && dlen == SHA256_DIGEST_LENGTH);
   EVP_MD_CTX_free(m);
+  --gLiveEvpCtxs;
   std::memset(ctx->opaque, 0, sizeof(ctx->opaque));
 }
 
@@ -418,12 +447,14 @@ static void ref_sha256_two(const void *a, size_t alen, const void *b, size_t ble
                            unsigned char digest[SHA256_DIGEST_LENGTH]) {
   EVP_MD_CTX *m = EVP_MD_CTX_new();
   assert(m != nullptr);
+  ++gLiveEvpCtxs;
   assert(EVP_DigestInit_ex(m, EVP_sha256(), nullptr) == 1);
   if (alen) assert(EVP_DigestUpdate(m, a, alen) == 1);
   if (blen) assert(EVP_DigestUpdate(m, b, blen) == 1);
   unsigned int dlen = 0;
   assert(EVP_DigestFinal_ex(m, digest, &dlen) == 1 && dlen == SHA256_DIGEST_LENGTH);
   EVP_MD_CTX_free(m);
+  --gLiveEvpCtxs;
 }
 
 #elif SOFTWARE_AES_TEST_BACKEND == 3
@@ -1111,7 +1142,7 @@ int main() {
   }
 
   provider->release();
-  assert(gLiveAllocs == 0 && gActivePrepares == 0);
+  assert(gLiveAllocs == 0 && gActivePrepares == 0 && gLiveOsObjects == 0 && gLiveEvpCtxs == 0);
   std::printf("PASS: SoftwareAES full host ASan/UBSan suite (backend=%s)\n", SOFTWARE_AES_BACKEND_NAME);
   return 0;
 }
