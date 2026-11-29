@@ -1,17 +1,63 @@
 --- a/bsd/kern/EldenSystemGpuStart.inc
 +++ b/bsd/kern/EldenSystemGpuStart.inc
-@@ -20,6 +20,126 @@
+@@ -20,6 +20,175 @@
  	return PE_parse_boot_argn("elden-a830-system", &system, sizeof(system)) && system == 232;
  }
  
++/* Remove <key>com.apple.fairplayd.A2</key> + <true/>/<false/> from XML plist <dict>. */
++static __attribute__((noinline, minsize)) unsigned
++elden_plist_remove_bool_entry(char *buf, size_t *lenp)
++{
++	static const char needle[] = "<key>com.apple.fairplayd.A2</key>";
++	unsigned removed = 0;
++	size_t len = *lenp;
++	for (unsigned iter = 0; iter < 8; ++iter) {
++		char *key = strnstr(buf, needle, len);
++		if (key == NULL) {
++			break;
++		}
++		char *start = key;
++		while (start > buf && (start[-1] == ' ' || start[-1] == '\t')) {
++			--start;
++		}
++		char *end = buf + len;
++		char *cur = key + (sizeof(needle) - 1);
++		while (cur < end && (*cur == ' ' || *cur == '\t' || *cur == '\r' || *cur == '\n')) {
++			++cur;
++		}
++		size_t rem = (size_t)(end - cur);
++		if (rem < 7 || cur[0] != '<' || (cur[1] != 't' && cur[1] != 'f')) {
++			break;
++		}
++		char *gt = strnstr(cur, "/>", rem < 10 ? rem : 10);
++		if (gt == NULL) {
++			break;
++		}
++		cur = gt + 2;
++		while (cur < end && (*cur == ' ' || *cur == '\t' || *cur == '\r')) {
++			++cur;
++		}
++		if (cur < end && *cur == '\n') {
++			++cur;
++		}
++		size_t tail_len = (size_t)(end - cur);
++		memmove(start, cur, tail_len + 1);
++		len = (size_t)(start - buf) + tail_len;
++		++removed;
++	}
++	*lenp = len;
++	return removed;
++}
++
 +/*
 + * Principled board launchd override policy (writable Data only, zero SystemOS edits,
 + * AMFI/SEP intact): disable hardware-absent daemons that otherwise respawn every 0-10s
-+ * forever because SM8750 lacks FairPlayIOKit/KeyDeliveryIOKit/AppleAVP/SEP, Apple AOP/AOP2,
-+ * and SEP PRNG seed hardware (prngseedd — avoids mutating stock launchd.plist).
-+ * Opt-out via boot-arg elden-hw-policy=0.
++ * forever because SM8750 lacks KeyDeliveryIOKit/AppleAVP/SEP, Apple AOP/AOP2, and SEP PRNG
++ * seed hardware (prngseedd — avoids mutating stock launchd.plist). FairPlayIOKit is now
++ * prelinked natively, so com.apple.fairplayd.A2 is actively scrubbed from persistent
++ * disabled.plist on boot to re-enable stock fairplayd.A2. Opt-out via elden-hw-policy=0.
 + */
-+static void
++static __attribute__((minsize)) void
 +elden_launchd_hw_policy(proc_t p, user_addr_t scratch)
 +{
 +	unsigned enabled = 1;
@@ -22,7 +68,6 @@
 +	}
 +	static const char *const jobs[] = {
 +		"com.apple.lskdd",
-+		"com.apple.fairplayd.A2",
 +		"com.apple.aonsensed",
 +		"com.apple.prngseedd",
 +	};
@@ -36,7 +81,7 @@
 +	static const char marker[] = "/private/var/db/com.apple.xpc.launchd/disabled.migrated";
 +	char buf[2048];
 +	size_t len = 0;
-+	unsigned merged = 0;
++	unsigned merged = 0, reenabled = 0;
 +	int error = 0, fd = -1;
 +	int32_t result = 0;
 +
@@ -62,6 +107,7 @@
 +				len = (size_t)(end - buf);
 +				buf[len] = 0;
 +				merged = 1;
++				reenabled = elden_plist_remove_bool_entry(buf, &len);
 +			}
 +		}
 +	}
@@ -120,6 +166,9 @@
 +			error = me;
 +		}
 +	}
++	if (reenabled) {
++		printf("ELDEN-LAUNCHD-POLICY: reenabled=%u (com.apple.fairplayd.A2)\n", reenabled);
++	}
 +	printf("ELDEN-LAUNCHD-POLICY: disabled=%u merged=%u bytes=%zu status=%d\n",
 +	    (unsigned)(sizeof(jobs) / sizeof(jobs[0])), merged, len, error);
 +}
@@ -127,7 +176,7 @@
  static void
  elden_gpu_system_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  {
-@@ -126,6 +217,7 @@
+@@ -126,6 +284,7 @@
  		}
  		printf("ELDEN-WIFI-ADDON: xpc=%d/%d bin=%d/%d gestalt=%d\n",
  		    xpc_stage, xpc_status, bin_stage, bin_status, native_gestalt_cache_status);

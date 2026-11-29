@@ -65,7 +65,7 @@ python3 tools/gen-firmware-headers.py   --aw88461-acf "$ELDEN_FW_DIR/aw882xx_acf
 
 1. Stage XNU with the 114-patch `xnu-patches/arm64e-console-series` plus `xnu-patches/release/0001-release-xnu-compat.patch` and `0002-offline-reboot-and-keepalive.patch`.
 2. Compile `drivers/adreno830/` (`libEldenAdreno830Metal.a`), `drivers/wifi/` (`libEldenAth12kPeach-24b156.a`), and `drivers/build-elden-buttons-audio-24b156.py` (Buttons + Audio + Sensors + Haptics + Bluetooth + USB-Host + Camera P1/P2/P3 + DP + microSD).
-3. Run [`tools/build-release.sh`](../tools/build-release.sh) (test inputs first with `--dry-run`), which invokes UniXNU `defconfig` → `build kernel` (`XNU_KERNEL_CONFIG=RELEASE`) → `prelink` (54-kext USB-Host + `com.apple.filesystems.lifs`, `missing=0`) → `tools/pack_elden_system_gpu.py` (33/64 text-fixups + `--no-wallpaper-png` + `/product` flags + `vmm-hide=<list>` + `unixnu.toml` `timeout = 2`) → `build_phase2_image.py` and enforces the `<= 100,663,296` B (96 MiB) `boot_a` limit.
+3. Run [`tools/build-release.sh`](../tools/build-release.sh) (test inputs first with `--dry-run`), which invokes UniXNU `defconfig` → `build kernel` (`XNU_KERNEL_CONFIG=RELEASE`, `--local-module SoftwareAES=drivers/software-aes`, `--local-module XnuPrelink=kits/XnuPrelink`) → `prelink` (55-kext USB-Host + `lifs` + `com.apple.driver.FairPlayIOKit`, `missing=0`, `stubbed=5`) → `tools/pack_elden_system_gpu.py` (33/64 text-fixups + `--no-wallpaper-png` + `/product` flags + ADT `/chosen/vmm-hide=<list>` + `unixnu.toml` with `elden-software-aes=1` and `timeout = 2`) → `build_phase2_image.py` and enforces the `<= 100,663,296` B (96 MiB) `boot_a` limit.
 
 ## 7. Build Optional Companion Apps (`apps/`)
 

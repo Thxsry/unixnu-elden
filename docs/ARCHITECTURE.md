@@ -13,7 +13,7 @@ Qualcomm ABL (Fastboot / boot_a <= 96 MiB)
         │     └── DarwinBoot (ADT assembly, DRAM window + outside-memory adoption, AppOS loader)
         └── Embedded FAT32 Payload (payload.img)
               ├── EFI/UniXNU/unixnu.toml (timeout = 2)
-              ├── Payloads/kernel.macho (RELEASE_ARM64_BCM2837 prelinked 54-kext MH_FILESET)
+              ├── Payloads/kernel.macho (RELEASE_ARM64_BCM2837 prelinked 55-kext MH_FILESET: +FairPlayIOKit)
               ├── Payloads/scratch-data.img
               └── Userspace addons (NativeAdrenoMetal.bundle, Turnip, wpa_supplicant, AppSync, pack.bin, vpu35_4v.mbn)
 ```

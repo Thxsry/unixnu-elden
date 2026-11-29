@@ -1,15 +1,16 @@
 --- a/bsd/kern/hvg_sysctl.c
 +++ b/bsd/kern/hvg_sysctl.c
-@@ -30,6 +30,8 @@
+@@ -30,6 +30,9 @@
  #include <libkern/libkern.h>
  #include <kern/hvg_hypercall.h>
  #include <stdbool.h>
 +#include <sys/proc_internal.h>
 +#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
  
  /* Translate hypercall error code to syscall error code */
  static int
-@@ -132,6 +134,35 @@
+@@ -132,6 +135,60 @@
  	return SYSCTL_OUT(req, &uuid, sizeof(uuid));
  }
  
@@ -17,10 +18,10 @@
 +volatile uint32_t native_vmm_hide_hits = 0;
 +
 +/*
-+ * Upstream UniXNU#324 process-name matcher for boot-arg vmm-hide=<comma-list>.
++ * Upstream UniXNU#324 process-name matcher for vmm-hide=<comma-list>.
 + * Matches exact 32-byte proc_best_name(); "0" or "none" explicitly disables hiding.
 + */
-+static bool
++static __attribute__((minsize)) bool
 +native_vmm_present_hidden_in_list(const char *list, const char *pname)
 +{
 +	if (list == NULL || pname == NULL || pname[0] == '\0' ||
@@ -42,10 +43,35 @@
 +	return false;
 +}
 +
++/*
++ * Load vmm-hide list: boot-arg vmm-hide= wins; falls back to ADT /chosen/vmm-hide
++ * string property so long daemon lists do not consume the 1023-byte boot-args budget.
++ */
++static __attribute__((noinline, minsize)) bool
++native_vmm_hide_load(char *buf, size_t size)
++{
++	if (PE_parse_boot_arg_str("vmm-hide", buf, (int)size)) {
++		buf[size - 1] = '\0';
++		return true;
++	}
++	DTEntry chosen = NULL;
++	const void *prop = NULL;
++	unsigned int prop_len = 0;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
++	    SecureDTGetProperty(chosen, "vmm-hide", &prop, &prop_len) == kSuccess &&
++	    prop != NULL && prop_len > 0) {
++		size_t copy = prop_len < size ? (size_t)prop_len : (size - 1);
++		memcpy(buf, prop, copy);
++		buf[copy] = '\0';
++		return buf[0] != '\0';
++	}
++	return false;
++}
++
  static int
  sysctl_vmm_present(__unused struct sysctl_oid *oidp,
      __unused void *arg1, __unused int arg2, struct sysctl_req *req)
-@@ -147,5 +178,75 @@
+@@ -147,7 +202,110 @@
  #endif
  
  	vmm_present = !!vmm_present;
@@ -54,14 +80,14 @@
 +	 * Scope kern.hv_vmm_present per process while keeping ADT /defaults/vmm-present
 +	 * intact for AMFI and watchdogd (Root-185: hiding from watchdogd panics launchd).
 +	 *
-+	 * Preferred (UniXNU#324): boot-arg vmm-hide=<comma-list> matched against
-+	 * proc_best_name() (e.g. vmm-hide=SpringBoard,bluetoothd,com.apple.WebKit.GPU
-+	 * or vmm-hide=SpringBoard,bluetoothd,com.apple.WebKit.GPU,backboardd;
++	 * Preferred (UniXNU#324): boot-arg vmm-hide=<comma-list> or ADT /chosen/vmm-hide
++	 * matched against proc_best_name() (e.g.
++	 * SpringBoard,bluetoothd,com.apple.WebKit.GPU,adid,fairplayd,fairplaydeviceidentityd,akd;
 +	 * vmm-hide=0 / vmm-hide=none disables hiding).
 +	 *
-+	 * Backwards-compatible fallback when vmm-hide is absent: honors legacy
-+	 * elden-vmm-user (0=all user procs, 2=backboardd + defaults, 1/unset=defaults:
-+	 * SpringBoard, bluetoothd, com.apple.WebKit.GPU*).
++	 * Backwards-compatible fallback when both boot-arg and /chosen/vmm-hide are absent:
++	 * honors legacy elden-vmm-user (0=all user procs, 2=backboardd + defaults,
++	 * 1/unset=defaults: SpringBoard, bluetoothd, com.apple.WebKit.GPU*).
 +	 */
 +	if (vmm_present != 0 && req != NULL && req->p != NULL && req->p != kernproc) {
 +		static char vmm_hide[256];
@@ -73,13 +99,11 @@
 +			int expected = 0;
 +			if (__atomic_compare_exchange_n(&vmm_hide_state, &expected, 1, false,
 +			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-+				bool has_arg = PE_parse_boot_arg_str("vmm-hide", vmm_hide, sizeof(vmm_hide));
-+				vmm_hide[sizeof(vmm_hide) - 1] = '\0';
++				bool has_arg = native_vmm_hide_load(vmm_hide, sizeof(vmm_hide));
 +				state = has_arg ? 3 : 2;
 +				__atomic_store_n(&vmm_hide_state, state, __ATOMIC_RELEASE);
 +			} else if (expected < 2) {
-+				if (PE_parse_boot_arg_str("vmm-hide", fallback, sizeof(fallback))) {
-+					fallback[sizeof(fallback) - 1] = '\0';
++				if (native_vmm_hide_load(fallback, sizeof(fallback))) {
 +					active_list = fallback;
 +				}
 +			} else {
@@ -121,3 +145,40 @@
 +#endif
  	return SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present));
  }
++
++#if defined(__arm64__)
++/* Read-only telemetry for SoftwareAES hardware-key selectors and vmm-hide (UniXNU-sheng#150). */
++extern volatile uint32_t native_aes_registered __attribute__((weak_import));
++extern volatile uint32_t native_aes_fairplay_key_uses __attribute__((weak_import));
++extern volatile uint32_t native_aes_nonce_key_uses __attribute__((weak_import));
++extern volatile uint32_t native_aes_unsupported_key __attribute__((weak_import));
++extern volatile uint32_t native_aes_last_unsupported_selector __attribute__((weak_import));
++
++static __attribute__((minsize)) int
++sysctl_unixnu_fairplay_diag(__unused struct sysctl_oid *oidp,
++    __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	char hide[256];
++	char text[512];
++	if (!native_vmm_hide_load(hide, sizeof(hide))) {
++		hide[0] = '\0';
++	}
++	uint32_t reg = &native_aes_registered ? __atomic_load_n(&native_aes_registered, __ATOMIC_RELAXED) : 0;
++	uint32_t hits = __atomic_load_n(&native_vmm_hide_hits, __ATOMIC_RELAXED);
++	uint32_t fp = &native_aes_fairplay_key_uses ? __atomic_load_n(&native_aes_fairplay_key_uses, __ATOMIC_RELAXED) : 0;
++	uint32_t nonce = &native_aes_nonce_key_uses ? __atomic_load_n(&native_aes_nonce_key_uses, __ATOMIC_RELAXED) : 0;
++	uint32_t unsup = &native_aes_unsupported_key ? __atomic_load_n(&native_aes_unsupported_key, __ATOMIC_RELAXED) : 0;
++	uint32_t last_sel = &native_aes_last_unsupported_selector ? __atomic_load_n(&native_aes_last_unsupported_selector, __ATOMIC_RELAXED) : 0;
++	int n = snprintf(text, sizeof(text),
++	    "aes_registered=%u vmm_hide_hits=%u fairplay_0x899_uses=%u "
++	    "nonce_0x8a4_uses=%u unsupported_uses=%u last_unsupported_selector=0x%x vmm_hide=%s\n",
++	    reg, hits, fp, nonce, unsup, last_sel, hide[0] ? hide : "none");
++	size_t len = (n > 0) ? ((size_t)n < sizeof(text) ? (size_t)n : sizeof(text) - 1) : 0;
++	return SYSCTL_OUT(req, text, len);
++}
++SYSCTL_PROC(_kern, OID_AUTO, unixnu_fairplay_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_unixnu_fairplay_diag, "A",
++    "SoftwareAES selector counters and vmm-hide telemetry");
++#endif
+ 
+ static SYSCTL_NODE(_kern, OID_AUTO, hvg,

@@ -34,7 +34,9 @@ typedef NS_ENUM(NSInteger, CMIOExtensionStreamClockType) {
     CMIOExtensionStreamClockTypeHostTime = 0,
 };
 typedef NS_OPTIONS(uint32_t, CMIOExtensionStreamDiscontinuityFlags) {
-    CMIOExtensionStreamDiscontinuityFlagNone = 0,
+    CMIOExtensionStreamDiscontinuityFlagNone    = 0,
+    CMIOExtensionStreamDiscontinuityFlagUnknown = (1u << 0),
+    CMIOExtensionStreamDiscontinuityFlagTime    = (1u << 1),
 };
 
 extern CMIOExtensionProperty const CMIOExtensionPropertyProviderName;
@@ -179,6 +181,21 @@ static uint64_t camNowNs(void)
     return (t * tb.numer) / tb.denom;
 }
 
+// Single shared serial queue & active-stream pointer guarding the single kernel RDI0 DMA pipeline
+// (kern.elden_cam_ctl open:rear / open:front / close) so Rear<->Front switching is atomic and
+// stopping an inactive stream can NEVER close the currently streaming sensor.
+@class EldenCamStreamSource;
+static __weak EldenCamStreamSource *gActiveStream = nil;
+static dispatch_queue_t camHwQueue(void)
+{
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        q = dispatch_queue_create("com.apple.cmio.eldencamassistant.hw", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+
 // --- Stream Source ---
 @interface EldenCamStreamSource : NSObject <CMIOExtensionStreamSource>
 @property (nonatomic, copy) NSString *sensorKey; // "rear" or "front"
@@ -187,15 +204,18 @@ static uint64_t camNowNs(void)
 @property (nonatomic, strong) CMIOExtensionStream *stream;
 @property (atomic, strong) NSArray<CMIOExtensionStreamFormat *> *formats;
 @property (nonatomic, assign) CMFormatDescriptionRef formatDesc;
+@property (nonatomic, strong) NSDictionary *pixelBufferAttachments;
 @property (nonatomic, assign) CVPixelBufferPoolRef bufferPool;
-@property (nonatomic, strong) dispatch_queue_t pumpQueue;
 @property (nonatomic, strong) dispatch_source_t timer;
+@property (nonatomic, assign) CMTime activeFrameDuration;
+@property (nonatomic, assign) CMTime activeMaxFrameDuration;
 @property (nonatomic, assign) uint32_t lastSeq;
 @property (nonatomic, assign) uint64_t sentFrames;
 @property (nonatomic, assign) BOOL streaming;
 @property (nonatomic, assign) uint8_t *rawBuf;
 @property (nonatomic, assign) size_t rawCap;
 - (instancetype)initWithSensor:(NSString *)sensorKey width:(uint32_t)w height:(uint32_t)h streamID:(NSUUID *)sid name:(NSString *)name;
+- (void)stopStreamLockedOnHwQueue;
 @end
 
 @implementation EldenCamStreamSource
@@ -209,9 +229,10 @@ static uint64_t camNowNs(void)
     _height = h;
     _rawCap = sizeof(EldenCamFrameHdr) + (size_t)w * (size_t)h * 4u;
     _rawBuf = (uint8_t *)malloc(_rawCap);
-    _pumpQueue = dispatch_queue_create("com.apple.cmio.eldencamassistant.pump", DISPATCH_QUEUE_SERIAL);
+    _activeFrameDuration = CMTimeMake(1, 30);
+    _activeMaxFrameDuration = CMTimeMake(1, 15);
 
-    NSDictionary *fmtExt = @{
+    _pixelBufferAttachments = @{
         (__bridge NSString *)kCVImageBufferColorPrimariesKey: (__bridge NSString *)kCVImageBufferColorPrimaries_ITU_R_709_2,
         (__bridge NSString *)kCVImageBufferTransferFunctionKey: (__bridge NSString *)kCVImageBufferTransferFunction_ITU_R_709_2,
         (__bridge NSString *)kCVImageBufferYCbCrMatrixKey: (__bridge NSString *)kCVImageBufferYCbCrMatrix_ITU_R_601_4,
@@ -219,14 +240,15 @@ static uint64_t camNowNs(void)
     CMVideoFormatDescriptionCreate(kCFAllocatorDefault,
                                    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
                                    (int32_t)w, (int32_t)h,
-                                   (__bridge CFDictionaryRef)fmtExt, &_formatDesc);
+                                   (__bridge CFDictionaryRef)_pixelBufferAttachments, &_formatDesc);
     CMTime dur30 = CMTimeMake(1, 30);
-    NSDictionary *dur30Dict = (__bridge_transfer NSDictionary *)CMTimeCopyAsDictionary(dur30, kCFAllocatorDefault);
+    CMTime dur15 = CMTimeMake(1, 15);
+    // Continuous 15-30 fps range (validFrameDurations = nil), matching stock UVCAssistant.
     CMIOExtensionStreamFormat *fmt = [CMIOExtensionStreamFormat
         streamFormatWithFormatDescription:_formatDesc
-                         maxFrameDuration:dur30
+                         maxFrameDuration:dur15
                          minFrameDuration:dur30
-                      validFrameDurations:dur30Dict ? @[dur30Dict] : nil];
+                      validFrameDurations:nil];
     _formats = @[fmt];
 
     NSDictionary *poolAttrs = @{
@@ -278,11 +300,11 @@ static uint64_t camNowNs(void)
         props.activeFormatIndex = @0;
     }
     if ([properties containsObject:CMIOExtensionPropertyStreamFrameDuration]) {
-        CFDictionaryRef d = CMTimeCopyAsDictionary(CMTimeMake(1, 30), kCFAllocatorDefault);
+        CFDictionaryRef d = CMTimeCopyAsDictionary(self.activeFrameDuration, kCFAllocatorDefault);
         props.frameDuration = (__bridge_transfer NSDictionary *)d;
     }
     if ([properties containsObject:CMIOExtensionPropertyStreamMaxFrameDuration]) {
-        CFDictionaryRef d = CMTimeCopyAsDictionary(CMTimeMake(1, 30), kCFAllocatorDefault);
+        CFDictionaryRef d = CMTimeCopyAsDictionary(self.activeMaxFrameDuration, kCFAllocatorDefault);
         props.maxFrameDuration = (__bridge_transfer NSDictionary *)d;
     }
     if ([properties containsObject:CMIOExtensionPropertyStreamLatency]) {
@@ -291,14 +313,16 @@ static uint64_t camNowNs(void)
                     forProperty:CMIOExtensionPropertyStreamLatency];
     }
     if ([properties containsObject:CMIOExtensionPropertyStreamPosition]) {
-        // AVCaptureDevicePositionBack = 1 (Rear S5KJNS), AVCaptureDevicePositionFront = 2 (Front GC08A8)
+        // AVCaptureDevicePositionBack = 1 (Rear S5KJNS), AVCaptureDevicePositionFront = 2 (Front GC08A8).
+        // Read by CMCapture _CMIOExtensionFigCaptureStreamCreate when _FigCaptureExternalCameraReplacesBuiltIn == 0.
         NSNumber *pos = [self.sensorKey isEqualToString:@"front"] ? @(2) : @(1);
         [props setPropertyState:[CMIOExtensionPropertyState propertyStateWithValue:pos
                                                                         attributes:CMIOExtensionPropertyAttributes.readOnlyPropertyAttribute]
                     forProperty:CMIOExtensionPropertyStreamPosition];
     }
     if ([properties containsObject:CMIOExtensionPropertyStreamDeviceHasWideCamera]) {
-        [props setPropertyState:[CMIOExtensionPropertyState propertyStateWithValue:@YES
+        NSNumber *hasWide = [self.sensorKey isEqualToString:@"front"] ? @NO : @YES;
+        [props setPropertyState:[CMIOExtensionPropertyState propertyStateWithValue:hasWide
                                                                         attributes:CMIOExtensionPropertyAttributes.readOnlyPropertyAttribute]
                     forProperty:CMIOExtensionPropertyStreamDeviceHasWideCamera];
     }
@@ -307,7 +331,19 @@ static uint64_t camNowNs(void)
 
 - (BOOL)setStreamProperties:(CMIOExtensionStreamProperties *)streamProperties error:(NSError * _Nullable *)outError
 {
-    (void)streamProperties; (void)outError;
+    (void)outError;
+    if (streamProperties.frameDuration) {
+        CMTime t = CMTimeMakeFromDictionary((__bridge CFDictionaryRef)streamProperties.frameDuration);
+        if (CMTIME_IS_VALID(t) && t.value > 0 && t.timescale > 0) {
+            self.activeFrameDuration = t;
+        }
+    }
+    if (streamProperties.maxFrameDuration) {
+        CMTime t = CMTimeMakeFromDictionary((__bridge CFDictionaryRef)streamProperties.maxFrameDuration);
+        if (CMTIME_IS_VALID(t) && t.value > 0 && t.timescale > 0) {
+            self.activeMaxFrameDuration = t;
+        }
+    }
     return YES;
 }
 
@@ -319,7 +355,7 @@ static uint64_t camNowNs(void)
 
 - (void)pumpOneFrame
 {
-    if (!self.streaming || !self.rawBuf || !self.bufferPool) return;
+    if (!self.streaming || gActiveStream != self || !self.rawBuf || !self.bufferPool) return;
     size_t sz = self.rawCap;
     if (sysctlbyname("kern.elden_cam_frame", self.rawBuf, &sz, NULL, 0) != 0) {
         return;
@@ -335,6 +371,9 @@ static uint64_t camNowNs(void)
     if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, self.bufferPool, &pb) != kCVReturnSuccess || !pb) {
         return;
     }
+    CVBufferSetAttachments(pb, (__bridge CFDictionaryRef)self.pixelBufferAttachments, kCVAttachmentMode_ShouldPropagate);
+    BOOL hasIOSurface = (CVPixelBufferGetIOSurface(pb) != NULL);
+
     CVPixelBufferLockBaseAddress(pb, 0);
     uint8_t *yBase = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
     uint8_t *uvBase = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
@@ -348,7 +387,7 @@ static uint64_t camNowNs(void)
 
     uint64_t hostNs = camNowNs();
     CMSampleTimingInfo timing;
-    timing.duration = CMTimeMake(1, 30);
+    timing.duration = self.activeFrameDuration;
     timing.presentationTimeStamp = CMTimeMake((int64_t)hostNs, 1000000000);
     timing.decodeTimeStamp = kCMTimeInvalid;
 
@@ -357,60 +396,91 @@ static uint64_t camNowNs(void)
                                                      self.formatDesc, &timing, &sbuf);
     CVPixelBufferRelease(pb);
     if (st == noErr && sbuf) {
+        CMIOExtensionStreamDiscontinuityFlags flags = (self.sentFrames == 0)
+            ? CMIOExtensionStreamDiscontinuityFlagTime
+            : CMIOExtensionStreamDiscontinuityFlagNone;
         [self.stream sendSampleBuffer:sbuf
-                        discontinuity:CMIOExtensionStreamDiscontinuityFlagNone
+                        discontinuity:flags
                 hostTimeInNanoseconds:hostNs];
         CFRelease(sbuf);
         self.lastSeq = hdr->seq;
         self.sentFrames++;
         if (self.sentFrames == 1 || (self.sentFrames % 60) == 0) {
-            camLog("ELDEN-CAM-EXT: [%s] sent frame #%llu (seq=%u mean=%u exp=%u gain=%u)",
+            camLog("ELDEN-CAM-EXT: [%s] sent frame #%llu (seq=%u iosurf=%d mean=%u exp=%u gain=%u)",
                    self.sensorKey.UTF8String, self.sentFrames, hdr->seq,
-                   hdr->bayer_mean, hdr->exp_lines, hdr->gain_code);
+                   hasIOSurface ? 1 : 0, hdr->bayer_mean, hdr->exp_lines, hdr->gain_code);
         }
+    }
+}
+
+- (void)stopStreamLockedOnHwQueue
+{
+    BOOL wasStreaming = self.streaming;
+    self.streaming = NO;
+    if (self.timer) {
+        dispatch_source_cancel(self.timer);
+        self.timer = nil;
+    }
+    if (gActiveStream == self) {
+        gActiveStream = nil;
+        (void)camSysctlCtl("close");
+    }
+    if (wasStreaming) {
+        camLog("ELDEN-CAM-EXT: stopStream(%s) sent=%llu", self.sensorKey.UTF8String, self.sentFrames);
     }
 }
 
 - (BOOL)startStreamAndReturnError:(NSError * _Nullable *)outError
 {
-    char cmd[32];
-    snprintf(cmd, sizeof(cmd), "open:%s", self.sensorKey.UTF8String);
-    camLog("ELDEN-CAM-EXT: startStream(%s)", self.sensorKey.UTF8String);
-    int rc = camSysctlCtl(cmd);
+    __block int rc = 0;
+    dispatch_sync(camHwQueue(), ^{
+        EldenCamStreamSource *prev = gActiveStream;
+        if (prev && prev != self) {
+            camLog("ELDEN-CAM-EXT: switching active sensor %s -> %s",
+                   prev.sensorKey.UTF8String, self.sensorKey.UTF8String);
+            [prev stopStreamLockedOnHwQueue];
+        } else if (self.streaming) {
+            [self stopStreamLockedOnHwQueue];
+        }
+
+        char cmd[32];
+        snprintf(cmd, sizeof(cmd), "open:%s", self.sensorKey.UTF8String);
+        camLog("ELDEN-CAM-EXT: startStream(%s)", self.sensorKey.UTF8String);
+        rc = camSysctlCtl(cmd);
+        if (rc != 0) {
+            camLog("ELDEN-CAM-EXT: open:%s failed rc=%d", self.sensorKey.UTF8String, rc);
+            return;
+        }
+        self.lastSeq = 0;
+        self.sentFrames = 0;
+        self.streaming = YES;
+        gActiveStream = self;
+
+        dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, camHwQueue());
+        dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC),
+                                  33 * NSEC_PER_MSEC, 4 * NSEC_PER_MSEC);
+        __weak typeof(self) weakSelf = self;
+        dispatch_source_set_event_handler(t, ^{
+            [weakSelf pumpOneFrame];
+        });
+        self.timer = t;
+        dispatch_resume(t);
+    });
     if (rc != 0) {
-        camLog("ELDEN-CAM-EXT: open:%s failed rc=%d", self.sensorKey.UTF8String, rc);
         if (outError) {
             *outError = [NSError errorWithDomain:NSPOSIXErrorDomain code:rc userInfo:nil];
         }
         return NO;
     }
-    self.lastSeq = 0;
-    self.sentFrames = 0;
-    self.streaming = YES;
-
-    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.pumpQueue);
-    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC),
-                              33 * NSEC_PER_MSEC, 4 * NSEC_PER_MSEC);
-    __weak typeof(self) weakSelf = self;
-    dispatch_source_set_event_handler(t, ^{
-        [weakSelf pumpOneFrame];
-    });
-    self.timer = t;
-    dispatch_resume(t);
     return YES;
 }
 
 - (BOOL)stopStreamAndReturnError:(NSError * _Nullable *)outError
 {
     (void)outError;
-    camLog("ELDEN-CAM-EXT: stopStream(%s) sent=%llu", self.sensorKey.UTF8String, self.sentFrames);
-    self.streaming = NO;
-    if (self.timer) {
-        dispatch_source_cancel(self.timer);
-        self.timer = nil;
-    }
-    dispatch_sync(self.pumpQueue, ^{});
-    (void)camSysctlCtl("close");
+    dispatch_sync(camHwQueue(), ^{
+        [self stopStreamLockedOnHwQueue];
+    });
     return YES;
 }
 
@@ -476,7 +546,8 @@ static uint64_t camNowNs(void)
         props.transportType = @(tt);
     }
     if ([properties containsObject:CMIOExtensionPropertyDeviceCanBeDefaultInputDevice]) {
-        [props setPropertyState:[CMIOExtensionPropertyState propertyStateWithValue:@YES
+        NSNumber *canDefault = [self.streamSource.sensorKey isEqualToString:@"front"] ? @NO : @YES;
+        [props setPropertyState:[CMIOExtensionPropertyState propertyStateWithValue:canDefault
                                                                         attributes:CMIOExtensionPropertyAttributes.readOnlyPropertyAttribute]
                     forProperty:CMIOExtensionPropertyDeviceCanBeDefaultInputDevice];
     }

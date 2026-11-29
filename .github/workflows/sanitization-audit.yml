@@ -76,3 +76,7 @@ jobs:
           run_test bt-p2-ibs -Idrivers/bluetooth-p2/kernel -Idrivers/bluetooth             drivers/bluetooth-p2/kernel/BtIbs.c drivers/bluetooth-p2/tests/test_bt_ibs.c
           run_test bt-p2-bridge -Idrivers/bluetooth-p2/kernel -Idrivers/bluetooth             drivers/bluetooth/BtH4.c drivers/bluetooth/BtTlv.c drivers/bluetooth-p2/kernel/BtIbs.c drivers/bluetooth-p2/kernel/BtBridge.c drivers/bluetooth-p2/tests/test_bt_bridge.c
           run_test bt-p2-bluetool -Idrivers/bluetooth-p2/kernel -Idrivers/bluetooth-p2/userland             drivers/bluetooth-p2/userland/elden_bluetool_reply.c drivers/bluetooth-p2/tests/test_bluetool_reply.c
+
+      - name: Run XnuPrelink Python unit tests (incl. PR#8 addend support)
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s kits/XnuPrelink -p 'test_*.py'

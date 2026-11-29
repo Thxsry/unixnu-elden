@@ -13,7 +13,9 @@
 #   ELDEN_METAL_BUNDLE     Built NativeAdrenoMetal.bundle (v35b-bundle)
 #   ELDEN_ABOUT_DIR        Optional legacy EldenAbout overlay directory (default off: native ADT /product/product-description)
 #   ELDEN_WIFI_OVERLAY     Optional path to wifi-overlay.json
-#   ELDEN_APPSYNC_OVERLAY  Optional path to appsync-overlay.json (v35b hardened token-auth)
+#   ELDEN_APPSYNC_OVERLAY  Optional path to appsync-overlay.json (v36 hardened Camera P3 + token-auth)
+#   ELDEN_SOFTWARE_AES_DIR Optional override for SoftwareAES (default: ./drivers/software-aes)
+#   ELDEN_XNUPRELINK_DIR   Optional override for XnuPrelink (default: ./kits/XnuPrelink)
 #   ELDEN_GPUADDON         Path to assembled system.gpuaddon (matching kernel SHA-256 pin)
 #   ELDEN_PHASE2_SCRIPTS   Directory containing build_phase2_image.py & verify_phase2_artifact.py
 #   ELDEN_DATA_UUID        Your TB322FC APFS Data volume UUID (never commit real UUIDs)
@@ -115,8 +117,13 @@ COMMON_ARGS=(
 if [ -d "${REPO_ROOT}/drivers/battery/ArmDTPlatform" ]; then
   COMMON_ARGS+=(--local-module "ArmDTPlatform=${REPO_ROOT}/drivers/battery/ArmDTPlatform")
 fi
-if [ -n "${ELDEN_SOFTWARE_AES_DIR:-}" ]; then
-  COMMON_ARGS+=(--local-module "SoftwareAES=${ELDEN_SOFTWARE_AES_DIR}")
+SOFTWARE_AES_DIR="${ELDEN_SOFTWARE_AES_DIR:-${REPO_ROOT}/drivers/software-aes}"
+if [ -d "$SOFTWARE_AES_DIR" ]; then
+  COMMON_ARGS+=(--local-module "SoftwareAES=${SOFTWARE_AES_DIR}")
+fi
+XNUPRELINK_DIR="${ELDEN_XNUPRELINK_DIR:-${REPO_ROOT}/kits/XnuPrelink}"
+if [ -d "$XNUPRELINK_DIR" ]; then
+  COMMON_ARGS+=(--local-module "XnuPrelink=${XNUPRELINK_DIR}")
 fi
 
 if [ "$DRY_RUN" = "1" ]; then
@@ -155,7 +162,7 @@ PY
   (cd "$UNIXNU_DIR" && ./unixnu build kernel "${COMMON_ARGS[@]}" --skip-prelink) \
     > "${CANDIDATE}/kernel-build.log" 2>&1 || { tail -80 "${CANDIDATE}/kernel-build.log"; exit 1; }
 
-  echo "=== 3. Prelink 54-kext MH_FILESET (USB-Host + com.apple.filesystems.lifs) ==="
+  echo "=== 3. Prelink 55-kext MH_FILESET (USB-Host + lifs + com.apple.driver.FairPlayIOKit) ==="
   (cd "$UNIXNU_DIR" && ./unixnu prelink "${COMMON_ARGS[@]}" --kernelcache "$DONOR") \
     > "${CANDIDATE}/prelink.log" 2>&1 || { tail -60 "${CANDIDATE}/prelink.log"; exit 1; }
 
@@ -166,7 +173,8 @@ assert not r['missing'], f'unresolved kernel symbols: {r["missing"]}'
 stubbed = sum(sum(s.values()) for s in r['stubbed'].values())
 assert stubbed <= 5, f'stubbed exceeded 5: {stubbed} {r["stubbed"]}'
 assert 'com.apple.filesystems.lifs' in r['closure'], 'lifs missing from closure'
-print(f'prelink OK: missing=0, stubbed={stubbed}, closure={len(r["closure"])} kexts')
+assert 'com.apple.driver.FairPlayIOKit' in r['closure'], 'FairPlayIOKit missing from closure'
+print(f'prelink OK: missing=0, stubbed={stubbed}, closure={len(r["closure"])} kexts (+FairPlayIOKit)')
 PY
 fi
 
@@ -183,6 +191,7 @@ A830_PWR="${A830_PWR:-11}"
 METAL_TABLE="${METAL_TABLE:-0}"
 NO_WALLPAPER_PNG="${NO_WALLPAPER_PNG:-1}"
 NO_ABOUT_OVERLAY="${NO_ABOUT_OVERLAY:-1}"
+VMM_HIDE_LIST="${VMM_HIDE_LIST:-SpringBoard,bluetoothd,com.apple.WebKit.GPU,adid,fairplayd.A2,fairplayd,fairplaydeviceidentityd,akd}"
 
 BT_FIXUP_ARGS=()
 while IFS= read -r line; do
@@ -190,8 +199,9 @@ while IFS= read -r line; do
 done < <(python3 -c 'import json,sys; [print(f["dt_entry"]) for f in json.load(open(sys.argv[1]))["fixups"]]' \
   "${REPO_ROOT}/drivers/bluetooth-p2/bluetoothd-fixups-24b156.json")
 
-# Round 35b: 33/64 text-fixups (6 base + 20 bluetoothd + 7 UX; dropped 5 CallsDialer/CallsAppUI hacks),
-# native stock HEIC wallpapers (--no-wallpaper-png), native ADT product-description, and vmm-hide=<list>.
+# Round 36: 33/64 text-fixups (6 base + 20 bluetoothd + 7 UX), native stock HEIC wallpapers
+# (--no-wallpaper-png), native ADT product-description, 55-kext prelink (+FairPlayIOKit),
+# SoftwareAES 0x899/0x8a4 (elden-software-aes=1), and ADT /chosen/vmm-hide (reclaiming ~51 B from boot-args).
 PACK_ARGS=(
   --wallpaper-class-d --wide-gpu --display-profile gpu-120 --reserve-dpu-buffer --reserve-audio-dma --gpu-opp 7
   --bt-adt --product-p3
@@ -215,6 +225,7 @@ PACK_ARGS=(
   --chosen-u32 "elden-cam=${CAM_MODE}"
   --chosen-u32 "elden-dp=${DP_MODE}"
   --chosen-u32 "elden-sd=${SD_MODE}"
+  --chosen-str "vmm-hide=${VMM_HIDE_LIST}"
   --chosen-hex housing-color=0200000000000000010000002e2c2e00
   --product-u32 udid-version=2
   --product-u32 device-color-policy=0
