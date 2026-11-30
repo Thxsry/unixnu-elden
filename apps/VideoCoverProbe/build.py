@@ -42,7 +42,7 @@ def build(out: Path) -> None:
             "CFBundleDisplayName": "Cover Probe",
             "CFBundlePackageType": "APPL",
             "CFBundleShortVersionString": "1.0",
-            "CFBundleVersion": "2",
+            "CFBundleVersion": "4",
             "CFBundleInfoDictionaryVersion": "6.0",
             "CFBundleSupportedPlatforms": ["iPhoneOS"],
             "LSRequiresIPhoneOS": True,

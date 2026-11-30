@@ -6,10 +6,25 @@
 #import <PhotosUI/PhotosUI.h>
 #import <AVFoundation/AVFoundation.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include "CoverProbeSampleInfo.h"
 
 static NSString *StatusError(NSError *error) {
-    // Domain/code only: NSError descriptions can contain an asset path or ID.
-    return error ? [NSString stringWithFormat:@"%@/%ld", error.domain, (long)error.code] : @"none";
+    // Domain/code and bounded underlying chain only: descriptions and other
+    // NSError userInfo values can contain an asset path or identifier.
+    if (!error) return @"none";
+    NSMutableArray<NSString *> *codes = [NSMutableArray array];
+    NSError *current = error;
+    for (unsigned i = 0; i < 4 && [current isKindOfClass:NSError.class]; ++i) {
+        [codes addObject:[NSString stringWithFormat:@"%@/%ld", current.domain, (long)current.code]];
+        id underlying = current.userInfo[NSUnderlyingErrorKey];
+        if (underlying == current || ![underlying isKindOfClass:NSError.class]) break;
+        current = underlying;
+    }
+    return [codes componentsJoinedByString:@" -> "];
+}
+
+static NSString *FlagText(id object) {
+    return [object isKindOfClass:NSNumber.class] ? ([object boolValue] ? @"1" : @"0") : @"unknown";
 }
 
 static NSString *TimeText(CMTime t) {
@@ -73,6 +88,7 @@ static NSString *PixelStats(CVPixelBufferRef pb) {
 @property(nonatomic, strong) UITextView *report;
 @property(nonatomic, strong) UIButton *pickButton;
 @property(nonatomic, strong) UIButton *allowButton;
+@property(nonatomic, strong) UISwitch *comparePickerFile;
 @property(nonatomic, strong) dispatch_queue_t worker;
 @property(nonatomic) NSUInteger generation;
 @end
@@ -93,13 +109,22 @@ static NSString *PixelStats(CVPixelBufferRef pb) {
     self.allowButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.allowButton setTitle:@"可选：授权读取选中的相册项目" forState:UIControlStateNormal];
     [self.allowButton addTarget:self action:@selector(allowPhotos) forControlEvents:UIControlEventTouchUpInside];
+    UILabel *compareLabel = [UILabel new];
+    compareLabel.text = @"可选：PHPicker 文件对照（系统可能获取云端资源；默认关闭）";
+    compareLabel.numberOfLines = 0;
+    compareLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    self.comparePickerFile = [UISwitch new];
+    self.comparePickerFile.on = NO;
+    UIStackView *compareRow = [[UIStackView alloc] initWithArrangedSubviews:@[compareLabel, self.comparePickerFile]];
+    compareRow.alignment = UIStackViewAlignmentCenter;
+    compareRow.spacing = 12;
     self.report = [UITextView new];
     self.report.editable = NO;
     self.report.font = [UIFont monospacedSystemFontOfSize:15 weight:UIFontWeightRegular];
     self.report.text = @"原生视频封面诊断（只读）\n选择刚录制的短视频。不会写入相册、上传或展示图片内容。\n"
-        "PHPicker 无须相册权限；若需比较 PhotoKit 封面，可先允许系统有限访问该项目。\n"
-        "PhotoKit 测试仅使用本地资源；系统选择器负责获取选中的视频文件。\n";
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[self.pickButton, self.allowButton, self.report]];
+        "默认只检查授权选中项目的本地 PhotoKit 资源。请先允许系统有限访问该项目。\n"
+        "PHPicker 文件对照默认关闭；只有明确启用时才要求系统提供选中的视频文件。\n";
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[self.pickButton, self.allowButton, compareRow, self.report]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 12;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -165,23 +190,35 @@ static NSString *PixelStats(CVPixelBufferRef pb) {
         raw.alwaysCopiesSampleData = NO;
         [compressed addOutput:raw];
         if ([compressed startReading]) {
-            CMSampleBufferRef sb = [raw copyNextSampleBuffer];
-            if (sb) {
-                firstPTS = CMSampleBufferGetPresentationTimeStamp(sb);
-                CMTime dts = CMSampleBufferGetDecodeTimeStamp(sb);
+            // AVAssetReader may yield a zero-sample marker for an empty edit at
+            // the track start. Do not count a marker as a zero-byte sync frame.
+            BOOL foundCoded = NO;
+            for (unsigned i = 0; i < 32; ++i) {
+                CMSampleBufferRef sb = [raw copyNextSampleBuffer];
+                if (!sb) break;
+                CoverProbeSampleInfo m = CoverProbeInspectSample(sb);
+                CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
                 CMTime dur = CMSampleBufferGetDuration(sb);
-                CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sb, false);
-                bool sync = true;
-                if (atts && CFArrayGetCount(atts) > 0) {
-                    CFDictionaryRef d = (CFDictionaryRef)CFArrayGetValueAtIndex(atts, 0);
-                    sync = CFDictionaryGetValue(d, kCMSampleAttachmentKey_NotSync) != kCFBooleanTrue;
+                if (CoverProbeIsCodedSample(m)) {
+                    firstPTS = pts;
+                    [self append:[NSString stringWithFormat:@"first coded sample: ordinal=%u count=%ld sampleBytes=%zu blockBytes=%zu ready=%d reference=%d sync=%d\nPTS=%@\nDTS=%@\ndur=%@ trimStart=%d trimEnd=%d",
+                                  i + 1, (long)m.sampleCount, m.sampleBytes, m.blockBytes, m.dataReady, m.sampleReference, m.sync,
+                                  TimeText(pts), TimeText(CMSampleBufferGetDecodeTimeStamp(sb)), TimeText(dur), m.trimAtStart, m.trimAtEnd] generation:gen];
+                    foundCoded = YES;
+                    CFRelease(sb);
+                    break;
                 }
-                CMBlockBufferRef data = CMSampleBufferGetDataBuffer(sb);
-                [self append:[NSString stringWithFormat:@"first sample: bytes=%zu sync=%d\nPTS=%@\nDTS=%@\ndur=%@",
-                              data ? CMBlockBufferGetDataLength(data) : 0, sync,
-                              TimeText(firstPTS), TimeText(dts), TimeText(dur)] generation:gen];
+                // Limit reported markers and expose only flags, never reference URLs.
+                if (i < 4)
+                    [self append:[NSString stringWithFormat:@"non-coded buffer %u: count=%ld sampleBytes=%zu blockBytes=%zu ready=%d PTS=%@ dur=%@\nempty=%d permanent=%d immediate=%d endsPrevious=%d reference=%d reset=%d drain=%d",
+                                  i + 1, (long)m.sampleCount, m.sampleBytes, m.blockBytes, m.dataReady,
+                                  TimeText(pts), TimeText(dur), m.emptyMedia, m.permanentEmptyMedia,
+                                  m.displayEmptyImmediately, m.endsPreviousDuration, m.sampleReference, m.resetDecoder, m.drainAfter] generation:gen];
                 CFRelease(sb);
-            } else [self append:[NSString stringWithFormat:@"first sample missing status=%ld err=%@", (long)compressed.status, StatusError(compressed.error)] generation:gen];
+            }
+            if (!foundCoded)
+                [self append:[NSString stringWithFormat:@"no coded sample in first 32 buffers (inconclusive) status=%ld err=%@",
+                              (long)compressed.status, StatusError(compressed.error)] generation:gen];
         } else [self append:[NSString stringWithFormat:@"compressed reader error=%@", StatusError(compressed.error)] generation:gen];
         [compressed cancelReading];
     } else [self append:[NSString stringWithFormat:@"compressed reader unavailable err=%@", StatusError(error)] generation:gen];
@@ -234,40 +271,61 @@ static NSString *PixelStats(CVPixelBufferRef pb) {
     }
 }
 
+- (void)probeCover:(PHAsset *)asset size:(CGSize)size mode:(PHImageRequestOptionsDeliveryMode)mode
+             label:(NSString *)label generation:(NSUInteger)gen {
+    PHImageRequestOptions *opts = [PHImageRequestOptions new];
+    opts.deliveryMode = mode;
+    opts.networkAccessAllowed = NO;
+    __block BOOL final = NO;
+    PHImageManager *manager = PHImageManager.defaultManager;
+    PHImageRequestID req = [manager requestImageForAsset:asset targetSize:size
+        contentMode:PHImageContentModeAspectFit options:opts resultHandler:^(UIImage *image, NSDictionary *info) {
+        NSString *signal = image.CGImage ? ImageStats(image.CGImage) : (image ? @"image object (no CGImage)" : @"nil");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.generation != gen || final) return;
+            BOOL degraded = [info[PHImageResultIsDegradedKey] boolValue];
+            BOOL cancelled = [info[PHImageCancelledKey] boolValue];
+            [self append:[NSString stringWithFormat:@"PhotoKit cover %@: %@ degraded=%@ cloud=%@ cancelled=%@ err=%@",
+                          label, signal, FlagText(info[PHImageResultIsDegradedKey]), FlagText(info[PHImageResultIsInCloudKey]),
+                          FlagText(info[PHImageCancelledKey]), StatusError(info[PHImageErrorKey])] generation:gen];
+            // FastFormat promises a single result which may be degraded.
+            if (mode == PHImageRequestOptionsDeliveryModeFastFormat || !degraded || cancelled || info[PHImageErrorKey]) final = YES;
+        });
+    }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (!final) {
+            final = YES; [manager cancelImageRequest:req];
+            [self append:[NSString stringWithFormat:@"PhotoKit cover %@: no final callback within 15s (cancelled request)", label] generation:gen];
+        }
+    });
+}
+
 - (void)probePhotoKit:(NSString *)identifier generation:(NSUInteger)gen {
     PHAuthorizationStatus auth = [PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite];
     if (!identifier || (auth != PHAuthorizationStatusAuthorized && auth != PHAuthorizationStatusLimited)) {
-        [self append:@"PhotoKit cover: unavailable until selected asset is readable; PHPicker test continues" generation:gen];
+        [self append:@"PhotoKit cover: unavailable until selected asset is readable; grant limited access and retry" generation:gen];
         return;
     }
     PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:@[identifier] options:nil].firstObject;
     if (!asset) { [self append:@"PhotoKit: selected asset not visible in granted library access" generation:gen]; return; }
     [self append:[NSString stringWithFormat:@"PhotoKit: video=%d duration=%.3fs dimensions=%zux%zu",
                   asset.mediaType == PHAssetMediaTypeVideo, asset.duration, asset.pixelWidth, asset.pixelHeight] generation:gen];
-    PHImageRequestOptions *opts = [PHImageRequestOptions new];
-    opts.deliveryMode = PHImageRequestOptionsDeliveryModeHighQualityFormat;
-    opts.networkAccessAllowed = NO;
-    __block BOOL final = NO;
+    // Public resource inventory exposes original/edited media, not the internal
+    // Photos thumbnail cache. Do not infer a missing derivative from this list.
+    NSArray<PHAssetResource *> *resources = [PHAssetResource assetResourcesForAsset:asset];
+    [self append:[NSString stringWithFormat:@"PhotoKit public resource count=%zu (not private derivative cache)", resources.count] generation:gen];
+    for (NSUInteger i = 0; i < MIN((NSUInteger)8, resources.count); ++i) {
+        PHAssetResource *r = resources[i];
+        NSString *type = @"unknown", *size = @"unknown";
+        if (@available(iOS 26.0, *)) type = r.contentType.identifier;
+        else type = r.uniformTypeIdentifier;
+        if (@available(iOS 27.0, *)) if (r.dataSize) size = r.dataSize.stringValue;
+        [self append:[NSString stringWithFormat:@"resource[%zu] type=%ld UTI=%@ dimensions=%ldx%ld bytes=%@",
+                      i, (long)r.type, type, (long)r.pixelWidth, (long)r.pixelHeight, size] generation:gen];
+    }
+    [self probeCover:asset size:CGSizeMake(256, 256) mode:PHImageRequestOptionsDeliveryModeHighQualityFormat label:@"high256" generation:gen];
+    [self probeCover:asset size:CGSizeMake(128, 128) mode:PHImageRequestOptionsDeliveryModeFastFormat label:@"fast128" generation:gen];
     PHImageManager *manager = PHImageManager.defaultManager;
-    PHImageRequestID req = [manager requestImageForAsset:asset targetSize:CGSizeMake(256, 256)
-        contentMode:PHImageContentModeAspectFit options:opts resultHandler:^(UIImage *image, NSDictionary *info) {
-        NSString *signal = image.CGImage ? ImageStats(image.CGImage) : (image ? @"image object (no CGImage)" : @"nil");
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (self.generation != gen || final) return;
-            BOOL degraded = [info[PHImageResultIsDegradedKey] boolValue];
-            BOOL cloud = [info[PHImageResultIsInCloudKey] boolValue];
-            BOOL cancelled = [info[PHImageCancelledKey] boolValue];
-            [self append:[NSString stringWithFormat:@"PhotoKit cover: %@ degraded=%d cloud=%d cancelled=%d err=%@",
-                          signal, degraded, cloud, cancelled, StatusError(info[PHImageErrorKey])] generation:gen];
-            if (!degraded || cancelled || info[PHImageErrorKey]) final = YES;
-        });
-    }];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if (!final) {
-            final = YES; [manager cancelImageRequest:req];
-            [self append:@"PhotoKit cover: no final callback within 15s (cancelled request)" generation:gen];
-        }
-    });
     PHVideoRequestOptions *vopts = [PHVideoRequestOptions new];
     vopts.version = PHVideoRequestOptionsVersionOriginal;
     vopts.deliveryMode = PHVideoRequestOptionsDeliveryModeHighQualityFormat;
@@ -278,8 +336,8 @@ static NSString *PixelStats(CVPixelBufferRef pb) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (assetFinal || self.generation != gen) return;
             assetFinal = YES;
-            [self append:[NSString stringWithFormat:@"PhotoKit original asset=%d cloud=%d err=%@", av != nil,
-                          [info[PHImageResultIsInCloudKey] boolValue], StatusError(info[PHImageErrorKey])] generation:gen];
+            [self append:[NSString stringWithFormat:@"PhotoKit original asset=%d cloud=%@ err=%@", av != nil,
+                          FlagText(info[PHImageResultIsInCloudKey]), StatusError(info[PHImageErrorKey])] generation:gen];
             if (av) dispatch_async(self.worker, ^{ [self probeAsset:av name:@"PhotoKit original" generation:gen]; });
         });
     }];
@@ -299,6 +357,15 @@ static NSString *PixelStats(CVPixelBufferRef pb) {
     self.report.text = @"开始：原生只读封面诊断\n";
     self.pickButton.enabled = NO;
     [self probePhotoKit:result.assetIdentifier generation:gen];
+    // No default request for a provider file: even a native PHPicker request
+    // could fetch an iCloud-backed selected representation. PhotoKit requests
+    // above explicitly disallow network access. The user can opt in to the
+    // independent picker-file comparison for a known local recording.
+    if (!self.comparePickerFile.on) {
+        [self append:@"PHPicker file comparison disabled (default local-only PhotoKit probe)" generation:gen];
+        self.pickButton.enabled = YES;
+        return;
+    }
     // The provider's file URL is only valid during the completion handler.
     // Copy just the user-selected short video into the app's temporary folder,
     // then remove it after the test. Do not block the UI with AVFoundation work.

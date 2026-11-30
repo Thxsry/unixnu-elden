@@ -82,3 +82,14 @@ python3 -B drivers/armcpu/tools/check-sleep-host.py
 ```
 
 No R40 USB sleep/wake operation was run as part of the source-only audit; the actual candidate must still run these tests. Preserve the original production image and use a controlled RAM-boot candidate until confirmed.
+
+
+## R42 native 30-second timer cycle — real tablet
+
+A separate RAM payload was cloned with exactly `/defaults/sleep-disabled=0`; other FAT payload members were hash-identical to the R42 compact image. No runtime force/enable override was used. The physical tablet accepted `demand_sleep rc=0x0`, entered `IOCPUSleepKernel`, passed through the native hook and awoke on its bounded 30-second in-hook timer. Raw local evidence: `r42-native-sleep-boot`, `r42-native-sleep-live`.
+
+- Sleep entry/exit counters each advanced once, same-boot monotonic continuity was verified and no new boot or panic marker was seen. `asleep=30006ms`; two accepted PSCI calls totalled 29998ms with zero denied/error; continuous-minus-absolute sleep offset advanced 30007ms. No CPU-off failure. The temporary timer was restored to its original zero value.
+- Real panel sleep and wake, GPU collapse/resume markers, Wi-Fi suspend/resume and UFS full gate (`saved/off=511`) followed by `saved/on=511` all observed. GPU health delta zero. Real postwake Wi-Fi ping loss 0%, HTTP health 10/10, Home stress 98.45% <=10.5ms and zero >=50ms gaps, with no health failures. Authenticated original-resolution 1904×3040 screenshot verified intact wallpaper, Home and Wi-Fi indication.
+- Per-core summed idle deltas C4/CL5/SS3 58470/8065/4389 core-ms reflect the boundary snapshots, not the 30-second hook residency. The separate exact hook accounting establishes native sleep and timed wake. Firmware AOSS/CXSD/DDR collapse counters did not advance or establish rail-level collapse; do not claim complete SoC collapse, energy-saving watts, or physical-key wake from this run.
+
+Result: **CYCLE_PASS_COLLAPSE_UNPROVEN**. Native 30-second timer suspend/resume on this test payload is demonstrated, but repeated physical wake, firmware rail/DDR residency and characterized long standby energy remain open. Keep the ordinary release sleep-disabled policy until its remaining native regression gates close.
