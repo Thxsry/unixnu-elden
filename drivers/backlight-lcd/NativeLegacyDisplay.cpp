@@ -23,6 +23,13 @@
 #include <pexpert/pexpert.h>
 #include "EldenScanoutHardware.h"
 #include "EldenScanoutQueue.h"
+// Optional stage observation is omitted from the normal kernel image.
+#ifndef ELDEN_BUILD_STAGE_TRACE
+#define ELDEN_BUILD_STAGE_TRACE 0
+#endif
+#if ELDEN_BUILD_STAGE_TRACE
+#include "EldenDisplayStageTrace.h"
+#endif
 extern "C" void elden_native_present_report(void);
 extern "C" bool native_legacy_gpu_flip_ready(void);
 extern "C" bool elden_a830_metal_fence_range(uint32_t *, uint32_t *);
@@ -105,20 +112,40 @@ extern "C" {volatile uint32_t native_legacy_dflip_rects[19];}
 // (bit 0 left, bit 1 right), flip hash left << 32 | right, us since it left << 32 | GPU submissions since it left}.
 extern "C" {volatile uint32_t native_legacy_dflip_check[4];volatile uint64_t native_legacy_dflip_stale[64][4];volatile uint32_t native_legacy_dflip_stale_count;}
 #include <pexpert/device_tree.h>
+#if ELDEN_BUILD_STAGE_TRACE
+// Shared boot-time lookup for the existing display switches and the optional
+// stage trace. Preserve each caller's particular value interpretation/cache.
+static ELDEN_STAGE_COMPACT uint32_t displayChosenU32(const char *key)
+{
+    uint32_t value=0;
+    if(!PE_parse_boot_argn(key,&value,sizeof(value))) {
+        DTEntry chosen=nullptr;const void *prop=nullptr;unsigned int length=0;
+        if(SecureDTLookupEntry(nullptr,"/chosen",&chosen)==kSuccess && SecureDTGetProperty(chosen,key,&prop,&length)==kSuccess &&
+           prop && length==sizeof(value))memcpy(&value,prop,sizeof(value));
+    }
+    return value;
+}
+#endif
 static unsigned dflipCheckConfig()
 {
     static int cached=-1;
     if(cached>=0)return unsigned(cached);
+#if ELDEN_BUILD_STAGE_TRACE
+    uint32_t value=displayChosenU32("elden-dflip-check");
+#else
     uint32_t value=0;
     if(!PE_parse_boot_argn("elden-dflip-check",&value,sizeof(value))) {
         DTEntry chosen=nullptr;const void *prop=nullptr;unsigned int length=0;
         if(SecureDTLookupEntry(nullptr,"/chosen",&chosen)==kSuccess && SecureDTGetProperty(chosen,"elden-dflip-check",&prop,&length)==kSuccess &&
            prop && length==sizeof(uint32_t))memcpy(&value,prop,sizeof(value));
     }
+#endif
     cached=value?1:0;
     return unsigned(cached);
 }
+#if !ELDEN_BUILD_STAGE_TRACE
 #include <pexpert/device_tree.h>
+#endif
 // elden-copy-fence (/chosen u32 or boot-arg, default 0): the bonded copy path (Direct Flip off) offers a swap to the GPU copy only
 // after the swap's validated GPU fence passed. GPU queue order alone did not keep the copy behind the render it reads (Root-412
 // period-2 alternations on the copy path; none when the same buffers were fetched after the fence, Root-415).
@@ -126,12 +153,16 @@ static unsigned copyFenceConfig()
 {
     static int cached=-1;
     if(cached>=0)return unsigned(cached);
+#if ELDEN_BUILD_STAGE_TRACE
+    uint32_t value=displayChosenU32("elden-copy-fence");
+#else
     uint32_t value=0;
     if(!PE_parse_boot_argn("elden-copy-fence",&value,sizeof(value))) {
         DTEntry chosen=nullptr;const void *prop=nullptr;unsigned int length=0;
         if(SecureDTLookupEntry(nullptr,"/chosen",&chosen)==kSuccess && SecureDTGetProperty(chosen,"elden-copy-fence",&prop,&length)==kSuccess &&
            prop && length==sizeof(uint32_t))memcpy(&value,prop,sizeof(value));
     }
+#endif
     cached=value?1:0;
     return unsigned(cached);
 }
@@ -140,12 +171,16 @@ static unsigned dflipConfig()
 {
     static int cached=-1;
     if(cached>=0)return unsigned(cached);
+#if ELDEN_BUILD_STAGE_TRACE
+    uint32_t value=displayChosenU32("elden-direct-flip");
+#else
     uint32_t value=0;
     if(!PE_parse_boot_argn("elden-direct-flip",&value,sizeof(value))) {
         DTEntry chosen=nullptr;const void *prop=nullptr;unsigned int length=0;
         if(SecureDTLookupEntry(nullptr,"/chosen",&chosen)==kSuccess && SecureDTGetProperty(chosen,"elden-direct-flip",&prop,&length)==kSuccess &&
            prop && length==sizeof(uint32_t))memcpy(&value,prop,sizeof(value));
     }
+#endif
     if(value>2)value=0;
     cached=int(value);
     return value;
@@ -336,6 +371,48 @@ IOReturn nativeSendAsyncResult(io_user_reference_t *reference,IOReturn result,io
 #endif
 class NativeLegacyDisplay;
 static NativeLegacyDisplay *gDirectDisplay=nullptr;
+#if ELDEN_BUILD_STAGE_TRACE
+// Allocated only for elden-stage-trace=1. Keep the ring alive until reboot,
+// like the existing swap ring: a USB snapshot must not race a free. The
+// active records track the validator's eight slots on its own work loop.
+struct EldenDisplayStageState {
+    EldenDisplayStageRing<512> ring;
+    EldenDisplayStageRecord active[8];
+    uint64_t nextSerial;
+    uint64_t armedSerial, wakeSerial, wakeTicks;
+    uint32_t wakeTarget,wakeRetired;
+};
+static EldenDisplayStageState *gStageTrace=nullptr;
+static NativeLegacyDisplay *gStageTraceOwner=nullptr;
+static ELDEN_STAGE_COMPACT EldenDisplayStageState *stageTraceFor(const NativeLegacyDisplay *display) {
+    return __atomic_load_n(&gStageTraceOwner,__ATOMIC_ACQUIRE)==display?
+        __atomic_load_n(&gStageTrace,__ATOMIC_ACQUIRE):nullptr;
+}
+static ELDEN_STAGE_COMPACT void stageStop(NativeLegacyDisplay *display) {
+    if(stageTraceFor(display))__atomic_store_n(&gStageTraceOwner,nullptr,__ATOMIC_RELEASE);
+}
+static ELDEN_STAGE_COMPACT void stageStart(NativeLegacyDisplay *display) {
+    if(displayChosenU32("elden-stage-trace")!=1u)return;
+    auto *state=__atomic_load_n(&gStageTrace,__ATOMIC_ACQUIRE);
+    if(!state) {
+        state=static_cast<EldenDisplayStageState *>(IOMallocZero(sizeof(EldenDisplayStageState)));
+        if(!state)return;
+        __atomic_store_n(&gStageTrace,state,__ATOMIC_RELEASE);
+    }
+    memset(state->active,0,sizeof(state->active));
+    __atomic_store_n(&state->armedSerial,0ull,__ATOMIC_RELAXED);
+    __atomic_store_n(&state->wakeSerial,0ull,__ATOMIC_RELAXED);
+    __atomic_store_n(&gStageTraceOwner,display,__ATOMIC_RELEASE);
+}
+extern "C" uint64_t native_legacy_display_stage_count(void) {
+    auto *state=__atomic_load_n(&gStageTrace,__ATOMIC_ACQUIRE);
+    return state?state->ring.count():0;
+}
+extern "C" bool native_legacy_display_stage_read(uint64_t index,EldenDisplayStageRecord *record) {
+    auto *state=__atomic_load_n(&gStageTrace,__ATOMIC_ACQUIRE);
+    return state && state->ring.read(index,record);
+}
+#endif
 static volatile uint32_t gEldenDirectQseedMode=2u; // Proven bit-exact QSEED4 2D_4X4+dir_en + symmetric VIG1 leftFtch=4, PRELOAD_H=8 (override: dpu-qseed=0..3)
 extern "C" void elden_dpu_qseed_cmd(const char *arg);
 static NativeLegacyDisplay *gColorDisplay=nullptr;
@@ -359,7 +436,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         for(auto entry: validated)if(entry==request)return true;
         return false;
     }
+#if ELDEN_BUILD_STAGE_TRACE
+    // Shared by the ordinary and the optional traced retirement paths; do
+    // not duplicate/unroll the eight-slot clearing at every call site.
+    ELDEN_STAGE_COMPACT void removeValidated(const OriginalLegacySwapRequest *request) {for(unsigned i=0;i<8;++i)if(validated[i]==request){validated[i]=nullptr;validatedAt[i]=0;traceRequestIds[i]=0;validatedFence[i]=0;validatedFenceValid[i]=0;}}
+#else
     void removeValidated(const OriginalLegacySwapRequest *request) {for(unsigned i=0;i<8;++i)if(validated[i]==request){validated[i]=nullptr;validatedAt[i]=0;traceRequestIds[i]=0;validatedFence[i]=0;validatedFenceValid[i]=0;}}
+#endif
     uint64_t traceRequestIds[8];
     uint64_t traceNextRequest=0;
     uint64_t traceId(const OriginalLegacySwapRequest *r) {for(unsigned i=0;i<8;++i)if(validated[i]==r){if(!traceRequestIds[i])traceRequestIds[i]=++traceNextRequest;return traceRequestIds[i];}return 0;}
@@ -367,6 +450,32 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     uint32_t validatedFence[8];
     uint8_t validatedFenceValid[8];
     static uint64_t nowUs() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000;}
+#if ELDEN_BUILD_STAGE_TRACE
+    ELDEN_STAGE_COMPACT EldenDisplayStageRecord *stageRecord(const OriginalLegacySwapRequest *request) {
+        auto *state=stageTraceFor(this);
+        if(state && request)for(unsigned i=0;i<8;++i)
+            if(validated[i]==request && state->active[i].serial)return &state->active[i];
+        return nullptr;
+    }
+    ELDEN_STAGE_COMPACT void stageLatch(const OriginalLegacySwapRequest *request,uint64_t swapIndexPlusOne,uint64_t us) {
+        if(auto *rec=stageRecord(request)) {
+            rec->swapIndexPlusOne=swapIndexPlusOne;rec->latchUs=us;
+        }
+    }
+    ELDEN_STAGE_COMPACT void stageBegin(unsigned slot,uint32_t sub,uint32_t ret,bool haveFence) {
+        if(auto *state=stageTraceFor(this)) {
+            auto &rec=state->active[slot];rec={};rec.serial=++state->nextSerial;
+            rec.validatedUs=validatedAt[slot];rec.validatedSubmitted=sub;rec.validatedRetired=ret;
+            if(haveFence)rec.flags|=EldenStageValidatedFenceKnown;
+        }
+    }
+    ELDEN_STAGE_COMPACT void stageKick(const OriginalLegacySwapRequest *request) {
+        if(auto *rec=stageRecord(request))if(!rec->kickUs)rec->kickUs=nowUs();
+    }
+    ELDEN_STAGE_COMPACT void stagePath(const OriginalLegacySwapRequest *request,uint64_t path,uint64_t flipAt=0) {
+        if(auto *rec=stageRecord(request)){rec->flags|=path;if(flipAt)rec->flipUs=flipAt;}
+    }
+#endif
     unsigned validatedCount() const {unsigned n=0;for(auto entry: validated)if(entry)++n;return n;}
     void stat(unsigned index) {native_legacy_swapstat[index]=native_legacy_swapstat[index]+1;}
     void note(unsigned event,int slot,const OriginalLegacySwapRequest *request) {
@@ -421,6 +530,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         for(unsigned i=0;i<8;++i)if(!validated[i]){slot=i;break;}
         validated[slot]=request;validatedAt[slot]=nowUs();
         validatedFence[slot]=sub;validatedFenceValid[slot]=haveFence?1:0;
+#if ELDEN_BUILD_STAGE_TRACE
+        stageBegin(slot,sub,ret,haveFence);
+#endif
     }
     bool validatedFenceFor(const OriginalLegacySwapRequest *request,uint32_t *target) const {
         for(unsigned i=0;i<8;++i)if(validated[i]==request && validatedFenceValid[i]){*target=validatedFence[i];return true;}
@@ -499,18 +611,61 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         return (sameFrame && __atomic_load_n(&hwVsyncActive,__ATOMIC_ACQUIRE) &&
                 !__atomic_load_n(&hwVsyncFaulted,__ATOMIC_ACQUIRE)) ? kLatchSafetyPollUs : kLatchPollUs;
     }
+#if ELDEN_BUILD_STAGE_TRACE
+    static ELDEN_STAGE_COMPACT void stageWake(EldenDisplayStageState *state,uint64_t serial,uint32_t target,uint32_t retired) {
+        // Claim a real matching notification without spinning. A raced or
+        // unavailable sample is preferable to delaying the real wake.
+        if(!state || !serial)return;
+        uint64_t previous=__atomic_load_n(&state->wakeSerial,__ATOMIC_RELAXED);
+        if(previous!=serial && previous!=UINT64_MAX &&
+           __atomic_compare_exchange_n(&state->wakeSerial,&previous,UINT64_MAX,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {
+            __atomic_store_n(&state->wakeTicks,mach_absolute_time(),__ATOMIC_RELAXED);
+            __atomic_store_n(&state->wakeTarget,target,__ATOMIC_RELAXED);
+            __atomic_store_n(&state->wakeRetired,retired,__ATOMIC_RELAXED);
+            __atomic_store_n(&state->wakeSerial,serial,__ATOMIC_RELEASE);
+        }
+    }
+    ELDEN_STAGE_COMPACT void stageFenceWork() {
+        auto *state=stageTraceFor(this);if(!state)return;
+        auto *rec=stageRecord(fenceFor);if(!rec || rec->hookUs)return;
+        const uint64_t serial=__atomic_load_n(&state->wakeSerial,__ATOMIC_ACQUIRE);
+        if(serial!=rec->serial)return;
+        const uint64_t ticks=__atomic_load_n(&state->wakeTicks,__ATOMIC_RELAXED);
+        const uint32_t target=__atomic_load_n(&state->wakeTarget,__ATOMIC_RELAXED);
+        const uint32_t retired=__atomic_load_n(&state->wakeRetired,__ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if(__atomic_load_n(&state->wakeSerial,__ATOMIC_ACQUIRE)==serial &&
+           (rec->flags&EldenStageFenceTargetKnown) && target==rec->target) {
+            uint64_t ns;absolutetime_to_nanoseconds(ticks,&ns);
+            rec->hookUs=ns/1000;rec->hookRetired=retired;rec->fenceWorkUs=nowUs();
+        }
+    }
+#endif
     static void onGpuFenceRetired(uint32_t retired) {
         NativeLegacyDisplay *d=__atomic_load_n(&gDirectDisplay,__ATOMIC_ACQUIRE);
         if(!d || !__atomic_load_n(&d->fenceWaiting,__ATOMIC_ACQUIRE))return;
         const uint32_t target=__atomic_load_n(&d->fenceTargetAtomic,__ATOMIC_RELAXED);
         if(int32_t(retired-target)>=0 && d->fenceIrqEvent) {
+#if ELDEN_BUILD_STAGE_TRACE
+            auto *state=stageTraceFor(d);
+            const uint64_t serial=state?__atomic_load_n(&state->armedSerial,__ATOMIC_RELAXED):0;
+#endif
             __atomic_store_n(&d->fenceWaiting,0u,__ATOMIC_RELEASE);
             __atomic_fetch_add(&d->fenceIrqWakes,1u,__ATOMIC_RELAXED);
+#if ELDEN_BUILD_STAGE_TRACE
+            // Only timestamp a real retirement notification satisfying the
+            // currently armed target. Store ticks in IRQ context, convert on
+            // the work loop; no lock, allocation or console logging here.
+            if(state)stageWake(state,serial,target,retired);
+#endif
             d->fenceIrqEvent->interruptOccurred(nullptr,nullptr,0);
         }
     }
     static void fenceIrqFired(OSObject *owner,IOInterruptEventSource *,int) {
         auto *d=static_cast<NativeLegacyDisplay *>(owner);
+#if ELDEN_BUILD_STAGE_TRACE
+        d->stageFenceWork();
+#endif
         if(d->fenceFor)d->fenceTick();
     }
     void attachFenceIrq(IOWorkLoop *loop) {
@@ -1280,8 +1435,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // A provider's failed query is not completion. Poll without blocking the display work loop;
     // a slow GPU leaves the previous frame on screen until completion or family cancellation.
     bool traceGpuComplete=false;
+#if ELDEN_BUILD_STAGE_TRACE
+    static ELDEN_STAGE_COMPACT void stageObserved(EldenDisplayStageRecord *stage,uint64_t us,uint32_t retired) {
+        if(stage){stage->fenceObservedUs=us;stage->observeRetired=retired;stage->flags|=EldenStageFenceObservationKnown;}
+    }
+#endif
     bool gpuWrote(const OriginalLegacySwapRequest *request) {
         traceGpuComplete=false;
+#if ELDEN_BUILD_STAGE_TRACE
+        auto *stage=stageRecord(request);
+        if(stage && !stage->pollUs)stage->pollUs=nowUs();
+#endif
         if(fenceFor!=request) {
             fenceFor=request;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;
         }
@@ -1299,6 +1463,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(useValidatedFence && validatedFenceFor(request,&vtarget))fenceTarget=vtarget;
             else fenceTarget=submitted;
             fenceCaptured=true;
+#if ELDEN_BUILD_STAGE_TRACE
+            if(stage) {stage->target=fenceTarget;stage->flags|=EldenStageFenceTargetKnown;}
+#endif
             native_legacy_tear[10]=native_legacy_tear[10]+1;
             if(int32_t(retired-fenceTarget)>=0)native_legacy_tear[9]=native_legacy_tear[9]+1;
         }
@@ -1306,6 +1473,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             __atomic_store_n(&fenceWaiting,0u,__ATOMIC_RELEASE);
             if(fenceTimer)fenceTimer->cancelTimeout();
             traceGpuComplete=true;gpuDoneUs=nowUs();
+#if ELDEN_BUILD_STAGE_TRACE
+            stageObserved(stage,gpuDoneUs,retired);
+#endif
             gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),1,fenceTarget,submitted,retired,0,detail[0],detail[1],detail[2]);
             if(fenceSince)note(3,-1,request);
             if(fenceSince) {
@@ -1328,6 +1498,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),known?3:4,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);
         if(known && fenceIrqRegistered) {
             __atomic_store_n(&fenceTargetAtomic,fenceTarget,__ATOMIC_RELAXED);
+#if ELDEN_BUILD_STAGE_TRACE
+            if(auto *state=stageTraceFor(this))
+                __atomic_store_n(&state->armedSerial,stage?stage->serial:0ull,__ATOMIC_RELAXED);
+#endif
             __atomic_store_n(&fenceWaiting,1u,__ATOMIC_RELEASE);
             /* Re-read once after arming fenceWaiting to close any lost-wakeup window with the GPU ISR. */
             uint32_t s2=0,r2=0,d2[3]={0,0,4};
@@ -1337,6 +1511,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 __atomic_store_n(&fenceWaiting,0u,__ATOMIC_RELEASE);
                 if(fenceTimer)fenceTimer->cancelTimeout();
                 traceGpuComplete=true;gpuDoneUs=nowUs();
+#if ELDEN_BUILD_STAGE_TRACE
+                stageObserved(stage,gpuDoneUs,r2);
+#endif
                 if(fenceSince)note(3,-1,request);
                 fenceFor=nullptr;return true;
             }
@@ -1393,8 +1570,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         stat(10);note(5,shownSlot,latchRequest);
         if(native_legacy_swap_ring) {
             const uint32_t n=native_legacy_swap_count;volatile uint64_t *row=native_legacy_swap_ring[n&4095];
+#if ELDEN_BUILD_STAGE_TRACE
+            const uint64_t latchAt=nowUs();row[0]=pendArrival;row[1]=pendGpu;row[2]=pendFlip;row[3]=latchAt;native_legacy_swap_count=n+1;
+            stageLatch(latchRequest,uint64_t(n)+1,latchAt);
+        } else if(stageTraceFor(this))stageLatch(latchRequest,0,nowUs());
+#else
             row[0]=pendArrival;row[1]=pendGpu;row[2]=pendFlip;row[3]=nowUs();native_legacy_swap_count=n+1;
         }
+#endif
         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
         native_legacy_swap_stage(2);
         finishTransfer(request,true);
@@ -1560,6 +1743,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         flip(f.iova,f.stride,f.width,f.height,f.fmt,f.unpack);
         directBoot=false;
         f.flippedAt=nowUs();f.flipFrame=dflipFrameCount();f.overdue=false;
+#if ELDEN_BUILD_STAGE_TRACE
+        stagePath(f.request,f.direct?EldenStageDirect:EldenStageCopied,f.flippedAt);
+#endif
         dfPending=f;pendingSlot=f.slot;
         if(f.slot>=int(kDirectSlots))dflipReservedUsed[unsigned(f.slot)-kDirectSlots]=++dflipClock;
         if(f.direct){dfCount(1);native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);}
@@ -1636,8 +1822,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(done.request)note(5,shownSlot,done.request);
         if(native_legacy_swap_ring) {
             const uint32_t n=native_legacy_swap_count;volatile uint64_t *row=native_legacy_swap_ring[n&4095];
+#if ELDEN_BUILD_STAGE_TRACE
+            const uint64_t latchAt=nowUs();row[0]=done.arrival;row[1]=done.gpuDone;row[2]=done.flippedAt;row[3]=latchAt;native_legacy_swap_count=n+1;
+            stageLatch(done.request,uint64_t(n)+1,latchAt);
+        } else if(stageTraceFor(this))stageLatch(done.request,0,nowUs());
+#else
             row[0]=done.arrival;row[1]=done.gpuDone;row[2]=done.flippedAt;row[3]=nowUs();native_legacy_swap_count=n+1;
         }
+#endif
         native_legacy_swap_stage(2);
         if(done.fmt==0x336ffu) {
             const uint32_t underruns=__atomic_load_n(&hwUnderruns,__ATOMIC_RELAXED)-dflipFp16Base;
@@ -1717,6 +1909,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                         uint32_t height,uint32_t offerFmt,bool half) {
         const int slot=dflipFreeReserved();
         if(slot<0){dfCount(23);transferred=true;return;}   // a latch frees one and kicks again
+#if ELDEN_BUILD_STAGE_TRACE
+        stagePath(request,EldenStageCopied);
+#endif
         const unsigned r=unsigned(slot)-kDirectSlots;
         dflipReservedUsed[r]=++dflipClock;
         const uint64_t ticket=++dflipTicket,arrival=dflipArrival(request);
@@ -1772,6 +1967,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(dfCopy.valid || dfReady.valid){transferred=true;return;}
         const int slot=dflipFreeReserved();
         if(slot<0){dfCount(23);transferred=true;return;}
+#if ELDEN_BUILD_STAGE_TRACE
+        stagePath(request,EldenStageCopied);
+#endif
         dfCount(3);stat(8);note(8,-1,request);
         transferred=true;
         dflipCpuFrame(request,false,nullptr,0,0,0,false,slot,dflipArrival(request));
@@ -2596,7 +2794,11 @@ public:
         };
         if(loop)loop->runAction(action,this,&args);else finishGpuSwap(status);
     }
+#if ELDEN_BUILD_STAGE_TRACE
+    void free() override {stageStop(this);stopBondedScanout();stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
+#else
     void free() override {stopBondedScanout();stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
+#endif
     void stop(IOService *provider) override {
         if (gScanoutProbeOwner == this) gScanoutProbeOwner = nullptr;
         stopBondedScanout();
@@ -2605,6 +2807,9 @@ public:
         directToBoot();latchRequest=nullptr;pendingSlot=-1;
         __atomic_store_n(&fenceWaiting,0u,__ATOMIC_RELEASE);
         if(fenceIrqRegistered && &adreno830_register_display_fence_hook){adreno830_register_display_fence_hook(nullptr);fenceIrqRegistered=false;}
+#if ELDEN_BUILD_STAGE_TRACE
+        stageStop(this);
+#endif
         if(__atomic_load_n(&gDirectDisplay,__ATOMIC_ACQUIRE)==this)__atomic_store_n(&gDirectDisplay,nullptr,__ATOMIC_RELEASE);
         if(fenceIrqEvent){if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceIrqEvent);OSSafeReleaseNULL(fenceIrqEvent);}
         if(fenceTimer){fenceTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}
@@ -2654,6 +2859,9 @@ public:
     bool startDisplay(IOService *provider) {
         if(!IOMobileFramebufferLegacy::start(provider))return false;
         startColor();
+#if ELDEN_BUILD_STAGE_TRACE
+        if(primary)stageStart(this);
+#endif
         if(!native_legacy_swap_ring)native_legacy_swap_ring=(volatile uint64_t (*)[4])IOMallocZero(sizeof(uint64_t)*4*4096);
         if(!native_legacy_ring) {
             const uint32_t cap=65536;
@@ -2740,6 +2948,9 @@ public:
         if(transferred){stat(2);return;}
         const OriginalLegacySwapRequest *request=pendingSwapRequest();
         if(!request || !isValidated(request)){stat(4);return;}
+#if ELDEN_BUILD_STAGE_TRACE
+        stageKick(request);
+#endif
         if(__atomic_load_n(&displaySleeping,__ATOMIC_ACQUIRE)) {
             OSObject *sleepSurface=nullptr;
             memcpy(&sleepSurface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(sleepSurface));
@@ -2898,6 +3109,9 @@ public:
                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
                 stat(9);note(4,flipSlot,request);noteFlipDelay(request);
                 {const uint64_t now=nowUs(),since=sinceValidated(request);pendArrival=since&&since<now?now-since:now;pendGpu=gpuDoneUs;pendFlip=now;}
+#if ELDEN_BUILD_STAGE_TRACE
+                stagePath(request,EldenStageDirect,pendFlip);
+#endif
                 shadowValid=false;pendingSlot=flipSlot;latchRequest=request;transferred=true;
                 latchStart=mach_absolute_time();latchTimer->setTimeoutUS(latchPollIntervalUs(true));
                 return;
@@ -3015,14 +3229,42 @@ public:
         native_legacy_gpu_fallback_observed(status);
         transferred=false;gpuBypass=true;kickSwapQueue();
     }
+#if ELDEN_BUILD_STAGE_TRACE
+    // Keep the diagnostic record copy off the normal retire stack (including
+    // the kernel compiler's automatic stack zero-initialization). The exact
+    // same original calls remain in the same order.
+    ELDEN_STAGE_COMPACT void stageCompleteRetire(const OriginalLegacySwapRequest *request,
+        EldenDisplayStageState *state,const EldenDisplayStageRecord *stage,uint64_t begin) {
+        EldenDisplayStageRecord completed=*stage;completed.retireBeginUs=begin;
+        removeValidated(request);
+        completed.retireEnterUs=nowUs();
+        IOMobileFramebufferLegacy::completeCurrentSwap();
+        completed.retireReturnUs=nowUs();
+        native_legacy_retirement_observed(this);
+        state->ring.publish(completed);
+    }
+#endif
     // Hands the pending head to the unchanged family's completion. Leaves transferred alone: the callers decide when the next frame may go.
     bool retireSwap(const OriginalLegacySwapRequest *request,bool force) {
         unsigned retire=0,cpuPresent=0;
         PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));
         PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));
         if(!(retire==1 || cpuPresent==1 || force))return false;
+#if ELDEN_BUILD_STAGE_TRACE
+        auto *stage=stageRecord(request);
+        auto *stageState=stage?stageTraceFor(this):nullptr;
+        const uint64_t stageSerial=stage?stage->serial:0;
+        const uint64_t retireBegin=stageState?nowUs():0;
+#endif
         if(!activateOnlyPendingSwap(request))return false;
         stat(11);note(6,-1,request);
+#if ELDEN_BUILD_STAGE_TRACE
+        // The original family can re-enter as it wakes its waits; retain the
+        // generation before clearing its slot, only in the traced helper.
+        if(stageState && stageRecord(request)==stage && stage->serial==stageSerial) {
+            stageCompleteRetire(request,stageState,stage,retireBegin);return true;
+        }
+#endif
         removeValidated(request);
         IOMobileFramebufferLegacy::completeCurrentSwap();
         native_legacy_retirement_observed(this);

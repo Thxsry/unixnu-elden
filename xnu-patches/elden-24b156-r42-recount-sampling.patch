@@ -1,0 +1,218 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# R42 opt-in native recount online/idle epochs and window audit.
+# Compact 0/1 A/B; no OPP, thermal trip/cap, watchdog or UI deadline changes.
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -44,6 +44,7 @@
+ #include <sys/reboot.h>
+ #include "Dwc3.h"
+ #include "elden_ui_power_policy.h"
++#include "elden_recount_policy.h"
+ 
+ /* soc/sm8750/include/EldenUsbResources.h (elden-upstream-board). */
+ #define ELDEN_USB_GCC_PHYS       0x139000ULL
+@@ -802,6 +803,25 @@
+ static volatile uint32_t *elden_tsens0, *elden_tsens1, *elden_tsens2;
+ extern uint32_t elden_ui_power_policy;
+ volatile uint32_t elden_cpugov_recent_busy_mask = 0xffu;
++/* 0 original, 1 online/idle per-core epochs. OPP and thermal policy unchanged. */
++static uint32_t elden_recount_policy;
++enum { REC_VALID, REC_BASELINE, REC_BAD, REC_MISMATCH, REC_IDLE,
++    REC_ELAPSED, REC_DA, REC_DI, REC_N };
++static uint64_t elden_recount_totals[REC_N];
++static __attribute__((noinline,minsize,cold)) void
++elden_recount_log(void)
++{
++	printf("ELDEN-RECOUNT: p=%u n=%llu epoch=%llu bad=%llu mismatch=%llu idle=%llu el=%llu da=%llu di=%llu\n",
++	    elden_recount_policy,
++	    __atomic_load_n(&elden_recount_totals[REC_VALID], __ATOMIC_RELAXED),
++	    __atomic_load_n(&elden_recount_totals[REC_BASELINE], __ATOMIC_RELAXED),
++	    __atomic_load_n(&elden_recount_totals[REC_BAD], __ATOMIC_RELAXED),
++	    __atomic_load_n(&elden_recount_totals[REC_MISMATCH], __ATOMIC_RELAXED),
++	    __atomic_load_n(&elden_recount_totals[REC_IDLE], __ATOMIC_RELAXED),
++	    __atomic_load_n(&elden_recount_totals[REC_ELAPSED], __ATOMIC_RELAXED),
++	    __atomic_load_n(&elden_recount_totals[REC_DA], __ATOMIC_RELAXED),
++	    __atomic_load_n(&elden_recount_totals[REC_DI], __ATOMIC_RELAXED));
++}
+ static struct {
+ 	uint32_t mode, started, tier, cur[2], peak_mhz[2], sets, busy_retries, errs;
+ 	uint32_t tier0, tier1;
+@@ -924,6 +944,7 @@
+ 	    __atomic_load_n(&elden_cpugov.wi_slack, __ATOMIC_RELAXED),
+ 	    __atomic_load_n(&elden_cpugov.wi_wakes, __ATOMIC_RELAXED),
+ 	    __atomic_load_n(&elden_cpugov_recent_busy_mask, __ATOMIC_RELAXED));
++	if (elden_recount_policy) { elden_recount_log(); }
+ }
+ 
+ static bool
+@@ -1046,7 +1067,9 @@
+ 	thread_wakeup((event_t)(uintptr_t)&elden_cpugov);
+ }
+ 
+-static void
++/* Millisecond governor worker, not a scheduler/IRQ fast path. Keep it within
++ * the stock kernel executable segment budget. */
++static __attribute__((minsize)) void
+ elden_cpugov_thread(void *arg, wait_result_t wr __unused)
+ {
+ 	const uint32_t mode = (uint32_t)(uintptr_t)arg;
+@@ -1114,8 +1137,11 @@
+ 	uint32_t seen_flips = __atomic_load_n(&native_legacy_direct[0], __ATOMIC_RELAXED);
+ 	uint32_t seen_gpu = adreno830_cpu_hint();
+ 	uint32_t busy0_streak = 0, busy1_streak = 0;
+-	uint64_t prev_act[8] = {0}, prev_idle[8] = {0};
++	struct elden_recount_epoch epochs[8] = {0};
++	uint64_t recount_totals[REC_N] = {0};
+ 	uint64_t recent_busy_until[8] = {0};
++	(void)PE_parse_boot_argn("elden-recount-policy", &elden_recount_policy, sizeof(elden_recount_policy));
++	if (elden_recount_policy != 1u) { elden_recount_policy = 0u; }
+ 	bool have_util = false;
+ 	bool prev_scr_off = false;
+ 	bool verified_turbo = false;
+@@ -1187,25 +1213,52 @@
+ 			uint32_t recent_busy_mask = 0u;
+ 			for (unsigned c = 0; c < 8; c++) {
+ 				processor_t pr = processor_array[c];
+-				if (!pr || pr->state < PROCESSOR_DISPATCHING) {
++				struct elden_recount_epoch *e = &epochs[c];
++				const unsigned min_state = elden_recount_policy ? PROCESSOR_IDLE : PROCESSOR_DISPATCHING;
++				if (!pr || __atomic_load_n(&pr->state, __ATOMIC_RELAXED) < min_state ||
++				    (elden_recount_policy && !__atomic_load_n(&pr->processor_online, __ATOMIC_RELAXED))) {
++					if (elden_recount_policy) { e->valid = false; recent_busy_until[c] = 0; }
+ 					continue;
+ 				}
+ 				struct recount_usage u = {0};
+ 				uint64_t idle_t = 0;
++				const uint64_t begin = elden_recount_policy ? mach_absolute_time() : 0;
+ 				recount_processor_usage(&pr->pr_recount, &u, &idle_t);
+ 				const uint64_t act1 = recount_usage_time_mach(&u);
++				struct elden_recount_delta d;
++				enum elden_recount_kind kind = ELDEN_RECOUNT_VALID;
+ 				unsigned pct = 0;
+-				if (have_util) {
+-					const uint64_t da = (act1 >= prev_act[c]) ? (act1 - prev_act[c]) : 0ull;
+-					const uint64_t di = (idle_t >= prev_idle[c]) ? (idle_t - prev_idle[c]) : 0ull;
+-					if (da + di > 0ull) {
+-						pct = (unsigned)((da * 100ull) / (da + di));
+-					}
++				if (elden_recount_policy) {
++					const uint64_t end = mach_absolute_time();
++					const unsigned state = __atomic_load_n(&pr->state, __ATOMIC_RELAXED);
++					kind = elden_recount_observe(e, state >= PROCESSOR_IDLE &&
++					    __atomic_load_n(&pr->processor_online, __ATOMIC_RELAXED), begin, end, act1, idle_t, &d);
++					if (kind == ELDEN_RECOUNT_VALID) {
++						recount_totals[REC_VALID]++;
++						recount_totals[REC_IDLE] += state == PROCESSOR_IDLE;
++						recount_totals[REC_MISMATCH] += d.mismatch;
++						recount_totals[REC_ELAPSED] += d.elapsed;
++						recount_totals[REC_DA] += d.active;
++						recount_totals[REC_DI] += d.idle;
++					} else if (kind == ELDEN_RECOUNT_BASELINE) { recount_totals[REC_BASELINE]++; }
++					else if (kind == ELDEN_RECOUNT_INVALID) { recount_totals[REC_BAD]++; }
++				} else {
++					/* Exact original ratio and baseline behavior. */
++					d.active = (have_util && act1 >= e->active) ? act1 - e->active : 0ull;
++					d.idle = (have_util && idle_t >= e->idle) ? idle_t - e->idle : 0ull;
++					e->active = act1;
++					e->idle = idle_t;
+ 				}
+-				prev_act[c] = act1;
+-				prev_idle[c] = idle_t;
+-				if (!have_util || pct >= 25u) { recent_busy_until[c] = now + 80ull; }
+-				if (now < recent_busy_until[c]) { recent_busy_mask |= 1u << c; }
++				if (kind == ELDEN_RECOUNT_VALID && d.active + d.idle > 0ull) {
++					pct = (unsigned)((d.active * 100ull) / (d.active + d.idle));
++				}
++				if (elden_recount_policy) {
++					if (elden_recount_recent(now, &recent_busy_until[c], kind, pct)) { recent_busy_mask |= 1u << c; }
++					if (kind != ELDEN_RECOUNT_VALID) { continue; }
++				} else {
++					if (!have_util || pct >= 25u) { recent_busy_until[c] = now + 80ull; }
++					if (now < recent_busy_until[c]) { recent_busy_mask |= 1u << c; }
++				}
+ 				if (c < 6) {
+ 					const unsigned eff_pct = (c == 0u && !ui_active && pct < 35u) ? 0u : pct;
+ 					if (eff_pct > max_pct0) { max_pct0 = eff_pct; }
+@@ -1218,6 +1271,11 @@
+ 				}
+ 			}
+ 			__atomic_store_n(&elden_cpugov_recent_busy_mask, recent_busy_mask, __ATOMIC_RELEASE);
++			if (elden_recount_policy) {
++				for (unsigned i = 0; i < REC_N; ++i) {
++					__atomic_store_n(&elden_recount_totals[i], recount_totals[i], __ATOMIC_RELAXED);
++				}
++			}
+ 			have_util = true;
+ 			/* Efficiency-first 120 Hz stepping (Round 24H): ignore CPU0 housekeeping <35% to eliminate
+ 			 * 2746 MHz idle/video churn while stepping cleanly on real UI bursts. */
+--- /dev/null
++++ b/osfmk/arm64/elden/elden_recount_policy.h
+@@ -0,0 +1,68 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++
++enum elden_recount_kind { ELDEN_RECOUNT_OFFLINE, ELDEN_RECOUNT_BASELINE,
++    ELDEN_RECOUNT_INVALID, ELDEN_RECOUNT_VALID };
++struct elden_recount_epoch {
++    uint64_t active, idle, end, span;
++    uint32_t generation;
++    bool valid;
++};
++struct elden_recount_delta { uint64_t elapsed, active, idle; bool mismatch; };
++
++/* Keep the production governor small. This helper is also compiled by the
++ * host tests; minsize is a Clang size hint, not a timing or OPP policy. */
++#if defined(__clang__)
++#define ELDEN_RECOUNT_SMALL __attribute__((noinline,minsize))
++#else
++#define ELDEN_RECOUNT_SMALL __attribute__((noinline))
++#endif
++static ELDEN_RECOUNT_SMALL enum elden_recount_kind
++elden_recount_observe(struct elden_recount_epoch *e, bool online,
++    uint64_t begin, uint64_t end, uint64_t active, uint64_t idle,
++    struct elden_recount_delta *d)
++{
++    if (!online || end < begin) {
++        e->valid = false;
++        return online ? ELDEN_RECOUNT_INVALID : ELDEN_RECOUNT_OFFLINE;
++    }
++    const uint64_t span = end - begin;
++    if (!e->valid || end < e->end || active < e->active || idle < e->idle) {
++        e->active = active; e->idle = idle; e->end = end; e->span = span;
++        e->generation++;
++        e->valid = true;
++        return ELDEN_RECOUNT_BASELINE;
++    }
++    /* Zero elapsed does not consume counters or count as a demand tick. */
++    if (end == e->end) { return ELDEN_RECOUNT_INVALID; }
++    d->elapsed = end - e->end;
++    d->active = active - e->active;
++    d->idle = idle - e->idle;
++    /* Real read brackets can overlap. Mark that window unknown. */
++    uint64_t slack = span > UINT64_MAX - e->span ? UINT64_MAX : span + e->span;
++    e->active = active; e->idle = idle; e->end = end; e->span = span;
++    if (d->active > UINT64_MAX - d->idle || d->elapsed <= slack ||
++        (d->idle > d->elapsed && d->idle - d->elapsed > slack)) {
++        return ELDEN_RECOUNT_INVALID;
++    }
++    uint64_t sum = d->active + d->idle;
++    if (!sum || sum > UINT64_MAX / 100u) { return ELDEN_RECOUNT_INVALID; }
++    uint64_t distance = sum > d->elapsed ? sum - d->elapsed : d->elapsed - sum;
++    d->mismatch = distance > slack;
++    return ELDEN_RECOUNT_VALID;
++}
++#undef ELDEN_RECOUNT_SMALL
++
++static inline bool
++elden_recount_recent(uint64_t now, uint64_t *until, enum elden_recount_kind kind, unsigned pct)
++{
++    if (kind == ELDEN_RECOUNT_OFFLINE) { *until = 0; return false; }
++    if (kind == ELDEN_RECOUNT_BASELINE || (kind == ELDEN_RECOUNT_VALID && pct >= 25u)) {
++        *until = now > UINT64_MAX - 80 ? UINT64_MAX : now + 80;
++    }
++    /* Unknown online data is conservative for C4 this iteration, but never
++     * creates a busy percentage/streak or extends the previous deadline. */
++    return kind == ELDEN_RECOUNT_INVALID || now < *until;
++}

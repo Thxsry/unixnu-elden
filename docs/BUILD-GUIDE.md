@@ -87,7 +87,7 @@ python3 tools/pack-sensors-sscpack.py \
 
 ## 6. Build Stripped RELEASE Kernel & Boot Image
 
-1. Stage XNU with the 116-patch `xnu-patches/arm64e-console-series` plus `xnu-patches/release/0001-release-xnu-compat.patch` and `0002-offline-reboot-and-keepalive.patch`.
+1. Stage XNU with the 117-patch `xnu-patches/arm64e-console-series` plus `xnu-patches/release/0001-release-xnu-compat.patch` and `0002-offline-reboot-and-keepalive.patch`.
 2. Compile `drivers/adreno830/` (`libEldenAdreno830Metal.a`), `drivers/wifi/` (`libEldenAth12kPeach-24b156.a`), and `drivers/build-elden-buttons-audio-24b156.py` (Buttons + Audio + Sensors + Haptics + Bluetooth + USB-Host + Camera P1/P2/P3 + DP + microSD).
 3. Run [`tools/build-release.sh`](../tools/build-release.sh) (test inputs first with `--dry-run`, or use [`tools/build-v37.sh`](../tools/build-v37.sh) for DEV v37 parity with `USE_GPU_V2=0` default), which invokes UniXNU `defconfig` → `build kernel` (`XNU_KERNEL_CONFIG=RELEASE`, `--local-module SoftwareAES=drivers/software-aes`, `--local-module XnuPrelink=kits/XnuPrelink`) → `prelink` (55-kext USB-Host + `lifs` + `com.apple.driver.FairPlayIOKit`, `missing=0`, `stubbed=5`) → `tools/pack_elden_system_gpu.py` (35/64 text-fixups incl. 2 Camera P1 DSC fixups + `--no-wallpaper-png` + `--memory-class <7|8>` + `--unique-chip-id <hex64>` + `/product` flags + ADT `/chosen/vmm-hide=<list>` + `unixnu.toml` with `elden-software-aes=1` and `timeout = 2`) → `build_phase2_image.py` and enforces the `<= 100,663,296` B (96 MiB) `boot_a/boot_b` active-slot limit.
 

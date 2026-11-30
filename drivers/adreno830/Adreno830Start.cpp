@@ -1160,6 +1160,15 @@ IOReturn stageInputs(Adreno830Device *d,Adreno830Failure *f)
     if(effMax>d->levels.count)effMax=d->levels.count;
     d->max_level=uint8_t(effMax);
     if(d->max_level!=b->knobs.maxlevel)adreno830_status_knobs(d->max_level,b->knobs.irq);
+#ifndef ADRENO830_HOST_TEST
+    /* Report the actual fuse selection separately from the requested OPP
+     * ceiling. A platform SKU name or a configured ceiling is not a measured
+     * hardware frequency. This does not change the selected table or votes. */
+    printf("ELDEN-A830-SKU: soc=%u fuse=%#x valid=%u table=%u top-khz=%u cap=%u cap-khz=%u\n",
+        d->soc.id,d->speed_bin,unsigned(d->speed_bin!=A830VotesNoFuse),unsigned(d->levels.count),
+        d->levels.levels[d->levels.count-1].khz,unsigned(d->max_level),
+        d->max_level?d->levels.levels[d->max_level-1].khz:0u);
+#endif
     d->acd_enabled=b->knobs.acd!=0 && !(b->knobs.perf>d->levels.count && d->perf_level<10u);
     /* The GX/CX/dependency votes, the GMU bandwidth table and the ACD table, kept for every later GMU boot (4.7.7).
      * pagani-gpu-maxlevel: the annibale profile keeps the whole selected table too (A830VotesFullTable). */

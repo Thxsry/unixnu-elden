@@ -219,7 +219,9 @@ struct IrisOutSlot {
     uint64_t doneTimestamp = 0u;
     uint32_t doneFlags = 0u;
     uint64_t doneSeq = 0u;
+#if ELDEN_BUILD_MEDIA_DIAG
     uint64_t diagDoneUs = 0u;
+#endif
 };
 
 struct IrisInSlot {
@@ -1503,7 +1505,9 @@ struct EldenIrisDecSession {
     uint32_t sessionId = 0u;
     uint32_t hfiCodec = 0u;
     bool isEncode = false;
+#if ELDEN_BUILD_MEDIA_DIAG
     bool startupDiag = false;
+#endif
     IrisEncState *enc = nullptr;
     uint32_t initW = 0u;
     uint32_t initH = 0u;
@@ -1771,10 +1775,12 @@ static void dispatchSessionMsg(IrisCtx *c, const void *msgBuf, uint32_t msgBytes
                         s->outSlots[k].doneTimestamp = b.timestamp;
                         s->outSlots[k].doneFlags = b.flags;
                         s->outSlots[k].doneSeq = ++s->nextDoneSeq;
+#if ELDEN_BUILD_MEDIA_DIAG
                         if (s->startupDiag && s->nextDoneSeq <= ELDEN_IRIS_STARTDIAG_FRAMES)
                             s->outSlots[k].diagDoneUs = nowUs();
                         else
                             s->outSlots[k].diagDoneUs = 0u;
+#endif
                         s->outSlots[k].readyToEmit = true;
                         break;
                     }
@@ -2061,7 +2067,9 @@ static void copyNv12StagingToSurface(const IrisOutSlot &os, uint32_t dispW, uint
 
 static int handleFirstPsc(EldenIrisDecSession *s)
 {
+#if ELDEN_BUILD_MEDIA_DIAG
     const uint64_t diagPscUs = s->startupDiag ? nowUs() : 0u;
+#endif
     IOLockLock(s->lock);
     const EldenIrisSubcrParams sp = s->subcr;
     s->pscPending = false;
@@ -2109,15 +2117,19 @@ static int handleFirstPsc(EldenIrisDecSession *s)
             break;
         gotOut++;
     }
+#if ELDEN_BUILD_MEDIA_DIAG
     const uint64_t diagDbufDoneUs = diagPscUs ? nowUs() : 0u;
+#endif
     if (gotOut < 2u) {
         printf("ELDEN-IRIS: sid=%u PSC alloc_output failed got=%u\n", s->sessionId, gotOut);
         for (uint32_t i = 0; i < gotOut; ++i)
             s->cbs.discard_outputs(s->cbCtx, initialSurfs[i].uuid, 1u, &initialSurfs[i].surface);
+#if ELDEN_BUILD_MEDIA_DIAG
         if (diagPscUs)
             printf("ELDEN-VIDEO-START: phase=iris-psc sid=%u atUs=%llu beginUs=%llu dbufDoneUs=%llu want=%u got=%u rc=-12\n",
                    s->sessionId, (unsigned long long)nowUs(), (unsigned long long)diagPscUs,
                    (unsigned long long)diagDbufDoneUs, wantOut, gotOut);
+#endif
         return -12;
     }
 
@@ -2164,7 +2176,9 @@ static int handleFirstPsc(EldenIrisDecSession *s)
      * unconditionally release & re-queue BIN/COMV/NON_COMV/LINE at stream's (codedW, codedH, fwMin),
      * send STAGE & PIPE after, then RESUME(PORT_BITSTREAM, SETTINGS_CHANGE) BEFORE START(PORT_RAW)! */
     if (!rc) rc = ensureInputInternalBufs(s, s->codedW, s->codedH, fwMin, true, true);
+#if ELDEN_BUILD_MEDIA_DIAG
     const uint64_t diagInternalDoneUs = diagPscUs ? nowUs() : 0u;
+#endif
     if (!rc) {
         const uint32_t resumePay = IRIS_HFI_CMD_SETTINGS_CHANGE;
         rc = irisSendSessCmd(s->ctx, s->sessionId, IRIS_HFI_CMD_RESUME,
@@ -2198,7 +2212,9 @@ static int handleFirstPsc(EldenIrisDecSession *s)
         printf("ELDEN-IRIS: sid=%u PORT_RAW START timeout/err\n", s->sessionId);
         rc = -60;
     }
+#if ELDEN_BUILD_MEDIA_DIAG
     const uint64_t diagRawAckUs = diagPscUs ? nowUs() : 0u;
+#endif
 
     /* 5. Queue DPB buffers + RAW output buffers on PORT_RAW */
     for (uint32_t i = 0; !rc && i < s->numDpbBufs; ++i)
@@ -2219,11 +2235,13 @@ static int handleFirstPsc(EldenIrisDecSession *s)
         thread_wakeup((event_t)&s->waitEv);
         IOLockUnlock(s->lock);
     }
+#if ELDEN_BUILD_MEDIA_DIAG
     if (diagPscUs)
         printf("ELDEN-VIDEO-START: phase=iris-psc sid=%u atUs=%llu beginUs=%llu dbufDoneUs=%llu internalDoneUs=%llu rawAckUs=%llu want=%u got=%u zc=%u rc=%d\n",
                s->sessionId, (unsigned long long)nowUs(), (unsigned long long)diagPscUs,
                (unsigned long long)diagDbufDoneUs, (unsigned long long)diagInternalDoneUs,
                (unsigned long long)diagRawAckUs, wantOut, gotOut, s->zeroCopyMode ? 1u : 0u, rc);
+#endif
     return rc;
 }
 
@@ -2393,8 +2411,10 @@ static void irisSessionWorker(void *param, wait_result_t)
             const uint32_t cbPages = os.cbPages;
             const uint32_t dSize = os.doneDataSize;
             const uint64_t frameId = os.doneTimestamp;
+#if ELDEN_BUILD_MEDIA_DIAG
             const uint64_t diagDoneUs = os.diagDoneUs;
             const uint64_t diagRawSeq = os.doneSeq;
+#endif
             EldenIrisOutputSurface sf = os.surf;
             os.readyToEmit = false;
             os.active = false;
@@ -2404,7 +2424,9 @@ static void irisSessionWorker(void *param, wait_result_t)
             const bool isFailed = s->failed;
             const uint32_t dflags = s->lastDecodeFlags;
             IOLockUnlock(s->lock);
+#if ELDEN_BUILD_MEDIA_DIAG
             const uint64_t diagWorkerUs = diagDoneUs ? nowUs() : 0u;
+#endif
 
             if (zc) {
                 irisUnmapOutSlot(s->ctx, cbSlot, cbPages);
@@ -2421,7 +2443,9 @@ static void irisSessionWorker(void *param, wait_result_t)
 
             if (dSize > 0u && !isClosing) {
                 const uint32_t infoFlags = (dflags & 1u) ? 1u : 0u;
+#if ELDEN_BUILD_MEDIA_DIAG
                 const uint64_t diagPreparedUs = diagWorkerUs ? nowUs() : 0u;
+#endif
                 s->cbs.emit_frame(s->cbCtx, frameId, sf.uuid, 0, infoFlags, sf.surface);
                 IOLockLock(s->lock);
                 s->framesEmitted++;
@@ -2430,6 +2454,7 @@ static void irisSessionWorker(void *param, wait_result_t)
                 const uint64_t em = s->framesEmitted;
                 thread_wakeup((event_t)&s->waitEv);
                 IOLockUnlock(s->lock);
+#if ELDEN_BUILD_MEDIA_DIAG
                 /* Sample the already-captured HFI receipt and worker
                  * surface-preparation timings after guest handoff; never log
                  * while holding the session lock or in the dispatch path. */
@@ -2439,6 +2464,7 @@ static void irisSessionWorker(void *param, wait_result_t)
                            s->sessionId, (unsigned long long)diagPreparedUs, (unsigned long long)diagRawSeq,
                            (unsigned long long)frameId, (unsigned long long)diagDoneUs,
                            (unsigned long long)diagWorkerUs, zc ? 1u : 0u);
+#endif
                 if (em == 1u || em == 10u || em == 60u || (em % 120u) == 0u) {
                     printf("ELDEN-IRIS: sid=%u emitted frame #%llu (frameId=%llu bytes=%u %ux%u zc=%u)\n",
                            s->sessionId, (unsigned long long)em, (unsigned long long)frameId,
@@ -3496,11 +3522,13 @@ static bool irisDimsValid(uint32_t w, uint32_t h)
            static_cast<uint64_t>(w) * static_cast<uint64_t>(h) <= 4096ULL * 2304ULL;
 }
 
+#if ELDEN_BUILD_MEDIA_DIAG
 extern "C" uint32_t elden_iris_dec_diag_id(const EldenIrisDecSession *s)
 {
     return s ? s->sessionId : 0u;
 }
 
+#endif
 extern "C" int elden_iris_dec_open(uint32_t codec_fourcc, uint32_t width, uint32_t height,
                                    const uint8_t *extradata, uint32_t extradata_len, uint8_t nal_len_size,
                                    const EldenIrisDecodeCallbacks *cbs, void *cb_ctx,
@@ -3524,9 +3552,11 @@ extern "C" int elden_iris_dec_open(uint32_t codec_fourcc, uint32_t width, uint32
     if (!s) return -12;
     memset(s, 0, sizeof(*s));
     s->ctx = c;
+#if ELDEN_BUILD_MEDIA_DIAG
     uint32_t startupDiag = 0u;
     s->startupDiag = PE_parse_boot_argn("elden-iris-startdiag", &startupDiag, sizeof(startupDiag)) && startupDiag != 0u;
     const uint64_t diagOpenUs = s->startupDiag ? nowUs() : 0u;
+#endif
     s->hfiCodec = hfiCodec;
     s->initW = width;
     s->initH = height;
@@ -3678,9 +3708,11 @@ extern "C" int elden_iris_dec_open(uint32_t codec_fourcc, uint32_t width, uint32
     printf("ELDEN-IRIS: dec_open OK sid=%u codec=%s %ux%u extra=%uB nalSz=%u\n",
            s->sessionId, (hfiCodec == IRIS_HFI_CODEC_DEC_HEVC) ? "HEVC" : "AVC",
            width, height, s->extradataLen, s->nalLenSize);
+#if ELDEN_BUILD_MEDIA_DIAG
     if (diagOpenUs)
         printf("ELDEN-VIDEO-START: phase=iris-open sid=%u atUs=%llu beginUs=%llu rc=0\n",
                s->sessionId, (unsigned long long)nowUs(), (unsigned long long)diagOpenUs);
+#endif
     *out_sess = s;
     return 0;
 }

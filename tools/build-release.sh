@@ -139,6 +139,15 @@ fi
 
 export UNIXNU_OUT="${STAGE}/out"
 export UNIXNU_ELDEN_AES_DONOR="$DONOR"
+# Compile the larger optional trace families only for explicitly requested
+# diagnostic images. Runtime flags alone must not exhaust the normal kernel's
+# fixed prelink text layout. The normal resource/sync/media paths are unchanged.
+export ELDEN_BUILD_STAGE_TRACE="${STAGE_TRACE:-0}"
+if [ "${IRIS_COVER_DIAG:-0}" = 1 ] || [ "${IRIS_START_DIAG:-0}" = 1 ]; then
+  export ELDEN_BUILD_MEDIA_DIAG=1
+else
+  export ELDEN_BUILD_MEDIA_DIAG=0
+fi
 export XNU_KERNEL_CONFIG=RELEASE
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -281,6 +290,7 @@ PACK_ARGS=(
   --chosen-u32 "elden-metal-table=${METAL_TABLE}"
   --chosen-u32 "elden-linear-gmem=${LINEAR_GMEM:-0}"
   --chosen-u32 "elden-alloc-diag=${ALLOC_DIAG:-0}"
+  --chosen-u32 "elden-stage-trace=${STAGE_TRACE:-0}"
   --chosen-u32 "elden-direct-flip=${DFLIP_MODE}"
   --chosen-u32 "elden-scanout-seed-bump=${SEED_BUMP}"
   --chosen-u32 "elden-triple-buffer=${TRIPLE_BUF:-1}"
@@ -362,16 +372,17 @@ python3 -B "${REPO_ROOT}/tools/pack_elden_system_gpu.py" "$CANDIDATE" "${KWORK}/
 cp -f "${REPO_ROOT}/configs/unixnu.toml.release.example" "${CANDIDATE}/unixnu.toml"
 # Optional experiments/diagnostics; keep normal builds unchanged. The UI
 # power policy does not modify the frequency table or thermal trip caps.
-python3 - "${CANDIDATE}/unixnu.toml" "${UI_POWER_POLICY:-0}" "${IRIS_COVER_DIAG:-0}" "${IRIS_START_DIAG:-0}" <<'PY'
+python3 - "${CANDIDATE}/unixnu.toml" "${UI_POWER_POLICY:-0}" "${IRIS_COVER_DIAG:-0}" "${IRIS_START_DIAG:-0}" "${RECOUNT_POLICY:-0}" <<'PY'
 import re, sys
 from pathlib import Path
 p = Path(sys.argv[1]); text = p.read_text()
 m = re.search(r'^args = "(.*)"$', text, re.M)
 assert m, 'missing XNU boot args'
 values = sys.argv[2:]
-assert all(v in ('0', '1') for v in values), 'diagnostic/policy flags must be 0 or 1'
-args = m.group(1) + ''.join(' ' + name + '=1' for name, value in zip(
-    ('elden-ui-power', 'elden-iris-coverdiag', 'elden-iris-startdiag'), values) if value == '1')
+assert all(v in ('0', '1') for i, v in enumerate(values) if i != 3), 'diagnostic/policy flags must be 0 or 1'
+assert values[3] in ('0', '1'), 'RECOUNT_POLICY must be 0 or 1 (mode 2 deferred to a separate experiment)'
+args = m.group(1) + ''.join(' ' + name + '=' + value for name, value in zip(
+    ('elden-ui-power', 'elden-iris-coverdiag', 'elden-iris-startdiag', 'elden-recount-policy'), values) if value != '0')
 assert len(args) < 1024, 'XNU boot args too long'
 p.write_text(text[:m.start(1)] + args + text[m.end(1):])
 PY

@@ -116,7 +116,7 @@ Stock Qualcomm ABL (boot_a / fastboot boot)
 
 | Path | Contents |
 | --- | --- |
-| [`xnu-patches/`](xnu-patches/) | Curated 116-patch `arm64e-console-series` + 2 stripped `release/` patches against XNU (unified diffs only; zero Apple source files) |
+| [`xnu-patches/`](xnu-patches/) | Curated 117-patch `arm64e-console-series` + 2 stripped `release/` patches against XNU (unified diffs only; zero Apple source files) |
 | [`drivers/`](drivers/) | Native kernel drivers: `adreno830`, `armcpu`, `audio`, `backlight-lcd`, `battery`, `bluetooth`, `bluetooth-p2`, `buttons`, `camera`, `camera-p2`, `camera-p3`, `dp-altmode`, `haptics`, `haptics-p2`, `iris-vpu`, `sdcard`, `sensors`, `software-aes`, `touch`, `ufs`, `usb`, `usbc-host`, `usbc-host-p2`, `wifi` |
 | [`kits/`](kits/) | `XnuPrelink/` — `MH_FILESET` prelinker, PR #8 interior-symbol `addend` support, and 78 regression unit tests |
 | [`gpu-metal/`](gpu-metal/) | `adreno-metal/` production v1 deltas + 51 `metal2vulkan` patches `0065..0117`, `adreno-metal-v2/` staged Runtime v2 (`KERN_DENIED 53` fix, V2 3-slot scanout, portrait prototype), `native-metal-a830/` Phase 1 (`99a4e14`, 7/7 green), `mesa-patches/` (51 Turnip Darwin patches incl. R35b 16/16 A830 errata), and `patches/0001-metal-client-persistent-cache-and-threads.patch` |

@@ -93,8 +93,19 @@ class DeepSleepTests(unittest.TestCase):
 
     def test_native_preflight_respects_policy(self):
         _preflight(self.before,'native-timer')
-        with self.assertRaises(RuntimeError):_preflight(snapshot(disabled=1),'native-timer')
+        with self.assertRaisesRegex(RuntimeError,'actual native sleep-disabled'):_preflight(snapshot(disabled=1),'native-timer')
         with self.assertRaises(RuntimeError):_preflight(snapshot(flags=0),'native-physical')
+
+    def test_native_boot_event_is_not_cached_check(self):
+        raw=(b'ELDEN-S2IDLE-PM: disabled=1 enabled=0 force=0 pstate=4 cpuAssert=0 lastErr=2 enters=0 exits=0 '
+             b'snap=(idleEn=1 idleMs=0 pIdle=0 pSys=0 userDis=0 boot=1 ac=1)\n'
+             b'ELDEN-S2IDLE-PM: nativeBootComplete=1 dtSleepDisabled=1 bootEffectiveDisabled=1\n')
+        r=parse_snapshot(raw)
+        self.assertTrue(r['root_cached_boot_stale'])
+        self.assertEqual(r['root']['disabled'],1)
+        self.assertEqual(r['root_boot']['native_boot_complete'],1)
+        before=snapshot();before['root_boot']={'native_boot_complete':0}
+        with self.assertRaisesRegex(RuntimeError,'boot-completion event'):_preflight(before,'native-timer')
 
 
 if __name__=='__main__':unittest.main()

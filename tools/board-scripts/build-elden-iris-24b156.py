@@ -27,6 +27,9 @@ if ARCH != 'arm64e' or IOS_VERSION.split('.')[0] != '27' or BUILD != '24B156':
     raise SystemExit(f'This Iris builder supports arm64e iPadOS 27.2.1 (24B156); got {ARCH} {IOS_VERSION} {BUILD}')
 if not ARCHIVE.is_file():
     raise SystemExit(f'{ARCHIVE} missing: build-legacy-display-24b156.py must run first')
+MEDIA_DIAG = os.environ.get('ELDEN_BUILD_MEDIA_DIAG', '0')
+if MEDIA_DIAG not in ('0', '1'):
+    raise SystemExit('ELDEN_BUILD_MEDIA_DIAG must be 0 or 1')
 
 DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or '')
 if not (DEVICE / 'board.toml').is_file():
@@ -97,7 +100,8 @@ def compile_cpp(src, dst):
     cmd = recipe_command(r_cpp, src, dst) + [
         '-Oz', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier',
         '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
-        '-Wno-deprecated-declarations', '-Wno-sign-compare', '-mgeneral-regs-only', *INCLUDES]
+        '-Wno-deprecated-declarations', '-Wno-sign-compare', '-mgeneral-regs-only',
+        f'-DELDEN_BUILD_MEDIA_DIAG={MEDIA_DIAG}', *INCLUDES]
     run(cmd, cwd=r_cpp['directory'], stderr=subprocess.STDOUT)
 
 
@@ -134,7 +138,8 @@ report['archive_sha256'] = sha(ARCHIVE)
 report['elden_iris'] = {
     'phase': '1-vpu35-power-smmu-pas9-hfi-init',
     'members': MEMBERS,
+    'media_diag_compiled': MEDIA_DIAG == '1',
     'archive_sha256': report['archive_sha256'],
 }
 report_path.write_text(json.dumps(report, indent=2) + '\n')
-print(f'Elden Iris members added to {ARCHIVE.name}: {", ".join(MEMBERS)}')
+print(f'Elden Iris members added to {ARCHIVE.name}: {", ".join(MEMBERS)}; media diagnostics compiled={MEDIA_DIAG}')

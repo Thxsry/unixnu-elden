@@ -47,7 +47,7 @@ If the probe cannot select/read the asset or the operating system reports a perm
 
 ## Optional low-volume VTPV telemetry
 
-The default-off `elden-iris-coverdiag=1` boot argument enables a first-encode (`Eemt`) timing/config/sync/guest-reply row, first decoded `Demt` guest reply/error and latency, and decode `Dfin` completion row. No media payloads, UUIDs, or paths are emitted. It neither changes encoder properties nor skips the existing native synchronization or image ownership. Diagnostics can be independently disabled by omitting the boot argument.
+This diagnostic requires a separate image compiled with `ELDEN_BUILD_MEDIA_DIAG=1` (the release builder selects it for `IRIS_COVER_DIAG=1`) and then the default-off `elden-iris-coverdiag=1` boot argument. Normal images completely omit the additional diagnostic code/state, so the boot flag by itself has no effect. Both the Iris and VTPV archive members must be rebuilt together with the same compile flag. It enables a first-encode (`Eemt`) timing/config/sync/guest-reply row, first decoded `Demt` guest reply/error and latency, and decode `Dfin` completion row. No media payloads, UUIDs, or paths are emitted. It neither changes encoder properties nor skips the existing native synchronization or image ownership. In the separately compiled image the runtime diagnostics can be independently disabled by omitting the boot argument.
 
 Summarize a one-boot USB capture using:
 

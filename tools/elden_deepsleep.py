@@ -26,6 +26,7 @@ SLEEP_CFG = re.compile(rb'ELDEN-S2IDLE: hook=(\d+) board=(\d+) wake_after=(\d+)s
 SLEEP_STATS = re.compile(rb'ELDEN-S2IDLE: stats phase=(\d+) entries=(\d+) asleep=(\d+)ms last_id=(\d+) reason=(\d+) cpu_off_fail=(\d+)\(rc=(-?\d+)\) ticks=(\d+) spur=(\d+) mask=(\d+) unarm=(\d+)')
 SLEEP_PSCI = re.compile(rb'ELDEN-S2IDLE: psci ok=(\d+)\((\d+)ms\) den=(\d+) err=(\d+) last_rc=(-?\d+)')
 ROOT = re.compile(rb'ELDEN-S2IDLE-PM: disabled=(\d+) enabled=(\d+) force=(\d+) pstate=(\d+) cpuAssert=(\d+) lastErr=(\d+) enters=(\d+) exits=(\d+) snap=\(idleEn=(\d+) idleMs=(\d+) pIdle=(\d+) pSys=(\d+) userDis=(\d+) boot=(\d+) ac=(\d+)\)')
+ROOT_BOOT = re.compile(rb'ELDEN-S2IDLE-PM: nativeBootComplete=(\d+) dtSleepDisabled=(\d+) bootEffectiveDisabled=(\d+)')
 TCS = re.compile(rb'ELDEN-SLEEPTCS: armed=(\d+) cur=0x([0-9a-f]+) auto=0x([0-9a-f]+) arms=(\d+) disarms=(\d+) last_rc=(-?\d+) scrOff=(\d+)', re.I)
 FW = re.compile(rb'ELDEN-PMSTATS: off=0x[0-9a-f]+ (aosd|cxsd|ddr)\s+count=(\d+) acc_ms=(\d+) in=(\d+) out=(\d+)', re.I)
 ENTER = re.compile(rb'ELDEN-S2IDLE-PM: entering sleepKernel\(\) #(\d+)')
@@ -45,8 +46,13 @@ def parse_snapshot(raw):
     sleep = _last(SLEEP_STATS, ('phase','entries','asleep_ms','last_id','reason','cpu_off_fail','cpu_off_rc','ticks','spur','mask','unarm'), raw)
     psci = _last(SLEEP_PSCI, ('ok','ms','den','err','last_rc'), raw)
     root = _last(ROOT, ('disabled','enabled','force','pstate','cpu_assert','last_err','enters','exits','idle_enabled','idle_ms','prevent_idle','prevent_system','user_disabled','booting','ac'), raw)
+    root_boot = _last(ROOT_BOOT, ('native_boot_complete','dt_sleep_disabled','boot_effective_disabled'), raw)
+    for key in ('dt_sleep_disabled','boot_effective_disabled'):
+        if root_boot.get(key)==0xffffffff:root_boot[key]=None
     tcs = _last(TCS, ('armed','mask','auto','arms','disarms','last_rc','screen_off'), raw, ('mask','auto'))
-    return {'config':cfg,'native':sleep,'native_psci':psci,'root':root,'tcs':tcs,
+    return {'config':cfg,'native':sleep,'native_psci':psci,'root':root,'root_boot':root_boot,
+            'root_cached_boot_stale':bool(root.get('booting') and root_boot.get('native_boot_complete')) if root_boot else None,
+            'tcs':tcs,
             'cpu_idle':idle_samples(raw),
             'firmware':{name.decode().lower():{'count':int(count),'ms':int(ms),'in':int(tin),'out':int(tout)}
                         for name,count,ms,tin,tout in FW.findall(raw)},
@@ -217,8 +223,12 @@ def _preflight(snapshot, mode):
         cfg,r=snapshot['config'],snapshot['root']
         if not cfg['hook'] or not cfg['board'] or cfg['psci']!=0x200c354:
             raise RuntimeError('the existing native sleep hook/SS3 state is not armed; no configuration changed')
-        if r['disabled'] or r['user_disabled'] or r['force'] or r['enters']!=r['exits']:
-            raise RuntimeError('native sleep disabled, a force request is active, or an earlier cycle is incomplete; no configuration changed')
+        if r['disabled']:
+            raise RuntimeError('actual native sleep-disabled flag is set; booting/lastErr are cached policy diagnostics. Use a separately packed /defaults/sleep-disabled=0 test image, not force/enable; no configuration changed')
+        if r['user_disabled'] or r['force'] or r['enters']!=r['exits']:
+            raise RuntimeError('user sleep disabled, a force request is active, or an earlier cycle is incomplete; no configuration changed')
+        if snapshot['root_boot'] and not snapshot['root_boot']['native_boot_complete']:
+            raise RuntimeError('stock boot-completion event not observed; no configuration changed')
         if not cfg['wakeflags']&1:
             raise RuntimeError('physical power backup wake source is not armed; do not change wakeflags implicitly')
 
@@ -227,6 +237,13 @@ def _write_report(path,result):
     (path/'report.json').write_text(json.dumps(result,indent=2)+'\n')
     lines=['# Elden deep-sleep verification','',f"Mode: {result['mode']}",f"Status: {result['status']}",'']
     if 'error' in result: lines+=['Error: '+result['error'],'']
+    if 'before' in result:
+        b=result['before'];root=b.get('root',{});live=b.get('root_boot',{})
+        lines+=['| Root PM state before test | Result |','|---|---|',
+                f"| Actual sleep-disabled flag | {root.get('disabled','unknown')} |",
+                f"| Last policy-check booting / error (cached) | {root.get('booting','unknown')} / {root.get('last_err','unknown')} |",
+                f"| Native boot-completion event (live marker) | {live.get('native_boot_complete','not instrumented')} |",
+                f"| `/defaults/sleep-disabled` at native boot-completion | {live.get('dt_sleep_disabled','not instrumented')} |",'']
     if 'assessment' in result:
         a=result['assessment']; n=a['native']; idle=a['idle']['totals']
         lines+=['| Metric | Result |','|---|---|',f"| Native sleepKernel / hook | {n['status']} |",

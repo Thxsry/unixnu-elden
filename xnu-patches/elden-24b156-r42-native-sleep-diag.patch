@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Optional native boot-completion observation only; no PM policy changes.
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -576,6 +576,10 @@
+ static volatile uint32_t gEldenPmSnapUserDis = 0;
+ static volatile uint32_t gEldenPmSnapBooting = 1;
+ static volatile uint32_t gEldenPmSnapAc = 0;
++/* Native boot-completion event, separate from the last sleep-check snapshot. */
++static volatile uint32_t gEldenPmNativeBootComplete = 0;
++static volatile uint32_t gEldenPmBootDtSleepDisabled = 0xffffffffu;
++static volatile uint32_t gEldenPmBootEffectiveDisabled = 0xffffffffu;
+ extern "C" int elden_wifi_system_sleep(uint32_t suspend) __attribute__((weak_import));
+ extern "C" int elden_ufs_system_sleep(uint32_t suspend) __attribute__((weak_import));
+ extern "C" int elden_adsp_system_sleep(uint32_t suspend) __attribute__((weak_import));
+@@ -8582,12 +8586,16 @@
+ 			systemBooting = false;
+ 
+ 			if (PE_get_default("sleep-disabled", &gSleepDisabledFlag, sizeof(gSleepDisabledFlag))) {
++				__atomic_store_n(&gEldenPmBootDtSleepDisabled, gSleepDisabledFlag, __ATOMIC_RELAXED);
+ 				DLOG("Setting gSleepDisabledFlag to %u from device tree\n", gSleepDisabledFlag);
+ 				if (test_sleep_in_vm && gSleepDisabledFlag) {
+ 					DLOG("Clearing gSleepDisabledFlag due to test_sleep_in_vm boot-arg\n");
+ 					gSleepDisabledFlag = 0;
+ 				}
+ 			}
++
++			__atomic_store_n(&gEldenPmBootEffectiveDisabled, gSleepDisabledFlag, __ATOMIC_RELAXED);
++			__atomic_store_n(&gEldenPmNativeBootComplete, 1u, __ATOMIC_RELEASE);
+ 
+ 			if (lowBatteryCondition || thermalEmergencyState) {
+ 				if (lowBatteryCondition) {
+@@ -13660,6 +13668,11 @@
+ 	    __atomic_load_n(&gEldenSleepKernelExits, __ATOMIC_ACQUIRE),
+ 	    gEldenPmSnapIdleEn, gEldenPmSnapIdleMs, gEldenPmSnapPrevIdle, gEldenPmSnapPrevSys,
+ 	    gEldenPmSnapUserDis, gEldenPmSnapBooting, gEldenPmSnapAc);
++	/* This records the real native event; the snap= fields above are cached. */
++	const uint32_t complete = __atomic_load_n(&gEldenPmNativeBootComplete, __ATOMIC_ACQUIRE);
++	printf("ELDEN-S2IDLE-PM: nativeBootComplete=%u dtSleepDisabled=%u bootEffectiveDisabled=%u\n",
++	    complete, __atomic_load_n(&gEldenPmBootDtSleepDisabled, __ATOMIC_RELAXED),
++	    __atomic_load_n(&gEldenPmBootEffectiveDisabled, __ATOMIC_RELAXED));
+ }
+ 
+ } /* extern "C" */

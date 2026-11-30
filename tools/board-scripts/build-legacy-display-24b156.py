@@ -25,6 +25,7 @@ import sys
 import tomllib
 from kernel_target import ARCH, IOS_VERSION, TRIPLE, check_object
 BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '24B156'
+STAGE_TRACE = os.environ.get('ELDEN_BUILD_STAGE_TRACE', '0') == '1'
 DONOR_KERNELCACHE_SHA256 = '26766ede824116440f25d3f21392e6a2882a02927643b9abdd7bf92215de2da4'
 if os.environ.get('XNU_NATIVE_LEGACY_DISPLAY', '0') != '1' and '--force' not in sys.argv:
     (Path(__file__).resolve().parents[1] / 'build/native-legacy-display/PLACEHOLDER').unlink(missing_ok=True)
@@ -199,6 +200,11 @@ header = f'''// SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include <IOKit/IOService.h>
 #include <libkern/libkern.h>
+// The shared driver compiler consumes this generated header; use the same
+// board-build selection as the explicit probe compiler flag below.
+#ifndef ELDEN_BUILD_STAGE_TRACE
+#define ELDEN_BUILD_STAGE_TRACE {int(STAGE_TRACE)}
+#endif
 extern "C" OSObject *native_legacy_default_surface_create(OSObject *,uint32_t,uint32_t);
 struct OriginalLegacySwapRequest;
 struct OriginalLegacyStateRequest {{uint32_t skipRequested,requested,skipPowered,powered;uint8_t changed;uint8_t pad[11];}};
@@ -489,7 +495,7 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
     run(cmd, cwd=rc['directory'])
 
 
-compile_cpp(source, OUT / 'LegacyDisplayProbe.o')
+compile_cpp(source, OUT / 'LegacyDisplayProbe.o', extra=(f'-DELDEN_BUILD_STAGE_TRACE={int(STAGE_TRACE)}',))
 lcd_dir = source.parent / 'EldenLcd24B156'
 lcd_source = lcd_dir / 'EldenLcd24B156.cpp'
 lcd_object = OUT / 'EldenLcd24B156.o'
@@ -513,7 +519,15 @@ backlight_objects.append(backlight_svc_late)
 vtpv_src = lcd_dir.parent / 'EldenVideoToolboxPV.cpp'
 vtpv_obj = OUT / 'EldenVideoToolboxPV.o'
 vtpv_late = OUT / 'EldenVideoToolboxPV.late.o'
-compile_cpp(vtpv_src, vtpv_obj, extra=('-Wno-deprecated-declarations', '-Wno-sign-compare', '-mgeneral-regs-only', '-I', str(lcd_dir.parent)))
+# Media tracing adds kernel executable text: never compile it into normal
+# images. The Iris archive builder uses the same opt-in flag.
+media_diag = os.environ.get('ELDEN_BUILD_MEDIA_DIAG', '0')
+if media_diag not in ('0', '1'):
+    raise SystemExit('ELDEN_BUILD_MEDIA_DIAG must be 0 or 1')
+compile_cpp(vtpv_src, vtpv_obj, extra=('-Wno-deprecated-declarations', '-Wno-sign-compare',
+                                     '-mgeneral-regs-only', '-I', str(lcd_dir.parent),
+                                     f'-DELDEN_BUILD_MEDIA_DIAG={media_diag}'))
+print(f'Elden VTPV media diagnostics compiled={media_diag}')
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_EldenVideoToolboxPV.cpp',
      vtpv_obj, vtpv_late])
@@ -619,11 +633,12 @@ def source_name(path):
 
 
 sources += [ROOT / 'drivers/GopFramebuffer' / name for name in (
-    'NativeGOPFlipWire.h', 'EldenScanoutHardware.h', 'EldenScanoutQueue.h', 'EldenLegacyScanout.inc')]
+    'NativeGOPFlipWire.h', 'EldenScanoutHardware.h', 'EldenScanoutQueue.h', 'EldenLegacyScanout.inc', 'EldenDisplayStageTrace.h')]
 sources.append(source.with_name('EldenScanoutHardware.h'))
+sources.append(source.with_name('EldenDisplayStageTrace.h'))
 
 (OUT / 'build-report.json').write_text(json.dumps(dict(
-    build=BUILD, placeholder=PLACEHOLDER, abi_fixture=str(ABI_PATH),
+    build=BUILD, placeholder=PLACEHOLDER, abi_fixture=str(ABI_PATH), stage_trace_compiled=STAGE_TRACE,
     source_sha256={source_name(p): sha(p) for p in sources}, generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'], compiled_object_sha256=sha(obj), archive_sha256=sha(archive),
     display_archive_members=archive_members, backlight_object_sha256={p.name: sha(p) for p in backlight_objects},

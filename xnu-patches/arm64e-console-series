@@ -202,3 +202,5 @@ elden-24b156-r31-fluidity-power.patch
 elden-24b156-r38c-scroll-cpugov.patch
 # R40: native work-interval slack, per-core C4 margin and high-tier attribution (experimental opt-in).
 elden-24b156-r40-ui-power.patch
+# R42: include idle online cores and per-core recount epochs; policy modes remain opt-in.
+elden-24b156-r42-recount-sampling.patch

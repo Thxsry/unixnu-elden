@@ -26,6 +26,13 @@ extern "C" void elden_vtpv_static_init(void) __asm__("__GLOBAL__sub_I_EldenVideo
 extern "C" bool elden_vtpv_publish(void);
 // elden: board GOP geometry (board.toml [board.hardware.gop_framebuffer]), generated into EldenGopConstants.h by the builder.
 #include "EldenGopConstants.h"
+// Optional stage observation is omitted from the normal kernel image.
+#ifndef ELDEN_BUILD_STAGE_TRACE
+#define ELDEN_BUILD_STAGE_TRACE 0
+#endif
+#if ELDEN_BUILD_STAGE_TRACE
+#include "EldenDisplayStageTrace.h"
+#endif
 #include "EldenLcd24B156/EldenLcd24B156.h"
 // elden-gop-console=1 (elden-gop-console.patch) sets bit 0 of PE_state.video.v_baseAddr as initialize_screen's "physical address"
 // marker. PE_state is read-only after lockdown (writing it here panicked root-48), so PE_current_console() returns the base with the
@@ -308,6 +315,31 @@ extern "C" EldenAdrenoMetalDiag native_adreno_metal_diag __attribute__((weak_imp
 extern "C" volatile uint32_t native_adreno_view_diag[6] __attribute__((weak_import));
 extern "C" volatile uint32_t native_adreno_mount_fail[4] __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_swap_count __attribute__((weak_import));
+#if ELDEN_BUILD_STAGE_TRACE
+extern "C" uint64_t native_legacy_display_stage_count(void) __attribute__((weak_import));
+extern "C" bool native_legacy_display_stage_read(uint64_t,EldenDisplayStageRecord *) __attribute__((weak_import));
+static ELDEN_STAGE_COMPACT void reportDisplayStages() {
+    if(!&native_legacy_display_stage_count || !&native_legacy_display_stage_read)return;
+    static uint64_t printed;
+    const uint64_t total=native_legacy_display_stage_count();
+    if(total<=printed)return;
+    const uint64_t from=total-printed>512?total-512:printed;
+    uint64_t lost=from-printed;
+    for(uint64_t i=from;i<total;++i) {
+        EldenDisplayStageRecord r;
+        if(!native_legacy_display_stage_read(i,&r)){++lost;continue;}
+        using ull=unsigned long long;
+        // Compact, versioned row; fixed field order is in the host parser.
+        printf("ELDEN-STAGE2: %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
+            (ull)i,(ull)r.serial,(ull)r.swapIndexPlusOne,(ull)r.validatedUs,(ull)r.kickUs,(ull)r.pollUs,
+            (ull)r.hookUs,(ull)r.fenceWorkUs,(ull)r.fenceObservedUs,(ull)r.flipUs,(ull)r.latchUs,
+            (ull)r.retireBeginUs,(ull)r.retireEnterUs,(ull)r.retireReturnUs,(ull)r.validatedSubmitted,(ull)r.validatedRetired,
+            (ull)r.target,(ull)r.observeRetired,(ull)r.hookRetired,(ull)r.flags);
+    }
+    printf("ELDEN-STAGE: end total=%llu lost=%llu\n",(unsigned long long)total,(unsigned long long)lost);
+    printed=total;
+}
+#endif
 extern "C" volatile uint64_t native_legacy_tear_ring[64][4] __attribute__((weak_import));
 // The scanout report: the prepare counters, the refresh tick (sent stays 0 while no client asks for vsync messages: the macOS render server
 // paces itself with its own display timer at the published refresh interval), then the formats: swaps accepted as BGRA/compressed BGRA/half
@@ -452,6 +484,9 @@ extern "C" void elden_native_present_report(void) {
         }
         printed=total;
     }
+#if ELDEN_BUILD_STAGE_TRACE
+    reportDisplayStages();
+#endif
     if(&native_legacy_tear) {
         const volatile uint32_t *x=native_legacy_tear;
         printf("ELDEN-TEAR: enabled=%u hashed=%u same-as-last-shown=%u written-after-flip=%u changed-on-panel=%u hash-max-us=%u hash-over-1ms=%u slot-maps=%u events=%u gpu-idle-at-swap=%u/%u stale-shown=%u\n",
