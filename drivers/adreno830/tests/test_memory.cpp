@@ -12,6 +12,10 @@ IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
 {CHECK(out);*out={};return fixture.cpu_status;}
 IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation op)
 {
+    /* Host bookkeeping is shared across the pooled fill stress threads. The
+     * test does not introduce a lock into the real production fill path. */
+    static std::mutex bookkeeping;
+    std::lock_guard<std::mutex> lock(bookkeeping);
     CHECK(mapping && bytes && !(((uintptr_t)mapping|bytes)&4095));
     bool owned=false;
     for(auto *d:fixture.live)if((uintptr_t)mapping>=(uintptr_t)d->raw &&
@@ -116,7 +120,7 @@ static unsigned arguments()
     CHECK(memory.allocate(4097,32,false,16384)==kIOReturnBadArgument);++controls;
     CHECK(memory.allocate(4096,33,false,16384)==kIOReturnBadArgument);++controls;
     CHECK(memory.allocate(4096,32,false,0)==kIOReturnBadArgument);++controls;
-    CHECK(memory.allocate(4096,32,false,256u*1024u*1024u+1)==kIOReturnBadArgument);++controls;
+    CHECK(memory.allocate(4096,32,false,(size_t(1)<<30)+1)==kIOReturnBadArgument);++controls;
     CHECK(memory.allocate(16384,32,false,4096)==kIOReturnNoResources);++controls;
     CHECK(!fixture.created && !fixture.cache_calls);
     fixture.cpu_status=kIOReturnUnsupported;
@@ -173,6 +177,50 @@ static unsigned scanoutImports()
     NativeAdrenoMemory::usage(nullptr,nullptr,&imports);CHECK(imports==0);++controls;
     scanout->release();
     CHECK(!fixture.imports_live);
+    return controls;
+}
+/* Exercise the currently shipped native pageable allocation path, including
+ * exact ledger bits while a prepared BO is live and after release. */
+static unsigned systemBacking()
+{
+    constexpr size_t bytes=128*4096;
+    unsigned controls=0;
+    for(unsigned mode:{Contiguous,Scattered,Paired})for(bool wc:{false,true}) {
+        reset();fixture.mode=static_cast<SegmentMode>(mode);
+        NativeAdrenoMemory memory;
+        CHECK(memory.allocateSystem(bytes,36,wc,false)==kIOReturnSuccess);
+        CHECK(memory.isSystem() && memory.systemDescriptor() && !memory.mapping() && memory.bytes()==bytes);
+        auto *descriptor=memory.systemDescriptor();
+        CHECK((descriptor->allocationOptions&kIOMemoryPageable) &&
+            bool(descriptor->allocationOptions&kIOMapWriteCombineCache)==wc);
+        const size_t expected=mode==Contiguous?1:mode==Scattered?128:64;
+        CHECK(memory.spanCount()==expected && fixture.segment_calls==expected && fixture.prepared==1);
+        CHECK(fixture.physical_bytes==(wc?0:bytes));
+        std::vector<NativeAdrenoPhysicalSpan> spans(memory.spans(),memory.spans()+memory.spanCount());
+        CHECK(NativeAdrenoMemory::ownsAnyPage(spans.data(),spans.size()));
+        for(const auto &span:spans)CHECK(NativeAdrenoMemory::ownsAnyPage(&span,1));
+        if(mode==Scattered) {
+            const NativeAdrenoPhysicalSpan gap={0,spans[0].physical+4096,4096};
+            CHECK(!NativeAdrenoMemory::ownsAnyPage(&gap,1));
+        }
+        CHECK(memory.holdForDevice()==kIOReturnSuccess && memory.release()==kIOReturnBusy && !fixture.completed);
+        CHECK(memory.retireAfterQuiescence()==kIOReturnSuccess && memory.release()==kIOReturnSuccess);
+        CHECK(!NativeAdrenoMemory::ownsAnyPage(spans.data(),spans.size()));
+        CHECK(fixture.completed==1 && fixture.released==1);
+        ++controls;
+    }
+    for(unsigned failure=0;failure<6;++failure) {
+        reset();NativeAdrenoMemory memory;
+        if(failure==0)fixture.prepare_fail=true;
+        else if(failure==1)fixture.metadata_fail=true;
+        else fixture.mode=static_cast<SegmentMode>(ZeroPhysical+(failure-2));
+        const auto expected=failure==0?kIOReturnIOError:failure==1?kIOReturnNoMemory:kIOReturnUnsupported;
+        CHECK(memory.allocateSystem(bytes,36,false,true)==expected);
+        CHECK(!memory.descriptor() && !memory.spans() && !memory.quarantined());
+        CHECK(fixture.completed==(failure?1:0) && fixture.released==1);
+        ++controls;
+    }
+    reset();
     return controls;
 }
 /* ARCHITECTURE 3.4 S3: the BO pool of pagani-gpu-pool, halved until a reservation succeeds, write-combined once. Runs last: the
@@ -367,7 +415,9 @@ static unsigned poolExtents()
 int main()
 {
     auto profiles=successes(),failure_controls=failures(),argument_controls=arguments();reset();
+    const unsigned backing=systemBacking();
     const unsigned scanout=scanoutImports(),pool=bestEffortPool(),threaded=poolThreads(),extents=poolExtents(),runs=maintenanceRuns();
+    std::printf("PASS: %u native pageable backing and exact ownership/Prepare/Complete controls\n",backing);
     std::printf("PASS: %u cache maintenance run controls (64 pages at a time, each with its pin and barriers, the whole range once)\n",runs);
     std::printf("PASS: %u pooled BOs zeroed outside the lock by four threads, none reaching another's pages\n",threaded);
     std::printf("PASS: %u scanout/device-import controls and %u best-effort pool controls (the zero fill after the Memory lock, its failure "

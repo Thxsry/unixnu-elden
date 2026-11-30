@@ -1,0 +1,221 @@
+diff --git a/src/freedreno/vulkan/tu_darwin_cache_recheck.h b/src/freedreno/vulkan/tu_darwin_cache_recheck.h
+new file mode 100644
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_darwin_cache_recheck.h
+@@ -0,0 +1,50 @@
++/* SPDX-License-Identifier: MIT */
++#pragma once
++#include <stdint.h>
++
++/* One opportunistic late cache lookup, never an extra wait or trim. Keep the
++ * bounded scan small and only for a class where a native allocation is costly.
++ * All state belongs to the caller's first miss, not to the retiring BO. */
++struct tu_darwin_cache_recheck {
++   static constexpr uint64_t min_bytes = UINT64_C(64) << 20;
++   static constexpr unsigned max_entries = 512;
++   bool armed = false;
++   uint64_t second = 0;
++   uint32_t pressure = 0;
++
++   static bool eligible(bool enabled, bool cacheable, uint64_t alloc_size,
++                        uint64_t budget, uint64_t client_iova)
++   {
++      return enabled && cacheable && !client_iova &&
++             alloc_size >= min_bytes && alloc_size <= budget;
++   }
++
++   /* The original first query ran under retire->lock. Do not arm if it
++    * already succeeded, if there was no existing retire work, if a trim
++    * was stale, or if the process was draining/under new pressure. */
++   void arm(bool first_miss, bool work, bool live, bool current_cache,
++            bool same_pressure, uint64_t now_s, uint32_t pressure_now)
++   {
++      armed = first_miss && work && live && current_cache && same_pressure;
++      second = now_s;
++      pressure = pressure_now;
++   }
++
++   bool take(bool flushed)
++   {
++      const bool attempt = armed && !flushed;
++      armed = false;
++      return attempt;
++   }
++
++   /* Called only with successful trylock, before the existing cache_get.
++    * Same-second rule preserves the ordinary once-per-second TTL trim; an
++    * intervening pressure generation is not consumed even if the reaper
++    * has already acknowledged it. */
++   bool lookup_ok(bool live, unsigned count, uint64_t now_s,
++                  uint32_t pressure_now, uint32_t pressure_seen) const
++   {
++      return live && count > 0 && count <= max_entries && now_s == second &&
++             pressure_now == pressure && pressure_seen == pressure;
++   }
++};
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -18,6 +18,7 @@
+ #include <mach/mach.h>
+ 
+ #include "NativeAdrenoABI.h"
++#include "tu_darwin_cache_recheck.h"
+ 
+ #include "util/os_time.h"
+ #include "util/u_atomic.h"
+@@ -132,6 +133,7 @@
+    uint64_t cache_bytes, cache_stamp, cache_cleaned_s;
+    uint32_t pressure_seen;
+    struct darwin_bo_cache_stats cache_stats;
++   uint64_t cache_recheck_queries, cache_recheck_hits;
+ };
+ static struct darwin_retire_state *darwin_stats_state;   /* for tu_darwin_bo_cache_stats */
+ 
+@@ -155,6 +157,22 @@
+    pthread_mutex_unlock(&retire->lock);
+ }
+ 
++/* Independent optional counters; the existing cache stats ABI stays unchanged.
++ * A successful recheck counts as one real hit but never a second allocation. */
++extern "C" __attribute__((visibility("default"))) void tu_darwin_bo_cache_recheck_stats(uint64_t out[2]);
++extern "C" __attribute__((visibility("default"))) void
++tu_darwin_bo_cache_recheck_stats(uint64_t out[2])
++{
++   struct darwin_retire_state *retire = darwin_stats_state;
++   memset(out, 0, 2 * sizeof(uint64_t));
++   if (!retire)
++      return;
++   pthread_mutex_lock(&retire->lock);
++   out[0] = retire->cache_recheck_queries;
++   out[1] = retire->cache_recheck_hits;
++   pthread_mutex_unlock(&retire->lock);
++}
++
+ /* The priority the driver was last given for this process (NativeAdrenoMethodSetPriority). */
+ static NativeAdrenoAbiPriority dw_priority;
+ static bool dw_priority_known;
+@@ -1322,6 +1340,13 @@
+       !(mem_property & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    const bool want_mapping = !device_local_only;
+    uint64_t alloc_size = cacheable ? darwin_size_class(size) : size;
++   static const bool recheck_enabled = debug_get_bool_option("TU_DARWIN_BO_CACHE_RECHECK", false);
++   const bool recheck_eligible = recheck_enabled && cacheable &&
++      alloc_size >= tu_darwin_cache_recheck::min_bytes && !client_iova &&
++      tu_darwin_cache_recheck::eligible(recheck_enabled, cacheable, alloc_size,
++                                       darwin_bo_cache_budget(), client_iova);
++   tu_darwin_cache_recheck recheck;
++   struct darwin_cached_bo hit = {};
+ 
+    uint64_t iova = 0, handle = 0;
+    void *cached_mapping = NULL;
+@@ -1332,40 +1357,26 @@
+       if (status != VK_SUCCESS)
+          return status;
+    } else {
+-      struct darwin_cached_bo hit = {};
+       pthread_mutex_lock(&retire->lock);
+       VkResult status = retire->failure;
+       if (status == VK_SUCCESS) {
++         const uint32_t pressure = recheck_eligible ? p_atomic_read(&darwin_memory_pressure) : 0;
++         const bool pressure_clean = pressure == retire->pressure_seen;
++         const uint64_t now_s = recheck_eligible ? os_time_get_nano() / 1000000000 : 0;
+          if (retire->cache_count)
+             darwin_cache_queue_trim_locked(retire);
+          reused = darwin_cache_get(retire, alloc_size, read_only, want_mapping, true, &hit);
++         if (recheck_eligible)
++            recheck.arm(!reused, retire->count || retire->evict_count || retire->worker_inflight,
++                        !retire->stopping && !retire->drain_requested, !retire->cache_count || retire->cache_cleaned_s == now_s,
++                        pressure_clean && pressure == retire->pressure_seen, now_s, pressure);
+          if (!reused && (retire->count || retire->evict_count))
+             darwin_wake_reaper_locked(retire);
+       }
+       pthread_mutex_unlock(&retire->lock);
+       if (status != VK_SUCCESS)
+          return status;
+-      if (reused && !want_mapping && hit.token) {
+-         /* Exclusive ownership of `hit`: drop CPU mapping completely OUTSIDE retire->lock. */
+-         VkResult ures = darwin_unmap_cpu_unlocked(dev, hit.handle, &hit.mapping, &hit.token);
+-         if (ures != VK_SUCCESS) {
+-            pthread_mutex_lock(&retire->lock);
+-            if (retire->failure == VK_SUCCESS)
+-               retire->failure = ures;
+-            pthread_mutex_unlock(&retire->lock);
+-            return ures;
+-         }
+-      }
+-      if (reused) {
+-         handle = hit.handle;
+-         alloc_size = hit.size;
+-         iova = hit.iova;
+-         cached_mapping = hit.mapping;
+-         cached_token = hit.token;
+-         /* Device-internal BOs may rely on the zeroes a new BO has; application memory may not. */
+-         if ((flags & TU_BO_ALLOC_INTERNAL_RESOURCE) && cached_mapping)
+-            memset(cached_mapping, 0, size);
+-      }
++
+    }
+ 
+    for (bool flushed = false; !reused;) {
+@@ -1383,6 +1394,29 @@
+          if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+             darwin_note_refusal(dev, "GPU range (darwin_va_alloc)", alloc_size, 0);
+          return result;
++      }
++
++      /* The async reaper may have inserted a fence-complete compatible BO
++       * while the first miss was reserving a fresh, unmapped VA. Check once
++       * without waiting for the retire lock, a fence, a worker, or a trim.
++       * This cannot accelerate an unretired entry. */
++      if (recheck.take(flushed) && pthread_mutex_trylock(&retire->lock) == 0) {
++         if (recheck.lookup_ok(retire->failure == VK_SUCCESS && !retire->stopping && !retire->drain_requested,
++                               retire->cache_count, os_time_get_nano() / 1000000000,
++                               p_atomic_read(&darwin_memory_pressure), retire->pressure_seen)) {
++            ++retire->cache_recheck_queries;
++            reused = darwin_cache_get(retire, alloc_size, read_only, want_mapping, false, &hit);
++            if (reused)
++               ++retire->cache_recheck_hits;
++         }
++         pthread_mutex_unlock(&retire->lock);
++         if (reused) {
++            /* Only this fresh reservation has never been mapped in the
++             * kernel. Return its original size, not the hit's size, before
++             * taking the cached IOVA. Preserve normal VA free semantics. */
++            darwin_free_iova(dev, iova, alloc_size);
++            break;
++         }
+       }
+ 
+       NativeAdrenoAbiBoAlloc alloc = {.bytes = alloc_size, .align_log2 = 12, .contiguous = 0};
+@@ -1414,7 +1448,30 @@
+       }
+       handle = reply.handle;
+       break;
++   }
++
++   /* One hit adoption path for the original and optional late lookup. */
++   if (reused && !want_mapping && hit.token) {
++      /* Exclusive ownership of `hit`: drop CPU mapping completely OUTSIDE retire->lock. */
++      VkResult ures = darwin_unmap_cpu_unlocked(dev, hit.handle, &hit.mapping, &hit.token);
++      if (ures != VK_SUCCESS) {
++         pthread_mutex_lock(&retire->lock);
++         if (retire->failure == VK_SUCCESS)
++            retire->failure = ures;
++         pthread_mutex_unlock(&retire->lock);
++         return ures;
++      }
+    }
++   if (reused) {
++      handle = hit.handle;
++      alloc_size = hit.size;
++      iova = hit.iova;
++      cached_mapping = hit.mapping;
++      cached_token = hit.token;
++      /* Device-internal BOs may rely on the zeroes a new BO has; application memory may not. */
++      if ((flags & TU_BO_ALLOC_INTERNAL_RESOURCE) && cached_mapping)
++         memset(cached_mapping, 0, size);
++   }
+ 
+    uint32_t gem_handle = (uint32_t)handle;
+    struct tu_bo *bo = tu_device_lookup_bo(dev, gem_handle);

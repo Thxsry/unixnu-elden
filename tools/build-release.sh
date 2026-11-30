@@ -143,6 +143,7 @@ export UNIXNU_ELDEN_AES_DONOR="$DONOR"
 # diagnostic images. Runtime flags alone must not exhaust the normal kernel's
 # fixed prelink text layout. The normal resource/sync/media paths are unchanged.
 export ELDEN_BUILD_STAGE_TRACE="${STAGE_TRACE:-0}"
+export ELDEN_BUILD_OWNED_WORDS_FAST="${OWNED_WORDS_FAST:-0}"
 if [ "${IRIS_COVER_DIAG:-0}" = 1 ] || [ "${IRIS_START_DIAG:-0}" = 1 ]; then
   export ELDEN_BUILD_MEDIA_DIAG=1
 else
@@ -292,6 +293,8 @@ PACK_ARGS=(
   --chosen-u32 "elden-alloc-diag=${ALLOC_DIAG:-0}"
   --chosen-u32 "elden-stage-trace=${STAGE_TRACE:-0}"
   --chosen-u32 "elden-pipeline-diag=${PIPELINE_DIAG:-0}"
+  --chosen-u32 "elden-encode-bytes-fast=${ENCODE_BYTES_FAST:-0}"
+  --chosen-u32 "elden-bo-cache-recheck=${BO_CACHE_RECHECK:-0}"
   --chosen-u32 "elden-direct-flip=${DFLIP_MODE}"
   --chosen-u32 "elden-scanout-seed-bump=${SEED_BUMP}"
   --chosen-u32 "elden-triple-buffer=${TRIPLE_BUF:-1}"

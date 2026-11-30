@@ -313,7 +313,10 @@ def main():
     includes = ['-I', str(source), '-I', str(source / 'platform/sm8750'), '-I', str(kits['ArmSmmu4K']),
                 '-I', str(kits['AdrenoPM4']), '-I', str(kits['Sm8750Platform']), '-I', str(tree / 'drivers/AdrenoMetal'),
                 '-I', str(shim), '-I', str(tree / '.cache/xnu-work/osfmk')]
-    extra = includes + WARNINGS
+    owned_words_fast = os.environ.get('ELDEN_BUILD_OWNED_WORDS_FAST', '0')
+    if owned_words_fast not in ('0', '1'):
+        fail('ELDEN_BUILD_OWNED_WORDS_FAST must be 0 or 1')
+    extra = includes + WARNINGS + [f'-DELDEN_BUILD_OWNED_WORDS_FAST={owned_words_fast}']
     if args.only:
         jobs = []
         for path in args.only:

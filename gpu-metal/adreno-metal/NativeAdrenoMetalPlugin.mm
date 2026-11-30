@@ -179,7 +179,7 @@ static uint32_t chosenU32(const char *name) {
 static bool gTablePerfFirst;
 static void framesFirst(char *table, size_t size) {
     // In this order, each prefix's rows in the table's own order; the kernel keeps the first 64 rows, so the least needed go last.
-    static const char *const kFirst[] = {"FG", "PT", "EQ ", "MEM ", "MK", "TUC", "PE ", "IMT", "HSET", "SCV", "BK ", "PS ", "RM ", "LG ", "ML ", "TH", "P0", "P1", "SR", "W ", "Wt ", "S c", "SA ", "G ", "H ", "J ", "K ", "Kb ",
+    static const char *const kFirst[] = {"FG", "PT", "EQ ", "MEM ", "MK", "TUC", "TUR", "PE ", "IMT", "HSET", "SCV", "BK ", "PS ", "RM ", "LG ", "ML ", "TH", "P0", "P1", "SR", "W ", "Wt ", "S c", "SA ", "G ", "H ", "J ", "K ", "Kb ",
                                          "T ", "VP ", "V ", "SD", "SC", "PR", "CM ", "FL ", "N ", "L ", "Lb ", "Lr ", "Lrb "};
     constexpr size_t kGroups = sizeof kFirst / sizeof kFirst[0];
     std::string groups[kGroups + 1];
@@ -676,6 +676,15 @@ static id deviceForPort(unsigned port) {
             (chosenU32("elden-pipeline-diag") == 1u || bootArgSet("pipeline-diag=1")))
             setenv("SHENG_PIPELINE_DIAG", "1", 1);
         else unsetenv("SHENG_PIPELINE_DIAG");
+        // Independent producer A/B; only deferred set*Bytes snapshot storage
+        // changes. The native encoder FIFO and runtime calls stay identical.
+        if (chosenU32("elden-encode-bytes-fast") == 1u || bootArgSet("encode-bytes-fast=1"))
+            setenv("NATIVE_METAL_ENCODE_BYTES_FAST", "1", 1);
+        else unsetenv("NATIVE_METAL_ENCODE_BYTES_FAST");
+        // Native completed-cache recheck, opt-in and independent of encoding.
+        if (chosenU32("elden-bo-cache-recheck") == 1u || bootArgSet("bo-cache-recheck=1"))
+            setenv("TU_DARWIN_BO_CACHE_RECHECK", "1", 1);
+        else unsetenv("TU_DARWIN_BO_CACHE_RECHECK");
         // /chosen elden-pass-trace=1: Turnip stamps every render pass with its GPU begin and end and keeps the last 512 in its ring
         // (patches/mesa/turnip-pass-trace-gate.patch), without diag=1's other diagnostics; the telemetry's PT rows sum them by shape.
         if (chosenU32("elden-pass-trace") || (mFlags & 2u)) setenv("TU_PASS_TRACE", "1", 1);

@@ -59,7 +59,8 @@ static int cacquire(void *c,volatile uint32_t *w,size_t bytes)
 static uint64_t cnow(void *c){CHECK(c==&cp);return clock_us;}
 static int cidle(void *c){CHECK(c==&cp);clock_us+=1000;++idles;return 0;}
 struct Path {
-    NativeAdrenoMemory tables,object;
+    NativeAdrenoTablePages tables;
+    NativeAdrenoMemory object;
     ArmSmmu4KLiveArena arena;
     ArmSmmu4KLiveState state{};
     ArmSmmu4KLiveVisibility visibility;
@@ -85,7 +86,6 @@ static int exposed(Path &p,bool write_combined=true)
 {
     smmuReset();cp=CpPeer{};clock_us=0;idles=0;
     std::memset(ringmem,0xef,sizeof(ringmem));std::memset(fencemem,0,sizeof(fencemem));
-    if(p.tables.allocate(32*4096,40,true,32*4096))return kIOReturnNoMemory;
     if(NativeAdrenoPrepareSmmuMemory(&p.tables,32,40,0x800000,65536,0,16,&p.arena,&p.state,&p.visibility))
         return kIOReturnBadArgument;
     context=(ArmSmmu4KContextConfig){.lower=&p.arena.config,.lower_tables=&p.state.tables,
@@ -193,15 +193,17 @@ int main()
         CHECK(p.submit.detach()==kIOReturnSuccess);
         ++cases;
     }
-    /* Job slots (ARCHITECTURE 5.4): 44, one reserved per client range (thirty-two, the publish shell's connection slots); the render
-     * server's range 0 also takes the 12 shared ones; any other range has at most one job in flight; a range with nothing in flight
-     * always finds its slot. Completed jobs free their slots on demand, without a wait. */
+    /* Legacy shared-VM admission uses the actual initialized heap pool: 32
+     * reserved slots, plus 32 shared slots. Range 0 may use all shared slots;
+     * another range can borrow one only while >4 shared entries remain.
+     * Every otherwise empty range keeps its reserved slot. Completed jobs
+     * free their slots on demand, without a wait. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
-        CHECK(NativeAdrenoSubmitRanges==32 && NativeAdrenoSubmitSharedJobs==12 && NativeAdrenoSubmitJobs==44);
+        CHECK(NativeAdrenoSubmitRanges==32 && NativeAdrenoSubmitInitialJobs==64);
         NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,256};
         uint32_t fence=0,last=0;
-        for(uint32_t n=1;n<=1+NativeAdrenoSubmitSharedJobs;++n) {
+        for(uint32_t n=1;n<=1+NativeAdrenoSubmitInitialJobs-NativeAdrenoSubmitRanges;++n) {
             CHECK(p.submit.submit(&buffer,1,3,&fence,nullptr,5)==kIOReturnSuccess && fence==n);   /* range 0, queue 3 */
             last=fence;
         }
@@ -212,28 +214,42 @@ int main()
         for(uint32_t range=1;range<NativeAdrenoSubmitRanges;++range)
             CHECK(p.submit.submit(&buffer,1,range*NativeAdrenoSubmitRangeQueues+range%NativeAdrenoSubmitRangeQueues,&fence,nullptr,5+range)==
                   kIOReturnSuccess && fence==last+range);
-        CHECK(p.submit.outstanding()==NativeAdrenoSubmitJobs);
+        CHECK(p.submit.outstanding()==NativeAdrenoSubmitInitialJobs);
         CHECK(p.submit.rangeOutstanding((NativeAdrenoSubmitRanges-1)*NativeAdrenoSubmitRangeQueues,NativeAdrenoSubmitRangeQueues));
-        /* A range other than 0 never has two in flight. */
+        /* With no shared slots free, a range other than 0 cannot borrow. */
         CHECK(p.submit.submit(&buffer,1,8,&fence,nullptr,6)==kIOReturnBusy);
         /* The CP passes the first two fences: their slots come back at the next submission without any wait() (one sweep). */
         complete(2,0);
         const uint32_t sweeps=p.submit.stats().sweeps;
         CHECK(p.submit.submit(&buffer,1,0,&fence,nullptr,5)==kIOReturnSuccess && p.submit.stats().sweeps==sweeps+1);
-        CHECK(p.submit.outstanding()==NativeAdrenoSubmitJobs-1 && p.object.deviceReferences()==1+NativeAdrenoSubmitJobs-1);
+        CHECK(p.submit.outstanding()==NativeAdrenoSubmitInitialJobs-1 && p.object.deviceReferences()==1+NativeAdrenoSubmitInitialJobs-1);
         complete(fence,cp.regs[0x0807]);
         CHECK(p.submit.waitAll(&ringclock,1000)==kIOReturnSuccess && p.submit.outstanding()==0 && p.object.deviceReferences()==1);
         CHECK(p.submit.detach()==kIOReturnSuccess);
         ++cases;
     }
+    /* A low range may borrow a single shared slot with adequate remaining
+     * capacity; the third outstanding job must still be refused. */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,256};
+        uint32_t fence=0;
+        CHECK(p.submit.submit(&buffer,1,8,&fence,nullptr,5)==kIOReturnSuccess && fence==1);
+        CHECK(p.submit.submit(&buffer,1,9,&fence,nullptr,5)==kIOReturnSuccess && fence==2);
+        CHECK(p.submit.submit(&buffer,1,10,&fence,nullptr,5)==kIOReturnBusy && !fence);
+        complete(2,cp.regs[0x0807]);
+        CHECK(p.submit.waitAll(&ringclock,1000)==kIOReturnSuccess && p.submit.outstanding()==0);
+        CHECK(p.submit.detach()==kIOReturnSuccess);
+        ++cases;
+    }
     /* Ring room (ARCHITECTURE 5.4): the ring full for a caller with work in flight is Busy; for a caller with nothing in flight it
      * is NativeAdrenoSubmitRetry with the fence that frees room, and the bounded retry loop either gets in once the CP consumed
-     * or turns into Busy after 200 ms; it is never kIOReturnNoResources. */
+     * or turns into Busy after the 1 s retry limit; it is never kIOReturnNoResources. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         for(auto &b:many)b={p.handle,0x800000,256};
         uint32_t fence=0,retry=0;
-        /* 13 frames of 128 IBs from range 0 (its reserved and the twelve shared slots), the read pointer still at 0. */
+        /* 13 frames of 128 IBs from range 0, the read pointer still at 0. */
         uint32_t at=0;
         for(uint32_t n=1;n<=1+NativeAdrenoSubmitSharedJobs;++n) {
             CHECK(p.submit.submit(many,NativeAdrenoSubmitMaxBuffers,0,&fence,nullptr,5)==kIOReturnSuccess && fence==n);
@@ -246,22 +262,23 @@ int main()
         const unsigned references=p.object.deviceReferences();
         CHECK(p.submit.submit(many,NativeAdrenoSubmitMaxBuffers,16,&fence,&retry,7)==NativeAdrenoSubmitRetry && !fence && retry==1);
         CHECK(cp.regs[0x0807]==wptr && p.object.deviceReferences()==references && p.submit.stats().retries==1);
-        /* Range 0 (work in flight) is told Busy for the same reason (here: no slot first). */
+        /* Range 0 (work in flight) is told Busy for the same ring-room reason. */
         CHECK(p.submit.submit(many,NativeAdrenoSubmitMaxBuffers,0,&fence,&retry)==kIOReturnBusy);
         /* The retry loop: the first sleep sees the CP finish fence 1 and consume its words; the submission then gets in. */
         uint64_t fake=0;unsigned sleeps=0,calls=0;
         IOReturn status=NativeAdrenoSubmitWithRetry(
             [&](uint32_t *r) {++calls;return p.submit.submit(many,NativeAdrenoSubmitMaxBuffers,16,&fence,r,7);},
-            [&](uint32_t f,uint64_t deadline) {++sleeps;CHECK(f==1 && deadline==200000);complete(1,after(0,NativeAdrenoSubmitMaxBuffers,true));fake+=100;},
+            [&](uint32_t f,uint64_t deadline) {++sleeps;CHECK(f==1 && deadline==NativeAdrenoSubmitRetryLimitUs);complete(1,after(0,NativeAdrenoSubmitMaxBuffers,true));fake+=100;},
             [&] {return fake;});
         CHECK(status==kIOReturnSuccess && fence==15 && calls==2 && sleeps==1);
-        /* Nothing frees room: after 200 ms the caller gets Busy (Turnip then retries), never an error. */
+        /* Nothing frees room: after 1 s the caller gets Busy (Turnip then retries), never an error. */
         fake=0;sleeps=0;calls=0;
         status=NativeAdrenoSubmitWithRetry(
             [&](uint32_t *r) {++calls;return p.submit.submit(many,NativeAdrenoSubmitMaxBuffers,24,&fence,r,8);},
             [&](uint32_t f,uint64_t) {++sleeps;CHECK(f==2);fake+=50000;},
             [&] {return fake;});
-        CHECK(status==kIOReturnBusy && sleeps==4 && calls==5 && !fence);
+        CHECK(NativeAdrenoSubmitRetryLimitUs==1000000);
+        CHECK(status==kIOReturnBusy && sleeps==20 && calls==21 && !fence);
         /* A loop that never sees the internal status: it passes every other answer through at once. */
         calls=0;
         status=NativeAdrenoSubmitWithRetry([&](uint32_t *) {++calls;return kIOReturnBadArgument;},[&](uint32_t,uint64_t) {CHECK(0);},
@@ -480,8 +497,8 @@ int main()
         "intervals, empty, past the issued fence, a kernel fence unknown, kept after retirement, forgotten after 64 and by a new "
         "attachment, more than 64 refused) and the stamp source passed through\n",historyCases);
     std::printf("PASS: %u execbuf cases over software SMMU/CP peers: exact framed IB packet and fence with no SMMU access, cache "
-        "maintenance or TLBI on submit; 9 pre-reference refusals; 44 job slots with one reserved per range (32) and Busy only with work in "
-        "flight; ring-full retry within 200 ms; teardown waits; halt/recover/resume; the hang's culprit range by fence (never a passed "
+        "maintenance or TLBI on submit; 9 pre-reference refusals; 64 job slots with one reserved per range (32) and bounded borrowing; Busy only with work in "
+        "flight; ring-full retry within 1 s; teardown waits; halt/recover/resume; the hang's culprit range by fence (never a passed "
         "or poisoned job); poisoned-commit retention; lock hooks\n",cases);
 }
 /* Physical-page maintenance (imported BOs): record it; no host page is touched. */

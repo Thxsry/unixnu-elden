@@ -16,9 +16,13 @@ constexpr IOReturn kIOReturnSuccess=0,kIOReturnBadArgument=1,kIOReturnBusy=2,
  kIOReturnNoResources=3,kIOReturnNoMemory=4,kIOReturnUnsupported=5,
  kIOReturnNotReady=6,kIOReturnIOError=7,kIOReturnTimeout=8;
 using IODirection=unsigned;
-constexpr unsigned kIODirectionOut=2,kIODirectionInOut=3,kIOMemoryMapperNone=0x800,kIOMemoryPhysicallyContiguous=0x10,kIOMemoryPersistent=0x10000;
+constexpr unsigned kIODirectionOut=2,kIODirectionInOut=3,kIOMemoryMapperNone=0x800,kIOMemoryPhysicallyContiguous=0x10,kIOMemoryPersistent=0x10000,
+ kIOMemoryPageable=0x20000,kIOMapWriteCombineCache=0x40000;
 inline void *kernel_task=reinterpret_cast<void *>(1);
 using task_t=void *;
+/* Fixture-only aperture: low addresses below 4 GiB also exercise the
+ * production ledger's fallback bank. These are not copied XNU ABI values. */
+extern "C" {inline uint64_t gPhysBase=UINT64_C(0x180000000),gPhysSize=UINT64_C(0x100000000);}
 /* ScatterUnlessContiguous: what the tablet does, one physical page per span unless the caller asked for contiguous memory. */
 enum SegmentMode {Contiguous,Scattered,ZeroPhysical,UnalignedPhysical,ShortSegment,HighPhysical,Paired,ScatterUnlessContiguous};
 class IOBufferMemoryDescriptor;
@@ -52,6 +56,9 @@ inline void fixtureMetadataFree(void *p) {
 }
 #define IONewData(type,count) static_cast<type *>(fixtureMetadata(sizeof(type)*(count)))
 #define IODeleteData(ptr,type,count) do {fixtureMetadataFree(ptr);ptr=nullptr;}while(0)
+/* The ownership ledger and reserved-pool free list persist for the simulated
+ * kernel's lifetime, not a single allocation test. */
+inline void *IOMallocZero(size_t bytes) {return fixture.metadata_fail?nullptr:std::calloc(1,bytes);}
 class IOBufferMemoryDescriptor {
 public:
     void *raw=nullptr;
@@ -59,6 +66,7 @@ public:
     uint64_t mask=0;
     uint64_t physical_base=0;
     bool contiguous=false;
+    unsigned allocationOptions=0;
     static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(void *task,unsigned options,size_t bytes,uint64_t mask) {
         if(task!=kernel_task || !(options&kIOMemoryMapperNone))std::abort();
         if(fixture.allocation_hook)fixture.allocation_hook(options,bytes);
@@ -66,10 +74,17 @@ public:
         if(fixture.allocation_fail_count) {--fixture.allocation_fail_count;return nullptr;}
         if(fixture.contiguous_limit && (options&kIOMemoryPhysicallyContiguous) && bytes>fixture.contiguous_limit)return nullptr;
         auto *d=new IOBufferMemoryDescriptor;
-        d->bytes=bytes;d->mask=mask;d->physical_base=fixture.next_physical;d->contiguous=options&kIOMemoryPhysicallyContiguous;
+        d->bytes=bytes;d->mask=mask;d->physical_base=fixture.next_physical;d->contiguous=options&kIOMemoryPhysicallyContiguous;d->allocationOptions=options;
         fixture.next_physical+=2*bytes+0x10000;
         if(posix_memalign(&d->raw,4096,bytes+4096))std::abort();
         std::memset(d->raw,0xa5,bytes+4096);++fixture.created;fixture.live.push_back(d);return d;
+    }
+    static IOBufferMemoryDescriptor *inTaskWithOptions(void *task,unsigned options,size_t bytes,size_t alignment) {
+        if(task || alignment!=4096 || !(options&kIOMemoryPageable) ||
+            !(options&kIOMemoryMapperNone) || (options&kIOMemoryPhysicallyContiguous))std::abort();
+        /* Unlike inTaskWithPhysicalMask, the pageable request has no output
+         * address mask. Its physical segments are audited by the real code. */
+        return inTaskWithPhysicalMask(kernel_task,options,bytes,(UINT64_C(1)<<48)-4096);
     }
     IOReturn prepare() {++fixture.prepared;return fixture.prepare_fail?kIOReturnIOError:kIOReturnSuccess;}
     IOReturn complete() {++fixture.completed;return fixture.complete_fail?kIOReturnIOError:kIOReturnSuccess;}
@@ -86,9 +101,13 @@ public:
         uint64_t base=physical_base,physical=base+offset;
         if(fixture.mode==Scattered || (fixture.mode==ScatterUnlessContiguous && !contiguous)) {
             physical=base+2*offset;
-            if(fixture.mode==ScatterUnlessContiguous)*length=4096;
+            *length=4096;
         }
-        if(fixture.mode==Paired)physical=base+offset+((offset/8192)*4096);
+        if(fixture.mode==Paired) {
+            physical=base+offset+((offset/8192)*4096);
+            *length=std::min(*length,8192-offset%8192);
+        }
+        if(fixture.mode>=ZeroPhysical && fixture.mode<=HighPhysical && !offset)*length=4096;
         if(offset==4096) {
             if(fixture.mode==ZeroPhysical)physical=0;
             if(fixture.mode==UnalignedPhysical)++physical;

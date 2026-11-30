@@ -121,6 +121,9 @@ jobs:
           c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
             -Idrivers/adreno830 drivers/adreno830/tests/test_memory_trace.cpp -o "$TMP/memory-trace"
           "$TMP/memory-trace"
+          c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -pthread \
+            -Idrivers/adreno830 drivers/adreno830/tests/test_owned_words.cpp -o "$TMP/owned-words"
+          "$TMP/owned-words"
           c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
             -Igpu-metal/adreno-metal gpu-metal/adreno-metal/tests/test_allocation_trace_policy.cpp -o "$TMP/allocation-trace"
           "$TMP/allocation-trace"

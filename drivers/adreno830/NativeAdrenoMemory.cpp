@@ -2,6 +2,12 @@
 #include "NativeAdrenoMemory.h"
 #include "NativeAdrenoMemoryTrace.h"
 #include "NativeAdrenoSpanGrowth.h"
+#ifndef ELDEN_BUILD_OWNED_WORDS_FAST
+#define ELDEN_BUILD_OWNED_WORDS_FAST 0
+#endif
+#if ELDEN_BUILD_OWNED_WORDS_FAST
+#include "NativeAdrenoOwnedWords.h"
+#endif
 #include "NativeAdrenoMeter.h"
 /* Where a call that never returns is stuck: the free/unmap/release path stores a stage number here, the board page shows it. */
 extern "C" {volatile uint32_t native_adreno_trace_stage;}
@@ -64,6 +70,27 @@ uint64_t *ownedMap()
     if(fresh)__atomic_store_n(&ownedBits,fresh,__ATOMIC_RELEASE);
     return fresh;
 }
+#if ELDEN_BUILD_OWNED_WORDS_FAST
+enum class OwnedWordAction:uint8_t { Clear, Set, Query };
+/* Keep a single bounded visitor in the fixed-size kernel text layout. */
+__attribute__((noinline)) bool visitOwned(const NativeAdrenoPhysicalSpan *spans,size_t count,
+    uint64_t *bits,OwnedWordAction action)
+{
+    return NativeAdrenoVisitOwnedWords(spans,count,gPhysBase,gPhysSize,[&](uint64_t word,uint64_t mask) {
+        if(action==OwnedWordAction::Query)return !(__atomic_load_n(&bits[word],__ATOMIC_RELAXED)&mask);
+        /* An adjacent owned BO can update other bits in this same word.
+         * Keep the RMW (not a load/store pair) and its original ordering. */
+        if(action==OwnedWordAction::Set)__atomic_fetch_or(&bits[word],mask,__ATOMIC_RELAXED);
+        else __atomic_fetch_and(&bits[word],~mask,__ATOMIC_RELAXED);
+        return true;
+    });
+}
+void noteOwned(const NativeAdrenoPhysicalSpan *spans,size_t count,bool owned)
+{
+    uint64_t *bits=ownedMap();
+    if(bits)visitOwned(spans,count,bits,owned?OwnedWordAction::Set:OwnedWordAction::Clear);
+}
+#else
 bool ownedIndex(uint64_t page,uint64_t *at)
 {
     if(page>=gPhysBase) {
@@ -86,6 +113,7 @@ void noteOwned(const NativeAdrenoPhysicalSpan *spans,size_t count,bool owned)
         if(owned)__atomic_fetch_or(&bits[at/64],bit,__ATOMIC_RELAXED);else __atomic_fetch_and(&bits[at/64],~bit,__ATOMIC_RELAXED);
     }
 }
+#endif
 void noteDynBytes(int64_t delta)
 {
     uint64_t cur;
@@ -102,6 +130,14 @@ void noteDynBytes(int64_t delta)
     native_adreno_dyn_stats[2]=(uint32_t)(cur>>20);
 }
 }
+#if ELDEN_BUILD_OWNED_WORDS_FAST
+bool NativeAdrenoMemory::ownsAnyPage(const NativeAdrenoPhysicalSpan *spans,size_t count)
+{
+    uint64_t *bits=ownedMap();
+    if(!bits)return true;
+    return !visitOwned(spans,count,bits,OwnedWordAction::Query);
+}
+#else
 bool NativeAdrenoMemory::ownsAnyPage(const NativeAdrenoPhysicalSpan *spans,size_t count)
 {
     const uint64_t *bits=ownedMap();
@@ -113,6 +149,7 @@ bool NativeAdrenoMemory::ownsAnyPage(const NativeAdrenoPhysicalSpan *spans,size_
     }
     return false;
 }
+#endif
 namespace {
 /* The free extents are kept sorted by address and fully merged, so every one of them is a gap between two pooled BOs (or an end of
  * the pool): with L pooled BOs alive there are at most L + 1. The table holds PoolExtentCapacity of them and a BO is taken from the
@@ -654,7 +691,7 @@ IOReturn NativeAdrenoMemory::release()
 {
     native_adreno_trace_stage=30;
     if(__atomic_load_n(&device_references_,__ATOMIC_ACQUIRE) || quarantined_)return kIOReturnBusy;
-    if(write_combined_ && (pooled_ && pool.write_combined || system_))write_combined_=false;   /* pool keeps attr; system pages return to VM */
+    if(write_combined_ && ((pooled_ && pool.write_combined) || system_))write_combined_=false;   /* pool keeps attr; system pages return to VM */
     if(write_combined_) {
         /* The pages go back to the VM cacheable, as they came. */
         const IOReturn status=NativeAdrenoSetPagesCacheMode(spans_,span_count_,false);

@@ -39,7 +39,6 @@ bool touchProtectNow() {
     return false;
 #endif
 }
-bool atOrAfter(uint32_t a,uint32_t b) {return a-b<0x80000000u;}
 }
 
 uint64_t NativeAdrenoSubmit::nowUs(uint64_t hint_us)

@@ -119,7 +119,7 @@
 | [`xnu-patches/`](xnu-patches/) | 精简后的 117 个活跃 `arm64e-console-series` XNU 补丁 + 2 个脱机 `release/` 补丁（仅统一差异，不含任何苹果源码文件） |
 | [`drivers/`](drivers/) | 原生内核驱动：`adreno830`、`armcpu`、`audio`、`backlight-lcd`、`battery`、`bluetooth`、`bluetooth-p2`、`buttons`、`camera`、`camera-p2`、`camera-p3`、`dp-altmode`、`haptics`、`haptics-p2`、`iris-vpu`、`sdcard`、`sensors`、`software-aes`、`touch`、`ufs`、`usb`、`usbc-host`、`usbc-host-p2`、`wifi` |
 | [`kits/`](kits/) | `XnuPrelink/` — `MH_FILESET` 预链接器、PR #8 符号内部偏移 `addend` 支持及 78 项回归单元测试 |
-| [`gpu-metal/`](gpu-metal/) | `adreno-metal/` 生产 v1 增量源码 + 51 个 `metal2vulkan` 补丁 `0065..0117`、`adreno-metal-v2/` Runtime v2 预演（`KERN_DENIED 53` 修复、V2 3 槽直扫、竖屏原型）、`native-metal-a830/` Phase 1（`99a4e14`，7/7 全绿）、`mesa-patches/`（52 个 Turnip Darwin 补丁，含 R35b 16/16 A830 勘误）与 `patches/0001-metal-client-persistent-cache-and-threads.patch` |
+| [`gpu-metal/`](gpu-metal/) | `adreno-metal/` 生产 v1 增量源码 + 51 个 `metal2vulkan` 补丁 `0065..0117`、`adreno-metal-v2/` Runtime v2 预演（`KERN_DENIED 53` 修复、V2 3 槽直扫、竖屏原型）、`native-metal-a830/` Phase 1（`99a4e14`，7/7 全绿）、`mesa-patches/`（53 个 Turnip Darwin 补丁，含 R35b 16/16 A830 勘误）与 `patches/0001-metal-client-persistent-cache-and-threads.patch` |
 | [`uefi/`](uefi/) | `EldenPayloadDxe`、`EldenPayloadLoader`、`EldenRamDiskDxe`、`EldenUfsStage2`、UEFI `"Reboot to Fastboot"` 与防卡键补丁及纯文本覆盖层 |
 | [`apps/`](apps/) | `EldenBoot` / `EldenBootV2`（3 标签页原生 UIKit 启动/马达/硬件状态工具）、`EldenGpuSuiteV29`（Iris VPU35 硬编与 v29–v32 硬件测试源码）与 `AppSync`（`unixnu-appinst`、`unixnu-appinstd` 与回环/安全构建脚本） |
 | [`soc/sm8750/`](soc/sm8750/) & [`dts/`](dts/) | SM8750P SoC 头文件、RPMh/CmdDB/SMMU/GPU 功耗辅助模块与 TB322FC 设备树 |

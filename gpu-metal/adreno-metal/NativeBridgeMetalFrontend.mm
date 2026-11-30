@@ -57,6 +57,7 @@
 #include "NativeBridgeMetalFrontend.h"
 #include "ImportSweepPolicy.h"
 #include "EncodeWakePolicy.h"
+#include "EncodeByteSnapshot.h"
 #include "AllocationTracePolicy.h"
 #include "PipelineSubmitTrace.h"
 #include "NBCompilePool.h"
@@ -4158,6 +4159,26 @@ static uint64_t encodeCommandOf(id object) {
  if(dumpMaybe(_commandBuffer))[self dumpBind:[NSData dataWithBytes:bytes length:length] index:index stage:stage];
  if(gDrawStats)[self noteState:kDSBytes key:stage<<8|(uint32_t)index object:nullptr value:hashBytes(bytes,length)];
  if(!gEncodeThread){[self check:nmb_encoder_set_bytes(_handle,stage,bytes,length,(uint32_t)index) what:"setBytes"];return;}
+ // Optional A/B: remove both heap allocations for small uniform bytes, and
+ // move (rather than deep-copy) a larger snapshot into the same FIFO. Vulkan
+ // binding, error handling, command order and completion remain unchanged.
+ static const bool fast=[] {const char *v=getenv("NATIVE_METAL_ENCODE_BYTES_FAST");return v && !strcmp(v,"1");}();
+ if(fast) {
+  if(onEncodeQueue()) {
+   // Preserve the old deferred path's null/zero-length refusal semantics.
+   [self check:nmb_encoder_set_bytes(_handle,stage,EncodeByteSnapshot::immediateDeferredPointer(bytes,length),length,(uint32_t)index) what:"setBytes"];
+   return;
+  }
+  const char *const label=__func__;
+  const uint32_t line=__LINE__;
+  const uint64_t command=diagOn()?encodeCommandOf(self):0;
+  EncodeByteSnapshot::capture(bytes,length,[&](auto &&snapshot) {
+   encodeLater([self,stage,index,length,copy=std::move(snapshot)] {
+    [self check:nmb_encoder_set_bytes(self->_handle,stage,copy.data(),length,(uint32_t)index) what:"setBytes"];
+   },label,line,command);
+  });
+  return;
+ }
  const std::vector<uint8_t> copy((const uint8_t *)bytes,(const uint8_t *)bytes+(bytes?length:0));   // the caller's bytes are its own again
  ENCODE([self check:nmb_encoder_set_bytes(self->_handle,stage,copy.empty()?nullptr:copy.data(),length,(uint32_t)index) what:"setBytes"]);
 }
@@ -9103,9 +9124,10 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
  using ull=unsigned long long;
  // Turnip's own counters, once the runtime has loaded it.
  static void *turnip;
- static void (*cacheStats)(uint64_t *),(*modeStats)(uint64_t *),(*sideStats)(uint64_t *),(*linearPolicyStats)(uint64_t *);
+ static void (*cacheStats)(uint64_t *),(*cacheRecheckStats)(uint64_t *),(*modeStats)(uint64_t *),(*sideStats)(uint64_t *),(*linearPolicyStats)(uint64_t *);
  if(!turnip && !gLoaderPath.empty() && (turnip=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD))) {
   cacheStats=(void (*)(uint64_t *))dlsym(turnip,"tu_darwin_bo_cache_stats");
+  cacheRecheckStats=(void (*)(uint64_t *))dlsym(turnip,"tu_darwin_bo_cache_recheck_stats");
   modeStats=(void (*)(uint64_t *))dlsym(turnip,"tu_render_mode_stats");
   sideStats=(void (*)(uint64_t *))dlsym(turnip,"tu_gmem_side_stats");
   linearPolicyStats=(void (*)(uint64_t *))dlsym(turnip,"tu_linear_gmem_policy_stats");
@@ -9129,6 +9151,7 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
   if(nmb_heap_set_pool_stats(hs))row("HSET pools %llu desc %lluK max %lluK",(ull)hs[0],(ull)(hs[1]>>10),(ull)(hs[2]>>10));
   // Turnip's BO cache: lookups, hits (an allocation served without a kernel call), inserts, evictions, whole flushes (memory pressure).
   if(cacheStats)row("TUC look %llu hit %llu put %llu evict %llu flush %llu",(ull)bc[0],(ull)bc[1],(ull)bc[2],(ull)bc[3],(ull)bc[4]);
+  if(cacheRecheckStats){uint64_t rr[2]={};cacheRecheckStats(rr);row("TUR query %llu hit %llu",(ull)rr[0],(ull)rr[1]);}
   // The same blocks by size (nmb_device_memory_kinds): how many of at most 16, 32, 40, 48, 56 and 64 MiB and of more, for the
   // pooled blocks in use and those kept empty (MK), the spare image blocks and the dedicated blocks of an image, with their MiB
   // (MKb), and the dedicated blocks of a buffer with theirs and buffers' own imported pages (MKc). A full-screen 3048x2032

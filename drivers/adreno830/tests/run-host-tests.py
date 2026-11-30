@@ -43,9 +43,9 @@ KNOWN = {
         'PASS: Gen8 ring: register-free attach, kernel/raw/framed packets with both SRAM inits, fenced WPTR 10 us x 200 with '
         'poison on failure, Busy vs NoResources, exact publication, A830Fence waiter, ring lock, recovery (15 cases)', 'M4/M10'),
     'test_submit': (SUBMIT, ['smmu', 'pm4'],
-        'PASS: 12 execbuf cases over software SMMU/CP peers: exact framed IB packet and fence with no SMMU access, cache '
-        'maintenance or TLBI on submit; 9 pre-reference refusals; 44 job slots with one reserved per range (32) and Busy only with '
-        'work in flight; ring-full retry within 200 ms; teardown waits; halt/recover/resume; the hang\'s culprit range by fence '
+        'PASS: 13 execbuf cases over software SMMU/CP peers: exact framed IB packet and fence with no SMMU access, cache '
+        'maintenance or TLBI on submit; 9 pre-reference refusals; 64 job slots with one reserved per range (32) and bounded borrowing; Busy only with '
+        'work in flight; ring-full retry within 1 s; teardown waits; halt/recover/resume; the hang\'s culprit range by fence '
         '(never a passed or poisoned job); poisoned-commit retention; lock hooks', 'M7/M10'),
     'test_userclient': (SUBMIT + ['NativeAdrenoUserClient.cpp', 'NativeAdrenoTimer.cpp'], ['smmu', 'pm4', 'proc'],
         'PASS: 22 user-client blocks over software SMMU/CP peers: transaction with wait_fence validated against the ring (no '
@@ -128,6 +128,12 @@ class Runner:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('#include "XnuMemoryFixture.h"\n')
         (includes / 'kern/clock.h').write_text('#include "Adreno830HostClock.h"\n')
+        # The standalone ring/submit executable has no actual GPU DCVS or
+        # physical orientation input. Supply only those host symbols, not
+        # fake native device behavior or alternate fence logic.
+        (includes / 'Adreno830HostSubmitHooks.h').write_text(
+            '#include <stdint.h>\n#ifdef __cplusplus\nextern "C" uint32_t adreno830_dcvs_orient_active(void);\n'
+            '#else\nuint32_t adreno830_dcvs_orient_active(void);\n#endif\n')
         self.includes = ['-I', includes, '-I', TESTS, '-I', ROOT]
         self.objects = {}
 
@@ -135,6 +141,29 @@ class Runner:
         result = []
         for kind in kinds:
             if kind not in self.objects:
+                if kind == 'submit-hooks':
+                    source = self.out / 'submit-hooks.c'
+                    source.write_text('#include <stdint.h>\n'
+                        'volatile uint32_t native_adreno_table_switches[8];\n'
+                        'uint32_t adreno830_dcvs_orient_active(void) {return 0;}\n'
+                        'void adreno830_dcvs_heavy_submit(void) {}\n')
+                    obj = self.out / 'submit-hooks.o'
+                    result_ = run(['xcrun', 'clang', '-std=c11', *FLAGS, '-c', source, '-o', obj])
+                    if result_.returncode:
+                        raise SystemExit(f'host submit hooks: {result_.stderr[-2000:]}')
+                    self.objects[kind] = [obj]
+                    result += self.objects[kind]
+                    continue
+                if kind == 'submit-peer':
+                    obj = self.out / 'submit-peer.o'
+                    result_ = run(['xcrun', 'clang++', '-std=c++23', *FLAGS, '-DADRENO830_HOST_TEST',
+                                   *self.includes, '-I', self.kits/'ArmSmmu4K', '-I', self.kits/'AdrenoPM4',
+                                   '-c', TESTS/'Adreno830HostSubmitPeer.cpp', '-o', obj])
+                    if result_.returncode:
+                        raise SystemExit(f'host submit peer: {result_.stderr[-2000:]}')
+                    self.objects[kind] = [obj]
+                    result += self.objects[kind]
+                    continue
                 if kind == 'proc':   # kernel process query the user client records with each import
                     source = self.out / 'proc-host.c'
                     source.write_text('int proc_selfpid(void);\nint proc_selfpid(void) {return 100;}\n')
@@ -164,6 +193,11 @@ class Runner:
         cpp_sources = [s for s in sources if s.suffix == '.cpp']
         objects = list(self.host_objects(kinds))
         includes = self.includes + ['-I', self.kits / 'ArmSmmu4K', '-I', self.kits / 'AdrenoPM4', '-I', ROOT / 'platform/sm8750']
+        if any(s.name in ('NativeAdrenoRing.cpp', 'NativeAdrenoSubmit.cpp') for s in cpp_sources):
+            objects += self.host_objects(['submit-hooks'])
+            includes += ['-include', self.out / 'host-include/Adreno830HostSubmitHooks.h']
+        if any(s.name == 'NativeAdrenoSubmit.cpp' for s in cpp_sources):
+            objects += self.host_objects(['submit-peer'])
         if test.suffix == '.c' and not cpp_sources:
             command = ['xcrun', 'clang', '-std=c11', *FLAGS, '-I', ROOT / 'platform/sm8750', '-I', TESTS, test, *c_sources,
                        '-o', binary]
