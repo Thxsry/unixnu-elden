@@ -88,3 +88,29 @@ test result.
   the late lookup, fresh VA release order, and unchanged shared hit adoption.
   This is policy/integration coverage, not a substitute for native runtime
   fence, pressure, mapping and throughput measurement.
+
+## Device result on November 30
+
+Two RAM boots used the same kernel and signed GPU payload. The chosen
+cache-recheck flag selected the control and candidate. Each ran the same
+eight UI scenarios twice. The requested Metal telemetry reported three
+second scans and zero late hits on the candidate. All 19 candidate samples
+reported zero hits. The control reported zero queries and zero hits.
+
+| Measurement | Off | On |
+| --- | ---: | ---: |
+| Scenarios meeting the frame gate | 2/16 | 3/16 |
+| Changed-frame intervals at or below 10.5 ms | 1585/1975 | 1710/2030 |
+| Gaps of at least 50 ms | 21 | 19 |
+| GPU health counter failures | 0 | 0 |
+| Gallery open, new dynamic BOs across both captures | 94 | 67 |
+| Gallery open, summed native Prepare time | 325.905 ms | 306.442 ms |
+| Gallery open, longest changed-frame interval per repetition | 450.0 / 333.3 ms | 358.3 / 341.7 ms |
+
+The sampled process recorded no allocation avoided by the extra lookup.
+The allocation counts and Prepare totals cover all clients, while the scene
+and frame counts vary between boots. The frame differences therefore cannot
+be attributed to a late cache hit. Keep the flag off in normal builds.
+The per-scene evidence is in the local artifact directories
+`r45-cache-recheck-off-live` and `r45-cache-recheck-on-live`
+(`report.json` and `usb.log`).

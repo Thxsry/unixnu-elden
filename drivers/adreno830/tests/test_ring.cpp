@@ -205,7 +205,7 @@ int main()
         uint32_t fence=0;
         r.useContext(7);
         CHECK(r.submitFramed(words,2,&fence)==kIOReturnSuccess && fence==1);
-        const uint32_t first=11+28+2+31;
+        const uint32_t first=39+2+31;
         CHECK(peer.regs[0x807]==first);
         /* structure of the context entry: BOTH before the user words, both SRAM init writes, then the 0x19F bit 0 wait */
         CHECK(lastThread(0,39)==A8XX_CP_THREAD_BOTH);
@@ -234,13 +234,15 @@ int main()
         CHECK(op(ring[f+27])==0x17 && ring[f+28]==3 && op(ring[f+29])==0x65 && ring[f+30]==0x100);
         consume(1);
         r.useContext(7);
-        CHECK(r.submitFramed(words,2,&fence)==kIOReturnSuccess && fence==2 && peer.regs[0x807]==first+11+2+31);
-        CHECK(op(ring[first])==0x17 && op(ring[first+2])==0x46 && ring[first+3]==0x32);   /* no context entry */
-        CHECK(lastThread(first,first+11)==A8XX_CP_THREAD_BOTH && ring[first+11]==words[0]);
+        const uint32_t third=first+6+2+31;
+        CHECK(r.submitFramed(words,2,&fence)==kIOReturnSuccess && fence==2 && peer.regs[0x807]==third);
+        CHECK(op(ring[first])==0x17 && ring[first+1]==0x80000001u);
+        CHECK(op(ring[first+2])==0x17 && ring[first+3]==A8XX_CP_THREAD_BOTH);
+        CHECK(op(ring[first+4])==0x65 && ring[first+5]==0x101);
+        CHECK(ring[first+6]==words[0] && ring[first+7]==words[1]);
         consume(2);
         r.useContext(8);
-        CHECK(r.submitFramed(words,2,&fence)==kIOReturnSuccess && peer.regs[0x807]==first+(11+2+31)+first);
-        const uint32_t third=first+11+2+31;
+        CHECK(r.submitFramed(words,2,&fence)==kIOReturnSuccess && peer.regs[0x807]==third+first);
         CHECK(op(ring[third+2])==0x14 && ring[third+6]==2);   /* the new context waits for the last fence */
         CHECK(lastThread(third,third+39)==A8XX_CP_THREAD_BOTH && ring[third+39]==words[0]);
         r.requestContextReset();

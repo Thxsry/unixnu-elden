@@ -158,6 +158,25 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      # Use the two host kits pinned by the Elden UniXNU checkout (563595ab).
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/AdrenoPM4
+          ref: 282606b528b2595bc4274ea7490b62b323f35a5f
+          path: host-deps/kits/AdrenoPM4
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/ArmSmmu4K
+          ref: 83969cd874503e65997ff7639f7dcf3d0a92cd17
+          path: host-deps/kits/ArmSmmu4K
+          persist-credentials: false
+      - name: Adreno ring, submit and memory host tests
+        run: |
+          python3 drivers/adreno830/tests/run-host-tests.py --unixnu host-deps --out "$RUNNER_TEMP/adreno-default" \
+            test_ring test_submit test_memory test_smmu_memory test_owned_words
+          ELDEN_BUILD_OWNED_WORDS_FAST=1 python3 drivers/adreno830/tests/run-host-tests.py \
+            --unixnu host-deps --out "$RUNNER_TEMP/adreno-fast" test_memory test_smmu_memory test_owned_words
       - name: Wallpaper gallery provider fallback and timeout test
         run: |
           set -euo pipefail

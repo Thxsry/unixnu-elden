@@ -13,6 +13,7 @@ XNU compile records and the archive symbols are checked (scripts/build-adreno830
 """
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -277,6 +278,10 @@ def main():
     parser.add_argument('--out', type=Path, default=ROOT / 'build/host-tests')
     parser.add_argument('names', nargs='*', help='run only these tests (e.g. test_status)')
     args = parser.parse_args()
+    owned_words_fast = os.environ.get('ELDEN_BUILD_OWNED_WORDS_FAST', '0')
+    if owned_words_fast not in ('0', '1'):
+        parser.error('ELDEN_BUILD_OWNED_WORDS_FAST must be 0 or 1')
+    FLAGS.append(f'-DELDEN_BUILD_OWNED_WORDS_FAST={owned_words_fast}')
     runner = Runner(args)
     tests = sorted(TESTS.glob('test_*.c*'))
     for test in tests:
