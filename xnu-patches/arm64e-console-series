@@ -200,3 +200,5 @@ elden-24b156-r26-perfcontrol-cleanlog.patch
 elden-24b156-r31-fluidity-power.patch
 # Round 38c: Fix serialized 120 Hz scroll CPU underclocking & Prime act1_until priority inversion.
 elden-24b156-r38c-scroll-cpugov.patch
+# R40: native work-interval slack, per-core C4 margin and high-tier attribution (experimental opt-in).
+elden-24b156-r40-ui-power.patch

@@ -15,6 +15,7 @@
 #include <os/log.h>
 #include "NativeRenderServer.h"
 #include "SharedShaderCache.h"
+#include "TelemetryMarkerPacer.h"
 #include <pthread.h>
 #include <thread>
 #include <dlfcn.h>
@@ -128,9 +129,9 @@ static void removeHalfImported(const char *root) {
     fts_close(fts);
 }
 // diag=1 in the render server: the bridge's telemetry table (native_bridge_metal_telemetry) to the kernel's board log every six
-// seconds and to the system log every thirty. The kernel keeps 48 rows of at most 95 characters (its [metal table] section): the
+// seconds and to the system log every thirty. The kernel keeps 64 rows of at most 95 characters (its [metal table] section): the
 // marker 0xC000 | row starts a row, 0x8000 | a << 7 | b appends two characters. A row that reads as it did when last sent is not
-// sent again, and a row the table no longer has is cleared. The system log has every row, past the 48th too.
+// sent again, and a row the table no longer has is cleared. The system log has every row, past the 64th too.
 // /chosen's u32 `name` as the boot loader packed it (pack_elden_system_gpu.py --chosen-u32: the boot arguments are full), else 0.
 static uint32_t accelPropU32(unsigned port, const char *name) {
     if (!port) return 0;
@@ -178,7 +179,7 @@ static uint32_t chosenU32(const char *name) {
 static bool gTablePerfFirst;
 static void framesFirst(char *table, size_t size) {
     // In this order, each prefix's rows in the table's own order; the kernel keeps the first 64 rows, so the least needed go last.
-    static const char *const kFirst[] = {"FG", "PT", "EQ ", "MEM ", "MK", "TUC", "PE ", "IMT", "HSET", "SCV", "BK ", "PS ", "RM ", "ML ", "TH", "P0", "P1", "SR", "W ", "Wt ", "S c", "SA ", "G ", "H ", "J ", "K ", "Kb ",
+    static const char *const kFirst[] = {"FG", "PT", "EQ ", "MEM ", "MK", "TUC", "PE ", "IMT", "HSET", "SCV", "BK ", "PS ", "RM ", "LG ", "ML ", "TH", "P0", "P1", "SR", "W ", "Wt ", "S c", "SA ", "G ", "H ", "J ", "K ", "Kb ",
                                          "T ", "VP ", "V ", "SD", "SC", "PR", "CM ", "FL ", "N ", "L ", "Lb ", "Lr ", "Lrb "};
     constexpr size_t kGroups = sizeof kFirst / sizeof kFirst[0];
     std::string groups[kGroups + 1];
@@ -199,10 +200,22 @@ static void framesFirst(char *table, size_t size) {
 static void *streamTelemetry(void *arg) {
     Gpu *g = static_cast<Gpu *>(arg);
     pthread_setname_np("native-metal-telemetry");
-    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);   // a row is up to 46 marker calls: behind the render server's own work
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);   // a row is up to 47 marker calls: behind the render server's own work
     sleep(5);
     static char table[12288], sent[64][92];   // room for the PT, FG, SC, PR, N, L rows (64-row 0xC000|row table)
+    TelemetryMarkerPacer::Pacer pacer;
+    auto transmit = [&](unsigned row, const char *line) {
+        // Each marker is a synchronous IOKit open RPC. Avoid sending several
+        // thousand of them back-to-back in the diagnostic process: utility
+        // QoS alone cannot bound IPC wakeups in the native scheduler. Preserve
+        // ordering and row data, with no pacing in the normal rendering path.
+        std::this_thread::sleep_until(pacer.next);
+        const size_t count = TelemetryMarkerPacer::sendRow(row, line, strlen(line),
+            [&](uint32_t value) {g->mark(value);});
+        pacer.sent(TelemetryMarkerPacer::Clock::now(), count);
+    };
     for (unsigned pass = 0;; ++pass) {
+        const auto began = TelemetryMarkerPacer::Clock::now();
         native_bridge_metal_telemetry(table, sizeof table);
         if (gTablePerfFirst) framesFirst(table, sizeof table);
         unsigned row = 0;
@@ -212,19 +225,14 @@ static void *streamTelemetry(void *arg) {
             if (pass % 5 == 0) os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal table: %{public}s", line);
             if (row < 64 && strncmp(sent[row], line, sizeof sent[row] - 1)) {
                 strlcpy(sent[row], line, sizeof sent[row]);
-                g->mark(0xC000u | row);
-                const size_t length = strlen(sent[row]);
-                for (size_t i = 0; i < length; i += 2) {
-                    const unsigned a = (unsigned char)sent[row][i] & 0x7f, b = i + 1 < length ? (unsigned char)sent[row][i + 1] & 0x7f : 0;
-                    g->mark(0x8000u | (a << 7) | b);
-                }
+                transmit(row, sent[row]);
             }
             if (!end) {++row; break;}
             line = end + 1;
         }
         for (; row < 64; ++row)
-            if (sent[row][0]) {sent[row][0] = 0; g->mark(0xC000u | row);}
-        sleep(6);
+            if (sent[row][0]) {sent[row][0] = 0; transmit(row, sent[row]);}
+        std::this_thread::sleep_until(TelemetryMarkerPacer::nextPass(began, TelemetryMarkerPacer::Clock::now()));
     }
     return nullptr;
 }
@@ -648,8 +656,12 @@ static id deviceForPort(unsigned port) {
         // swap on the memory side (patches/mesa/turnip-gmem-memory-side-swap.patch). The RM row of the memory log counts both kinds;
         // tu-debug= (for instance gmem,nocb: every pass in tile memory, no concurrent binning) overrides this.
         // A7xx bins on BV while BR renders; Turnip retains its per-pass LRZ, query and hardware-binning checks.
-        // Opt-in selective GMEM experiment for padded, heavy compositor passes.
-        if (chosenU32("elden-linear-gmem") || (mFlags & 16u)) setenv("TU_LINEAR_SYSMEM", "3", 1);
+        // Opt-in linear GMEM experiments: 1 is the measured selective policy;
+        // 2 allows native Turnip autotuning only for backing-compatible passes.
+        // Keep the established default unchanged until both modes pass pixel and motion A/B.
+        const uint32_t linearGmem = chosenU32("elden-linear-gmem");
+        if (linearGmem == 2u) setenv("TU_LINEAR_SYSMEM", "4", 1);
+        else if (linearGmem || (mFlags & 16u)) setenv("TU_LINEAR_SYSMEM", "3", 1);
         setenv("tu_allow_concurrent_binning", bootArgSet("tu-cb=0") || (tuBits & 0x10000) ? "false" : "true", 1);
         // A740 has the sampler's built-in border constants; custom colors retain Turnip's table route.
         setenv("tu_enable_fast_border_color_for_undefined_formats", bootArgSet("tu-fbc=0") ? "false" : "true", 1);
@@ -663,6 +675,10 @@ static id deviceForPort(unsigned port) {
         else unsetenv("TU_PASS_TRACE");
         if (chosenU32("elden-rot-diag") || (mFlags & 4u)) setenv("NATIVE_METAL_ROT_DIAG", "1", 1);
         else unsetenv("NATIVE_METAL_ROT_DIAG");
+        // Independent, bounded allocation provenance; do not enable rotation
+        // tracing or the periodic telemetry table merely to classify a large BO.
+        if (chosenU32("elden-alloc-diag")) setenv("NATIVE_METAL_ALLOC_DIAG", "1", 1);
+        else unsetenv("NATIVE_METAL_ALLOC_DIAG");
         // /chosen elden-scanout-cover=1: the render server sums its writes into IOSurfaces per surface (render passes and
         // blit copies, the box each wrote) into the telemetry's SCV rows (NativeBridgeMetalFrontend.mm scanoutCoverOn).
         if (chosenU32("elden-scanout-cover") || (mFlags & 8u)) setenv("NATIVE_METAL_SCANOUT_COVER", "1", 1);
@@ -884,7 +900,7 @@ static id deviceForPort(unsigned port) {
             return nil;
         }
         gpu->mark(0x6802);
-        if (getenv("NATIVE_METAL_ROT_DIAG") != nullptr) {
+        if (getenv("NATIVE_METAL_ROT_DIAG") != nullptr || getenv("NATIVE_METAL_ALLOC_DIAG") != nullptr) {
             static Gpu *gRsLineGpu = nullptr;
             gRsLineGpu = gpu;
             native_bridge_metal_kernel_line_hook = [](const char *line) {

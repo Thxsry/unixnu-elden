@@ -71,7 +71,7 @@ python3 tools/pack-sensors-sscpack.py \
 
 ## 4. Build Userspace GPU Stack (`gpu-metal/`)
 
-1. Apply all listed 50 `gpu-metal/mesa-patches/*.patch` patches listed in `gpu-metal/mesa-patches/adreno-compiler-inputs.json` (including `turnip-r35b-a830-errata-and-fixes.patch`) onto Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d` (validated by `mesa_patch_identity.py`) and build `libvulkan_freedreno.dylib` via `build-turnip-darwin.py --target ios27`.
+1. Apply all listed 51 `gpu-metal/mesa-patches/*.patch` patches listed in `gpu-metal/mesa-patches/adreno-compiler-inputs.json` (including `turnip-r35b-a830-errata-and-fixes.patch`) onto Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d` (validated by `mesa_patch_identity.py`) and build `libvulkan_freedreno.dylib` via `build-turnip-darwin.py --target ios27`.
 2. Compile `gpu-metal/adreno-metal/shaders/scanout_scale.metal` to `ScanoutScaleMetallib.h` via `tools/gen-scanout-metallib-header.sh` (`xcrun -sdk iphoneos metal` → `metallib` → `kScanoutScaleMetallib[]`).
 3. Apply `gpu-metal/adreno-metal/bridge/patches/0065..0117` (51 patches) on top of `metal2vulkan` (`46e7cc96` + upstream `0063`–`0064`) and build `NativeAdrenoMetal.bundle` via `build-adreno-metal-bridge.py` and `build-adreno-metal-plugin.py` (production default `USE_GPU_V2=0`).
 4. Optional next-wave GPU tracks:
@@ -87,7 +87,7 @@ python3 tools/pack-sensors-sscpack.py \
 
 ## 6. Build Stripped RELEASE Kernel & Boot Image
 
-1. Stage XNU with the 115-patch `xnu-patches/arm64e-console-series` plus `xnu-patches/release/0001-release-xnu-compat.patch` and `0002-offline-reboot-and-keepalive.patch`.
+1. Stage XNU with the 116-patch `xnu-patches/arm64e-console-series` plus `xnu-patches/release/0001-release-xnu-compat.patch` and `0002-offline-reboot-and-keepalive.patch`.
 2. Compile `drivers/adreno830/` (`libEldenAdreno830Metal.a`), `drivers/wifi/` (`libEldenAth12kPeach-24b156.a`), and `drivers/build-elden-buttons-audio-24b156.py` (Buttons + Audio + Sensors + Haptics + Bluetooth + USB-Host + Camera P1/P2/P3 + DP + microSD).
 3. Run [`tools/build-release.sh`](../tools/build-release.sh) (test inputs first with `--dry-run`, or use [`tools/build-v37.sh`](../tools/build-v37.sh) for DEV v37 parity with `USE_GPU_V2=0` default), which invokes UniXNU `defconfig` → `build kernel` (`XNU_KERNEL_CONFIG=RELEASE`, `--local-module SoftwareAES=drivers/software-aes`, `--local-module XnuPrelink=kits/XnuPrelink`) → `prelink` (55-kext USB-Host + `lifs` + `com.apple.driver.FairPlayIOKit`, `missing=0`, `stubbed=5`) → `tools/pack_elden_system_gpu.py` (35/64 text-fixups incl. 2 Camera P1 DSC fixups + `--no-wallpaper-png` + `--memory-class <7|8>` + `--unique-chip-id <hex64>` + `/product` flags + ADT `/chosen/vmm-hide=<list>` + `unixnu.toml` with `elden-software-aes=1` and `timeout = 2`) → `build_phase2_image.py` and enforces the `<= 100,663,296` B (96 MiB) `boot_a/boot_b` active-slot limit.
 

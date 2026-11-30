@@ -1,0 +1,280 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# R40 experimental native work-interval/idle policy and thermal attribution.
+# Keep existing clocks, thermal caps, trip thresholds and watchdog intact.
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -43,6 +43,7 @@
+ #include <sys/errno.h>
+ #include <sys/reboot.h>
+ #include "Dwc3.h"
++#include "elden_ui_power_policy.h"
+ 
+ /* soc/sm8750/include/EldenUsbResources.h (elden-upstream-board). */
+ #define ELDEN_USB_GCC_PHYS       0x139000ULL
+@@ -799,10 +800,14 @@
+ 
+ static volatile uint32_t elden_scmi_lock;
+ static volatile uint32_t *elden_tsens0, *elden_tsens1, *elden_tsens2;
++extern uint32_t elden_ui_power_policy;
++volatile uint32_t elden_cpugov_recent_busy_mask = 0xffu;
+ static struct {
+ 	uint32_t mode, started, tier, cur[2], peak_mhz[2], sets, busy_retries, errs;
+ 	uint32_t tier0, tier1;
+ 	uint32_t t1_trips, t2_trips, t3_trips;
++	uint32_t t3_episodes, t4_trips, wi_urgent, wi_slack, wi_wakes;
++	uint64_t high_ms, high_since_ms;
+ 	uint32_t wi_notifies, rec_mask, rec_parks;
+ 	int32_t cpu0_deci, cpu1_deci, gpu_deci;
+ 	int32_t max_cpu0_deci, max_cpu1_deci, max_gpu_deci;
+@@ -843,13 +848,14 @@
+ }
+ 
+ static bool
+-elden_tsens_max(volatile uint32_t *base, unsigned first, unsigned last, int32_t *out_deci)
++elden_tsens_max(volatile uint32_t *base, unsigned first, unsigned last, int32_t *out_deci, unsigned *out_sensor)
+ {
+ 	if (!base) {
+ 		return false;
+ 	}
+ 	bool ok = false;
+ 	int32_t best = -1000;
++	unsigned best_sensor = 0xffu;
+ 	for (unsigned s = first; s <= last; s++) {
+ 		uint32_t raw = 0;
+ 		for (unsigned t = 0; t < 3; t++) {
+@@ -870,11 +876,13 @@
+ 		}
+ 		if (!ok || d > best) {
+ 			best = d;
++			best_sensor = s;
+ 			ok = true;
+ 		}
+ 	}
+ 	if (ok) {
+ 		*out_deci = best;
++		*out_sensor = best_sensor;
+ 	}
+ 	return ok;
+ }
+@@ -906,6 +914,16 @@
+ 	    elden_cpugov.rec_mask, elden_cpugov.rec_parks,
+ 	    __atomic_load_n(&elden_cpugov.wi_notifies, __ATOMIC_RELAXED),
+ 	    elden_cpugov.sets, elden_cpugov.busy_retries, elden_cpugov.errs);
++	const uint64_t high_since = __atomic_load_n(&elden_cpugov.high_since_ms, __ATOMIC_RELAXED);
++	const uint64_t now = elden_cpugov_now_ms();
++	printf("ELDEN-CPUGOV: heat policy=%u episodes=%u tier4=%u high_ms=%llu urgent=%u slack=%u wakes=%u busy_mask=0x%x\n",
++	    elden_ui_power_policy, elden_cpugov.t3_episodes, elden_cpugov.t4_trips,
++	    (unsigned long long)(__atomic_load_n(&elden_cpugov.high_ms, __ATOMIC_RELAXED) +
++	    (high_since && now >= high_since ? now - high_since : 0ull)),
++	    __atomic_load_n(&elden_cpugov.wi_urgent, __ATOMIC_RELAXED),
++	    __atomic_load_n(&elden_cpugov.wi_slack, __ATOMIC_RELAXED),
++	    __atomic_load_n(&elden_cpugov.wi_wakes, __ATOMIC_RELAXED),
++	    __atomic_load_n(&elden_cpugov_recent_busy_mask, __ATOMIC_RELAXED));
+ }
+ 
+ static bool
+@@ -919,7 +937,7 @@
+ 	int32_t status = 0;
+ 	const int rc = elden_scmi_xfer(0x13, 7, tx, 2, 0, &bytes, &status);
+ 	if (rc == 0) {
+-		elden_cpugov.cur[d] = idx;
++		__atomic_store_n(&elden_cpugov.cur[d], idx, __ATOMIC_RELAXED);
+ 		const uint32_t mhz = elden_scmi.khz[d][idx] / 1000u;
+ 		if (mhz > elden_cpugov.peak_mhz[d]) {
+ 			elden_cpugov.peak_mhz[d] = mhz;
+@@ -963,7 +981,10 @@
+ 	/* Lock-free IRQ-safe boost ONLY during active touch/flip UI (prevents idle Prime ping-pong)
+ 	 * or real >=2ms runnable starvation on UI/AboveUI threads. */
+ 	const bool act_ui = (__atomic_load_n(&elden_cpugov_active_ui, __ATOMIC_RELAXED) != 0u);
+-	const bool cold_prime_ui = (act_ui && cpu_id >= 6u && elden_cpugov.cur[1] < 10u);
++	const uint32_t prime_opp = __atomic_load_n(&elden_cpugov.cur[1], __ATOMIC_RELAXED);
++	const uint32_t prime_tier = __atomic_load_n(&elden_cpugov.tier1, __ATOMIC_RELAXED);
++	const bool cold_prime_ui = cpu_id >= 6u && (elden_ui_power_policy ?
++	    elden_ui_cold_prime(act_ui, prime_tier, prime_opp) : (act_ui && prime_opp < 10u));
+ 	const bool starved_ui = (cls != PERFCONTROL_CLASS_REALTIME &&
+ 	    oncore->scheduling_latency_at_same_basepri >= 38400ULL);
+ 	if (cold_prime_ui || starved_ui) {
+@@ -990,15 +1011,29 @@
+ 		return;
+ 	}
+ 	const uint64_t now_abs = mach_absolute_time();
++	const bool pressured = elden_ui_interval_pressured(wi->start, wi->finish, wi->deadline, wi->next_start, now_abs);
++	__atomic_fetch_add(pressured ? &elden_cpugov.wi_urgent : &elden_cpugov.wi_slack, 1u, __ATOMIC_RELAXED);
++	if (elden_ui_power_policy && !pressured) {
++		return; /* only the optional horsepower hint; XNU's native scheduling is unchanged */
++	}
+ 	const uint64_t next_abs = now_abs + 19200ULL * 120ULL;
+ 	if (next_abs > __atomic_load_n(&elden_cpugov_interactive_until_abs, __ATOMIC_RELAXED)) {
+ 		__atomic_store_n(&elden_cpugov_interactive_until_abs, next_abs, __ATOMIC_RELEASE);
+ 	}
+ 	const uint64_t now_ms = elden_cpugov_now_ms();
+ 	__atomic_store_n(&elden_cpugov_wi_until_ms, now_ms + 120ull, __ATOMIC_RELEASE);
+-	const uint64_t last_wake = __atomic_load_n(&elden_cpugov_wi_last_wake_ms, __ATOMIC_RELAXED);
+-	if (now_ms >= last_wake + 20ull || elden_cpugov.rec_mask != 0xFFu) {
++	uint64_t last_wake = __atomic_load_n(&elden_cpugov_wi_last_wake_ms, __ATOMIC_RELAXED);
++	if (elden_ui_power_policy) {
++		/* The first urgent interval wakes the governor. Coalesce concurrent
++		 * notifications, even while a requested Prime unpark is in progress. */
++		if (now_ms >= last_wake + 20ull && __atomic_compare_exchange_n(&elden_cpugov_wi_last_wake_ms,
++		    &last_wake, now_ms, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++			__atomic_fetch_add(&elden_cpugov.wi_wakes, 1u, __ATOMIC_RELAXED);
++			thread_wakeup((event_t)(uintptr_t)&elden_cpugov);
++		}
++	} else if (now_ms >= last_wake + 20ull || elden_cpugov.rec_mask != 0xFFu) {
+ 		__atomic_store_n(&elden_cpugov_wi_last_wake_ms, now_ms, __ATOMIC_RELAXED);
++		__atomic_fetch_add(&elden_cpugov.wi_wakes, 1u, __ATOMIC_RELAXED);
+ 		thread_wakeup((event_t)(uintptr_t)&elden_cpugov);
+ 	}
+ }
+@@ -1080,6 +1115,7 @@
+ 	uint32_t seen_gpu = adreno830_cpu_hint();
+ 	uint32_t busy0_streak = 0, busy1_streak = 0;
+ 	uint64_t prev_act[8] = {0}, prev_idle[8] = {0};
++	uint64_t recent_busy_until[8] = {0};
+ 	bool have_util = false;
+ 	bool prev_scr_off = false;
+ 	bool verified_turbo = false;
+@@ -1148,6 +1184,7 @@
+ 		unsigned b0 = 0, b0_heavy = 0, b1 = 0, b1_heavy = 0;
+ 		unsigned max_pct0 = 0, max_pct1 = 0;
+ 		if (turbo_mode) {
++			uint32_t recent_busy_mask = 0u;
+ 			for (unsigned c = 0; c < 8; c++) {
+ 				processor_t pr = processor_array[c];
+ 				if (!pr || pr->state < PROCESSOR_DISPATCHING) {
+@@ -1167,6 +1204,8 @@
+ 				}
+ 				prev_act[c] = act1;
+ 				prev_idle[c] = idle_t;
++				if (!have_util || pct >= 25u) { recent_busy_until[c] = now + 80ull; }
++				if (now < recent_busy_until[c]) { recent_busy_mask |= 1u << c; }
+ 				if (c < 6) {
+ 					const unsigned eff_pct = (c == 0u && !ui_active && pct < 35u) ? 0u : pct;
+ 					if (eff_pct > max_pct0) { max_pct0 = eff_pct; }
+@@ -1178,6 +1217,7 @@
+ 					if (pct >= 70u) { b1_heavy++; }
+ 				}
+ 			}
++			__atomic_store_n(&elden_cpugov_recent_busy_mask, recent_busy_mask, __ATOMIC_RELEASE);
+ 			have_util = true;
+ 			/* Efficiency-first 120 Hz stepping (Round 24H): ignore CPU0 housekeeping <35% to eliminate
+ 			 * 2746 MHz idle/video churn while stepping cleanly on real UI bursts. */
+@@ -1224,9 +1264,10 @@
+ 
+ 		if (now >= next_tsens) {
+ 			int32_t d0 = 0, d1 = 0, dg = 0;
+-			const bool ok0 = elden_tsens_max(elden_tsens0, 1, 14, &d0);
+-			const bool ok1 = elden_tsens_max(elden_tsens1, 0, 6, &d1);
+-			const bool okg = elden_tsens_max(elden_tsens2, 1, 8, &dg);
++			unsigned s0 = 0xffu, s1 = 0xffu, sg = 0xffu;
++			const bool ok0 = elden_tsens_max(elden_tsens0, 1, 14, &d0, &s0);
++			const bool ok1 = elden_tsens_max(elden_tsens1, 0, 6, &d1, &s1);
++			const bool okg = elden_tsens_max(elden_tsens2, 1, 8, &dg, &sg);
+ 			if (ok0) {
+ 				elden_cpugov.cpu0_deci = d0;
+ 				if (d0 > elden_cpugov.max_cpu0_deci) { elden_cpugov.max_cpu0_deci = d0; }
+@@ -1258,7 +1299,7 @@
+ 					else if (t0 == 3 && h0 < 800) { t0 = 2; }
+ 					else if (t0 == 2 && h0 < 740) { t0 = 1; }
+ 					else if (t0 == 1 && h0 < 680) { t0 = 0; }
+-					elden_cpugov.tier0 = t0;
++					__atomic_store_n(&elden_cpugov.tier0, t0, __ATOMIC_RELAXED);
+ 
+ 					int32_t h1 = ok1 ? d1 : hot;
+ 					if (okg && dg > h1) { h1 = dg; }
+@@ -1271,7 +1312,7 @@
+ 					else if (t1 == 3 && h1 < 780) { t1 = 2; }
+ 					else if (t1 == 2 && h1 < 720) { t1 = 1; }
+ 					else if (t1 == 1 && h1 < 660) { t1 = 0; }
+-					elden_cpugov.tier1 = t1;
++					__atomic_store_n(&elden_cpugov.tier1, t1, __ATOMIC_RELAXED);
+ 					const uint32_t prev_t = elden_cpugov.tier;
+ 					const uint32_t new_t = (t0 > t1) ? t0 : t1;
+ 					elden_cpugov.tier = new_t;
+@@ -1279,6 +1320,20 @@
+ 						if (new_t == 1u) { elden_cpugov.t1_trips++; }
+ 						else if (new_t == 2u) { elden_cpugov.t2_trips++; }
+ 						else if (new_t >= 3u) { elden_cpugov.t3_trips++; }
++					}
++					if (new_t >= 3u && prev_t < 3u) {
++						elden_cpugov.t3_episodes++;
++						__atomic_store_n(&elden_cpugov.high_since_ms, now, __ATOMIC_RELAXED);
++					} else if (new_t < 3u && prev_t >= 3u) {
++						const uint64_t started = __atomic_exchange_n(&elden_cpugov.high_since_ms, 0ull, __ATOMIC_RELAXED);
++						if (started && now >= started) { __atomic_fetch_add(&elden_cpugov.high_ms, now - started, __ATOMIC_RELAXED); }
++					}
++					if (new_t == 4u && prev_t != 4u) { elden_cpugov.t4_trips++; }
++					if (new_t != prev_t && (new_t >= 3u || prev_t >= 3u)) {
++						printf("ELDEN-THERMAL: t=%llums tier=%u>%u cluster=%u/%u cpu=%d/%d gpu=%d sensor=%u/%u/%u opp=%u/%u util=%u/%u active=%u/%u hints=%u/%u/%u\n",
++						    (unsigned long long)now, prev_t, new_t, t0, t1, d0, d1, dg, s0, s1, sg,
++						    elden_cpugov.cur[0], elden_cpugov.cur[1], max_pct0, max_pct1, b0, b1,
++						    now < touch_until, now < flip_until, ui_csw_active);
+ 					}
+ 				} else {
+ 					uint32_t t = elden_cpugov.tier;
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -167,6 +167,9 @@
+ extern volatile uint32_t sm8750_rpmh_drv2_owner __attribute__((weak_import));
+ extern volatile uint64_t elden_cpugov_interactive_until_abs __attribute__((weak_import));
+ extern volatile uint32_t elden_cpugov_rec_mask __attribute__((weak_import));
++extern volatile uint32_t elden_cpugov_recent_busy_mask __attribute__((weak_import));
++#include "elden/elden_ui_power_policy.h"
++TUNABLE(uint32_t, elden_ui_power_policy, "elden-ui-power", 0u);
+ 
+ TUNABLE(uint32_t, elden_psci_idle_boot_mode, "elden-psci-idle", 7u);
+ uint32_t elden_psci_idle_mode = 7u;
+@@ -243,7 +246,9 @@
+ 	const uint32_t mask = __atomic_or_fetch(&elden_psci_idle_mask, bit, __ATOMIC_ACQ_REL);
+ 	uint32_t state = 0u;
+ 	if (!(mode & 8u) || scr_off) {
+-		if ((mode & 1u) && !interactive && rem_ticks >= min_c4) {
++		const bool recent_busy = (&elden_cpugov_recent_busy_mask == NULL) ||
++		    (__atomic_load_n(&elden_cpugov_recent_busy_mask, __ATOMIC_ACQUIRE) & bit) != 0u;
++		if ((mode & 1u) && elden_ui_c4_allowed(elden_ui_power_policy != 0u, interactive, recent_busy, rem_ticks, min_c4)) {
+ 			state = 0x00000004u;
+ 		}
+ 		const bool prime_parked_cl5 = (!scr_off && cpu >= 6u && !interactive &&
+--- /dev/null
++++ b/osfmk/arm64/elden/elden_ui_power_policy.h
+@@ -0,0 +1,40 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++
++/* Native work-interval timestamps are in 19.2 MHz ticks on Elden. Completed
++ * low-duty intervals are not proof that all cores need an extra wake hint.
++ * Unknown timestamps remain conservative; a deadline miss or an imminent
++ * next start can still request the original latency-sensitive behavior. */
++static inline bool
++elden_ui_interval_pressured(uint64_t start, uint64_t finish, uint64_t deadline,
++    uint64_t next_start, uint64_t now)
++{
++    if (!start || deadline <= start || finish < start || !finish) {
++        return true;
++    }
++    if (finish >= deadline || finish - start >= (deadline - start) - (deadline - start) / 3u) {
++        return true;
++    }
++    return next_start > now && next_start - now <= 19200ULL;
++}
++
++/* Tier 2+ already caps Prime below OPP 10. A context switch there is not a
++ * cold-core under-vote; real runnable starvation remains an independent cue. */
++static inline bool
++elden_ui_cold_prime(bool active, uint32_t tier, uint32_t opp)
++{
++    return active && tier < 2u && opp < 10u;
++}
++
++/* No OPP change here. Preserve shallow idle on recently busy interactive
++ * cores; an otherwise idle core can use the existing C4 state if its actual
++ * next timer deadline has >=4 ms margin (well above C4 exit latency). */
++static inline bool
++elden_ui_c4_allowed(bool enabled, bool interactive, bool recent_busy,
++    uint64_t remaining, uint64_t normal_min)
++{
++    return remaining >= normal_min && (!interactive ||
++        (enabled && !recent_busy && remaining >= 76800ULL));
++}

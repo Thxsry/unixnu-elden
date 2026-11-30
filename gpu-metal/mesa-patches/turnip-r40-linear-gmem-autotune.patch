@@ -1,0 +1,165 @@
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -25,6 +25,9 @@
+ #include "tu_event.h"
+ #include "tu_image.h"
+ #include "tu_knl.h"
++#include "tu_r40_linear_mode_policy.h"
++
++#include <atomic>
+ #include "tu_subsampled_image.h"
+ #include "tu_tile_config.h"
+ #include "tu_tracepoints.h"
+@@ -1397,6 +1400,18 @@
+    tu_thread_render_mode = mode;
+ }
+ 
++/* Optional adaptive-policy coverage, distinct from the global render-mode
++ * counters. The measured legacy/selective modes do not update these. */
++static std::atomic<uint64_t> tu_linear_gmem_counts[4]{};
++extern "C" __attribute__((visibility("default"))) void
++    tu_linear_gmem_policy_stats(uint64_t out[4]);
++extern "C" __attribute__((visibility("default"))) void
++tu_linear_gmem_policy_stats(uint64_t out[4])
++{
++   for (unsigned i = 0; i < 4; ++i)
++      out[i] = tu_linear_gmem_counts[i].load(std::memory_order_relaxed);
++}
++
+ static bool
+ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+                      tu_autotune::rp_ctx_t *rp_ctx,
+@@ -1487,10 +1502,14 @@
+    /* Experimental budget-aware policy: permit on-chip GMEM for padded linear
+     * compositor targets with transient/MRT work. Keep the established linear
+     * scanout rule for unpadded and ordinary passes until image/pacing A/B gates pass. */
+-   static const bool linear_sysmem_selective = []() {
++   static const tu_linear_gmem_policy linear_policy = []() {
+       const char *v = getenv("TU_LINEAR_SYSMEM");
+-      return v && strcmp(v, "3") == 0;
++      return v && strcmp(v, "4") == 0 ? tu_linear_gmem_policy::adaptive :
++             v && strcmp(v, "3") == 0 ? tu_linear_gmem_policy::selective :
++                                        tu_linear_gmem_policy::legacy;
+    }();
++   const bool linear_sysmem_selective = linear_policy != tu_linear_gmem_policy::legacy;
++   const bool linear_sysmem_adaptive = linear_policy == tu_linear_gmem_policy::adaptive;
+    static const bool is_compositor = []() {
+       const char *name = getprogname();
+       return name && strcmp(name, "backboardd") == 0;
+@@ -1499,6 +1518,7 @@
+       bool has_linear_color = false;
+       bool has_unpadded_linear_color = false;
+       bool has_lazy_attachment = false;
++      bool has_gmem_only_attachment = false;
+       bool has_heavy_gmem_benefit = false;
+       for (unsigned s = 0; s < cmd->state.pass->subpass_count; s++) {
+          const struct tu_subpass *subpass = &cmd->state.pass->subpasses[s];
+@@ -1520,21 +1540,59 @@
+       if ((!is_compositor || linear_sysmem_selective) && !linear_sysmem_all) {
+          for (unsigned i = 0; i < cmd->state.pass->attachment_count; i++) {
+             const struct tu_image_view *iview = cmd->state.attachments[i];
++            /* In adaptive mode additionally check resolve/depth/input attachments,
++             * not just subpass colour outputs, for the imported-linear padding
++             * constraint. Never widen the tested selective-mode eligibility. */
++            if (linear_sysmem_adaptive && is_compositor && iview &&
++                tu_attachment_unpadded(cmd, iview))
++               has_unpadded_linear_color = true;
+             /* Keep memoryless/lazy attachments in 12 MiB GMEM permanently (even if an earlier
+              * snapshot/split once backed mem->bo) so 46+ MiB RG32Float SDF passes never latch SYSMEM. */
+             if (iview && !(iview->image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
+                 iview->image->mem && iview->image->mem->lazy) {
+                has_heavy_gmem_benefit = true;
+                has_lazy_attachment = true;
+-               break;
++               if (!linear_sysmem_adaptive || !is_compositor)
++                  break;
++               const struct tu_render_pass_attachment *att = &cmd->state.pass->attachments[i];
++               /* Match tu_allocate_transient_attachments(): a pass in sysmem
++                * wires lazy memory even where GMEM needs no load/store or LRZ
++                * backing. Do not use bandwidth tuning to create that BO. */
++               has_gmem_only_attachment |= tu_linear_avoid_backing(
++                  iview->image->mem->bo != NULL,
++                  att->load || att->load_stencil,
++                  att->store || att->store_stencil,
++                  iview == cmd->state.lrz.image_view);
+             }
+          }
+       }
+       /* Preserve compositor's Root-419 linear-scanout SYSMEM path (prevents portrait flicker),
+        * while keeping non-compositor clients (MercuryPosterExtension, SpringBoard, apps) with
+        * MSAA, depth/stencil, MRT, or memoryless transient attachments inside 12 MiB on-chip GMEM. */
+-      if (linear_sysmem_selective && is_compositor && has_linear_color &&
+-          has_heavy_gmem_benefit && has_lazy_attachment && !has_unpadded_linear_color) {
++      const tu_linear_render_choice choice = tu_linear_gmem_choose(
++         linear_policy, is_compositor, has_linear_color, has_heavy_gmem_benefit,
++         has_lazy_attachment, has_unpadded_linear_color, has_gmem_only_attachment,
++         forced_sysmem, sheng_mode == 's');
++      if (linear_sysmem_adaptive && is_compositor && has_linear_color &&
++          has_heavy_gmem_benefit && has_lazy_attachment && has_unpadded_linear_color)
++         tu_linear_gmem_counts[3].fetch_add(1, std::memory_order_relaxed);
++      if (choice == tu_linear_render_choice::gmem) {
++         if (linear_sysmem_adaptive)
++            tu_linear_gmem_counts[0].fetch_add(1, std::memory_order_relaxed);
++         return false;
++      }
++      if (choice == tu_linear_render_choice::autotune) {
++         /* Native Turnip's existing decision (including the normal bandwidth
++          * estimator, RP hash/history, small-pass and preemption checks). Do
++          * not invent an app heuristic or guess a draw-count cutoff. */
++         const tu_autotune::render_mode mode =
++            cmd->device->autotune->get_optimal_mode(cmd, rp_ctx, rp_key);
++         if (mode == tu_autotune::render_mode::SYSMEM) {
++            tu_linear_gmem_counts[2].fetch_add(1, std::memory_order_relaxed);
++            cmd->state.rp.gmem_disable_reason = "Autotune selected sysmem";
++            return true;
++         }
++         tu_linear_gmem_counts[1].fetch_add(1, std::memory_order_relaxed);
+          return false;
+       }
+       if (has_linear_color && (linear_sysmem_all || is_compositor || !has_heavy_gmem_benefit)) {
+diff --git a/src/freedreno/vulkan/tu_r40_linear_mode_policy.h b/src/freedreno/vulkan/tu_r40_linear_mode_policy.h
+new file mode 100644
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_r40_linear_mode_policy.h
+@@ -0,0 +1,40 @@
++/* SPDX-License-Identifier: MIT */
++#pragma once
++
++/* Policy for Elden's existing imported-linear compositor workaround only.
++ * All Turnip tiling, binning, query, tessellation and render-area checks run
++ * before this helper. Ineligible passes return to the legacy driver path. */
++enum class tu_linear_gmem_policy { legacy, selective, adaptive };
++enum class tu_linear_render_choice { legacy, gmem, autotune };
++
++/* Called only for lazy (non-sparse) attachment memory. This is the same
++ * load/store/LRZ condition that tu_allocate_transient_attachments uses to
++ * determine whether GMEM also requires backing; sysmem always requires it. */
++static constexpr bool
++tu_linear_avoid_backing(bool backed, bool load, bool store, bool lrz)
++{
++   return !backed && !load && !store && !lrz;
++}
++
++static constexpr tu_linear_render_choice
++tu_linear_gmem_choose(tu_linear_gmem_policy policy, bool is_compositor,
++                      bool linear, bool heavy, bool lazy, bool unpadded,
++                      bool avoid_backing, bool forced_sysmem, bool strict_sysmem)
++{
++   if (policy == tu_linear_gmem_policy::legacy || !is_compositor || !linear ||
++       !heavy || !lazy || unpadded)
++      return tu_linear_render_choice::legacy;
++   /* Keep the existing R40 selective mode exactly as measured. */
++   if (policy == tu_linear_gmem_policy::selective)
++      return tu_linear_render_choice::gmem;
++   /* Explicit per-thread diagnostic sysmem continues to have its original
++    * meaning in the new mode. Ordinary TU_DEBUG=sysmem still keeps genuinely
++    * memoryless attachments on-chip, like the native lazy path below it. */
++   if (strict_sysmem)
++      return tu_linear_render_choice::legacy;
++   if (avoid_backing)
++      return tu_linear_render_choice::gmem;
++   if (forced_sysmem)
++      return tu_linear_render_choice::legacy;
++   return tu_linear_render_choice::autotune;
++}

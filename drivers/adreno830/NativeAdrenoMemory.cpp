@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoMemory.h"
+#include "NativeAdrenoMemoryTrace.h"
 #include "NativeAdrenoSpanGrowth.h"
 #include "NativeAdrenoMeter.h"
 /* Where a call that never returns is stuck: the free/unmap/release path stores a stage number here, the board page shows it. */
@@ -18,6 +19,8 @@ void NativeAdrenoMemory::setKopt(uint32_t bits) {native_adreno_kopt=bits;}
 #include <string.h>
 #ifdef KERNEL
 #include <kern/clock.h>
+#include <kern/thread.h>
+extern "C" int proc_selfpid(void);
 static uint64_t memNowUs()
 {
     uint64_t ticks=0,ns=0;
@@ -444,11 +447,23 @@ IOReturn NativeAdrenoMemory::allocateSystem(size_t bytes,unsigned bits,bool writ
                 uint64_t old=__atomic_load_n(&native_adreno_dyn_phase_stats[i+5],__ATOMIC_RELAXED);
                 while(phases[i]>old && !__atomic_compare_exchange_n(&native_adreno_dyn_phase_stats[i+5],&old,phases[i],false,__ATOMIC_RELAXED,__ATOMIC_RELAXED)){}
             }
-        }
-        if(t3>=t0 && t3-t0>=50000ull) {
-            IOLog("ELDEN-A830-SLOW-MEM: alloc bytes=%zu spans=%zu desc_ms=%llu prep_ms=%llu rest_ms=%llu\n",
-                  bytes,span_count_,(unsigned long long)((t1-t0)/1000ull),
-                  (unsigned long long)((t2-t1)/1000ull),(unsigned long long)((t3-t2)/1000ull));
+            const unsigned cls=NativeAdrenoMemoryTraceClass(bytes,t3-t0);
+            static volatile uint32_t traced[4];
+            if(cls && NativeAdrenoMemoryTraceTake(&traced[cls],16u)) {
+                /* Uptime and the calling Mach thread id join this ioctl to
+                 * AL resource-request records, even if their USB lines are
+                 * printed out of order. No kernel pointers are reported. */
+                IOLog("ELDEN-A830-MEM-ALLOC: pid=%d tid=%u at_us=%llu bytes=%zu spans=%zu desc_us=%llu prep_us=%llu scan_us=%llu finish_us=%llu wc=%u\n",
+                      proc_selfpid(),(uint32_t)thread_tid(current_thread()),(unsigned long long)t0,
+                      bytes,span_count_,(unsigned long long)desc,(unsigned long long)prep,
+                      (unsigned long long)scan,(unsigned long long)finish,write_combined?1u:0u);
+            }
+            if(t3-t0>=50000ull && NativeAdrenoMemoryTraceTake(&traced[0],16u)) {
+                /* Retain the existing human-readable slow event too. */
+                IOLog("ELDEN-A830-SLOW-MEM: alloc bytes=%zu spans=%zu desc_ms=%llu prep_ms=%llu rest_ms=%llu\n",
+                      bytes,span_count_,(unsigned long long)((t1-t0)/1000ull),
+                      (unsigned long long)((t2-t1)/1000ull),(unsigned long long)((t3-t2)/1000ull));
+            }
         }
     }
 #else

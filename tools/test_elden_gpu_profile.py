@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 import unittest
-from elden_gpu_profile import profile, attribute_hitches, swap_pipeline
+from elden_gpu_profile import profile, attribute_hitches, swap_pipeline, linear_policy
 
 class ProfileTests(unittest.TestCase):
     def test_rows_and_window(self):
@@ -15,6 +15,14 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(r['memory_pool']['dyn-peak'],1638)
     def test_incomplete_is_unknown(self):
         self.assertEqual(attribute_hitches(b'no data'),{'unavailable':True})
+    def test_linear_policy_latest_complete_or_absent(self):
+        raw=(b'ELDEN-METAL-ROW: 18 LG keep 10 tg 1 ts 2 pad 0\n'
+             b'ELDEN-METAL-ROW: 18 LG keep 400 tg 42 ts 51 pad 8\n')
+        expected={'memoryless_kept_gmem':400,'tuner_gmem':42,'tuner_sysmem':51,'padding_excluded':8}
+        self.assertEqual(linear_policy(raw),expected)
+        self.assertEqual(profile(raw)['linear_gmem_policy'],expected)
+        self.assertNotIn('linear_gmem_policy',profile(b'no optional telemetry'))
+        self.assertEqual(linear_policy(raw+b'ELDEN-METAL-ROW: 18 LG keep 500 tg 43 ts'),{})
     def test_pipeline_stage_times_and_overlap(self):
         raw=b'ELDEN-SWAP: n=0 at=1000000 gpu=5000 flip=5010 latch=9000\nELDEN-SWAP: n=1 at=1008000 gpu=4000 flip=4010 latch=7000\nELDEN-SWAP: n=2 at=1020000 gpu=-1 flip=-1 latch=-1\n'
         r=swap_pipeline(raw,1000000,1030000)

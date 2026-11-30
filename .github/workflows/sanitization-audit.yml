@@ -113,6 +113,15 @@ jobs:
           c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
             -Idrivers/touch drivers/touch/test_input_hold.cpp -o "$TMP/input-hold"
           "$TMP/input-hold"
+          c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Idrivers/adreno830 drivers/adreno830/tests/test_memory_trace.cpp -o "$TMP/memory-trace"
+          "$TMP/memory-trace"
+          c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Igpu-metal/adreno-metal gpu-metal/adreno-metal/tests/test_allocation_trace_policy.cpp -o "$TMP/allocation-trace"
+          "$TMP/allocation-trace"
+          c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Igpu-metal/adreno-metal gpu-metal/adreno-metal/tests/test_telemetry_marker_pacer.cpp -o "$TMP/telemetry-pacer"
+          "$TMP/telemetry-pacer"
 
       - name: Run XnuPrelink Python unit tests (incl. PR#8 addend support)
         run: |

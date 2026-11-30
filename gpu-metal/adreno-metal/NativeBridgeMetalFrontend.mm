@@ -57,6 +57,7 @@
 #include "NativeBridgeMetalFrontend.h"
 #include "ImportSweepPolicy.h"
 #include "EncodeWakePolicy.h"
+#include "AllocationTracePolicy.h"
 #include "NBCompilePool.h"
 #include "NativeGpuTrace.h"
 #include "NativeGpuLatency.h"
@@ -692,6 +693,47 @@ static void kernelLine(const char *format,...) __attribute__((format(printf,1,2)
 static void kernelLine(const char *format,...) {
  char text[64];va_list args;va_start(args,format);vsnprintf(text,sizeof text,format,args);va_end(args);
  if(native_bridge_metal_kernel_line_hook)native_bridge_metal_kernel_line_hook(text);
+}
+// Opt-in allocation provenance, separate from rotation/pass tracing. Capture
+// time around the actual bridge call; emit only after it returns and only
+// for rare size/latency classes. The kernel's MEM-ALLOC has the same uptime
+// and Mach thread id; a rounded kernel BO is not automatically a MTLHeap.
+static uint64_t allocationTraceBegin() {
+ static const bool on=[]{const char *v=getenv("NATIVE_METAL_ALLOC_DIAG");return v && !strcmp(v,"1");}();
+ return on && native_bridge_metal_kernel_line_hook ? nowUs() : 0;
+}
+static void allocationTraceEnd(char kind,uint64_t began,uint64_t ended,uint64_t bytes,uint64_t options,bool ok,
+                               const NmbTextureDescriptor *shape=nullptr) {
+ if(!began || ended<began)return;
+ const unsigned cls=AllocationTracePolicy::Class(bytes,ended-began);
+ if(!cls)return;
+ // The 62-byte marker transport is not an ordinary printf. Do not queue
+ // behind another producer or keep streaming after the finite allowance.
+ static std::atomic_flag publishing=ATOMIC_FLAG_INIT;
+ if(publishing.test_and_set(std::memory_order_acquire))return;
+ static unsigned used[4]={},sequence=0;
+ if(used[cls]<16) {
+  ++used[cls];const unsigned id=++sequence;
+  char record[64];
+  AllocationTracePolicy::format(record,sizeof record,kind,id,threadIdLow(),began,ended-began,bytes,options,ok);
+  kernelLine("%s",record);
+  if(shape) {
+   AllocationTracePolicy::shape(record,sizeof record,id,shape->type,shape->format,shape->width,shape->height,
+                                shape->depth,shape->array_length,shape->levels,shape->samples);
+   kernelLine("%s",record);
+  }
+ }
+ publishing.clear(std::memory_order_release);
+}
+static void allocationTraceTexture(char kind,uint64_t began,const NmbTextureDescriptor &d,NmbTexture *handle) {
+ if(!began)return;
+ const uint64_t ended=nowUs();
+ if(ended<began)return;
+ const uint64_t candidate=AllocationTracePolicy::textureCandidateBytes(d.type,d.width,d.height,d.depth,
+                                                                       d.array_length,d.levels,d.samples);
+ if(ended-began<20000u && candidate<(128ull<<20))return;
+ const uint64_t bytes=handle?nmb_texture_allocated_size(handle):0;
+ allocationTraceEnd(kind,began,ended,bytes,d.options,handle!=nullptr,&d);
 }
 // A long text (a refusal) whole, in continuation lines of 40 characters: "<tag> #n .k <part>" (at most 8 lines, 320 characters).
 static void kernelText(uint32_t n,const char *tag,const char *text) {
@@ -7300,7 +7342,9 @@ static char dvmMemoryReleaseKey;
 }
 - (id<MTLBuffer>)bufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options offset:(uint64_t)offset {
  const uint64_t cleanOptions=sanitizeBufferOptions(options,true);
+ const uint64_t allocAt=allocationTraceBegin();
  NmbBuffer *handle=nmb_heap_new_buffer(_handle,length,cleanOptions,offset);
+ if(allocAt)allocationTraceEnd('h',allocAt,nowUs(),length,cleanOptions,handle!=nullptr);
  if(!handle){NBLOG(@"native-metal: heap buffer refused: %@",lastError());return nil;}
  NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=(MTLResourceOptions)cleanOptions;buffer.parentHeap=(id<MTLHeap>)self;
  buffer.heapOffset=offset==UINT64_MAX?0:offset;[self trackResource:(id<MTLResource>)buffer];return (id<MTLBuffer>)buffer;
@@ -7311,7 +7355,9 @@ static char dvmMemoryReleaseKey;
 }
 - (id<MTLTexture>)textureWithDescriptor:(MTLTextureDescriptor *)d offset:(uint64_t)offset {
  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
+ const uint64_t allocAt=allocationTraceBegin();
  NmbTexture *handle=nmb_heap_new_texture(_handle,&descriptor,offset);
+ allocationTraceTexture('t',allocAt,descriptor,handle);
  // An automatic heap promises its textures no shared memory, only a place: one the heap cannot take is made on its own, so the caller
  // (Core Image's intermediate images, iconservicesagent, i-33765e1ad) gets a texture instead of nil, which it dereferenced. A placement
  // heap's texture aliases the memory at its offset; that one stays refused.
@@ -7327,7 +7373,9 @@ static char dvmMemoryReleaseKey;
         (unsigned long)nmb_heap_used_size(_handle),(unsigned long)nmb_heap_max_available_size(_handle,answer[1]?answer[1]:1),
         (unsigned long)d.usage,(unsigned long)d.resourceOptions,(int)d.allowGPUOptimizedContents,d);
   if(offset!=UINT64_MAX)return nil;
+  const uint64_t fallbackAt=allocationTraceBegin();
   handle=nmb_texture_new(gDevice,&descriptor);
+  allocationTraceTexture('f',fallbackAt,descriptor,handle);
   if(!handle){NBLOG(@"native-metal: texture (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());return nil;}
  }
  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
@@ -7653,7 +7701,10 @@ static uint64_t sandboxSafePhysicalMemory() {
  TimedScope timing{gTimeAlloc,"newHeap",d?d.size:0};   // the FG rows
  if(!d)return nil;
  const uint64_t cleanOptions=sanitizeBufferOptions(d.resourceOptions,true);
- NmbHeap *handle=nmb_heap_new(gDevice,d.type,d.size,cleanOptions);
+ const uint64_t heapType=d.type,heapBytes=d.size;
+ const uint64_t allocAt=allocationTraceBegin();
+ NmbHeap *handle=nmb_heap_new(gDevice,heapType,heapBytes,cleanOptions);
+ if(allocAt)allocationTraceEnd(heapType==0?'H':heapType==1?'P':'S',allocAt,nowUs(),heapBytes,cleanOptions,handle!=nullptr);
  if(!handle){NBLOG(@"native-metal: heap refused: %@",lastError());return nil;}
  NBHeap *heap=[NBHeap new];heap.handle=handle;heap.options=(MTLResourceOptions)cleanOptions;heap.heapType=d.type;return (id<MTLHeap>)heap;
 }
@@ -7728,7 +7779,9 @@ static uint64_t sandboxSafePhysicalMemory() {
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
  TimedScope timing{gTimeAlloc,"newBuf",length};   // the FG rows
  const uint64_t cleanOptions=sanitizeBufferOptions(options,false);
+ const uint64_t allocAt=allocationTraceBegin();
  NmbBuffer *handle=nmb_buffer_new(gDevice,length,cleanOptions,nullptr);
+ if(allocAt)allocationTraceEnd('B',allocAt,nowUs(),length,cleanOptions,handle!=nullptr);
  if(!handle){NBLOG(@"native-metal: buffer refused: %@",lastError());return nil;}
  NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=(MTLResourceOptions)cleanOptions;return (id<MTLBuffer>)buffer;
 }
@@ -7736,7 +7789,9 @@ static uint64_t sandboxSafePhysicalMemory() {
  TimedScope timing{gTimeAlloc,"newBufBytes",length};   // the FG rows
  if(!bytes)return nil;
  const uint64_t cleanOptions=sanitizeBufferOptions(options,false);
+ const uint64_t allocAt=allocationTraceBegin();
  NmbBuffer *handle=nmb_buffer_new(gDevice,length,cleanOptions,bytes);
+ if(allocAt)allocationTraceEnd('C',allocAt,nowUs(),length,cleanOptions,handle!=nullptr);
  if(!handle){NBLOG(@"native-metal: buffer refused: %@",lastError());return nil;}
  NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=(MTLResourceOptions)cleanOptions;return (id<MTLBuffer>)buffer;
 }
@@ -7745,9 +7800,11 @@ static uint64_t sandboxSafePhysicalMemory() {
  const uint64_t cleanOptions=sanitizeBufferOptions(options,true);
  void *context=deallocator?(__bridge_retained void *)[deallocator copy]:nullptr;
  const uint64_t t0=nowUs();
+ const uint64_t allocAt=allocationTraceBegin();
  NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,pointer,length,cleanOptions,context?releaseBlock:nullptr,context);
- const uint64_t took=nowUs()-t0;
+ const uint64_t tDone=nowUs(),took=tDone-t0;
  noteSlowImport('N',took,took,0,length);
+ if(allocAt)allocationTraceEnd('N',allocAt,tDone,length,cleanOptions,handle!=nullptr);
  if(!handle) {
   if(context)(void)(__bridge_transfer id)context;
   NBLOG(@"native-metal: no-copy buffer refused: %@",lastError());return nil;
@@ -7759,7 +7816,10 @@ static uint64_t sandboxSafePhysicalMemory() {
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
  TimedScope timing{gTimeAlloc,"newTex",d?(uint64_t)d.width*d.height:0};   // the FG rows
  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
- NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);
+ const uint64_t allocAt=allocationTraceBegin();
+ NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);
+ allocationTraceTexture('T',allocAt,descriptor,handle);
+ noteFormat((uint32_t)descriptor.format,handle!=nullptr);
  if(gLogTextures && textureLogTurn())
   GLOG(@"native-metal: texture-log %llu texture %llux%llu fmt %llu type %llu levels %llu usage %llx options %llx %s",
         (unsigned long long)gTexturesLogged.load(),(unsigned long long)descriptor.width,(unsigned long long)descriptor.height,
@@ -7789,11 +7849,15 @@ static uint64_t sandboxSafePhysicalMemory() {
  if(start<(uintptr_t)base || start-(uintptr_t)base>=allocation || !row){refuseSurface(3,surface,d,plane,start-(uintptr_t)base,row);return nil;}
  const size_t bytes=(allocation+page-1)&~(page-1);
  const uint64_t tSurf=nowUs();
- NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer){refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);return nil;}
+ const uint64_t allocAt=allocationTraceBegin();
+ NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer){
+  if(allocAt)allocationTraceEnd('I',allocAt,nowUs(),bytes,d.resourceOptions,false);
+  refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);return nil;}
  const uint64_t tTex=nowUs();
  NBTexture *texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
  const uint64_t tDone=nowUs();
  noteSlowImport(planes>=2?'P':'I',tDone-tSurf,tTex-tSurf,tDone-tTex,bytes);
+ if(allocAt)allocationTraceEnd('I',allocAt,tDone,bytes,d.resourceOptions,texture!=nil);
  if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}
  if(gLogTextures)logTexture("iosurface",d,surface,plane,base,start-(uintptr_t)base,row,texture!=nil);
  if(diagOn() && !isRenderServer() && nbVideoFormat(IOSurfaceGetPixelFormat(surface))) {   // bili black video: what a video plane import sees
@@ -8958,11 +9022,12 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
  using ull=unsigned long long;
  // Turnip's own counters, once the runtime has loaded it.
  static void *turnip;
- static void (*cacheStats)(uint64_t *),(*modeStats)(uint64_t *),(*sideStats)(uint64_t *);
+ static void (*cacheStats)(uint64_t *),(*modeStats)(uint64_t *),(*sideStats)(uint64_t *),(*linearPolicyStats)(uint64_t *);
  if(!turnip && !gLoaderPath.empty() && (turnip=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD))) {
   cacheStats=(void (*)(uint64_t *))dlsym(turnip,"tu_darwin_bo_cache_stats");
   modeStats=(void (*)(uint64_t *))dlsym(turnip,"tu_render_mode_stats");
   sideStats=(void (*)(uint64_t *))dlsym(turnip,"tu_gmem_side_stats");
+  linearPolicyStats=(void (*)(uint64_t *))dlsym(turnip,"tu_linear_gmem_policy_stats");
  }
  // ---- where this process's GPU memory is ----
  if(gDevice) {
@@ -9066,6 +9131,14 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
     row("RM gmem %llu %lluM | sys auto %llu %lluM other %llu %lluM | exact %llu",(ull)rm[0],(ull)(rm[1]/1000),(ull)rm[2],
      (ull)(rm[3]/1000),(ull)rm[4],(ull)(rm[5]/1000),(ull)rm[6]);
    }
+  }
+  // Optional adaptive imported-linear policy only: genuinely memoryless kept
+  // GMEM, native tuner selected GMEM/SYSMEM, and unsafe padding excluded. No
+  // counters or row in the legacy/selective modes.
+  if(linearPolicyStats) {
+   uint64_t lp[4]={};linearPolicyStats(lp);
+   if(lp[0] || lp[1] || lp[2] || lp[3])
+    row("LG keep %llu tg %llu ts %llu pad %llu",(ull)lp[0],(ull)lp[1],(ull)lp[2],(ull)lp[3]);
   }
   // Where passes cost more than one pass in tile memory: passes begun as instances, split inline; instance splits for a barrier, tile
   // memory, a memoryless write, a pending pipeline; stand-ins made and MiB; stand-in copies, of them at draws.

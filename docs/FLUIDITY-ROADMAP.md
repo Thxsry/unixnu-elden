@@ -2,6 +2,8 @@
 
 The target is useful, native-behaving system motion on the real 120 Hz panel, not a synthetic benchmark or a single third-party app. New findings **add** to the issue list; they do not replace previous unfinished work. A RAM image may be a useful development candidate without being a qualified release. Keep the existing production image unchanged until all required gates pass.
 
+**User's binding design principle:** preserve the original OS logic as closely as the hardware allows. Start with native scheduler/work intervals, resource lifetimes, GPU fences, media decode/presentation, Photos and system sleep/resume; invent a hardware-specific adapter only after demonstrating that the original mechanism cannot be implemented as-is. Validate each unavoidable adapter against the native behavior and real device evidence.
+
 ## Open work and acceptance gates
 
 | Workstream | Status and evidence | Required closure evidence |
@@ -14,6 +16,9 @@ The target is useful, native-behaving system motion on the real 120 Hz panel, no
 | Wi-Fi | Regressions from mismatched external archive fixed using pinned stable inputs. Keep as mandatory regression. | Real association + DHCP, idle/load/post-wake 30/30 ping and 10/10 health checks, zero driver error counters, including Bilibili scroll. |
 | Native HEIC / wallpaper | Stock portrait/landscape and gallery preview work, native assets preserved. Gallery categories and rotation/selection animation remain incomplete. | Visual lock and preview checks, no PNG/reduced resolution, correct original wallpaper after cancel; repeated rotation/wake and return-to-Home memory/motion checks. |
 | Native screen recording / Photos cover | Open: user reports a recording saved in Photos has no thumbnail/cover. Do not assume a Photos UI bug until the saved asset is checked. | Create a short native recording on the device, verify successful save and playback, first decodable video frame and video metadata, then verify Photos generates a real thumbnail; preserve native capture/encoding and cleanup semantics. Retest portrait/landscape and subsequent GPU/memory/thermal state. |
+| Deep sleep / native suspend and wake | Open: continue the prior power-state work, independent from screen-on thermal control. | Verify real C4/CL5/SS3 residency and system suspend (not merely screen blank), bounded reliable native wake, standby energy/temperature, correct display/HEIC, touch, Wi-Fi and storage/GPU state after repeated wakes. Use controlled durations and exact counters rather than infer sleep from battery level. |
+| Screen-on daily-use power | Open: distinct from standby and from merely reducing peak OPP. | Native bounded workload app for static display, UIKit interaction, single/multi-core CPU, Metal and native media work; measure actual battery discharge or characterized USB input/charging, temperature, C-state residency, work delivered and frame cadence over matched phases. Include real apps separately. Preserve full performance for actual work; reduce wasted idle, wakeups, redundant rendering and resource churn. |
+| Bilibili video startup | Open: user reports playback picture stutters for the first 1–2 s of every video, then becomes normal; not a frozen application. | Test the actual app playing video, separate first-frame latency from irregular early playback cadence and established 24/30/60 fps video; correlate native decoder/queue/display timestamps, clock/power and network/content warm/cold state, retain native timing and playback semantics. |
 
 ## Execution discipline
 

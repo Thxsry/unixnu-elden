@@ -280,6 +280,7 @@ PACK_ARGS=(
   --bt-adt --product-p3
   --chosen-u32 "elden-metal-table=${METAL_TABLE}"
   --chosen-u32 "elden-linear-gmem=${LINEAR_GMEM:-0}"
+  --chosen-u32 "elden-alloc-diag=${ALLOC_DIAG:-0}"
   --chosen-u32 "elden-direct-flip=${DFLIP_MODE}"
   --chosen-u32 "elden-scanout-seed-bump=${SEED_BUMP}"
   --chosen-u32 "elden-triple-buffer=${TRIPLE_BUF:-1}"
@@ -359,6 +360,21 @@ echo "=== 4. Pack FAT payload.img + clean offline unixnu.toml (timeout=2) ==="
 rm -f "${CANDIDATE}/payload.img" "${CANDIDATE}/payload-audit.json" "${CANDIDATE}/ram.img"
 python3 -B "${REPO_ROOT}/tools/pack_elden_system_gpu.py" "$CANDIDATE" "${KWORK}/kernel" "${PACK_ARGS[@]}"
 cp -f "${REPO_ROOT}/configs/unixnu.toml.release.example" "${CANDIDATE}/unixnu.toml"
+# Optional experiments/diagnostics; keep normal builds unchanged. The UI
+# power policy does not modify the frequency table or thermal trip caps.
+python3 - "${CANDIDATE}/unixnu.toml" "${UI_POWER_POLICY:-0}" "${IRIS_COVER_DIAG:-0}" "${IRIS_START_DIAG:-0}" <<'PY'
+import re, sys
+from pathlib import Path
+p = Path(sys.argv[1]); text = p.read_text()
+m = re.search(r'^args = "(.*)"$', text, re.M)
+assert m, 'missing XNU boot args'
+values = sys.argv[2:]
+assert all(v in ('0', '1') for v in values), 'diagnostic/policy flags must be 0 or 1'
+args = m.group(1) + ''.join(' ' + name + '=1' for name, value in zip(
+    ('elden-ui-power', 'elden-iris-coverdiag', 'elden-iris-startdiag'), values) if value == '1')
+assert len(args) < 1024, 'XNU boot args too long'
+p.write_text(text[:m.start(1)] + args + text[m.end(1):])
+PY
 mcopy -o -i "${CANDIDATE}/payload.img" "${CANDIDATE}/unixnu.toml" ::EFI/UniXNU/unixnu.toml
 
 echo "=== 5. Assemble Android boot v4 ram.img & enforce <= 96 MiB boot_a/boot_b (active slot) limit ==="

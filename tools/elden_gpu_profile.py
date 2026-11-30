@@ -17,11 +17,23 @@ from collections import Counter
 ROW = re.compile(rb'ELDEN-METAL-ROW:\s+\d+\s+([^\r\n]+)')
 GAP = re.compile(r't(\d+) g(\d+) e(\d+) p(\d+) l(\d+) c(\d+) a(\d+) i(\d+) w(\d+) f(\d+)')
 PASS = re.compile(r'PT[a-z] m(\d+) (\d+)x(\d+) f(\d+) c(\d+) s(\d+) fl(\d+) n(\d+) d(\d+) (\d+)ms avg(\d+) max(\d+)')
+LINEAR_POLICY = re.compile(r'LG keep (\d+) tg (\d+) ts (\d+) pad (\d+)')
 
 
 def latest_row(raw, prefix):
     rows=[r.decode(errors='replace') for r in ROW.findall(raw)]
     return next((r for r in reversed(rows) if r.startswith(prefix)),None)
+
+
+def linear_policy(raw):
+    """Latest complete optional mode-2 policy row, not per-scene counters.
+
+    A legacy log or a partial transmission has no policy evidence. Do not
+    fill missing counters with zero (which would imply the tuner never ran).
+    """
+    row=latest_row(raw,'LG ')
+    m=LINEAR_POLICY.fullmatch(row) if row is not None else None
+    return dict(zip(('memoryless_kept_gmem','tuner_gmem','tuner_sysmem','padding_excluded'),map(int,m.groups()))) if m else {}
 
 
 def kv_last(raw, prefix):
@@ -105,7 +117,7 @@ def profile(raw, active_ms=1300, idle=False):
         if m:
             mode,w,h,fmt,c,swap,flags,n,draws,ms,avg,max_us=map(int,m.groups())
             passes[(mode,w,h,fmt,c,flags)]={'mode':mode,'width':w,'height':h,'format':fmt,'colors':c,'flags':flags,'count':n,'draws':draws,'gpu_ms':ms,'avg_us':avg,'max_us':max_us}
-    return {'start_us':start,'swap':swap_metrics(raw,[(accepted,min(start+2600000,accepted+active_ms*1000))]) if start is not None else swap_metrics(raw),
+    report={'start_us':start,'swap':swap_metrics(raw,[(accepted,min(start+2600000,accepted+active_ms*1000))]) if start is not None else swap_metrics(raw),
             'swap_pipeline':swap_pipeline(raw,accepted,min(start+2600000,accepted+active_ms*1000)) if start is not None else {},
             'hitch_attribution':{'idle':True} if idle else attribute_hitches(raw,active_ms),'frame_gap_records_in_window':in_window,'frame_gap_history':list(gaps.values()),
             'pass_shapes':sorted(passes.values(),key=lambda r:r['gpu_ms'],reverse=True),
@@ -113,6 +125,9 @@ def profile(raw, active_ms=1300, idle=False):
             'frame_gap_summary':latest_row(raw,'FG '),'gpu_gate':latest_row(raw,'K kernel gate'),
             'scheduled_wait':latest_row(raw,'J scheduled wait'),'pipeline':latest_row(raw,'T pipeline'),
             'import_sweep':latest_row(raw,'IMT '),'memory_table':latest_row(raw,'MEM '),'held_imports':latest_row(raw,'PE ')}
+    lp=linear_policy(raw)
+    if lp:report['linear_gmem_policy']=lp
+    return report
 
 
 def main():
@@ -139,6 +154,14 @@ def main():
         def med(k):
             x=v.get(k,{}).get('p50_us');return f'{x/1000:.3f}' if x is not None else '—'
         lines.append('| '+name+' | '+' | '.join(med(k) for k in ('arrival_gap','validation_to_fence','fence_to_flip','flip_to_latch','next_arrival_after_latch'))+' | '+str(v.get('next_arrival_before_latch','—'))+' |')
+    if any('linear_gmem_policy' in r for r in reports.values()):
+        lines.extend(['','## Optional adaptive linear policy (cumulative snapshots)','',
+                      'Missing rows are not zero; the periodic table may include work from previous scenes.', '',
+                      '| Scenario | Memoryless kept GMEM | Tuner GMEM | Tuner SYSMEM | Unsafe padding excluded |',
+                      '|---|---:|---:|---:|---:|'])
+        for name,r in reports.items():
+            v=r.get('linear_gmem_policy',{})
+            lines.append('| '+name+' | '+' | '.join(str(v.get(k,'—')) for k in ('memoryless_kept_gmem','tuner_gmem','tuner_sysmem','padding_excluded'))+' |')
     (a.out/'PROFILE.md').write_text('\n'.join(lines)+'\n')
     print(f'Profiled {len(reports)} captures')
 
