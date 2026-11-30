@@ -47,7 +47,8 @@ inline void *fixtureMetadata(size_t bytes) {
 }
 inline void fixtureMetadataFree(void *p) {
     auto at=std::find(fixture.metadata.begin(),fixture.metadata.end(),p);
-    if(at==fixture.metadata.end())std::abort();fixture.metadata.erase(at);std::free(p);
+    if(at==fixture.metadata.end())std::abort();
+    fixture.metadata.erase(at);std::free(p);
 }
 #define IONewData(type,count) static_cast<type *>(fixtureMetadata(sizeof(type)*(count)))
 #define IODeleteData(ptr,type,count) do {fixtureMetadataFree(ptr);ptr=nullptr;}while(0)
@@ -74,7 +75,8 @@ public:
     IOReturn complete() {++fixture.completed;return fixture.complete_fail?kIOReturnIOError:kIOReturnSuccess;}
     void release() {
         ++fixture.released;auto at=std::find(fixture.live.begin(),fixture.live.end(),this);
-        if(at==fixture.live.end())std::abort();fixture.live.erase(at);std::free(raw);delete this;
+        if(at==fixture.live.end())std::abort();
+        fixture.live.erase(at);std::free(raw);delete this;
     }
     void *getBytesNoCopy() {return fixture.null_mapping?nullptr:static_cast<char *>(raw)+(fixture.unaligned_mapping?8:0);}
     size_t getLength() {return bytes+(fixture.wrong_length?4096:0);}

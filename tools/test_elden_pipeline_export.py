@@ -19,7 +19,6 @@ class PipelineExportTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('cc'), 'host C compiler unavailable')
     def test_fixed_snapshot_and_rejections(self):
         import struct
-        if os.getuid() not in (0,501): self.skipTest('fixture owner is not a supported device render owner')
         boot = uuid.UUID('00112233-4455-6677-8899-aabbccddeeff')
         u0,u1 = struct.unpack('<QQ',boot.bytes)
         head = ROW.pack(0,0,100,200,u0,u1,MAGIC,42,0,VERSION,0,0,1,0)
@@ -45,15 +44,25 @@ int main(int argc,char **argv) {
     assert(argc>=2);
     uint8_t boot[16];assert(elden_pipe_uuid("00112233-4455-6677-8899-aabbccddeeff",boot));
     assert(!elden_pipe_uuid("invalid",boot));assert(!elden_pipe_owner(12345));
-    EldenPipeSnapshot s={0};assert(elden_pipe_read_snapshot(argv[1],boot,&s));
-    assert(s.size==144 && elden_pipe_u32(s.bytes+72)==8);
+    assert(elden_pipe_owner(0) && elden_pipe_owner(501));
+    EldenPipeSnapshot s={0};
+    // Ordinary Linux runners have an unsupported UID: verify the denial
+    // instead of skipping this test. A separate CI invocation exercises
+    // the same fixture with an explicitly permitted owner.
+    assert(elden_pipe_read_snapshot(argv[1],boot,&s)==(EXPECTED_OWNER!=0));
+    if(EXPECTED_OWNER)
+        assert(s.size==144 && elden_pipe_u32(s.bytes+72)==8);
+    else
+        assert(!s.bytes && !s.size);
     elden_pipe_dispose(&s);assert(!s.bytes && !s.size);
     for(int i=2;i<argc;++i)assert(!elden_pipe_read_snapshot(argv[i],boot,&s));
 }
 ''')
-            subprocess.run(['cc','-std=gnu11','-Wall','-Wextra','-Werror',f'-I{APPSYNC}',str(src),'-o',str(exe)],check=True,capture_output=True)
+            expected_owner = int(valid.stat().st_uid in (0, 501))
+            subprocess.run(['cc','-std=gnu11','-Wall','-Wextra','-Werror',f'-DEXPECTED_OWNER={expected_owner}',
+                            f'-I{APPSYNC}',str(src),'-o',str(exe)],check=True)
             subprocess.run([str(exe),str(valid),str(bad),str(stale),str(partial),str(writable),str(oversized),
-                            str(link),str(real),str(hard),str(dirlink/'ordinary'),str(root)],check=True,capture_output=True)
+                            str(link),str(real),str(hard),str(dirlink/'ordinary'),str(root)],check=True)
 
     @unittest.skipUnless(shutil.which('patch'), 'patch unavailable')
     def test_optional_route_uses_existing_token_gate(self):

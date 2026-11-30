@@ -22,6 +22,7 @@ class DisplayFenceOrderTest(unittest.TestCase):
 #include "EldenScanoutQueue.h"
 #include "NativeAdrenoRing.h"
 #include <cassert>
+#include <initializer_list>
 
 int main() {
     constexpr uint32_t max = NativeAdrenoFenceSeqMask;
@@ -62,8 +63,8 @@ int main() {
                     subprocess.run(['c++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
                                     f'-DNATIVE_LEGACY_A830_RB0_SEQ31={enabled}',
                                     f'-I{display}', f'-I{adreno}', f'-I{tmp}', f'-I{adreno / "tests"}',
-                                    str(src), '-o', str(exe)], check=True, capture_output=True)
-                    subprocess.run([str(exe)], check=True, capture_output=True)
+                                    str(src), '-o', str(exe)], check=True)
+                    subprocess.run([str(exe)], check=True)
 
 
 if __name__ == '__main__':
