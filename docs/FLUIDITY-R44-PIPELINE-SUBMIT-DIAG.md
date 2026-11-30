@@ -95,3 +95,27 @@ The main hardware operator subsequently integrated the signed plugin and compact
 The isolated combined payload has now actually booted on the tablet. The packed audit confirms `elden-pipeline-diag=1` and the 14-scene smoke completed with 3 PASS / 11 FAIL, weighted 87.48% <=10.5ms, 19 gaps >=50ms, zero missing panel samples and zero GPU health failures. Real compact display stage records were emitted, with zero lost in the sampled final reports. This is smoke/stability evidence only: the extracted PIPE v3 file is not yet available, so do not assert its writer actually produced records or join a GPU job. An authenticated fixed export test is required; the ordinary image is unchanged. Raw local `r43-pipeline-diag-smoke`.
 
 The export-only AppSync derivative was integrated into another independent RAM test payload (`r43-pipeline-export`, SHA256 `22fedc2956dd39c10c28ff2b97f5b71c0005d842bfabddef9849e977140a1a2f`; 92,045,312 B). Fixed kernel layout, prelink and packed ABI again passed. This is a diagnostic test image only; original v38 AppSync and normal RAM payloads were preserved. The actual endpoint is subject to a post-boot authenticated/fixed-file regression; no boot or trace runtime success is claimed from the build alone.
+
+
+## Actual same-boot export and exact-fence results (12 scenes)
+
+The isolated fixed-export payload RAM-booted successfully. Real device route regression: missing token HTTP 401, authenticated request with extra query HTTP 400, POST HTTP 405, authenticated unparameterized GET HTTP 200. Initial current-boot file 38,376 B / 533 rows; after the 12 timed UI/gallery/Bilibili captures the same-boot file was 242,712 B / 3,371 rows. No screenshots or export requests during timed captures. The server checks the live boot UUID; the independent offline parser's optional externally supplied UUID flag was left false because there is no separate UUID collection, rather than self-asserting the header identity. It parsed 3,370 actual work submits, with **zero invalid/trailing/overwritten/contention dropped/sequence gaps**, no cap.
+
+All **1,391/1,391** exact linked direct display records matched one actual final work fence in the trace; zero missing, unknown, contradictory or ambiguous tokens. None were multi-chunk or additional signal-only calls in these matched samples. Maximum observed kernel-call duration 402us, sync-wait maximum 17us, and ring-space wait zero in every joined record. Scene P95 in milliseconds:
+
+| Scene | Matched | Submit entry → final reply | Final reply → actual fence observed | Validation after reply |
+|---|---:|---:|---:|---:|
+| Home stress | 253 | 0.024 | 2.949 | 0.113 |
+| Spotlight open | 122 | 0.042 | 9.641 | 0.193 |
+| Spotlight close | 60 | 0.275 | 11.682 | 0.153 |
+| Notification open | 84 | 0.116 | 22.787 | 0.176 |
+| Notification close | 137 | 0.082 | 14.873 | 0.139 |
+| Home landscape | 33 | 0.278 | 22.925 | 0.126 |
+| Home portrait | 31 | 0.053 | 27.872 | 0.093 |
+| Wallpaper gallery open | 46 | 0.304 | 30.941 | 0.218 |
+| Wallpaper gallery close | 17 | 0.409 | 42.982 | 0.248 |
+| Bilibili stress / forward / back | 183 / 212 / 213 | 0.044 / 0.043 / 0.040 | 6.430 / 5.808 / 5.738 | 0.195 / 0.203 / 0.268 |
+
+Thus the successful submit/admission RPC and ring-space wait are not the dominant multi-millisecond delays in these measured transition and gallery scenes; the major wait is **after actual successful final admission**, before real fence observation. This interval still includes dependency/ring ordering, hardware execution, and observation; it is not a direct GPU execution measurement. Separately R42 exact stage traces showed producer holes after the previous native retirement. A next revision must correlate real accepted tagged GPU job and HW start/end/retirement to split the post-admission interval—do not invent early completion, force GPU frequency, or flatten native resource lifetimes.
+
+The 12 diagnostic motion captures had 2 PASS / 10 FAIL, weighted 79.81% <=10.5ms, 12 gaps >=50ms, 688 missed refreshes, zero panel sample or GPU health errors (raw local `r43-pipeline-export-live`, `r43-pipeline-export-boot`). In the previous 14-scene diagnostic smoke, sampled cumulative Tier3+ rose 14→35 and boot peak Prime reached 101.1C; normal 40-scene sampled Tier3+ rose 0→6 and Prime peak 93.8C. The present 12-scene sample ended at 1 Tier3+, Prime peak 86.1C. Different boot/content/temperature states prohibit a causal conclusion; observer I/O and diagnostic perturbation must be measured in repeated same-binary off/on runs. Neither ordinary nor diagnostic build is a full fluidity pass. No frequency, temperature threshold, or native resolution changed.
