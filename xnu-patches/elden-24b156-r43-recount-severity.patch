@@ -1,0 +1,212 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# R43 optional recount severity/shadow input audit, no policy change.
+# Applies after R42. Boot elden-recount-policy=3; mode 2 still reserved.
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -45,6 +45,7 @@
+ #include "Dwc3.h"
+ #include "elden_ui_power_policy.h"
+ #include "elden_recount_policy.h"
++#include "elden_recount_severity.h"
+ 
+ /* soc/sm8750/include/EldenUsbResources.h (elden-upstream-board). */
+ #define ELDEN_USB_GCC_PHYS       0x139000ULL
+@@ -803,11 +804,80 @@
+ static volatile uint32_t *elden_tsens0, *elden_tsens1, *elden_tsens2;
+ extern uint32_t elden_ui_power_policy;
+ volatile uint32_t elden_cpugov_recent_busy_mask = 0xffu;
+-/* 0 original, 1 online/idle per-core epochs. OPP and thermal policy unchanged. */
++/* 0 original, 1 corrected, 3 corrected + shadow severity only.
++ * 2 remains reserved; shadow values never drive OPP, thermal or UI policy. */
+ static uint32_t elden_recount_policy;
+ enum { REC_VALID, REC_BASELINE, REC_BAD, REC_MISMATCH, REC_IDLE,
+     REC_ELAPSED, REC_DA, REC_DI, REC_N };
+ static uint64_t elden_recount_totals[REC_N];
++enum { SD_N, SD_UNKNOWN, SD_G5, SD_G10, SD_UP5, SD_CROSS, SD_CROSS5,
++    SD_RAW25, SD_HEAVY, SD_TICKS, SD_COUNT_TICK, SD_MAX_TICK, SD_COUNT };
++static uint64_t elden_recount_severity[2][SD_COUNT];
++static inline void
++elden_recount_sd_add(uint64_t *p, unsigned n)
++{
++	/* Only the governor writes, snapshots may read concurrently. */
++	__atomic_store_n(p, __atomic_load_n(p, __ATOMIC_RELAXED) + n, __ATOMIC_RELAXED);
++}
++static __attribute__((noinline,minsize)) void
++elden_recount_shadow_observe(unsigned cpu, bool ui, unsigned pct,
++    const struct elden_recount_delta *d, uint64_t slack, struct elden_recount_shadow *s)
++{
++	const unsigned cluster = cpu >= 6u;
++	uint64_t *v = elden_recount_severity[cluster];
++	unsigned wall = pct;
++	elden_recount_sd_add(&v[SD_N], 1u);
++	if (elden_recount_shadow_pct(pct, d->elapsed, d->idle, slack, &wall)) {
++		const unsigned delta = elden_recount_diff_pp(pct, wall);
++		const unsigned a = elden_recount_effective(cpu, ui, pct);
++		const unsigned b = elden_recount_effective(cpu, ui, wall);
++		const unsigned heavy = cluster ? 70u : 60u;
++		const bool raw25 = (pct >= 25u) != (wall >= 25u);
++		const bool heavy_cross = (a >= heavy) != (b >= heavy);
++		const bool cross = raw25 || heavy_cross || ((a >= 25u) != (b >= 25u)) ||
++		    elden_recount_band(cluster, a) != elden_recount_band(cluster, b);
++		elden_recount_sd_add(&v[SD_G5], delta >= 5u);
++		elden_recount_sd_add(&v[SD_G10], delta >= 10u);
++		elden_recount_sd_add(&v[SD_UP5], delta >= 5u && wall > pct);
++		elden_recount_sd_add(&v[SD_CROSS], cross);
++		elden_recount_sd_add(&v[SD_CROSS5], cross && delta >= 5u);
++		elden_recount_sd_add(&v[SD_RAW25], raw25);
++		elden_recount_sd_add(&v[SD_HEAVY], heavy_cross);
++	} else {
++		elden_recount_sd_add(&v[SD_UNKNOWN], 1u);
++	}
++	elden_recount_shadow_add(&s[cluster], cluster, elden_recount_effective(cpu, ui, wall));
++}
++static __attribute__((noinline,minsize)) void
++elden_recount_shadow_tick(unsigned cluster, const struct elden_recount_shadow *s,
++    unsigned b, unsigned heavy, unsigned max)
++{
++	uint64_t *v = elden_recount_severity[cluster];
++	elden_recount_sd_add(&v[SD_TICKS], 1u);
++	elden_recount_sd_add(&v[SD_COUNT_TICK], b != s->b || heavy != s->heavy);
++	elden_recount_sd_add(&v[SD_MAX_TICK], elden_recount_band(cluster, max) !=
++	    elden_recount_band(cluster, s->max));
++}
++static __attribute__((noinline,minsize,cold)) void
++elden_recount_severity_log(void)
++{
++	for (unsigned c = 0; c < 2u; ++c) {
++		uint64_t *v = elden_recount_severity[c];
++		printf("ELDEN-RECOUNT-SEVERITY: c=%u n=%llu unknown=%llu g5=%llu g10=%llu up5=%llu cross=%llu cross5=%llu raw25=%llu heavy=%llu ticks=%llu countTick=%llu maxTick=%llu\n", c,
++		    __atomic_load_n(&v[SD_N], __ATOMIC_RELAXED),
++		    __atomic_load_n(&v[SD_UNKNOWN], __ATOMIC_RELAXED),
++		    __atomic_load_n(&v[SD_G5], __ATOMIC_RELAXED),
++		    __atomic_load_n(&v[SD_G10], __ATOMIC_RELAXED),
++		    __atomic_load_n(&v[SD_UP5], __ATOMIC_RELAXED),
++		    __atomic_load_n(&v[SD_CROSS], __ATOMIC_RELAXED),
++		    __atomic_load_n(&v[SD_CROSS5], __ATOMIC_RELAXED),
++		    __atomic_load_n(&v[SD_RAW25], __ATOMIC_RELAXED),
++		    __atomic_load_n(&v[SD_HEAVY], __ATOMIC_RELAXED),
++		    __atomic_load_n(&v[SD_TICKS], __ATOMIC_RELAXED),
++		    __atomic_load_n(&v[SD_COUNT_TICK], __ATOMIC_RELAXED),
++		    __atomic_load_n(&v[SD_MAX_TICK], __ATOMIC_RELAXED));
++	}
++}
+ static __attribute__((noinline,minsize,cold)) void
+ elden_recount_log(void)
+ {
+@@ -945,6 +1015,7 @@
+ 	    __atomic_load_n(&elden_cpugov.wi_wakes, __ATOMIC_RELAXED),
+ 	    __atomic_load_n(&elden_cpugov_recent_busy_mask, __ATOMIC_RELAXED));
+ 	if (elden_recount_policy) { elden_recount_log(); }
++	if (elden_recount_policy == 3u) { elden_recount_severity_log(); }
+ }
+ 
+ static bool
+@@ -1141,7 +1212,7 @@
+ 	uint64_t recount_totals[REC_N] = {0};
+ 	uint64_t recent_busy_until[8] = {0};
+ 	(void)PE_parse_boot_argn("elden-recount-policy", &elden_recount_policy, sizeof(elden_recount_policy));
+-	if (elden_recount_policy != 1u) { elden_recount_policy = 0u; }
++	if (elden_recount_policy != 1u && elden_recount_policy != 3u) { elden_recount_policy = 0u; }
+ 	bool have_util = false;
+ 	bool prev_scr_off = false;
+ 	bool verified_turbo = false;
+@@ -1211,6 +1282,8 @@
+ 		unsigned max_pct0 = 0, max_pct1 = 0;
+ 		if (turbo_mode) {
+ 			uint32_t recent_busy_mask = 0u;
++			struct elden_recount_shadow shadow[2];
++			if (elden_recount_policy == 3u) { __builtin_memset(shadow, 0, sizeof(shadow)); }
+ 			for (unsigned c = 0; c < 8; c++) {
+ 				processor_t pr = processor_array[c];
+ 				struct elden_recount_epoch *e = &epochs[c];
+@@ -1222,6 +1295,7 @@
+ 				}
+ 				struct recount_usage u = {0};
+ 				uint64_t idle_t = 0;
++				const uint64_t prior_span = elden_recount_policy == 3u ? e->span : 0u;
+ 				const uint64_t begin = elden_recount_policy ? mach_absolute_time() : 0;
+ 				recount_processor_usage(&pr->pr_recount, &u, &idle_t);
+ 				const uint64_t act1 = recount_usage_time_mach(&u);
+@@ -1259,6 +1333,11 @@
+ 					if (!have_util || pct >= 25u) { recent_busy_until[c] = now + 80ull; }
+ 					if (now < recent_busy_until[c]) { recent_busy_mask |= 1u << c; }
+ 				}
++				if (elden_recount_policy == 3u) {
++					/* VALID already proved the sum of brackets is below elapsed.
++					 * Record alternative inputs only; pct is never overwritten. */
++					elden_recount_shadow_observe(c, ui_active, pct, &d, prior_span + e->span, shadow);
++				}
+ 				if (c < 6) {
+ 					const unsigned eff_pct = (c == 0u && !ui_active && pct < 35u) ? 0u : pct;
+ 					if (eff_pct > max_pct0) { max_pct0 = eff_pct; }
+@@ -1269,6 +1348,10 @@
+ 					if (pct >= 25u) { b1++; }
+ 					if (pct >= 70u) { b1_heavy++; }
+ 				}
++			}
++			if (elden_recount_policy == 3u) {
++				elden_recount_shadow_tick(0, &shadow[0], b0, b0_heavy, max_pct0);
++				elden_recount_shadow_tick(1, &shadow[1], b1, b1_heavy, max_pct1);
+ 			}
+ 			__atomic_store_n(&elden_cpugov_recent_busy_mask, recent_busy_mask, __ATOMIC_RELEASE);
+ 			if (elden_recount_policy) {
+--- /dev/null
++++ b/osfmk/arm64/elden/elden_recount_severity.h
+@@ -0,0 +1,57 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++
++/* This is a shadow estimate, never selected by the governor. The true elapsed
++ * between the native reads can differ by both read brackets. The closest
++ * integer idle-complement value in that whole interval is a conservative
++ * lower bound on the percentage disagreement. It is NOT proof that native
++ * lifetime idle/snapshot fields were read as an atomic pair. */
++static inline bool
++elden_recount_shadow_pct(unsigned ratio, uint64_t elapsed, uint64_t idle,
++    uint64_t slack, unsigned *out)
++{
++    if (elapsed <= slack || elapsed > UINT64_MAX / 200u || idle > elapsed + slack || ratio > 100u) {
++        return false;
++    }
++    const uint64_t lo = elapsed - slack, hi = elapsed + slack;
++    const unsigned p_lo = idle < lo ? (unsigned)(((lo - idle) * 100u) / lo) : 0;
++    const unsigned p_hi = idle < hi ? (unsigned)(((hi - idle) * 100u) / hi) : 0;
++    *out = ratio < p_lo ? p_lo : (ratio > p_hi ? p_hi : ratio);
++    return true;
++}
++
++/* Exactly the maximum-utilization comparisons in R42. Busy and heavy counts
++ * have independent thresholds. CPU0 housekeeping suppression is mirrored. */
++static const uint8_t elden_recount_max_thresholds[2][9] = {
++    {10, 20, 30, 35, 40, 45, 55, 75, 80},
++    {15, 35, 40, 45, 101, 101, 101, 101, 101},
++};
++static inline unsigned
++elden_recount_band(unsigned cluster, unsigned pct)
++{
++    unsigned i = 0;
++    while (i < 9u && pct >= elden_recount_max_thresholds[cluster][i]) { ++i; }
++    return i;
++}
++static inline unsigned
++elden_recount_effective(unsigned cpu, bool ui, unsigned pct)
++{
++    return cpu == 0u && !ui && pct < 35u ? 0u : pct;
++}
++struct elden_recount_shadow {
++    unsigned b, heavy, max;
++};
++static inline void
++elden_recount_shadow_add(struct elden_recount_shadow *s, unsigned cluster, unsigned pct)
++{
++    s->b += pct >= 25u;
++    s->heavy += pct >= (cluster ? 70u : 60u);
++    if (pct > s->max) { s->max = pct; }
++}
++static inline unsigned
++elden_recount_diff_pp(unsigned a, unsigned b)
++{
++    return a > b ? a - b : b - a;
++}
