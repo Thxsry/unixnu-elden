@@ -645,7 +645,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         NativeLegacyDisplay *d=__atomic_load_n(&gDirectDisplay,__ATOMIC_ACQUIRE);
         if(!d || !__atomic_load_n(&d->fenceWaiting,__ATOMIC_ACQUIRE))return;
         const uint32_t target=__atomic_load_n(&d->fenceTargetAtomic,__ATOMIC_RELAXED);
-        if(int32_t(retired-target)>=0 && d->fenceIrqEvent) {
+        if(eldenDisplayFenceAtOrAfter(retired,target) && d->fenceIrqEvent) {
 #if ELDEN_BUILD_STAGE_TRACE
             auto *state=stageTraceFor(d);
             const uint64_t serial=state?__atomic_load_n(&state->armedSerial,__ATOMIC_RELAXED):0;
@@ -1467,9 +1467,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(stage) {stage->target=fenceTarget;stage->flags|=EldenStageFenceTargetKnown;}
 #endif
             native_legacy_tear[10]=native_legacy_tear[10]+1;
-            if(int32_t(retired-fenceTarget)>=0)native_legacy_tear[9]=native_legacy_tear[9]+1;
+            if(eldenDisplayFenceAtOrAfter(retired,fenceTarget))native_legacy_tear[9]=native_legacy_tear[9]+1;
         }
-        if(known && int32_t(retired-fenceTarget)>=0) {
+        if(known && eldenDisplayFenceAtOrAfter(retired,fenceTarget)) {
             __atomic_store_n(&fenceWaiting,0u,__ATOMIC_RELEASE);
             if(fenceTimer)fenceTimer->cancelTimeout();
             traceGpuComplete=true;gpuDoneUs=nowUs();
@@ -1507,7 +1507,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             uint32_t s2=0,r2=0,d2[3]={0,0,4};
             const bool k2=&native_adreno_fences_detail?native_adreno_fences_detail(&s2,&r2,d2):
                 (&native_adreno_fences && native_adreno_fences(&s2,&r2));
-            if(k2 && int32_t(r2-fenceTarget)>=0) {
+            if(k2 && eldenDisplayFenceAtOrAfter(r2,fenceTarget)) {
                 __atomic_store_n(&fenceWaiting,0u,__ATOMIC_RELEASE);
                 if(fenceTimer)fenceTimer->cancelTimeout();
                 traceGpuComplete=true;gpuDoneUs=nowUs();

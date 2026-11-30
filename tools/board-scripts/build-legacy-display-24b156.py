@@ -215,6 +215,8 @@ static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},
 #define NATIVE_LEGACY_CANCEL_SWAPS 1
 #define NATIVE_LEGACY_RELEASE_CONSOLE 1
 #define NATIVE_LEGACY_ELDEN_LCD_DIAGNOSTIC {int(not PLACEHOLDER)}
+// native_adreno_fences below and A830's display IRQ expose RB0 seq31.
+#define NATIVE_LEGACY_A830_RB0_SEQ31 1
 {MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
 {''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)

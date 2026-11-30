@@ -17,6 +17,7 @@ import argparse
 import json
 import math
 import re
+import statistics
 import time
 from pathlib import Path
 
@@ -166,6 +167,68 @@ def distribution(values: list[int]) -> dict:
             'max_us':max(values,default=None)}
 
 
+def synchronous_backpressure(events: list[dict], fps: float | None) -> dict:
+    """Decompose consecutive native synchronous decode cycles.
+
+    Every cycle uses the SAME frame's input->ready, ready->Demt-return
+    and that return->NEXT input. A long wait in this path can be host-side
+    enqueue/wake, native guest processing, or a consumer's legitimate
+    playback clock wait; the aggregate RTT cannot distinguish them.
+    """
+    required=('ordinal','frame','readyUs','requestUs','atUs','rttUs')
+    out=sorted([e for e in events if e.get('phase')=='vt-output' and
+                all(isinstance(e.get(k),int) for k in required)],key=lambda e:e['ordinal'])
+    successful=lambda e:e.get('why')=='replied' and e.get('guestErr')==0 and e.get('err')==0
+    serial=[]
+    first_ready=out[0]['readyUs'] if out else None
+    period=1e6/fps if fps else None
+    for a,b in zip(out,out[1:]):
+        if not (successful(a) and successful(b) and a.get('sync')==b.get('sync')==1 and
+                a.get('outstanding')==b.get('outstanding')==0 and b['ordinal']==a['ordinal']+1 and
+                a['requestUs']<=a['readyUs']<=a['atUs']<=b['requestUs']):
+            continue
+        cycle=b['requestUs']-a['requestUs']
+        wait=a['atUs']-a['readyUs']
+        # Quantized runs diagnose a serial consumer pacing regime. Use
+        # tolerance in source periods (not the panel's 8 ms interval).
+        regime='unclassified'
+        if period:
+            if abs(cycle-2*period)<=period*.20:regime='two-source-period'
+            elif abs(cycle-period)<=period*.20:regime='one-source-period'
+            elif cycle<period*.5:regime='burst'
+            else:regime='irregular'
+        serial.append({'ordinal':a['ordinal'],'frame':a['frame'],
+                       'ready_relative_us':a['readyUs']-first_ready,
+                       'reply_relative_us':a['atUs']-first_ready,
+                       'request_to_ready_us':a['readyUs']-a['requestUs'],
+                       'ready_to_reply_us':wait,'demt_us':a['rttUs'],
+                       'reply_to_next_request_us':b['requestUs']-a['atUs'],
+                       'request_cycle_us':cycle,'regime':regime})
+    groups=[]
+    for e in serial:
+        if groups and groups[-1][-1]['regime']==e['regime'] and groups[-1][-1]['ordinal']+1==e['ordinal']:
+            groups[-1].append(e)
+        else:groups.append([e])
+    summaries=[]
+    for group in groups:
+        med=lambda k:statistics.median(e[k] for e in group)
+        summaries.append({'regime':group[0]['regime'],'first_ordinal':group[0]['ordinal'],
+                          'last_ordinal':group[-1]['ordinal'],'frames':len(group),
+                          'first_ready_relative_us':group[0]['ready_relative_us'],
+                          'last_reply_relative_us':group[-1]['reply_relative_us'],
+                          'median_cycle_us':med('request_cycle_us'),
+                          'median_request_to_ready_us':med('request_to_ready_us'),
+                          'median_demt_us':med('demt_us'),
+                          'median_reply_to_next_request_us':med('reply_to_next_request_us')})
+    return {'successful_output_frames':sum(successful(e) for e in out),
+            'synchronous_no_outstanding_frames':sum(e.get('sync')==1 and e.get('outstanding')==0 for e in out),
+            'serial_pairs':len(serial),'all_output_pairs_serial':len(out)>=2 and len(serial)==len(out)-1,
+            'source_fps_for_regime_estimate':fps,
+            'reply_to_next_request':distribution([e['reply_to_next_request_us'] for e in serial]),
+            'regimes':summaries,'cycles':serial,
+            'limit':'observed synchronous cycles, not a proof of guest thread scheduling or encoded FPS'}
+
+
 def native_sessions(raw: bytes) -> dict:
     """Absolute kernel monotonic timestamps, collected only when startdiag=1."""
     events=trace_events(raw)
@@ -261,6 +324,8 @@ def analyze(startup_raw: bytes, stable_raw: bytes, combined_raw: bytes, *, fps: 
     rate={'fps':fps,'source':'operator supplied source FPS','confirmed':True} if fps else infer_rate(stable)
     used_fps=rate['fps']
     native=native_sessions(combined_raw)
+    for session_data in native['timestamped'].values():
+        session_data['serial_backpressure']=synchronous_backpressure(session_data['events'],used_fps)
     # A decoder which only starts output during the later capture still
     # proves delayed startup; do not infer the unobserved playback cadence.
     session,why=choose_session(native,tap, stable['end_us'],selected_sid)
@@ -370,6 +435,13 @@ def write_report(path: Path, report: dict):
                  ('sampled surface prep P95',v['sampled_iris_surface_prep']['p95_us'])]
         for name,x in timings:lines.append(f"| {name} | {'—' if x is None else f'{x/1000:.2f}'} |")
         lines.append(f"\nObserved handoffs: {v['successful_handoffs']}/{v['output_events']} (guest callback, **not** guaranteed scanout).")
+        serial=v.get('serial_backpressure',{})
+        if serial.get('serial_pairs'):
+            lines.extend(['',f"Serial synchronous input cycles: {serial['serial_pairs']}; median native reply → next request: {serial['reply_to_next_request']['p50_us']/1000:.3f} ms.",
+                          '', '| Contiguous regime | Frame ordinals | Frame count | Cycle median ms | Request→ready median ms | Demt median ms | Reply→next input median ms |',
+                          '|---|---|---:|---:|---:|---:|---:|'])
+            for g in serial['regimes']:
+                lines.append(f"| {g['regime']} | {g['first_ordinal']}–{g['last_ordinal']} | {g['frames']} | {g['median_cycle_us']/1000:.2f} | {g['median_request_to_ready_us']/1000:.2f} | {g['median_demt_us']/1000:.2f} | {g['median_reply_to_next_request_us']/1000:.2f} |")
     (path/'REPORT.md').write_text('\n'.join(lines)+'\n')
 
 

@@ -63,4 +63,50 @@ Use the *actual* session ID; it may differ in each run. Omit `--sid` if there wa
 - Per-session native VTPV/Iris durations and first-120-frame distributions, actual accepted handoffs, guest timeouts, GPU clocks/thermal samples, allocation deltas if stats were taken, and sparse Wi-Fi counters. No per-stream buffered-byte throughput is claimed from generic driver traffic.
 - `PASS` only for known source FPS, operator-verified moving video, complete panel samples, unambiguous or selected native output, measured full first two seconds and established playback with ≥90% cadence-normal intervals, no two-period interior gap/long boundary hold, and expected picture count. If the first 1–2 seconds fail but established playback passes, reproduce the reported startup-only stutter rather than marking app frozen. `INCONCLUSIVE` / `OBSERVATION_ONLY` are not release passes. The ordinary 120 Hz feed/UI test remains a separate required regression.
 
-The test on this source is a host/offline diagnostic, not an assertion that current hardware playback passed. No user data/media or proprietary stream captures belong in the source repository.
+## R42 hardware reproduction and boundary attribution
+
+Two actual opens of the same 1920×1080 HEVC Bilibili clip on the R42 media diagnostic image reproduce a startup-only cadence defect. The first run is archived as `r42-bili-video-start-diag-a`, the reopen as `r42-bili-video-start-diag-a-warm`. The latter may resume the movie and restarted the native audio engine; it is not proof that every cache, player, audio or network state was warm. The 29.97 fps source-rate assumption was inferred from established motion, not verified from the sample timing. Both captures therefore remain **OBSERVATION_ONLY**.
+
+| Measured boundary | First open (sid 2) | Reopen (sid 3) |
+|---|---:|---:|
+| Dsta native decoder open | 8.03 ms | 7.36 ms |
+| First PSC total (including guest allocation and internal setup) | 40.38 ms | 33.43 ms |
+| First compressed request → first surface ready | 43.33 ms | 43.37 ms |
+| First native Demt reply RTT | 0.61 ms | 0.56 ms |
+| Request → ready p95, first 120 frames | 3.53 ms | 5.20 ms |
+| Demt RTT p95, first 120 frames | 63.53 ms | 63.57 ms |
+| Successful native handoffs | 120/120 | 120/120 |
+| Native synchronous handoffs with no remaining outstanding requests | 120/120 | 120/120 |
+| Initial slow regime (consecutive frame ordinals) | 12–26 | 14–31 |
+| Slow regime relative to first surface ready¹ | +127–1125 ms | +232–1428 ms |
+| Slow-regime request-cycle median | 66.68 ms | 66.98 ms |
+| Slow-regime request → surface ready median | 3.06 ms | 3.09 ms |
+| Slow-regime Demt RTT median | 63.42 ms | 63.52 ms |
+| Slow-regime Demt reply → next compressed request median | 0.43 ms | 0.36 ms |
+| Subsequent normal request-cycle median² | ~33.36 ms | ~33.31 ms |
+| Established changed-panel rate | 29.81 Hz | 29.81 Hz |
+
+¹ Start is the first ready surface in the contiguous slow regime; end is the last reply in that regime. ² The cold run returned to approximately 33.3 ms at frame 27, with an isolated outlier at frame 86; the reopen returned to approximately 33.3 ms at frame 32.
+
+The first eight outputs are filled at approximately 4–5 ms intervals after the initial frame, followed by a transition and a remarkably regular two-source-period cycle (approximately 15 accepted handoffs per second from a nominal 30 fps stream) for 15 / 18 successive frames. Both runs recover to the normal one-source-period cycle, without a failed handoff. The post-reply submission gap during the slow regime is less than one millisecond on median. All 119 adjacent request/output pairs in each trace are serial, not overlapping. There is no evidence of input starvation or Iris work taking 66 ms in the reproduced slow section. A separate long post-reply submission outlier occurs outside the warm slow regime.
+
+The possible-movie CRC windows (whole panel, not isolated video) in the first open show 96 / 4 / 38 / 30 Hz and in the reopen 76 / 16 / 18 / 28.09 Hz (last window partial). These are contaminated by player navigation and UI updates; they cannot be equated to movie FPS, particularly the first burst of changes. During the corresponding slow regime the longest changed-picture holds are about 283 ms and 142 ms. Established motion is approximately 29.81 Hz in both runs. The distinct, directly measured ~15 Hz native handoff regime independently explains a serious risk of half-rate movie delivery even when the display and UI keep refreshing. It does not prove which movie frames were presented.
+
+The first run's sampled GPU allocator Prepare count did not increase; the reopen had one Prepare (4.84 ms cumulative increase). Both show no sampled GPU health failure, and sampled GPU completion times in the slow regime were far shorter than 33 ms. These observations rule out repeated long Prepare or 66 ms Iris execution as the measured cadence-limiting stage in these two opens. They do not certify the compositor, clocks, temperature or general UI/scrolling performance.
+
+### Why the native handoff boundary matters
+
+In `EldenVideoToolboxPV.cpp`, the synchronous input request is completed by `answerSyncFrame` **after** `cbEmitFrame` receives the actual native `Demt` reply. The original requests in these captures all specify synchronous decode. The next request follows almost immediately after each reply. Raising Iris/GPU frequency, pool sizes or the asynchronous in-flight limit cannot shorten this measured 63 ms portion. Forcing asynchronous decode, acknowledging a frame early, fabricating presentation timestamps or dropping the first frames would break the original VideoToolbox/AVFoundation contract rather than repair it.
+
+The current measured `Demt` RTT spans host lock/queue/enqueue, guest VT callback and native consumer work, arrival of the guest reply, and host waiter rescheduling. The two-period quantization and return to one period are strong evidence of serialized native handoff/consumer timing or scheduling during startup, **not yet evidence of a specific guest thread, audio device bug or queue limit**. Decompose this boundary before changing it.
+
+Audio activity is a useful correlation: the first open starts its native audio engine during initial decoder setup and the reopen starts a new audio engine after the initial output burst. `FIRST LIVE PCM` appears between replies 16–17 and 18–19 respectively, both at the reported audio frame counter 18,240 (380 ms at 48 kHz). This is the first PCM above the detector threshold, not the first scheduled audio sample or AV clock epoch. The slow video regime begins earlier and continues roughly 0.6–0.9 s afterwards. The log ordering is approximate and does not establish audio causality. Review the native audio clock/timestamp sequence as well as guest consumer scheduling, not silence elimination.
+
+### Next attribution experiment (not a behavior change)
+
+1. With the existing compile-time and runtime media diagnostic opt-ins only, extend the bounded first-120-frame trace to identify host H2G enqueue time, timestamp of the actual guest reply arriving before waiter-lock acquisition, and timestamp of the waiter resuming with the answer. Preserve the existing `Demt` request/reply and `dfrm` completion order; do not print under the locks or log payloads. Split the 63 ms into host enqueue, guest round trip, and host wake/reacquire. If reply arrival itself is late, the guest consumer/scheduler is the next boundary to investigate; if arrival is timely but the waiter resumes late, investigate host scheduling and lock contention first.
+2. Use a lawful, locally generated moving clip with known 30 fps timing and native AVPlayer/AVFoundation, matched 1920×1080 HEVC video sample contents with and without an audio track. Compare cold starts, reopens, and a genuinely already-running native audio engine; compare 24 and 60 fps controls by their own expected cadence. Observe native time control status, playback rate, item time and PTS/duration with the player's actual timestamps, without substituting a new clock or video output. A local control avoids CDN behavior; repeat the actual Bilibili clip to verify the symptom instead of declaring a local-only pass.
+3. If audio timing remains implicated, instrument native audio timestamp epochs and sample/host-time pairs around engine start and hardware RX start. The current driver resets the device timeline at engine start and again on async hardware-ready; its timestamp update writes the seed and time pair as separate fields. Test actual observed coherent epochs against DSP completion/sample position before deciding whether this causes a discontinuity. Do not change clock seeds, rate or timestamp publication merely because their logs correlate with the slow video window.
+4. After finding the measured bottleneck, compare the corrected normal image against the same first-open/reopen workload with a verified source FPS and complete visible startup windows. Repeat the feed/UI, Photos, recording, thermal and sleep regressions separately; do not trade them for an apparent movie-only improvement.
+
+The host analyzer now also reports contiguous serial request-cycle regimes (priming burst, one source period, two source periods, other) together with request→ready, native RTT and post-reply gap medians. This is calculated from existing numeric driver events, does not change any runtime behavior, and labels missing or non-serial observations separately. No user data/media or proprietary stream captures belong in the source repository.

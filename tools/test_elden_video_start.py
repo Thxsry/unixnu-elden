@@ -3,7 +3,7 @@ import math
 import unittest
 
 from elden_video_start import (analyze, cadence, gap_band, infer_rate, native_sessions,
-                               panel_capture, choose_session)
+                               panel_capture, choose_session, synchronous_backpressure)
 
 
 def panel(hz=120, fps=30, start=1_000_000, begin_s=0., bad_s=0., missing=None, tap=None, static=False):
@@ -114,5 +114,24 @@ class TestVideoStartup(unittest.TestCase):
         self.assertEqual(r['native_first_output_ready_after_tap_us'],2_850_000)
         self.assertEqual(r['status'],'INCONCLUSIVE')
         self.assertFalse(r['windows_from_possible_movie_picture'])
+
+    def test_serial_two_period_consumer_backpressure_not_decode(self):
+        events=[];req=1000000
+        for i,wait in enumerate((1000,1000,63000,63000,63000,29700,29700,29700),1):
+            ready=req+3000;reply=ready+wait
+            events.append(dict(phase='vt-output',ordinal=i,frame=i,requestUs=req,
+                               readyUs=ready,atUs=reply,rttUs=wait,why='replied',
+                               guestErr=0,err=0,sync=1,outstanding=0))
+            req=reply+600
+        r=synchronous_backpressure(events,30)
+        self.assertTrue(r['all_output_pairs_serial'])
+        slow=[x for x in r['regimes'] if x['regime']=='two-source-period'][0]
+        self.assertEqual((slow['first_ordinal'],slow['last_ordinal'],slow['frames']),(3,5,3))
+        self.assertEqual(slow['median_request_to_ready_us'],3000)
+        self.assertEqual(slow['median_demt_us'],63000)
+        self.assertEqual(slow['median_reply_to_next_request_us'],600)
+        # Do not call overlapped asynchronous work a serial consumer regime.
+        events[3]['sync']=0
+        self.assertFalse(synchronous_backpressure(events,30)['all_output_pairs_serial'])
 
 if __name__=='__main__':unittest.main()
