@@ -1,0 +1,62 @@
+# R40 native sleep and deep-idle acceptance
+
+**Open workstream.** Visible display sleep, CPU idle, native iPadOS system sleep, and actual SoC rail collapse are different states. Keep the native IOPMrootDomain transition and resource ownership; do not change thermal policy, watchdog, force sleep, clear sleep preventers, or program unverified power-domain registers to improve an apparent standby number.
+
+## Evidence that survives the current audit
+
+| Evidence | Verified observation | Not established |
+|---|---|---|
+| Round 24a2 idle test | Per-core C4/CL5/SS3 counters increased with no PSCI errors (e.g. CPU6 SS3 51,332 ms at end). | Firmware `pmstats` AOSS/CXSD/DDR all remained zero. |
+| Round 24c4b native timer sleep | `sleepKernel()` entered and returned #2; phase 5, timer INTID 27, asleep 65,006 ms, PSCI `0x200c354` success 5 times/64,997 ms, no CPU_OFF failure, denial, error, or wake storm. Wi-Fi suspend/resume returned rc=0; continuous/absolute sleep offset increased by 65,006 ms. | Firmware `pmstats` AOSS/CXSD/DDR remained zero before and after. The historical 0.248 W USB-VBUS measurement is not a R40 battery or full-rail collapse measurement. |
+| Round 24f manual test | Physical Power wake: native enter/return #3, phase 5, INTID 778 / reason 1, asleep 13,767 ms, PSCI success 13,758 ms, no CPU_OFF/PSCI errors. | UFS software recorded `saved=0x1ff off=0x1`, restored `on=0x1ff`. Resume worked, but not every individual branch was observed off. |
+| Round 24g native timer sleep | Native enter/return #1, timer wake after 35,006 ms, PSCI success 34,997 ms. UFS restored all saved branches. | `saved=0x1ff off=0x1` and firmware AOSS/CXSD/DDR remain zero; an accepted PSCI call is not physical whole-SoC collapse proof. |
+| R32l-v4 / R33c | Hardware PSCI idle counters show C4, CL5 and some opportunistic SS3. E.g. R33c CPU4 SS3 168 calls/556 ms. | Not a bounded native suspend/resume experiment. |
+| R40 GMEM/encoder thermal baseline | All four **screen-on** stages show no SS3 (expected by current policy); idle C4/CL5 81.33%, light Home swipes 11.02%, Bilibili warm swipes 0.35%, recovery idle 86.9%. | That script was an active UI thermal test, not a dark standby or native sleep test. No R40 native sleep evidence in that run. |
+
+Historical raw logs (local artifacts; do not publish device or network identities): `r24a2-psci-idle-verify/usb.log` lines 2126–2142; `r24c4b-wowlan-wake-verify/usb.log` 1827–1829, 1835, 1861–1893, 1919–1937; `r24f-manual-test-a/usb.log` 45, 71–109, 173–174; `r24g-usb-pme-verify/usb.log` 1549–1590, 1651–1652, 1689–1691. These live below the historical build workspace's `logs` directory. The later `r33c-prod-cert/usb.log` 19669–19678 and `r40-gmem-thermal-baseline/report.json` live under the current port artifact `logs` directory. These are distinct boots, not deltas from one run. Older test scripts explicitly reset PSCI counters; do not directly subtract those snapshots from one another.
+
+## Current native/board split and real risks
+
+- `xnu-patches/elden-24b156-platform-sleep.patch` keeps IOPMrootDomain `sleepSystem()` and `sleepKernel()`; `drivers/armcpu/ArmCpu.cpp` is a board-dependent adapter because the non-Apple ARM sleep implementation otherwise has no resume path. Secondary cores use PSCI CPU_OFF/CPU_ON. The boot core keeps only configured wake sources, waits in the established PSCI state, and returns through the original wake initializer. The watchdog is still periodically serviced. It can fall back to plain WFI on a denied PSCI call, so require actual successful PSCI time as well as native sleep entry/return. A `s2idle` CLI request returning success alone is not evidence that native sleep entered. **Never use `s2idle force` for qualification.** The optional test timer does not replace the native Power key wake.
+- `xnu-patches/elden-24b156-psci-idle.patch` (and later idle-policy patches) accounts C4/CL5/SS3 calls per core. Opportunistic SS3 requires all cores idle, screen off, suitable deadline and UFS/DRV2 conditions. These counters measure invocation/residency of the platform call, not physical DDR/CX/AOSS rail state; they differ from the `s2idle` boot-core counter. Do not add their per-core times to the native sleep interval.
+- Latest native sleep hooks in IOPMrootDomain request Wi-Fi, UFS and ADSP suspend before calling the platform; resume reverses that order. The current hooks print a nonzero return but continue into the native platform sleep. Test actual return codes and postwake functionality first; if a device is not quiesced, the correct next change is integrate it into normal IOPM power acknowledgements/preventers, not bypass the sleep checks or forcibly power its resources off.
+- UFS `elden_ufs_system_sleep` waits for zero outstanding I/O and ≥15-ms Hibern8 idle spacing, then gates leaf-to-root branch votes. The final timeout exit only checks active-I/O/doorbell, not that the idle spacing condition itself was reached. `offMask` can also be partial; HWCG/voted branches and M-PHY symbolic branch checks are not a positive physical rail gate. Respect native storage quiescence, Auto-Hibern8, outstanding I/O and the no-retention PHY; never force-collapse those protected UFS GDSCs. First correlate repeated `pmstats deep/rsc/viol` reads and device driver counters before any proposed change. Resume correctness (all saved votes restored) and full gate observation must remain separate.
+- Wi-Fi uses original worker-thread asynchronous MHI/STA sleep/resume requests behind the native PM transition. A `sys_suspend`/`sys_resume` pair and post-wake network reachability are separate proofs; no manual Wi-Fi standby toggles are needed for native qualification. GPU/display can already darken/collapse independently of system sleep. Record DSI off/on packets, A830 CX state and GPU fault counters plus actual panel rendering after wake.
+
+## Reproducible test, same boot, no counter resets
+
+The new `tools/elden_deepsleep.py` defaults to a read-only snapshot. The active modes below require an awake tablet on its test Home/Lock screen, no competing USB serial reader, and an explicitly chosen bounded test. Native modes require the already-configured PSCI SS3 state and physical Power backup wake; they refuse disabled/forced/incomplete native sleep, and don't alter existing wake flags or sleep policy. They use `s2idle sleep N` (non-force), restore the previous test timer on the original boot, and tolerate USB CDC disappearing/reappearing. A timer rollback pending after a transport failure is made explicit; inspect the tablet rather than blindly retrying commands.
+
+```bash
+# Read-only snapshot, no screen or policy changes
+python3 -B tools/elden_deepsleep.py --out <logs>/sleep-inventory
+
+# Screen-off standby with only boundary snapshots, no native sleep request
+python3 -B tools/elden_deepsleep.py --mode standby --seconds 60 \
+  --out <logs>/standby-60 --boot-log <same-boot-usb.log> --capture
+
+# Native system sleep with bounded timer and physical Power backup
+python3 -B tools/elden_deepsleep.py --mode native-timer --seconds 30 \
+  --out <logs>/native-30 --boot-log <same-boot-usb.log> --capture --postwake-ui
+
+# Test native Power wake separately. Press the actual physical Power button
+# once after the tablet entered native sleep and at least two seconds elapsed.
+python3 -B tools/elden_deepsleep.py --mode native-physical --seconds 45 \
+  --out <logs>/native-physical --boot-log <same-boot-usb.log> --capture
+```
+
+`--boot-log` reads the same test boot's originating device address and only does LAN ping + `/health` after wake, never scanning. Alternatively pass the explicit private address of the attached device via `--wifi-host`. `--capture` produces a real USB panel screenshot; inspect the lockscreen/HEIC content (successful PNG transfer alone isn't a pixel-quality pass). `--postwake-ui` runs the same panel-content Home page-stress workload and strict 120 Hz gate as `elden_fluidity.py`, so require the test device be unlocked/able to return to Home. Use standalone `--wallpaper --only ...` tests afterward as necessary. Do not poll screenshots, HTTP, or GPU statistics during the sleep dwell.
+
+The report deliberately separates native entry/return, latest sleep duration vs cumulative PSCI delta, wake reason, continuous-time offset, per-core idle residency, firmware collapse deltas, UFS/ADSP/Wi-Fi suspend/resume telemetry, GPU health, and postwake checks. `CYCLE_PASS_COLLAPSE_UNPROVEN` is **not** full deep-sleep qualification; it means the tested cycle completed but no complete physical rail-counter evidence. `--require-firmware-collapse` asks for positive observed deltas in all three firmware domains, not a lowered threshold. This remains evidence of firmware accounting, and external power measurement should also be made on comparable battery/USB and workload conditions. `--seconds` is bounded 5–120 seconds; validate short cycles before longer unattended standby. If firmware `pmstats` counters remain zero, compare read-only `pmstats deep`, `pmstats rsc` and `pmstats viol` snapshots around the same test to determine which votes or diagnostics actually block full collapse; don't blindly program alternate TCS masks. To verify true unplugged standby, coordinate physical USB disconnect/reconnect with the physical wake test and independent battery measurement after the safe timer behavior is proven, without adding changes to the driver's native resource policy.
+
+Offline parse is supported for saved before/after/cycle logs. It requires the same boot and no counter resets.
+
+```bash
+python3 -B tools/elden_deepsleep.py --mode native-timer --seconds 30 \
+  --out <logs>/offline-analysis \
+  --offline <before.snapshot.log> <after.snapshot.log> <cycle-events.log>
+python3 -B -m unittest discover -s tools -p 'test_elden_deepsleep.py' -v
+python3 -B drivers/armcpu/tools/check-sleep-host.py
+```
+
+No R40 USB sleep/wake operation was run as part of the source-only audit; the actual candidate must still run these tests. Preserve the original production image and use a controlled RAM-boot candidate until confirmed.

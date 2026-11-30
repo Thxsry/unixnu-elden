@@ -14,6 +14,10 @@ extern "C" {
 
 typedef struct EldenIrisDecSession EldenIrisDecSession;
 
+/* Number of decoded outputs observed by the opt-in startup timing diagnostic.
+ * The diagnostic never changes decoder queue depth, clocks or frame ordering. */
+#define ELDEN_IRIS_STARTDIAG_FRAMES 120u
+
 /* Output IOSurface geometry populated by VTPV's alloc_output ('Dbuf') callback. */
 typedef struct EldenIrisOutputSurface {
     void     *surface;       /* Retained OSObject* (IOSurface*); released via emit/discard cb */
@@ -52,6 +56,10 @@ int elden_iris_dec_open(uint32_t codec_fourcc, uint32_t width, uint32_t height,
                         const uint8_t *extradata, uint32_t extradata_len, uint8_t nal_len_size,
                         const EldenIrisDecodeCallbacks *cbs, void *cb_ctx,
                         EldenIrisDecSession **out_sess);
+
+/* Immutable numerical HFI session ID; diagnostic correlation only. Pass a live
+ * session immediately after successful open, never a retained kernel address. */
+uint32_t elden_iris_dec_diag_id(const EldenIrisDecSession *sess);
 
 /* Update extradata (Annex-B) mid-stream if 'fdsc' changed SPS/PPS. */
 int elden_iris_dec_update_extradata(EldenIrisDecSession *sess,

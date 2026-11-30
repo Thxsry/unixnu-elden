@@ -154,6 +154,23 @@ static uint64_t nowUs()
     return ns / 1000ULL;
 }
 
+/* Opt-in single-frame/cover telemetry. Do not enable verbose protocol dumps:
+ * the guest messages may contain real media, UUIDs and arbitrary attachments.
+ * The normal encode/decode, IOSurface and session lifecycle are unchanged. */
+static bool coverDiagEnabled()
+{
+    uint32_t enabled = 0u;
+    return PE_parse_boot_argn("elden-iris-coverdiag", &enabled, sizeof(enabled)) && enabled != 0u;
+}
+
+/* Separate, default-off playback timing probe. Only numerical timing/queue
+ * data is emitted, not media buffers, guest UUIDs, or addresses. */
+static bool startupDiagEnabled()
+{
+    uint32_t enabled = 0u;
+    return PE_parse_boot_argn("elden-iris-startdiag", &enabled, sizeof(enabled)) && enabled != 0u;
+}
+
 static uint16_t rdBe16(const uint8_t *p)
 {
     return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
@@ -825,6 +842,11 @@ struct VtpvOutFrame {
 struct VtpvSession {
     bool inUse = false;
     bool closing = false;
+    bool coverDiag = false;
+    bool startupDiag = false;
+    uint32_t diagSid = 0u;
+    uint32_t diagInputs = 0u;
+    uint32_t diagDbufs = 0u;
     AppleVideoToolboxParavirtualizationUserClient *uc = nullptr;
     uint8_t guestUUID[16] = {};
     uint32_t codec = 0u;
@@ -871,6 +893,7 @@ struct VtpvEncSession {
     bool closing = false;
     bool started = false;
     bool sentFdsc = false;
+    bool coverDiag = false;
     AppleVideoToolboxParavirtualizationUserClient *uc = nullptr;
     uint8_t guestUUID[16] = {};
     uint32_t codecFourcc = 0u;
@@ -1115,7 +1138,8 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
                      int32_t err, uint32_t encodeInfoFlags,
                      const uint8_t *releaseUuid,
                      const uint8_t *sbuf, uint32_t sbufLen,
-                     const VtpvEncSession *abortEs = nullptr);
+                     const VtpvEncSession *abortEs = nullptr,
+                     int32_t *outGuestErr = nullptr);
     void abortSessionWaits(VtpvSession *sess);
     void abortEncSessionWaits(VtpvEncSession *es);
     void completeWaiter(uint64_t replyId, int32_t err, const uint8_t *uui, uint32_t surfId);
@@ -1693,10 +1717,12 @@ void AppleVideoToolboxParavirtualizationUserClient::encWorkerLoop(VtpvEncSession
             }
             if (erc == 0 && fout.outLen > 0u) {
                 bool includeFdsc = false;
+                bool firstCoverDiag = false;
                 const uint8_t *useCfg = nullptr;
                 uint32_t useCfgLen = 0u;
 
                 IOLockLock(mSessLock);
+                firstCoverDiag = es->coverDiag && es->encodedCount == 0u;
                 if (fout.configLen > 0u && fout.configLen <= sizeof(es->lastConfig)) {
                     const bool changed = (fout.configLen != es->lastConfigLen) ||
                                          (memcmp(es->lastConfig, cfgBox, fout.configLen) != 0);
@@ -1733,8 +1759,15 @@ void AppleVideoToolboxParavirtualizationUserClient::encWorkerLoop(VtpvEncSession
 
                 const uint32_t sbufLen = elden_iris_enc_build_sbuf(&sp, sbufBuf, sbufCap);
                 if (sbufLen > 0u) {
-                    (void)sendH2GEemt(uuidSnap, item.frameId, 0, 1u /* kVTEncodeInfo_Asynchronous */,
-                                      relUui, sbufBuf, sbufLen, es);
+                    int32_t guestErr = kVTVideoEncoderMalfunctionErr;
+                    const bool replied = sendH2GEemt(uuidSnap, item.frameId, 0, 1u /* kVTEncodeInfo_Asynchronous */,
+                                      relUui, sbufBuf, sbufLen, es, firstCoverDiag ? &guestErr : nullptr);
+                    if (firstCoverDiag)
+                        IOLog("ELDEN-COVER: enc first proc=%s frame=%llu sync=%u fdsc=%u cfg=%u bytes=%u "
+                              "pts=%lld/%d flags=%#x duration=%lld/%d flags=%#x reply=%u guestErr=%d\n",
+                              mProcName, (unsigned long long)item.frameId, fout.isKeyframe, includeFdsc ? 1u : 0u,
+                              useCfgLen, fout.outLen, (long long)item.pts.value, item.pts.timescale, item.pts.flags,
+                              (long long)item.dur.value, item.dur.timescale, item.dur.flags, replied ? 1u : 0u, guestErr);
                 } else {
                     if (es->errLogCount < 8u) {
                         es->errLogCount++;
@@ -1941,7 +1974,7 @@ bool AppleVideoToolboxParavirtualizationUserClient::sendH2GEemt(
     int32_t err, uint32_t encodeInfoFlags,
     const uint8_t *releaseUuid,
     const uint8_t *sbuf, uint32_t sbufLen,
-    const VtpvEncSession *abortEs)
+    const VtpvEncSession *abortEs, int32_t *outGuestErr)
 {
     if (__atomic_load_n(&mClosing, __ATOMIC_ACQUIRE) || !mWaitLock) return false;
     if (abortEs && __atomic_load_n(&abortEs->encAbort, __ATOMIC_ACQUIRE)) return false;
@@ -2009,6 +2042,7 @@ bool AppleVideoToolboxParavirtualizationUserClient::sendH2GEemt(
             IOLockLock(mWaitLock);
         }
         ok = w.done;
+        if (ok && outGuestErr) *outGuestErr = w.err;
         w.inUse = false;
         IOLockUnlock(mWaitLock);
     }
@@ -2240,7 +2274,23 @@ int AppleVideoToolboxParavirtualizationUserClient::cbAllocOutput(
     uint8_t uui[16] = {};
     uint64_t rttUs = 0u;
     uint32_t why = kSyncReplied;
+    uint32_t diagDbuf = 0u, diagSid = 0u;
+    if (sess->startupDiag && mSessLock) {
+        IOLockLock(mSessLock);
+        if (sess->diagDbufs < ELDEN_IRIS_STARTDIAG_FRAMES) {
+            diagDbuf = ++sess->diagDbufs;
+            diagSid = sess->diagSid;
+        }
+        IOLockUnlock(mSessLock);
+    }
     const bool ok = sendH2GSync(kMsgDbuf, sess->guestUUID, para, sizeof(para), &err, uui, &surfId, sess, &rttUs, &why);
+    /* All initial allocations (the PSC pool is capped at 16) plus only slow
+     * replenishments in the bounded first 120 allocations. No live buffer
+     * contents, IOSurface ID or address are exported. */
+    if (diagDbuf && (diagDbuf <= 16u || rttUs >= 16000u || !ok || err || !surfId))
+        IOLog("ELDEN-VIDEO-START: phase=vt-dbuf sid=%u atUs=%llu ordinal=%u frame=%llu rttUs=%llu why=%s guestErr=%d ok=%u\n",
+              diagSid, (unsigned long long)nowUs(), diagDbuf, (unsigned long long)hintFrameId,
+              (unsigned long long)rttUs, syncWhyName(why), err, ok && !err && surfId ? 1u : 0u);
     if (!ok || err != 0 || surfId == 0u) {
         /* Without a reply there is no guest error: say why instead of printing the -12909 placeholder. */
         if (why == kSyncReplied)
@@ -2286,13 +2336,23 @@ void AppleVideoToolboxParavirtualizationUserClient::cbEmitFrame(
 {
     bool isSync = (infoFlags & 1u) == 0u;
     bool wasOutstanding = true;
+    bool firstCoverDiag = false;
+    uint64_t diagRequestUs = 0u;
+    uint32_t diagOrdinal = 0u, diagSid = 0u, diagOutstanding = 0u;
     if (sess && mSessLock) {
         wasOutstanding = false;
         IOLockLock(mSessLock);
+        firstCoverDiag = sess->coverDiag && sess->emittedCount == 0u;
         for (uint32_t i = 0; i < sess->outstandingCount; ++i) {
             if (sess->outstanding[i].frameId == frameId) {
                 isSync = sess->outstanding[i].sync;
+                if (sess->startupDiag && sess->emittedCount < ELDEN_IRIS_STARTDIAG_FRAMES) {
+                    diagRequestUs = sess->outstanding[i].atUs;
+                    diagOrdinal = static_cast<uint32_t>(sess->emittedCount + 1u);
+                    diagSid = sess->diagSid;
+                }
                 sess->outstanding[i] = sess->outstanding[--sess->outstandingCount];
+                if (diagOrdinal) diagOutstanding = sess->outstandingCount;
                 wasOutstanding = true;
                 break;
             }
@@ -2306,6 +2366,7 @@ void AppleVideoToolboxParavirtualizationUserClient::cbEmitFrame(
         return;
     }
 
+    const uint64_t diagReadyUs = diagOrdinal ? nowUs() : 0u;
     const uint32_t outInf = isSync ? 0u : 1u;
     if (sess && !__atomic_load_n(&mClosing, __ATOMIC_ACQUIRE)) {
         uint8_t para[128];
@@ -2332,6 +2393,18 @@ void AppleVideoToolboxParavirtualizationUserClient::cbEmitFrame(
         uint64_t rttUs = 0u;
         uint32_t why = kSyncReplied;
         (void)sendH2GSync(kMsgDemt, sess->guestUUID, para, p, &rErr, nullptr, nullptr, sess, &rttUs, &why);
+        /* One line per emitted startup frame, captured after handoff. Ready
+         * time includes hardware + output surface preparation (not just VPU
+         * cycles); reply time is the guest's native VT handoff, not scanout. */
+        if (diagOrdinal)
+            IOLog("ELDEN-VIDEO-START: phase=vt-output sid=%u atUs=%llu ordinal=%u frame=%llu requestUs=%llu readyUs=%llu rttUs=%llu why=%s guestErr=%d err=%d sync=%u outstanding=%u\n",
+                  diagSid, (unsigned long long)nowUs(), diagOrdinal, (unsigned long long)frameId,
+                  (unsigned long long)diagRequestUs, (unsigned long long)diagReadyUs,
+                  (unsigned long long)rttUs, syncWhyName(why), rErr, err, isSync ? 1u : 0u, diagOutstanding);
+        if (firstCoverDiag)
+            IOLog("ELDEN-COVER: Demt first proc=%s frame=%llu err=%d info=%#x %s rttUs=%llu guestErr=%d\n",
+                  mProcName, (unsigned long long)frameId, err, outInf, syncWhyName(why),
+                  (unsigned long long)rttUs, rErr);
         /* The guest answers 'Demt' only after VTDecoderSessionEmitDecodedFrame returns. In videocodecd that call
          * (vtdss_enqueueFrame) waits until the client app has dequeued the frame, so a slow or unanswered 'Demt'
          * means the app is not taking decoded frames (consumer stall), not a decoder problem. */
@@ -2452,6 +2525,14 @@ void AppleVideoToolboxParavirtualizationUserClient::cbDrainDone(
     VtpvSession *sess, uint64_t replyId, int32_t err)
 {
     if (!sess || __atomic_load_n(&mClosing, __ATOMIC_ACQUIRE)) return;
+    if (sess->coverDiag) {
+        IOLockLock(mSessLock);
+        const uint64_t in = sess->submittedCount, out = sess->emittedCount;
+        const uint32_t outstanding = sess->outstandingCount;
+        IOLockUnlock(mSessLock);
+        IOLog("ELDEN-COVER: Dfin done proc=%s in=%llu out=%llu outstanding=%u err=%d\n", mProcName,
+              (unsigned long long)in, (unsigned long long)out, outstanding, err);
+    }
     dropAllOutstanding(sess, true);
     uint8_t pkt[128];
     VtpvWriter wr = { pkt, sizeof(pkt), 0u };
@@ -2711,6 +2792,8 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
         if (ucodec != kCodecAvc1 && ucodec != kCodecHvc1) {
             err = kVTCouldNotFindVideoDecoderErr;
         } else {
+            const bool coverDiag = coverDiagEnabled();
+            const bool startupDiag = startupDiagEnabled();
             IOLockLock(mSessLock);
             VtpvSession *s = findSessionLocked(guestUUID);
             if (!s) {
@@ -2720,6 +2803,8 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
             }
             if (s) {
                 s->inUse = true;
+                s->coverDiag = coverDiag;
+                s->startupDiag = startupDiag;
                 s->uc = this;
                 memcpy(s->guestUUID, guestUUID, 16u);
                 s->codec = ucodec;
@@ -2830,6 +2915,7 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
         IOLockLock(mSessLock);
         VtpvSession *s = findSessionLocked(guestUUID);
         IOLockUnlock(mSessLock);
+        const uint64_t requestUs = (s && s->startupDiag) ? nowUs() : 0u;
         int32_t err = kVTParameterErr;
         const uint8_t *fds = nullptr; size_t fdsLen = 0;
         if (s && findPara(msg, msgLen, kKeyFds, &fds, &fdsLen)) {
@@ -2860,7 +2946,9 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
 
                 __atomic_store_n(&s->irisAbort, 0u, __ATOMIC_RELEASE);
                 EldenIrisDecSession *iris = nullptr;
+                const uint64_t openBeginUs = s->startupDiag ? nowUs() : 0u;
                 int rc = elden_iris_dec_open(fc, fw, fh, extra, extraLen, nalSz, &cbs, s, &iris);
+                const uint64_t openDoneUs = openBeginUs ? nowUs() : 0u;
                 if (rc == 0 && iris) {
                     IOLockLock(mSessLock);
                     s->codec = fc;
@@ -2872,6 +2960,9 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
                     s->syncReplyCount = 0u;
                     s->outstandingCount = 0u;
                     s->submittedCount = 0u;
+                    s->diagSid = openBeginUs ? elden_iris_dec_diag_id(iris) : 0u;
+                    s->diagInputs = 0u;
+                    s->diagDbufs = 0u;
                     s->lastDemtRttUs = 0u;
                     s->demtSlowCount = 0u;
                     s->idleLogged = false;
@@ -2891,9 +2982,17 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
                     char cstr[5]; formatFourCC(fc, cstr);
                     IOLog("ELDEN-VTPV: 'dsta' OK proc=%s codec='%s' %ux%u extB=%u extra=%uB\n",
                           mProcName, cstr, fw, fh, extBottom, extraLen);
+                    if (openBeginUs)
+                        IOLog("ELDEN-VIDEO-START: phase=vt-start sid=%u atUs=%llu requestUs=%llu beginUs=%llu openDoneUs=%llu proc=%s codec=%s w=%u h=%u rc=0\n",
+                              s->diagSid, (unsigned long long)nowUs(), (unsigned long long)requestUs, (unsigned long long)openBeginUs,
+                              (unsigned long long)openDoneUs, mProcName, cstr, fw, fh);
                 } else {
                     err = kVTCouldNotFindVideoDecoderErr;
                     IOLog("ELDEN-VTPV: 'dsta' iris open fail proc=%s %ux%u rc=%d\n", mProcName, fw, fh, rc);
+                    if (openBeginUs)
+                        IOLog("ELDEN-VIDEO-START: phase=vt-start sid=0 atUs=%llu requestUs=%llu beginUs=%llu openDoneUs=%llu proc=%s w=%u h=%u rc=%d\n",
+                              (unsigned long long)nowUs(), (unsigned long long)requestUs, (unsigned long long)openBeginUs,
+                              (unsigned long long)openDoneUs, mProcName, fw, fh, rc);
                 }
             }
             if (extra) IOFreeData(extra, 4096u);
@@ -2972,11 +3071,17 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
         bool deferredReply = false;
         if (extractSdatFromSbuf(fullSbf, fullSbfLen, &sdat, &sdatLen) && sdat && sdatLen > 0u) {
             const uint64_t now = nowUs();
+            uint32_t diagInput = 0u, diagSid = 0u, diagOutstanding = 0u;
             IOLockLock(mSessLock);
             s->lastInputUs = now;
             s->idleLogged = false;
             if (s->outstandingCount < kMaxOutstanding) {
                 s->outstanding[s->outstandingCount++] = { frameId, now, !isAsync };
+            }
+            if (s->startupDiag && s->diagInputs < ELDEN_IRIS_STARTDIAG_FRAMES) {
+                diagInput = ++s->diagInputs;
+                diagSid = s->diagSid;
+                diagOutstanding = s->outstandingCount;
             }
             const bool hold = (!isAsync) || (s->outstandingCount > kAsyncInFlight);
             if (hold && s->syncReplyCount < kMaxSyncReplies) {
@@ -2986,6 +3091,10 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
             IOLockUnlock(mSessLock);
 
             decRc = elden_iris_dec_decode(s->iris, frameId, decodeFlags, sdat, sdatLen, &infoFlags);
+            if (diagInput && (diagInput <= 8u || diagInput % 16u == 0u || decRc != 0))
+                IOLog("ELDEN-VIDEO-START: phase=vt-input sid=%u atUs=%llu doneUs=%llu ordinal=%u frame=%llu rc=%d flags=%u outstanding=%u held=%u\n",
+                      diagSid, (unsigned long long)now, (unsigned long long)nowUs(), diagInput,
+                      (unsigned long long)frameId, decRc, decodeFlags, diagOutstanding, deferredReply ? 1u : 0u);
             if (decRc == 0) {
                 IOLockLock(mSessLock);
                 s->submittedCount++;
@@ -3085,11 +3194,13 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
         if (!elden_iris_encode_available() || (ucodec != kCodecAvc1 && ucodec != kCodecHvc1)) {
             err = kVTCouldNotFindVideoEncoderErr;
         } else {
+            const bool coverDiag = coverDiagEnabled();
             IOLockLock(mSessLock);
             VtpvEncSession *es = allocEncSessionLocked(guestUUID);
             if (es) {
                 memset(es, 0, sizeof(*es));
                 es->inUse = true;
+                es->coverDiag = coverDiag;
                 es->uc = this;
                 es->workerExited = true;
                 memcpy(es->guestUUID, guestUUID, 16u);
