@@ -153,7 +153,7 @@ def fence_identity_metrics(valid):
             'hook_retired_behind_target':sum(d<0 for d in hook_delta)}
 
 
-def source_stages(raw, swaps, lo, hi):
+def linked_direct_records(raw, swaps, lo, hi):
     """Optional R42 source-stage trace; only exact linked direct swaps count.
 
     The ring's publication ID is not the request ID; swap1 links to the
@@ -168,7 +168,7 @@ def source_stages(raw, swaps, lo, hi):
             if n in stage and stage[n]!=row:conflict.add(n)
             stage[n]=row
     ends=set(STAGE_END.findall(raw))
-    if not stage and not ends:return {}
+    if not stage and not ends:return [],{}
     matches={s.seq:s for s in swaps}
     valid=[];mismatch=0;unlinked=0
     for n,r in stage.items():
@@ -182,6 +182,14 @@ def source_stages(raw, swaps, lo, hi):
             mismatch+=1;continue
         valid.append(r)
     valid.sort(key=lambda r:r['val'])
+    return valid,{'observed_direct':len(valid),'unlinked_or_copied':unlinked,
+                  'identity_or_order_mismatch':mismatch,'conflicting_publication_ids':len(conflict),
+                  'reported_lost':sum(int(x[1]) for x in ends)}
+
+
+def source_stages(raw, swaps, lo, hi):
+    valid,quality=linked_direct_records(raw,swaps,lo,hi)
+    if not quality:return {}
     def durations(begin,end,require=0):
         return stats([r[end]-r[begin] for r in valid if r[begin] and r[end]>=r[begin] and (not require or r['flags']&require)])
     # Signed next-arrival-minus-retire-return is legitimate when the native
@@ -195,9 +203,7 @@ def source_stages(raw, swaps, lo, hi):
         if (pair:=source_interval_between(a,b)):pairs.append(pair)
         else:excluded+=1
     long=[p for p in pairs if p['latch_gap_us']>1.5*PERIOD]
-    return {'observed_direct':len(valid),'unlinked_or_copied':unlinked,'identity_or_order_mismatch':mismatch,
-            'conflicting_publication_ids':len(conflict),
-            'reported_lost':sum(int(x[1]) for x in ends),
+    return {**quality,
             'rb0_fence_identity':fence_identity_metrics(valid),
             'validation_to_kick':durations('val','kick'),
             'kick_to_poll':durations('kick','poll'),

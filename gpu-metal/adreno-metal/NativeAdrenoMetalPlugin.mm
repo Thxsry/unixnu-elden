@@ -669,6 +669,13 @@ static id deviceForPort(unsigned port) {
         // submission ring, the runtime's stage ring, and in the render server the status and telemetry lines. Without it none of them runs.
         if (bootArgSet("diag=1") || bootArgSet("gpu-trace=1")) setenv("SHENG_DIAG", "1", 1);
         else unsetenv("SHENG_DIAG");
+        // The render server's independent final-submit trace: no pass stamps,
+        // runtime stage logging, full telemetry table or global app tracing.
+        // Full diagnostics keep their existing path and take precedence.
+        if (!getenv("SHENG_DIAG") && nativeIsRenderServer() &&
+            (chosenU32("elden-pipeline-diag") == 1u || bootArgSet("pipeline-diag=1")))
+            setenv("SHENG_PIPELINE_DIAG", "1", 1);
+        else unsetenv("SHENG_PIPELINE_DIAG");
         // /chosen elden-pass-trace=1: Turnip stamps every render pass with its GPU begin and end and keeps the last 512 in its ring
         // (patches/mesa/turnip-pass-trace-gate.patch), without diag=1's other diagnostics; the telemetry's PT rows sum them by shape.
         if (chosenU32("elden-pass-trace") || (mFlags & 2u)) setenv("TU_PASS_TRACE", "1", 1);

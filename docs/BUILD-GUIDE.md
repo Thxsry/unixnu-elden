@@ -71,7 +71,7 @@ python3 tools/pack-sensors-sscpack.py \
 
 ## 4. Build Userspace GPU Stack (`gpu-metal/`)
 
-1. Apply all listed 51 `gpu-metal/mesa-patches/*.patch` patches listed in `gpu-metal/mesa-patches/adreno-compiler-inputs.json` (including `turnip-r35b-a830-errata-and-fixes.patch`) onto Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d` (validated by `mesa_patch_identity.py`) and build `libvulkan_freedreno.dylib` via `build-turnip-darwin.py --target ios27`.
+1. Apply all listed 52 `gpu-metal/mesa-patches/*.patch` patches listed in `gpu-metal/mesa-patches/adreno-compiler-inputs.json` (including `turnip-r35b-a830-errata-and-fixes.patch`) onto Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d` (validated by `mesa_patch_identity.py`) and build `libvulkan_freedreno.dylib` via `build-turnip-darwin.py --target ios27`. The optional independent final-submit trace (`PIPELINE_DIAG=1`, with a freshly linked 52-patch plugin) remains off by default; it is not the heavy full diagnostic. See `FLUIDITY-R44-PIPELINE-SUBMIT-DIAG.md` for the current retrieval limitation and validation.
 2. Compile `gpu-metal/adreno-metal/shaders/scanout_scale.metal` to `ScanoutScaleMetallib.h` via `tools/gen-scanout-metallib-header.sh` (`xcrun -sdk iphoneos metal` → `metallib` → `kScanoutScaleMetallib[]`).
 3. Apply `gpu-metal/adreno-metal/bridge/patches/0065..0117` (51 patches) on top of `metal2vulkan` (`46e7cc96` + upstream `0063`–`0064`) and build `NativeAdrenoMetal.bundle` via `build-adreno-metal-bridge.py` and `build-adreno-metal-plugin.py` (production default `USE_GPU_V2=0`).
 4. Optional next-wave GPU tracks:

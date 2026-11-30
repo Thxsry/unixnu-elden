@@ -58,6 +58,7 @@
 #include "ImportSweepPolicy.h"
 #include "EncodeWakePolicy.h"
 #include "AllocationTracePolicy.h"
+#include "PipelineSubmitTrace.h"
 #include "NBCompilePool.h"
 #include "NativeGpuTrace.h"
 #include "NativeGpuLatency.h"
@@ -652,6 +653,85 @@ static void traceStartWriter() {
    if(++turns%8==0 && syncedBytes!=fileBytes){fsync(fd);syncedBytes=fileBytes;}
   }
  }).detach();
+}
+
+// Independent, lightweight final-submit observation. The existing export
+// already knows frames.trace. Do not start its full-diagnostic writer, turn
+// on pass stamps, emit marker RPCs, or alter any Metal/sync callback here.
+static bool pipelineDiagOn() {
+ static const bool on=[] {const char *v=getenv("SHENG_PIPELINE_DIAG");return v && !strcmp(v,"1");}();
+ return on;
+}
+static bool pipelineWrite(int fd,const PipelineSubmitTrace::Row *rows,size_t count) {
+ const char *data=reinterpret_cast<const char *>(rows);size_t left=count*sizeof(*rows);
+ while(left) {
+  const ssize_t n=write(fd,data,left);
+  if(n<0 && errno==EINTR)continue;
+  if(n<=0)return false;
+  data+=n;left-=size_t(n);
+ }
+ return true;
+}
+static void *pipelineSubmitWriter(void *) {
+ using namespace PipelineSubmitTrace;
+ pthread_setname_np("pipeline-trace");
+ pthread_set_qos_class_self_np(QOS_CLASS_UTILITY,0);
+ void *turnip=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD);
+ if(!turnip)return nullptr;
+ using Read=uint32_t (*)(uint64_t,Submit *,uint32_t,uint64_t *,uint64_t *,uint64_t *);
+ const auto readRing=(Read)dlsym(turnip,"tu_darwin_pipeline_ring_read");
+ if(!readRing){dlclose(turnip);return nullptr;}
+ static const char *const paths[]={"/private/var/mobile/Library/Caches/com.apple.backboardd/m2v/frames.trace",
+  "/private/var/root/Library/Caches/com.apple.backboardd/m2v/frames.trace","/private/var/tmp/NativeAdrenoMetal.trace/frames.trace"};
+ mkdir("/private/var/tmp/NativeAdrenoMetal.trace",0755);
+ int fd=-1;
+ for(const char *path:paths){fd=open(path,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW,0600);if(fd>=0)break;}
+ if(fd<0){dlclose(turnip);return nullptr;}
+ char boot[40]={};size_t bootSize=sizeof boot-1;
+ if(sysctlbyname("kern.bootsessionuuid",boot,&bootSize,nullptr,0))boot[0]=0;
+ struct timeval wall{};gettimeofday(&wall,nullptr);
+ const Row first=header(nowUs(),uint64_t(wall.tv_sec)*1000000ull+uint64_t(wall.tv_usec),uint32_t(getpid()),boot);
+ uint64_t next=1,rows=1,lostTotal=0,contentionTotal=0,syncedRows=0;
+ bool okay=pipelineWrite(fd,&first,1);unsigned turns=0;
+ while(okay && rows<fileRows-1) {
+  usleep(250000);
+  // At most one ring's worth per wake; report proven loss instead of
+  // blocking a submit or chasing an unbounded producer.
+  for(unsigned batch=0;batch<4 && rows<fileRows-1 && okay;++batch) {
+   Submit recs[128];Row output[128];
+   const uint32_t cap=uint32_t(std::min<uint64_t>(128,fileRows-1-rows));
+   uint64_t cursor=next,lost=0,contention=0;
+   const uint32_t n=readRing(next,recs,cap,&cursor,&lost,&contention);
+   if(n>cap || cursor<next || contention<contentionTotal){okay=false;break;}
+   for(uint32_t i=0;i<n;++i)output[i]=submission(recs[i]);
+   if(n && !pipelineWrite(fd,output,n)){okay=false;break;}
+   rows+=n;next=cursor;lostTotal+=lost;
+   if((lost || contention!=contentionTotal) && rows<fileRows-1) {
+    const Row dropped=loss(nowUs(),next,lostTotal,contention);
+    okay=pipelineWrite(fd,&dropped,1);++rows;
+   }
+   contentionTotal=contention;
+   if(n<cap)break;
+  }
+  // Match the durability cadence of the existing diagnostic, at utility QoS.
+  if(++turns%8==0 && syncedRows!=rows && okay){fsync(fd);syncedRows=rows;}
+ }
+ if(okay && rows==fileRows-1) {
+  const Row capped=loss(nowUs(),next,lostTotal,contentionTotal,fileCapFlag);
+  (void)pipelineWrite(fd,&capped,1);
+ }
+ fsync(fd);close(fd);dlclose(turnip);return nullptr;
+}
+static void pipelineSubmitStart() {
+ if(!pipelineDiagOn() || diagOn() || !nativeIsRenderServer())return;
+ static std::atomic<bool> started{false};bool expected=false;
+ if(!started.compare_exchange_strong(expected,true))return;
+ pthread_attr_t attr;
+ if(pthread_attr_init(&attr)){started.store(false);return;}
+ const int detach=pthread_attr_setdetachstate(&attr,PTHREAD_CREATE_DETACHED);
+ pthread_t thread;
+ if(detach || pthread_create(&thread,&attr,pipelineSubmitWriter,nullptr))started.store(false);
+ pthread_attr_destroy(&attr);
 }
 
 struct FrameAttribution {
@@ -8782,6 +8862,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
   nmb_gpu_diagnostic_hook(frameRuntime);
  }
  if(!gDevice){NBLOG(@"native-metal: device refused: %s",nmb_last_error());return nil;}
+ pipelineSubmitStart();
  watchImportPressure();
  logFlowCounts();
  logClientWork();

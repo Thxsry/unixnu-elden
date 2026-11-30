@@ -291,6 +291,7 @@ PACK_ARGS=(
   --chosen-u32 "elden-linear-gmem=${LINEAR_GMEM:-0}"
   --chosen-u32 "elden-alloc-diag=${ALLOC_DIAG:-0}"
   --chosen-u32 "elden-stage-trace=${STAGE_TRACE:-0}"
+  --chosen-u32 "elden-pipeline-diag=${PIPELINE_DIAG:-0}"
   --chosen-u32 "elden-direct-flip=${DFLIP_MODE}"
   --chosen-u32 "elden-scanout-seed-bump=${SEED_BUMP}"
   --chosen-u32 "elden-triple-buffer=${TRIPLE_BUF:-1}"

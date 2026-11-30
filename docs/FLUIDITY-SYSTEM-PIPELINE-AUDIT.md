@@ -121,4 +121,11 @@ The fix gives only the 24B156 board-generated driver configuration `NATIVE_LEGAC
 
 The objective is the user's all-scene motion/stability gate. The measured Bilibili GMEM gain is retained as an important workload result, but it cannot substitute for native system transition, Prepare, thermal, and scheduler closure.
 
+The first, final-submit-only userspace part of item 4 is implemented and independently linked/signed: see [`FLUIDITY-R44-PIPELINE-SUBMIT-DIAG.md`](FLUIDITY-R44-PIPELINE-SUBMIT-DIAG.md). It has no new kernel text or heavy pass diagnostics and records only successful actual final work-chunk fence identities. CB/surface-dependency and hardware execution mapping remain separate. The current kernel's diagnostic-file exporter is an empty stub, so the physical collection still requires the existing authorized retrieval route or the proposed fixed-path export-only AppSync derivative.
+
 The integrated normal R43 wrap-only RAM artifact subsequently passed the fixed layout checks (`__TEXT_EXEC` 0xb90000, `__DATA` 0x1e4000), native prelink and packed IOGPUFamily ABI verification. This only establishes build/link compatibility; the R42 trace results predate the wrap fix, and hardware regression is recorded separately.
+
+
+### R43 wrap-only normal hardware regression
+
+The integrated ordinary build was RAM-booted with selective GMEM mode 1 and no recount/UI-idle/stage/media diagnostic opt-in. Two repetitions of the same 20 targeted heavy/system/Bilibili scenes completed: 9 PASS, 31 FAIL; all 40 had real motion, no missing panel samples or GPU health counter failures. Weighted <=10.5ms 83.95%, 45 gaps >=50ms, 1,904 missed refreshes. Home stress 98.40% (two, no >=50ms), Bilibili 88.03% (ten, 11 >=50ms), Home rotation 57.35% (four, 7 >=50ms), gallery 10.00% (four, 13 >=50ms; 1.100s worst). The normal build reproduces the major stage-trace failure scenes, not evidence for instrumentation as their sole cause. This is a safety/correctness and diagnostic regression, NOT a performance qualification or a wrap-event test (ordinary fence sequences did not approach the wrap boundary). Raw artifacts remain local under `r43-wrap-normal-live`. The experimental recount remains off; no frequency, thermal threshold or resolution changed.

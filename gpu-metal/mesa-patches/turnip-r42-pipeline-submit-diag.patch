@@ -1,0 +1,215 @@
+diff --git a/src/freedreno/vulkan/tu_darwin_pipeline_trace.h b/src/freedreno/vulkan/tu_darwin_pipeline_trace.h
+new file mode 100644
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_darwin_pipeline_trace.h
+@@ -0,0 +1,92 @@
++/* SPDX-License-Identifier: MIT */
++#pragma once
++#include <stdint.h>
++#include <string.h>
++
++/* Independent, optional diagnostic wire record. The fence is the actual
++ * tagged final successful *work* chunk reply, never a no-work signal's
++ * previous fence. Times are CLOCK_UPTIME_RAW ns on Darwin. No addresses. */
++struct tu_darwin_pipeline_rec {
++   uint64_t seq, begin_ns, final_reply_ns, return_ns;
++   uint32_t fence, sync_wait_us, call_us, space_wait_us;
++   uint32_t busy, chunks, buffers, flags;
++};
++static_assert(sizeof(tu_darwin_pipeline_rec) == 64, "pipeline submit ABI");
++
++/* Bounded multi-producer, lock-free reader. Writers never wait: a competing
++ * writer drops only its diagnostic sample. A published sequence is committed
++ * before the high-water mark advances; readers may lose overwritten slots,
++ * but may never accept mixed generations. Allocation occurs only when opted in. */
++template<unsigned Capacity> struct tu_darwin_pipeline_ring {
++   static_assert(Capacity && !(Capacity & (Capacity - 1)), "power of two");
++   static constexpr unsigned words = sizeof(tu_darwin_pipeline_rec) / sizeof(uint64_t);
++   struct slot {uint64_t generation, data[words];};
++   slot slots[Capacity];
++   uint64_t published, contention_dropped;
++   uint32_t writing;
++
++   bool publish(tu_darwin_pipeline_rec rec)
++   {
++      if (!rec.fence || !rec.chunks || !rec.begin_ns ||
++          rec.final_reply_ns < rec.begin_ns || rec.return_ns < rec.final_reply_ns)
++         return false;
++      uint32_t idle = 0;
++      if (!__atomic_compare_exchange_n(&writing, &idle, 1u, false,
++                                       __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++         __atomic_fetch_add(&contention_dropped, 1ull, __ATOMIC_RELAXED);
++         return false;
++      }
++      rec.seq = __atomic_load_n(&published, __ATOMIC_RELAXED) + 1;
++      auto &s = slots[(rec.seq - 1) & (Capacity - 1)];
++      __atomic_store_n(&s.generation, 0ull, __ATOMIC_RELAXED);
++      __atomic_thread_fence(__ATOMIC_RELEASE);
++      uint64_t copy[words];
++      memcpy(copy, &rec, sizeof(rec));
++      for (unsigned i = 0; i < words; ++i)
++         __atomic_store_n(&s.data[i], copy[i], __ATOMIC_RELAXED);
++      __atomic_store_n(&s.generation, rec.seq, __ATOMIC_RELEASE);
++      __atomic_store_n(&published, rec.seq, __ATOMIC_RELEASE);
++      __atomic_store_n(&writing, 0u, __ATOMIC_RELEASE);
++      return true;
++   }
++
++   bool read_one(uint64_t seq, tu_darwin_pipeline_rec *out) const
++   {
++      if (!seq) return false;
++      const auto &s = slots[(seq - 1) & (Capacity - 1)];
++      if (__atomic_load_n(&s.generation, __ATOMIC_ACQUIRE) != seq)
++         return false;
++      uint64_t copy[words];
++      for (unsigned i = 0; i < words; ++i)
++         copy[i] = __atomic_load_n(&s.data[i], __ATOMIC_RELAXED);
++      __atomic_thread_fence(__ATOMIC_ACQUIRE);
++      if (__atomic_load_n(&s.generation, __ATOMIC_ACQUIRE) != seq)
++         return false;
++      memcpy(out, copy, sizeof(*out));
++      return out->seq == seq;
++   }
++
++   /* 'from' is the next sequence to consume (0 means from boot); 'next'
++    * advances even over lost slots. Loss is per call; contention is cumulative. */
++   uint32_t read(uint64_t from, tu_darwin_pipeline_rec *out, uint32_t max,
++                 uint64_t *next, uint64_t *lost, uint64_t *contention) const
++   {
++      const uint64_t last = __atomic_load_n(&published, __ATOMIC_ACQUIRE);
++      uint64_t seq = from ? from : 1;
++      *lost = 0;
++      *contention = __atomic_load_n(&contention_dropped, __ATOMIC_RELAXED);
++      if (seq <= last && last - seq >= Capacity) {
++         const uint64_t first = last - Capacity + 1;
++         *lost = first - seq;
++         seq = first;
++      }
++      uint32_t n = 0;
++      while (seq <= last && n < max) {
++         if (read_one(seq, &out[n])) ++n;
++         else ++*lost;
++         ++seq;
++      }
++      *next = seq;
++      return n;
++   }
++};
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -1,4 +1,6 @@
+ #include "tu_frame_diagnostic.h"
++#include "tu_darwin_pipeline_trace.h"
++#include <new>
+ /*
+  * Native Darwin kernel backend for Turnip: talks to the NativeAdreno IOKit user client (NativeAdrenoABI.h, version 1).
+  * Modelled on tu_knl_kgsl.cc (no libdrm) and tu_knl_drm_msm.cc (the client chooses GPU addresses).
+@@ -2214,6 +2216,39 @@
+    return n;
+ }
+ 
++/* A separate lightweight mode: no pass stamps, general diagnostic logs or
++ * per-frame RPC. Allocate the bounded ring once, only in the render server. */
++static tu_darwin_pipeline_ring<512> *
++darwin_pipeline_trace_ring(void)
++{
++   static const bool on = [] {
++      const char *flag = getenv("SHENG_PIPELINE_DIAG");
++      return flag && !strcmp(flag, "1") && darwin_is_compositor();
++   }();
++   if (!on)
++      return nullptr;
++   static auto *ring = new (std::nothrow) tu_darwin_pipeline_ring<512>{};
++   return ring;
++}
++
++extern "C" __attribute__((visibility("default"))) uint32_t
++tu_darwin_pipeline_ring_read(uint64_t from, struct tu_darwin_pipeline_rec *out,
++                             uint32_t max, uint64_t *next, uint64_t *lost,
++                             uint64_t *contention);
++extern "C" __attribute__((visibility("default"))) uint32_t
++tu_darwin_pipeline_ring_read(uint64_t from, struct tu_darwin_pipeline_rec *out,
++                             uint32_t max, uint64_t *next, uint64_t *lost,
++                             uint64_t *contention)
++{
++   if (!out || !next || !lost || !contention || !max)
++      return 0;
++   if (auto *ring = darwin_pipeline_trace_ring())
++      return ring->read(from, out, max, next, lost, contention);
++   *next = from ? from : 1;
++   *lost = *contention = 0;
++   return 0;
++}
++
+ /* One kernel submission of up to NativeAdrenoAbiMaxBuffers indirect buffers; while the kernel's ring has no room (kIOReturnBusy, as msm
+  * waits for ring space) it waits for this client's oldest job, or yields when none is in flight. */
+ static VkResult
+@@ -2277,6 +2312,9 @@
+     * Wait-before-signal waits until the producer has attached its point or signaled on the host. */
+    struct tu_darwin_submit_rec rec = {};
+    rec.ns = tu_trace_clock_ns();
++   auto *pipeline = darwin_pipeline_trace_ring();
++   uint64_t pipeline_final_reply_ns = 0;
++   uint32_t pipeline_chunks = 0, pipeline_flags = 0;
+    for (uint32_t i = 0; i < wait_count; i++) {
+       if (waits[i].sync->type == &vk_darwin_ktimeline_type) {
+          /* Under 2-ring HW preemption (RB0 high-prio + RB1 normal), waiting only for VK_SYNC_WAIT_PENDING
+@@ -2394,6 +2432,13 @@
+                                                &chunk_fence, &rec);
+          if (result != VK_SUCCESS)
+             return result;
++         if (pipeline) {
++            ++pipeline_chunks;
++            /* Only the successful final nonempty work chunk supplies this
++             * token. SubmitSyncNoWork cannot produce a new work record. */
++            if (is_last && chunk_fence)
++               pipeline_final_reply_ns = tu_trace_clock_ns();
++         }
+          ksig_emitted += batch_ksigs;
+          rec.chunks++;
+          pthread_mutex_lock(&dw.lock);
+@@ -2404,14 +2449,18 @@
+       }
+       p_atomic_set(&queue->fence, fence);
+       rec.buffers = MIN2(total, 255u);
+-      if (inside)
++      if (inside) {
+          rec.chunks |= 0x80;   /* a cut inside a command stream */
++         pipeline_flags |= 1u;
++      }
+    } else {
+       /* Nothing to run: the signals resolve with the last earlier submission. */
+       fence = p_atomic_read(&queue->fence) > 0 ? (uint32_t)p_atomic_read(&queue->fence) : 0;
+    }
+ 
+    /* Attach any remaining ktimeline signals (empty submission or >16 signals) via SubmitSyncNoWork. */
++   if (pipeline_final_reply_ns && ksig_emitted < ksig_total)
++      pipeline_flags |= 2u;
+    while (ksig_emitted < ksig_total) {
+       uint32_t batch = MIN2(ksig_total - ksig_emitted, (uint32_t)NativeAdrenoAbiMaxSyncPoints);
+       uint32_t nw_fence = 0;
+@@ -2442,6 +2491,23 @@
+ 
+    if (u_trace_submission_data)
+       u_trace_submission_data->gpu_ts_offset = 0;
++   /* The native sync and signal updates above have really succeeded. Do not
++    * record failed submits, reused fences or signal-only submits as new work. */
++   if (pipeline_final_reply_ns && pipeline && fence) {
++      tu_darwin_pipeline_rec sample{};
++      sample.begin_ns = rec.ns;
++      sample.final_reply_ns = pipeline_final_reply_ns;
++      sample.return_ns = tu_trace_clock_ns();
++      sample.fence = fence;
++      sample.sync_wait_us = rec.sync_wait_us;
++      sample.call_us = rec.call_us;
++      sample.space_wait_us = rec.space_wait_us;
++      sample.busy = rec.busy;
++      sample.chunks = pipeline_chunks;
++      sample.buffers = total;
++      sample.flags = pipeline_flags;
++      pipeline->publish(sample);
++   }
+    return VK_SUCCESS;
+ }
+ 
