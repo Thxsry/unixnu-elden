@@ -15,6 +15,8 @@
 #   USE_GPU_V2             Set to 1 to opt into AdrenoMetal Runtime v2 portrait prototype (default: 0)
 #   ELDEN_ABOUT_DIR        Optional legacy EldenAbout overlay directory (default off: native ADT /product/product-description)
 #   ELDEN_WIFI_OVERLAY     Optional path to wifi-overlay.json
+#   ELDEN_WIFI_ARCHIVE     Optional locally built stable Wi-Fi archive override
+#   ELDEN_WIFI_ARCHIVE_SHA256  Required pin when overriding the Wi-Fi archive
 #   ELDEN_APPSYNC_OVERLAY  Optional path to appsync-overlay.json (v37 authenticated /fairplay + Camera P3 hygiene)
 #   ELDEN_SOFTWARE_AES_DIR Optional override for SoftwareAES (default: ./drivers/software-aes)
 #   ELDEN_XNUPRELINK_DIR   Optional override for XnuPrelink (default: ./kits/XnuPrelink)
@@ -66,6 +68,8 @@ mapping = {
     'ELDEN_OUT_DIR': paths.get('out_dir'),
     'ELDEN_BASE_PAYLOAD': paths.get('base_payload'),
     'ELDEN_CLANG': paths.get('llvm_clang'),
+    'ELDEN_WIFI_ARCHIVE': paths.get('wifi_archive'),
+    'ELDEN_WIFI_ARCHIVE_SHA256': paths.get('wifi_archive_sha256'),
     'ELDEN_DATA_UUID': dev.get('data_volume_uuid'),
     'ELDEN_UNIQUE_CHIP_ID': dev.get('unique_chip_id'),
     'ELDEN_SKU_RAM_GB': dev.get('sku_ram_gb'),
@@ -156,6 +160,32 @@ if [ -d "$XNUPRELINK_DIR" ]; then
   COMMON_ARGS+=(--local-module "XnuPrelink=${XNUPRELINK_DIR}")
 fi
 
+# Explicit stable-build pin: prevents a mutable experimental archive from
+# silently replacing the validated Wi-Fi driver during a GPU rebuild.
+WIFI_PIN_REPORT=""
+if [ -n "${ELDEN_WIFI_ARCHIVE:-}" ] || [ -n "${ELDEN_WIFI_ARCHIVE_SHA256:-}" ]; then
+  WIFI_PIN_REPORT="$CANDIDATE/wifi-build-inputs.json"
+  WIFI_PREFLIGHT="$CANDIDATE/wifi-preflight.json"
+  WIFI_PIN_ARGS=(--repo "$REPO_ROOT" --board "$BOARD_DIR" --archive "${ELDEN_WIFI_ARCHIVE:?Set ELDEN_WIFI_ARCHIVE}"
+    --sha256 "${ELDEN_WIFI_ARCHIVE_SHA256:?Set ELDEN_WIFI_ARCHIVE_SHA256}")
+  if [ "$DRY_RUN" = "1" ] || [ "$SKIP_KERNEL" = "1" ]; then
+    python3 "${REPO_ROOT}/tools/verify_wifi_stage.py" "${WIFI_PIN_ARGS[@]}" --report "$WIFI_PREFLIGHT"
+    if [ "$DRY_RUN" != "1" ] && [ "$SKIP_KERNEL" = "1" ]; then
+      python3 - "$WIFI_PREFLIGHT" "$WIFI_PIN_REPORT" "$KWORK/kernel/kernel.macho" <<'PY2'
+import hashlib,json,sys
+from pathlib import Path
+pre,old,kernel=map(Path,sys.argv[1:])
+if not old.is_file() or not kernel.is_file():raise SystemExit('Wi-Fi pin is not bound to a built kernel; rebuild without --skip-kernel')
+a,b=json.loads(pre.read_text()),json.loads(old.read_text())
+if any(b.get(k)!=a[k] for k in a) or b.get('kernel_sha256')!=hashlib.sha256(kernel.read_bytes()).hexdigest():
+    raise SystemExit('Wi-Fi pin or kernel changed; rebuild without --skip-kernel')
+PY2
+    fi
+  else
+    python3 "${REPO_ROOT}/tools/verify_wifi_stage.py" "${WIFI_PIN_ARGS[@]}" --apply --report "$WIFI_PIN_REPORT"
+  fi
+fi
+
 if [ "$DRY_RUN" = "1" ]; then
   echo "DRY_RUN=1: preflight complete."
   echo "  UNIXNU_DIR:  $UNIXNU_DIR"
@@ -208,6 +238,15 @@ assert 'com.apple.filesystems.lifs' in r['closure'], 'lifs missing from closure'
 assert 'com.apple.driver.FairPlayIOKit' in r['closure'], 'FairPlayIOKit missing from closure'
 print(f'prelink OK: missing=0, stubbed={stubbed}, closure={len(r["closure"])} kexts (+FairPlayIOKit)')
 PY
+  if [ -n "$WIFI_PIN_REPORT" ]; then
+    python3 - "$WIFI_PIN_REPORT" "$KWORK/kernel/kernel.macho" <<'PY2'
+import hashlib,json,sys
+from pathlib import Path
+report,kernel=map(Path,sys.argv[1:]);a=json.loads(report.read_text())
+a['kernel_sha256']=hashlib.sha256(kernel.read_bytes()).hexdigest()
+report.write_text(json.dumps(a,indent=2)+'\n')
+PY2
+  fi
 fi
 
 DFLIP_MODE="${DFLIP_MODE:-2}"
@@ -240,10 +279,12 @@ PACK_ARGS=(
   --wallpaper-class-d --wide-gpu --display-profile gpu-120 --reserve-dpu-buffer --reserve-audio-dma --gpu-opp 7
   --bt-adt --product-p3
   --chosen-u32 "elden-metal-table=${METAL_TABLE}"
+  --chosen-u32 "elden-linear-gmem=${LINEAR_GMEM:-0}"
   --chosen-u32 "elden-direct-flip=${DFLIP_MODE}"
   --chosen-u32 "elden-scanout-seed-bump=${SEED_BUMP}"
   --chosen-u32 "elden-triple-buffer=${TRIPLE_BUF:-1}"
   --chosen-u32 "elden-a830-dyn=${A830_DYN:-2}"
+  --chosen-u32 "elden-a830-pool-mib=${A830_POOL_MIB:-256}"
   --chosen-u32 "elden-data-wb=${DATA_WB:-1}"
   --chosen-u32 elden-btns=2
   --chosen-u32 elden-audio=3

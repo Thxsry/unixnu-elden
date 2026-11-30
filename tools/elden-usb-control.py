@@ -95,6 +95,7 @@ def run(args, log):
     sent = False
     requested_fastboot = False
     ram_booted = False
+    received_ram_xnu = False
     received = 0
     received_xnu = False
     boot_acknowledged = False
@@ -125,7 +126,7 @@ def run(args, log):
                     record(b'\n[Elden USB disconnected for restart]\n')
                     return 0
                 now = time.monotonic()
-                watch_fastboot = args.operation == 'fastboot' or args.ram_image or (recovery_boot and sent)
+                watch_fastboot = args.operation == 'fastboot' or (args.ram_image and not ram_booted) or (recovery_boot and sent)
                 if watch_fastboot and now - last_fastboot_check > 1:
                     last_fastboot_check = now
                     device = fastboot_device()
@@ -188,6 +189,7 @@ def run(args, log):
                 continue
             received += len(data)
             received_xnu = received_xnu or mode == 'XNU'
+            received_ram_xnu = received_ram_xnu or (ram_booted and mode == 'XNU')
             record(data)
             latest = (latest + data)[-4096:]
             if sent and args.operation == 'boot':
@@ -214,7 +216,7 @@ def run(args, log):
             return 1
         if recovery_boot and sent and received_xnu:
             return 0
-        if args.operation == 'boot' and args.entry != 'slot-status' and not args.entry.startswith('recovery') and boot_acknowledged:
+        if args.operation == 'boot' and args.entry != 'slot-status' and not args.entry.startswith('recovery') and (boot_acknowledged or received_ram_xnu):
             return 0
         raise TimeoutError('Requested Elden USB phase or result was not observed')
     finally:

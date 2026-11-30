@@ -123,6 +123,7 @@ class NativeAdrenoSubmit final {
     uint64_t last_high_gap_us_=0;
     uint64_t ema_high_gap_us_=0;
     uint64_t last_high_complete_us_=0;
+    uint64_t high_sample_us_=0,high_protect_until_=0;
     uint64_t last_job_complete_us_=0;
     uint64_t last_super_heavy_submit_us_=0;
     ClientPacing client_pacing_[NativeAdrenoSubmitRanges]{};
@@ -188,6 +189,7 @@ public:
     struct ClientPolicy {
         bool super_heavy=false;
         bool proven_light=false;
+        bool focused_slack=false;
     };
     ClientPolicy clientPolicySnapshot(uint32_t range,uint64_t now_us=0) const;
     bool clientIsSuperHeavy(uint32_t range) const {return clientPolicySnapshot(range).super_heavy;}
@@ -196,6 +198,9 @@ public:
         uint32_t *retry_fence=nullptr,uint32_t context=0,uint32_t source=NativeAdrenoRingSourceExternal,
         bool high_prio=false,uint64_t now_us=0,bool allow_throttle=true,uint32_t *retry_wait_us=nullptr,
         bool allow_heavy_pace=true,uint32_t wait_fence=0);
+    IOReturn submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitBuffer *,size_t,uint32_t queue,uint32_t *fence,
+        uint32_t *retry_fence,uint32_t context,uint32_t source,bool high_prio,uint64_t now_us,
+        bool allow_throttle,uint32_t *retry_wait_us,bool allow_heavy_pace,uint32_t wait_fence,bool focused_ui);
     IOReturn submit(const NativeAdrenoSubmitBuffer *buffers,size_t count,uint32_t queue,uint32_t *fence,
         uint32_t *retry_fence=nullptr,uint32_t context=0,uint32_t source=NativeAdrenoRingSourceExternal,
         bool high_prio=false,uint64_t now_us=0,bool allow_throttle=true,uint32_t *retry_wait_us=nullptr,

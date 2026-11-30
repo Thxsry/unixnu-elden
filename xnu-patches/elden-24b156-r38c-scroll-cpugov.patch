@@ -83,8 +83,9 @@
 -				 * 768 MHz floor on completely static reading (>1s no flip/touch). */
 +				/* Round 38c screen-on NCC0 ladder: keep 3072 MHz on active 120 Hz scroll coasting,
 +				 * 1786-2227 MHz on light flips/video, 768 MHz on completely static reading (>1s no flip/touch). */
- 				if (max_pct0 >= 75u || b0_heavy >= 2u) { want0 = active0; }       /* 2746 MHz */
-+				else if (now < flip_until && (max_pct0 >= 40u || b0 >= 2u)) { want0 = 13u; } /* 3072 MHz active 120 Hz coast */
+-				if (max_pct0 >= 75u || b0_heavy >= 2u) { want0 = active0; }       /* 2746 MHz */
++				if (now < flip_until && (max_pct0 >= 40u || b0 >= 2u)) { want0 = 13u; } /* 3072 MHz active 120 Hz coast, including high duty */
++				else if (max_pct0 >= 75u || b0_heavy >= 2u) { want0 = active0; }       /* 2746 MHz outside flip window */
  				else if (max_pct0 >= 55u || b0_heavy >= 1u) { want0 = 9u; }       /* 2227 MHz */
  				else if (max_pct0 >= 35u || b0 >= 2u || now < flip_until) { want0 = (b0 >= 1u || max_pct0 >= 20u) ? 9u : 7u; } /* 1786-2227 MHz active flip floor */
  				else if (max_pct0 >= 20u || now < act0_until) { want0 = 5u; }     /* 1382 MHz */

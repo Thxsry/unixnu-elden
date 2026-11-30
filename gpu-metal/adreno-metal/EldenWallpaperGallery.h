@@ -3,6 +3,7 @@
  * reply. This adapter is installed only in the 24B156 PosterBoard process.
  */
 #include <objc/runtime.h>
+#include <initializer_list>
 
 typedef void (^EldenGalleryReply)(id layout, NSError *error);
 typedef void (^EldenDescriptorReply)(BOOL updated, NSError *error);
@@ -55,6 +56,11 @@ typedef void (^EldenDescriptorReply)(BOOL updated, NSError *error);
 
 static void (*eldenWallpaperGalleryReport)(const char *);
 
+static NSError *eldenWallpaperGalleryError(NSInteger code, NSString *description) {
+    return [NSError errorWithDomain:@"org.unixnu.EldenWallpaperGallery" code:code
+                               userInfo:@{NSLocalizedDescriptionKey:description}];
+}
+
 static NSUInteger eldenWallpaperItemCount(id layout) {
     if (![layout isKindOfClass:NSClassFromString(@"PRSPosterGalleryLayout")]) return 0;
     NSUInteger count = 0;
@@ -65,7 +71,7 @@ static NSUInteger eldenWallpaperItemCount(id layout) {
 }
 
 @interface EldenWallpaperGalleryProvider : NSObject <EldenWallpaperLayoutProvider>
-@property(nonatomic, strong) id<EldenWallpaperLayoutProvider> proactive;
+@property(atomic, strong) id<EldenWallpaperLayoutProvider> proactive;
 @property(atomic, copy) NSDictionary *descriptors;
 @end
 
@@ -89,15 +95,7 @@ static NSUInteger eldenWallpaperItemCount(id layout) {
 - (void)requestLayout:(BOOL)regenerate completion:(EldenGalleryReply)reply {
     if (!reply) return;
     NSDictionary *descriptors = self.descriptors;
-    if (!descriptors.count) {
-        if (eldenWallpaperGalleryReport) eldenWallpaperGalleryReport("waiting for stock descriptors");
-        if (regenerate)
-            [self.proactive regenerateGalleryLayoutWithCompletion:reply];
-        else
-            [self.proactive fetchGalleryLayoutWithCompletion:reply];
-        return;
-    }
-
+    id<EldenWallpaperLayoutProvider> proactive = self.proactive;
     EldenWallpaperReplyState *state = [EldenWallpaperReplyState new];
     EldenGalleryReply finish = ^(id layout, NSError *error) {
         @synchronized (state) {
@@ -107,6 +105,21 @@ static NSUInteger eldenWallpaperItemCount(id layout) {
         reply(layout, error);
     };
     dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    if (!descriptors.count) {
+        // Do not leave a gallery request hanging indefinitely before the
+        // stock descriptors arrive. An empty layout is not a successful reply.
+        if (eldenWallpaperGalleryReport) eldenWallpaperGalleryReport("waiting for stock descriptors");
+        EldenGalleryReply stockOnly = ^(id layout, NSError *error) {
+            finish(layout, eldenWallpaperItemCount(layout) ? nil :
+                (error ?: eldenWallpaperGalleryError(1, @"Wallpaper descriptors unavailable")));
+        };
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3350 * NSEC_PER_MSEC), queue, ^{
+            finish(nil, eldenWallpaperGalleryError(2, @"Wallpaper gallery request timed out"));
+        });
+        if (regenerate) [proactive regenerateGalleryLayoutWithCompletion:stockOnly];
+        else [proactive fetchGalleryLayoutWithCompletion:stockOnly];
+        return;
+    }
     void (^tryLocal)(BOOL) = ^(BOOL deadline) {
         @synchronized (state) {
             if (state.completed || state.triedLocal) return;
@@ -134,7 +147,7 @@ static NSUInteger eldenWallpaperItemCount(id layout) {
                         answered = state.stockAnswered;
                         if (answered) {
                             stockLayout = state.stockLayout;
-                            error = state.stockError ?: localError;
+                            error = state.stockError ?: localError ?: eldenWallpaperGalleryError(3, @"No wallpaper items returned");
                         }
                     }
                     if (answered) finish(stockLayout, error);
@@ -147,7 +160,13 @@ static NSUInteger eldenWallpaperItemCount(id layout) {
                 [local fetchGalleryLayoutWithCompletion:localReply];
             }];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3000 * NSEC_PER_MSEC), queue, ^{
-                finish(nil, nil);
+                id stockLayout;
+                NSError *error;
+                @synchronized (state) {
+                    stockLayout = state.stockLayout;
+                    error = state.stockError;
+                }
+                finish(stockLayout, error ?: eldenWallpaperGalleryError(2, @"Wallpaper gallery fallback timed out"));
             });
         });
     };
@@ -161,7 +180,7 @@ static NSUInteger eldenWallpaperItemCount(id layout) {
                 state.stockError = error;
                 localFailed = state.localFailed;
             }
-            if (localFailed) finish(layout, error);
+            if (localFailed) finish(layout, error ?: eldenWallpaperGalleryError(3, @"No wallpaper items returned"));
             else tryLocal(NO);
         }
     };
@@ -169,9 +188,9 @@ static NSUInteger eldenWallpaperItemCount(id layout) {
         tryLocal(YES);
     });
     if (regenerate)
-        [self.proactive regenerateGalleryLayoutWithCompletion:stockReply];
+        [proactive regenerateGalleryLayoutWithCompletion:stockReply];
     else
-        [self.proactive fetchGalleryLayoutWithCompletion:stockReply];
+        [proactive fetchGalleryLayoutWithCompletion:stockReply];
 }
 
 - (void)fetchGalleryLayoutWithCompletion:(EldenGalleryReply)reply {
@@ -218,20 +237,20 @@ static void eldenInstallWallpaperGallery(void (*report)(const char *)) {
             EldenWallpaperGalleryProvider *wrapper = objc_getAssociatedObject(owner, &association);
             if (!wrapper) {
                 wrapper = [EldenWallpaperGalleryProvider new];
-                wrapper.proactive = provider;
-                // The stock caller owns the controller's state lock while selecting its provider.
-                for (Ivar field : {pending, active, last}) {
-                    id<EldenWallpaperDescriptorRequest> request = object_getIvar(owner, field);
-                    NSDictionary *descriptors = request.updatedDescriptors;
-                    if (descriptors.count) {
-                        wrapper.descriptors = descriptors;
-                        break;
-                    }
-                }
-                if (!wrapper.descriptors.count)
-                    wrapper.descriptors = object_getIvar(owner, sent);
                 objc_setAssociatedObject(owner, &association, wrapper, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
+            // The stock caller owns the controller state lock. Do not retain
+            // a stale provider or stale descriptor snapshot across gallery
+            // refreshes, screen-class changes or a provider replacement.
+            wrapper.proactive = provider;
+            NSDictionary *latest = nil;
+            for (Ivar field : {pending, active, last}) {
+                id<EldenWallpaperDescriptorRequest> request = object_getIvar(owner, field);
+                NSDictionary *descriptors = request.updatedDescriptors;
+                if (descriptors.count) {latest = descriptors;break;}
+            }
+            if (!latest.count) latest = object_getIvar(owner, sent);
+            if (latest.count) wrapper.descriptors = latest;
             return wrapper;
         };
         method_setImplementation(method, imp_implementationWithBlock(replacement));
@@ -253,7 +272,7 @@ static void eldenInstallWallpaperScreenClassMatch(void) {
             if (original(selfCls, sel, url, displayContext)) return YES;
             if (!url) return NO;
             // Keep artwork-device-subtype=0x8da (8.8" icon grid), while matching the 1032w-1376h@2x~ipad
-            // stock iPadOS_17 collection (PNG-overlaid in system.gpuaddon) without loading duplicate 834w sets.
+            // stock iPadOS_17 collection without substituting asset formats or loading duplicate 834w sets.
             NSURL *plistUrl = [url URLByAppendingPathComponent:@"Wallpaper.plist"];
             NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:plistUrl];
             id cls = [info isKindOfClass:[NSDictionary class]] ? info[@"logicalScreenClass"] : nil;

@@ -796,7 +796,8 @@ int runInput(Controller *c, const EldenInputRequest &request) {
     const bool swiping = request.kind == EldenInputKind::Swipe;
     const bool paced = swiping && request.paced120;
     const unsigned sampleMs = swiping ? request.sampleMs : 20;
-    const unsigned steps = paced ? 39 : swiping ? 336 / sampleMs - 1 : 3;
+    const unsigned steps = paced ? 39 : swiping ? 336 / sampleMs - 1 :
+        request.kind == EldenInputKind::Hold ? (request.durationMs + sampleMs - 1) / sampleMs - 1 : 3;
     const uint64_t started = swiping ? mach_absolute_time() : 0;
     uint64_t ticksPerSample = 0;
     if (paced)

@@ -1,0 +1,65 @@
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -1484,18 +1484,27 @@
+       const char *v = getenv("TU_LINEAR_SYSMEM");
+       return v && strcmp(v, "2") == 0;
+    }();
++   /* Experimental budget-aware policy: permit on-chip GMEM for padded linear
++    * compositor targets with transient/MRT work. Keep the established linear
++    * scanout rule for unpadded and ordinary passes until image/pacing A/B gates pass. */
++   static const bool linear_sysmem_selective = []() {
++      const char *v = getenv("TU_LINEAR_SYSMEM");
++      return v && strcmp(v, "3") == 0;
++   }();
+    static const bool is_compositor = []() {
+       const char *name = getprogname();
+       return name && strcmp(name, "backboardd") == 0;
+    }();
+    if (linear_color_sysmem) {
+       bool has_linear_color = false;
++      bool has_unpadded_linear_color = false;
++      bool has_lazy_attachment = false;
+       bool has_heavy_gmem_benefit = false;
+       for (unsigned s = 0; s < cmd->state.pass->subpass_count; s++) {
+          const struct tu_subpass *subpass = &cmd->state.pass->subpasses[s];
+          if (subpass->samples > VK_SAMPLE_COUNT_1_BIT ||
+              subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED ||
+-             (!is_compositor && subpass->color_count >= 2)) {
++             ((!is_compositor || linear_sysmem_selective) && subpass->color_count >= 2)) {
+             has_heavy_gmem_benefit = true;
+          }
+          for (unsigned i = 0; i < subpass->color_count; i++) {
+@@ -1503,10 +1512,12 @@
+             const struct tu_image_view *iview = a != VK_ATTACHMENT_UNUSED ? cmd->state.attachments[a] : NULL;
+             if (iview && iview->image->layout[0].tile_mode == TILE6_LINEAR) {
+                has_linear_color = true;
++               if (linear_sysmem_selective && is_compositor && tu_attachment_unpadded(cmd, iview))
++                  has_unpadded_linear_color = true;
+             }
+          }
+       }
+-      if (!is_compositor && !linear_sysmem_all) {
++      if ((!is_compositor || linear_sysmem_selective) && !linear_sysmem_all) {
+          for (unsigned i = 0; i < cmd->state.pass->attachment_count; i++) {
+             const struct tu_image_view *iview = cmd->state.attachments[i];
+             /* Keep memoryless/lazy attachments in 12 MiB GMEM permanently (even if an earlier
+@@ -1514,6 +1525,7 @@
+             if (iview && !(iview->image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
+                 iview->image->mem && iview->image->mem->lazy) {
+                has_heavy_gmem_benefit = true;
++               has_lazy_attachment = true;
+                break;
+             }
+          }
+@@ -1521,6 +1533,10 @@
+       /* Preserve compositor's Root-419 linear-scanout SYSMEM path (prevents portrait flicker),
+        * while keeping non-compositor clients (MercuryPosterExtension, SpringBoard, apps) with
+        * MSAA, depth/stencil, MRT, or memoryless transient attachments inside 12 MiB on-chip GMEM. */
++      if (linear_sysmem_selective && is_compositor && has_linear_color &&
++          has_heavy_gmem_benefit && has_lazy_attachment && !has_unpadded_linear_color) {
++         return false;
++      }
+       if (has_linear_color && (linear_sysmem_all || is_compositor || !has_heavy_gmem_benefit)) {
+          cmd->state.rp.gmem_disable_reason = "Linear colour attachment";
+          return true;

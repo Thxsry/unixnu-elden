@@ -20,7 +20,6 @@ import math
 import os
 import re
 import select
-import statistics
 import subprocess
 import sys
 import tempfile
@@ -33,6 +32,8 @@ import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+
+from elden_fluidity import swap_metrics, motion_status
 
 
 @dataclass
@@ -622,7 +623,6 @@ class DailyDriverAudit:
         mfail = [l for l in lines if l.startswith("ELDEN-METAL-MFAIL:")]
         mclients = [l for l in lines if l.startswith("ELDEN-METAL-CLIENT:")]
         mtext = [l for l in lines if l.startswith("ELDEN-METAL-TEXT:")]
-        swaps = [l for l in lines if l.startswith("ELDEN-SWAP:")]
         vsync = [l for l in lines if l.startswith("ELDEN-VSYNC-IRQ: tick")]
 
         if dflip and dflip2 and direct:
@@ -637,31 +637,30 @@ class DailyDriverAudit:
             fence_over8 = int(kv_dir.get("fence-over-8ms", "0"))
             over8_pct = (100.0 * fence_over8 / fence_waits) if fence_waits else 0.0
 
-            # Compute swap GPU/latch/dt stats
-            gpu_us, flip_us, at_us = [], [], []
-            for s in swaps:
-                kv = parse_kv_pairs(s)
-                if "gpu" in kv and "at" in kv:
-                    gpu_us.append(int(kv["gpu"]))
-                    flip_us.append(int(kv["flip"]))
-                    at_us.append(int(kv["at"]))
-            dts = [at_us[i] - at_us[i - 1] for i in range(1, len(at_us)) if 0 < at_us[i] - at_us[i - 1] < 50000]
-            p50_gpu = int(statistics.median(gpu_us)) if gpu_us else 0
-            p95_gpu = int(sorted(gpu_us)[int(len(gpu_us) * 0.95)]) if gpu_us else 0
-            p50_dt = int(statistics.median(dts)) if dts else 0
-            hz = round(1_000_000.0 / p50_dt, 1) if p50_dt > 0 else 0.0
-
+            # Analyse all positive intervals in the measured gesture windows,
+            # deduplicating repeated reports by swap id. Never censor stalls.
+            motion = swap_metrics("\n".join(lines).encode())
+            pacing = motion_status(motion)
             ok = replays == 0 and overdue == 0 and copy_fail == 0 and map_fail == 0
-            status = "PASS" if (ok and over8_pct < 15.0) else ("WARN" if ok else "FAIL")
+            if not ok or pacing == "FAIL":
+                status = "FAIL"
+            elif pacing == "INCONCLUSIVE" or over8_pct >= 15.0:
+                status = "WARN"
+            else:
+                status = "PASS"
             self.add(
                 cat, "120hz_direct_flip_pacing", status,
                 f"direct={kv_df.get('direct')} replays={replays} overdue={overdue} "
                 f"over8ms={fence_over8}/{fence_waits} ({over8_pct:.1f}%) "
-                f"swap_gpu p50={p50_gpu}us p95={p95_gpu}us median_dt={p50_dt}us (~{hz} Hz)",
+                f"intervals={motion['intervals']} p95={motion['p95_us']}us p99={motion['p99_us']}us "
+                f"max={motion['max_us']}us effective_hz={motion['effective_hz']} "
+                f"hitches_50ms={motion['hitches_50ms']} evidence={pacing}",
                 severity="" if status == "PASS" else ("P0" if not ok else "P2"),
-                dflip=kv_df, dflip2=kv_df2, direct=kv_dir,
-                swap_count=len(swaps), p50_gpu_us=p50_gpu, p95_gpu_us=p95_gpu, median_dt_us=p50_dt, est_hz=hz,
+                dflip=kv_df, dflip2=kv_df2, direct=kv_dir, **motion,
             )
+
+        else:
+            self.add(cat, "120hz_direct_flip_pacing", "WARN", "Missing direct-flip telemetry; no pacing verdict", severity="P2")
 
         # GPU health from present-stats
         if perf:

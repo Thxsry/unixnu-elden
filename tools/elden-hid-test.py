@@ -27,6 +27,13 @@ def coordinate(value):
     return number
 
 
+def hold_duration(value):
+    number = coordinate(value)
+    if not 250 <= number <= 1500:
+        raise argparse.ArgumentTypeError('hold duration must be 250..1500 ms')
+    return number
+
+
 def positive_seconds(value):
     try:
         seconds = float(value)
@@ -136,6 +143,10 @@ def main():
             timing.add_argument('--rate-hz', type=int, choices=(120,),
                                 help='schedule swipe samples on absolute 120 Hz deadlines')
         subparser.set_defaults(fields=fields)
+    hold = actions.add_parser('hold', help='bounded stationary touch for gallery/long-press testing')
+    hold.add_argument('x',type=coordinate);hold.add_argument('y',type=coordinate)
+    hold.add_argument('duration',type=hold_duration,metavar='MS')
+    hold.set_defaults(fields=('x','y','duration'))
     key = actions.add_parser('key')
     key.add_argument('button', choices=('home', 'power', 'volup', 'voldown'))
     key.set_defaults(fields=('button',))

@@ -4,11 +4,11 @@
 #include <stdint.h>
 #include <string.h>
 
-enum class EldenInputKind { Tap, Swipe, Key };
+enum class EldenInputKind { Tap, Swipe, Key, Hold };
 
 struct EldenInputRequest {
     EldenInputKind kind;
-    uint16_t x1, y1, x2, y2;
+    uint16_t x1, y1, x2, y2, durationMs;
     uint8_t keyMask;
     uint8_t sampleMs;
     bool paced120;
@@ -41,6 +41,9 @@ inline bool eldenInputParse(const char *cursor, EldenInputRequest &out) {
     if (strncmp(cursor, "tap ", 4) == 0) {
         request.kind = EldenInputKind::Tap;
         cursor += 3;
+    } else if (strncmp(cursor, "hold ", 5) == 0) {
+        request.kind = EldenInputKind::Hold;
+        cursor += 4;
     } else if (strncmp(cursor, "swipe ", 6) == 0) {
         request.kind = EldenInputKind::Swipe;
         cursor += 5;
@@ -56,6 +59,9 @@ inline bool eldenInputParse(const char *cursor, EldenInputRequest &out) {
         if (!request.paced120)
             request.sampleMs = static_cast<uint8_t>(rate);
     }
+    if (request.kind == EldenInputKind::Hold &&
+        (!eldenInputCoordinate(cursor, request.durationMs) || request.durationMs < 250 || request.durationMs > 1500))
+        return false;
     if (*cursor) return false;
     out = request;
     return true;

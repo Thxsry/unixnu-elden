@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoUserClient.h"
+#include "NativeAdrenoPacing.h"
 #include "NativeAdrenoMeter.h"
 #include <IOKit/IOLib.h>
 #include <string.h>
@@ -698,10 +699,12 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
     }
     uint32_t fence=0,retry=0,retry_wait=0;
     used_=true;
-    const bool high_prio=effectiveHighPriority();
+    int32_t gpu_role=0;
+    const bool high_prio=effectiveHighPriority(&gpu_role);
     const uint64_t now_us=(clock && clock->now_us)?clock->now_us(clock->cookie):0;
     const IOReturn status=submit_->submit(vm_,buffers,request->buffer_count,queue_base_+static_cast<uint32_t>(request->queue),&fence,&retry,
-        context_,source_,high_prio,now_us,allow_throttle_,&retry_wait,allow_heavy_pace_,static_cast<uint32_t>(request->wait_fence));
+        context_,source_,high_prio,now_us,allow_throttle_,&retry_wait,allow_heavy_pace_,static_cast<uint32_t>(request->wait_fence),
+        NativeAdrenoPacing::focusedUiRole(gpu_role));
     if(status==NativeAdrenoSubmitRetry) {retry_fence_=retry;retry_wait_us_=retry_wait;}
     if(status)return status;
     reply->fence=fence;

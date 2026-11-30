@@ -42,6 +42,7 @@ Adreno830Board *gBoard;
 extern "C" volatile uint32_t native_adreno_io_coherent;   // NativeAdrenoVm
 extern "C" volatile uint32_t native_adreno_fence_ccu_flush;   // NativeAdrenoRing: framed fence CCU flush instead of invalidate
 extern "C" volatile uint32_t native_adreno_pool_stats[8];   // NativeAdrenoMemory: [0] mib [1] pooled [2] fallback [3] used [4] peak [5] scattered [6] spans [7] imp-spans
+extern "C" volatile uint64_t native_adreno_dyn_phase_stats[8];
 extern "C" volatile uint32_t native_adreno_dyn_stats[4];    // NativeAdrenoMemory: [0] allocs [1] spans [2] live MiB [3] peak MiB
 extern "C" volatile uint32_t native_adreno_dyn_mode;        // NativeAdrenoUserClient: 0 static, 1 dynamic, 2 hybrid
 extern "C" volatile uint32_t native_adreno_owned_coherent;  // NativeAdrenoUserClient: 1 enables OwnedCoherent when S8 reaches level 2
@@ -179,6 +180,11 @@ void fillBoard(Adreno830Board &board, uint32_t soc)
         if (experiment & 16) board.pool_mib = 1024;
         else if (experiment & 2) board.pool_mib = 512;
     }
+    // Optional hybrid hot-pool experiment; BestEffort falls back if the
+    // larger physically contiguous reservation is unavailable. Default 256.
+    const uint32_t chosenPoolMiB = readChosenU32("elden-a830-pool-mib", 0u);
+    if (native_adreno_dyn_mode == 2u && (chosenPoolMiB == 256u || chosenPoolMiB == 512u))
+        board.pool_mib = chosenPoolMiB;
     if (experiment & 4) board.smmu_actlr = 0x303;
     Adreno830KnobDefaults(&board.knobs);
     /* Phase 2C Wave 1a: default to A830ProfileNative (2: HWCG + OOB_GPU clear + full RBBM/SMMU fault IRQs),
@@ -207,6 +213,7 @@ void fillBoard(Adreno830Board &board, uint32_t soc)
         (readChosenU32("elden-pass-trace", 0u) ? 2u : 0u) |
         (rotDiag ? 4u : 0u) |
         (readChosenU32("elden-scanout-cover", 0u) ? 8u : 0u) |
+        (readChosenU32("elden-linear-gmem", 0u) ? 16u : 0u) |
         ((readChosenU32("elden-tu-debug", 0u) & 0xffffu) << 16);
     __atomic_store_n(&gEldenMetalFlags, metalFlags, __ATOMIC_RELEASE);
     if (rotDiag) printf("ELDEN-ROT-DIAG: enabled=1 metalFlags=0x%x\n", metalFlags);
@@ -370,6 +377,15 @@ extern "C" void elden_a830_perf_report(void)
         native_adreno_pool_stats[3], native_adreno_pool_stats[4], native_adreno_pool_stats[5],
         native_adreno_pool_stats[6], native_adreno_pool_stats[7],
         native_adreno_dyn_stats[0], native_adreno_dyn_stats[1], native_adreno_dyn_stats[2], native_adreno_dyn_stats[3]);
+    printf("ELDEN-A830-MEM-PHASE: n=%llu desc-us=%llu prep-us=%llu scan-us=%llu finish-us=%llu max-desc=%llu max-prep=%llu max-scan=%llu\n",
+        (unsigned long long)__atomic_load_n(&native_adreno_dyn_phase_stats[0],__ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&native_adreno_dyn_phase_stats[1],__ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&native_adreno_dyn_phase_stats[2],__ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&native_adreno_dyn_phase_stats[3],__ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&native_adreno_dyn_phase_stats[4],__ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&native_adreno_dyn_phase_stats[5],__ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&native_adreno_dyn_phase_stats[6],__ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&native_adreno_dyn_phase_stats[7],__ATOMIC_RELAXED));
     printf("ELDEN-A830-VM-TABLES: pages=%u/%u/%u/%u sw_cp=%u sw_cpu=%u vms=%u/%u/%u/%u err=0x%x/%u\n",
         native_adreno_table_pages[0], native_adreno_table_pages[1], native_adreno_table_pages[2], native_adreno_table_pages[3],
         native_adreno_table_switches[0], native_adreno_table_switches[1], native_adreno_table_switches[2],

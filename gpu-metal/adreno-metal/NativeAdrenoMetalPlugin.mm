@@ -178,7 +178,7 @@ static uint32_t chosenU32(const char *name) {
 static bool gTablePerfFirst;
 static void framesFirst(char *table, size_t size) {
     // In this order, each prefix's rows in the table's own order; the kernel keeps the first 64 rows, so the least needed go last.
-    static const char *const kFirst[] = {"SCV", "FG", "PT", "BK ", "PS ", "RM ", "ML ", "TH", "P0", "P1", "SR", "W ", "Wt ", "S c", "SA ", "G ", "H ", "J ", "K ", "Kb ",
+    static const char *const kFirst[] = {"FG", "PT", "EQ ", "MEM ", "MK", "TUC", "PE ", "IMT", "HSET", "SCV", "BK ", "PS ", "RM ", "ML ", "TH", "P0", "P1", "SR", "W ", "Wt ", "S c", "SA ", "G ", "H ", "J ", "K ", "Kb ",
                                          "T ", "VP ", "V ", "SD", "SC", "PR", "CM ", "FL ", "N ", "L ", "Lb ", "Lr ", "Lrb "};
     constexpr size_t kGroups = sizeof kFirst / sizeof kFirst[0];
     std::string groups[kGroups + 1];
@@ -648,6 +648,8 @@ static id deviceForPort(unsigned port) {
         // swap on the memory side (patches/mesa/turnip-gmem-memory-side-swap.patch). The RM row of the memory log counts both kinds;
         // tu-debug= (for instance gmem,nocb: every pass in tile memory, no concurrent binning) overrides this.
         // A7xx bins on BV while BR renders; Turnip retains its per-pass LRZ, query and hardware-binning checks.
+        // Opt-in selective GMEM experiment for padded, heavy compositor passes.
+        if (chosenU32("elden-linear-gmem") || (mFlags & 16u)) setenv("TU_LINEAR_SYSMEM", "3", 1);
         setenv("tu_allow_concurrent_binning", bootArgSet("tu-cb=0") || (tuBits & 0x10000) ? "false" : "true", 1);
         // A740 has the sampler's built-in border constants; custom colors retain Turnip's table route.
         setenv("tu_enable_fast_border_color_for_undefined_formats", bootArgSet("tu-fbc=0") ? "false" : "true", 1);

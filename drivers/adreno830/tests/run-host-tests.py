@@ -27,6 +27,7 @@ SUBMIT = CORE + ['NativeAdrenoVm.cpp', 'NativeAdrenoRing.cpp', 'NativeAdrenoSubm
 # name: (repository sources, extra host objects, pinned PASS line or None, note). Every other test_*.c/.cpp is discovered
 # (its "host-test:" line, else the sources named like it).
 KNOWN = {
+    'test_pacing': ([], [], 'PASS: visible GPU pacing limits, orientation, post-high window and idle expiry', ''),
     'test_memory': (['NativeAdrenoMemory.cpp'], [],
         'PASS: 18 allocation profiles, 16 allocation/cache/lifetime failure controls, 20 argument/CPU refusal controls', ''),
     'test_smmu_memory': (CORE, ['smmu'], 'PASS: 34 native allocator/table-pool bindings and 4 capacity/scatter/publication/'
