@@ -1,0 +1,320 @@
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index 3247292..5f3be37 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -827,8 +827,22 @@ tu_autotune::rp_key::rp_key(const struct tu_render_pass *pass,
+       *ptr++ = framebuffer->layers;
+ 
+       for (unsigned i = 0; i < pass->attachment_count; i++) {
++         const struct tu_image_view *iview = cmd->state.attachments[i];
++         const struct tu_image *img = iview->image;
++         uint64_t att_key;
++         if (!(img->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
++             img->mem && img->mem->lazy) {
++            /* Lazy/transient attachments have iova==0 in GMEM and a non-zero iova once backed
++             * by SYSMEM; normalize by (format, width, height) so both modes share one rp_history. */
++            att_key = (1ull << 63) |
++                      ((uint64_t)(uint32_t)img->vk.format << 32) |
++                      ((uint64_t)(img->vk.extent.width & 0xffffu) << 16) |
++                      (uint64_t)(img->vk.extent.height & 0xffffu);
++         } else {
++            att_key = img->iova + iview->view.offset;
++         }
+          packed_att_properties props = {
+-            .iova = cmd->state.attachments[i]->image->iova + cmd->state.attachments[i]->view.offset,
++            .iova = att_key,
+             .load = pass->attachments[i].load,
+             .store = pass->attachments[i].store,
+             .load_stencil = pass->attachments[i].load_stencil,
+@@ -947,6 +961,11 @@ template <typename T = double> class adaptive_average {
+       return (deviation < deviationThreshold) ? f : s + (f - s) * deviationThreshold;
+    }
+ 
++   bool empty() const noexcept
++   {
++      return slow.empty();
++   }
++
+    void clear() noexcept
+    {
+       slow.clear();
+@@ -961,7 +980,7 @@ template <typename T = double> class adaptive_average {
+ struct tu_autotune::rp_history {
+  private:
+    /* Amount of duration samples for profiling before we start averaging. */
+-   static constexpr uint32_t MIN_PROFILE_DURATION_COUNT = 5;
++   static constexpr uint32_t MIN_PROFILE_DURATION_COUNT = 2;
+ 
+    adaptive_average<uint64_t> sysmem_rp_average;
+    adaptive_average<uint64_t> gmem_rp_average;
+@@ -1166,8 +1185,12 @@ struct tu_autotune::rp_history {
+       }
+ 
+     public:
+-      render_mode get_optimal_mode(rp_history &history)
++      render_mode get_optimal_mode(rp_history &history, bool prefer_cold_sysmem = false)
+       {
++         if (prefer_cold_sysmem && history.sysmem_rp_average.empty()) {
++            at_log_profiled_h("cold linear sample, using SYSMEM", history.hash);
++            return render_mode::SYSMEM;
++         }
+          uint32_t l_sysmem_probability = sysmem_probability.load(std::memory_order_relaxed);
+          bool select_sysmem = (rand_xorshift128plus(seed) % PROBABILITY_MAX) < l_sysmem_probability;
+          render_mode mode = select_sysmem ? render_mode::SYSMEM : render_mode::GMEM;
+@@ -1318,8 +1341,11 @@ struct tu_autotune::rp_history {
+                preempt_optimize.update_gmem(*this, entry.get_max_tile_duration());
+          }
+ 
+-         if (at_config.is_enabled(algorithm::PROFILED) || at_config.is_enabled(algorithm::PROFILED_IMM)) {
+-            profiled.update(*this, at_config.is_enabled(algorithm::PROFILED_IMM));
++         if (at_config.is_enabled(algorithm::PROFILED) || at_config.is_enabled(algorithm::PROFILED_IMM) ||
++             entry_config.is_enabled(algorithm::PROFILED) || entry_config.is_enabled(algorithm::PROFILED_IMM)) {
++            profiled.update(*this,
++                            at_config.is_enabled(algorithm::PROFILED_IMM) ||
++                            entry_config.is_enabled(algorithm::PROFILED_IMM));
+          }
+       }
+    }
+@@ -1750,7 +1776,10 @@ tu_autotune::cmd_buf_ctx::generate_rp_key(const struct tu_render_pass *pass,
+ }
+ 
+ tu_autotune::render_mode
+-tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx, rp_key_opt key_opt)
++tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer,
++                              rp_ctx_t *rp_ctx,
++                              rp_key_opt key_opt,
++                              bool linear_cost_profile)
+ {
+    const struct tu_cmd_state *cmd_state = &cmd_buffer->state;
+    const struct tu_render_pass *pass = cmd_state->pass;
+@@ -1796,6 +1825,24 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+    if (key_opt && config.test(mod_flag::PREEMPT_OPTIMIZE))
+       latency_info = get_rp_latency_info(key_opt->hash, true);
+ 
++   if (!enabled || simultaneous_use)
++      return default_mode;
++
++   if (linear_cost_profile) {
++      bool simple_single_color = true;
++      for (uint32_t s = 0; s < pass->subpass_count; s++) {
++         const struct tu_subpass *sp = &pass->subpasses[s];
++         if (sp->color_count > 1 || sp->input_count > 0 ||
++             sp->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED ||
++             sp->samples > VK_SAMPLE_COUNT_1_BIT) {
++            simple_single_color = false;
++            break;
++         }
++      }
++      if (simple_single_color && rp_state->drawcall_count < 5)
++         return render_mode::SYSMEM;
++   }
++
+    /* These smaller RPs with few draws are too difficult to create a balanced hash for that can independently identify
+     * them while not being so unique to not properly identify them across CBs. They're generally insigificant outside of
+     * a few edge cases such as during deferred rendering G-buffer passes, as we don't have a good way to deal with those
+@@ -1803,12 +1850,10 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+     *
+     * Note: If we detect a small RP to be latency sensitive, we enable the autotuner for it anyway.
+     */
+-   bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && rp_state->drawcall_count < 5 &&
++   bool ignore_small_rp = !linear_cost_profile && !config.test(mod_flag::TUNE_SMALL) &&
++                          rp_state->drawcall_count < 5 &&
+                           (!latency_info || !latency_info->seen_latency_spike);
+ 
+-   if (!enabled || simultaneous_use)
+-      return default_mode;
+-
+    if (ignore_small_rp) {
+       /* Tiled multi-attachment, framebuffer-fetch (input), or depth/stencil passes with >=1 draw
+        * (e.g. compositor blurred glass/clip passes with 1-4 draws) benefit substantially from
+@@ -1831,8 +1876,10 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+     * However, certain options such as latency sensitive mode take precedence over any of the other autotuner options
+     * and we cannot do so in those cases.
+     */
+-   bool can_early_return = !config.test(mod_flag::PREEMPT_OPTIMIZE);
++   bool can_early_return = !linear_cost_profile && !config.test(mod_flag::PREEMPT_OPTIMIZE);
+    auto early_return_mode = [&]() -> std::optional<render_mode> {
++      if (linear_cost_profile)
++         return std::nullopt;
+       if ((config.test(mod_flag::BIG_GMEM) && rp_state->drawcall_count >= 10) ||
+           config.is_enabled(algorithm::PREFER_GMEM))
+          return render_mode::GMEM;
+@@ -1874,7 +1921,11 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+          history.preempt_optimize.mark_as_latency_sensitive();
+       }
+    }
+-   *rp_ctx = cb_ctx.attach_rp_entry(device, history, config, rp_state->drawcall_count);
++   config_t entry_config = linear_cost_profile
++      ? config_t(algorithm::PROFILED,
++                 config.test(mod_flag::PREEMPT_OPTIMIZE) ? (uint8_t) mod_flag::PREEMPT_OPTIMIZE : 0)
++      : config;
++   *rp_ctx = cb_ctx.attach_rp_entry(device, history, entry_config, rp_state->drawcall_count);
+ 
+    if (config.test(mod_flag::PREEMPT_OPTIMIZE) && history.preempt_optimize.is_latency_sensitive()) {
+       /* Try to mitigate the risk of high preemption latency by always using GMEM, which should break up any larger
+@@ -1890,10 +1941,10 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+       return *early_return_mode;
+    }
+ 
+-   if (config.is_enabled(algorithm::PROFILED) || config.is_enabled(algorithm::PROFILED_IMM))
+-      return history.profiled.get_optimal_mode(history);
++   if (entry_config.is_enabled(algorithm::PROFILED) || entry_config.is_enabled(algorithm::PROFILED_IMM))
++      return history.profiled.get_optimal_mode(history, linear_cost_profile);
+ 
+-   if (config.is_enabled(algorithm::BANDWIDTH))
++   if (entry_config.is_enabled(algorithm::BANDWIDTH))
+       return history.bandwidth.get_optimal_mode(history, cmd_state, pass, framebuffer, rp_state);
+ 
+    return default_mode;
+diff --git a/src/freedreno/vulkan/tu_autotune.h b/src/freedreno/vulkan/tu_autotune.h
+index 8bf231e..412c6a1 100644
+--- a/src/freedreno/vulkan/tu_autotune.h
++++ b/src/freedreno/vulkan/tu_autotune.h
+@@ -312,7 +312,10 @@ struct tu_autotune {
+    };
+ 
+    /* Note: For preemption latency tracking to work, key_opt from emit_preempt_latency_tracking_rp_hash() must be used. */
+-   render_mode get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx, rp_key_opt key_opt);
++   render_mode get_optimal_mode(struct tu_cmd_buffer *cmd_buffer,
++                                rp_ctx_t *rp_ctx,
++                                rp_key_opt key_opt,
++                                bool linear_cost_profile = false);
+ 
+    /* Returns the optimal tile size divisor for the given CB state. */
+    uint32_t get_tile_size_divisor(struct tu_cmd_buffer *cmd_buffer);
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 2fe868d..491f0cf 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -1470,32 +1470,43 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+       return true;
+    }
+ 
+-   /* A pass that renders to a linear colour image (the render server's imported IOSurfaces, which the display scans out) renders in
+-    * system memory, ahead of the transient rule below (its transient attachments are backed at the pass). On the compositor's main
+-    * pass (1520x2432, a linear loaded colour and two transients) GMEM took 1.39 ms a pass against 0.92 ms in system memory, and the
+-    * GMEM runs showed 33 transient (flicker) frames against 2 (Root-417 against Root-419, tum=s); tiled passes (the blur and material
+-    * passes) were 10-23% faster in GMEM and stay with the rules below. tum=g still renders it in GMEM (above).
+-    * Optional runtime A/B toggle: TU_LINEAR_SYSMEM=0 disables this rule without rebuilding Turnip (default: enabled). */
+-   static const bool linear_color_sysmem = []() {
+-      const char *v = getenv("TU_LINEAR_SYSMEM");
+-      return !v || strcmp(v, "0") != 0;
+-   }();
+-   static const bool linear_sysmem_all = []() {
++   /* TU_LINEAR_SYSMEM:
++    *   0 = disabled (legacy autotuner)
++    *   1 = legacy static heuristic (linear color -> SYSMEM unless heavy GMEM benefit)
++    *   2 = cost-based profiled autotune for padded linear color passes (default)
++    */
++   static const int linear_sysmem_mode = []() {
+       const char *v = getenv("TU_LINEAR_SYSMEM");
+-      return v && strcmp(v, "2") == 0;
++      if (!v || !*v)
++         return 2;
++      if (strcmp(v, "0") == 0)
++         return 0;
++      if (strcmp(v, "1") == 0)
++         return 1;
++      return 2;
+    }();
+-   static const bool is_compositor = []() {
+-      const char *name = getprogname();
+-      return name && strcmp(name, "backboardd") == 0;
+-   }();
+-   if (linear_color_sysmem) {
++
++   bool has_lazy = false;
++   uint64_t lazy_bytes = 0;
++   for (unsigned i = 0; i < cmd->state.pass->attachment_count; i++) {
++      const struct tu_image_view *iview = cmd->state.attachments[i];
++      if (iview && !(iview->image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
++          iview->image->mem && iview->image->mem->lazy) {
++         has_lazy = true;
++         lazy_bytes += iview->image->total_size;
++      }
++   }
++
++   bool padded_linear_autotune = false;
++   if (linear_sysmem_mode != 0) {
+       bool has_linear_color = false;
++      bool has_unpadded_linear_color = false;
+       bool has_heavy_gmem_benefit = false;
+       for (unsigned s = 0; s < cmd->state.pass->subpass_count; s++) {
+          const struct tu_subpass *subpass = &cmd->state.pass->subpasses[s];
+          if (subpass->samples > VK_SAMPLE_COUNT_1_BIT ||
+              subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED ||
+-             (!is_compositor && subpass->color_count >= 2)) {
++             subpass->color_count >= 2) {
+             has_heavy_gmem_benefit = true;
+          }
+          for (unsigned i = 0; i < subpass->color_count; i++) {
+@@ -1503,25 +1514,23 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+             const struct tu_image_view *iview = a != VK_ATTACHMENT_UNUSED ? cmd->state.attachments[a] : NULL;
+             if (iview && iview->image->layout[0].tile_mode == TILE6_LINEAR) {
+                has_linear_color = true;
++               if (tu_attachment_unpadded(cmd, iview))
++                  has_unpadded_linear_color = true;
+             }
+          }
+       }
+-      if (!is_compositor && !linear_sysmem_all) {
+-         for (unsigned i = 0; i < cmd->state.pass->attachment_count; i++) {
+-            const struct tu_image_view *iview = cmd->state.attachments[i];
+-            /* Keep memoryless/lazy attachments in 12 MiB GMEM permanently (even if an earlier
+-             * snapshot/split once backed mem->bo) so 46+ MiB RG32Float SDF passes never latch SYSMEM. */
+-            if (iview && !(iview->image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
+-                iview->image->mem && iview->image->mem->lazy) {
+-               has_heavy_gmem_benefit = true;
+-               break;
+-            }
++      if (linear_sysmem_mode == 2) {
++         if (has_unpadded_linear_color) {
++            cmd->state.rp.gmem_disable_reason = "Unpadded linear colour attachment";
++            return true;
+          }
+-      }
+-      /* Preserve compositor's Root-419 linear-scanout SYSMEM path (prevents portrait flicker),
+-       * while keeping non-compositor clients (MercuryPosterExtension, SpringBoard, apps) with
+-       * MSAA, depth/stencil, MRT, or memoryless transient attachments inside 12 MiB on-chip GMEM. */
+-      if (has_linear_color && (linear_sysmem_all || is_compositor || !has_heavy_gmem_benefit)) {
++         if (has_linear_color && cmd->state.rp.drawcall_count == 0) {
++            cmd->state.rp.gmem_disable_reason = "0-draw linear pass";
++            return true;
++         }
++         if (has_linear_color)
++            padded_linear_autotune = true;
++      } else if (has_linear_color && !has_heavy_gmem_benefit && !has_lazy) {
+          cmd->state.rp.gmem_disable_reason = "Linear colour attachment";
+          return true;
+       }
+@@ -1529,16 +1538,12 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+ 
+    /* An attachment in lazily allocated memory that has none yet (a transient attachment, Metal's memoryless texture) keeps none in
+     * GMEM rendering, where it lives in tile memory alone, while SYSMEM rendering makes its memory for good
+-    * (tu_allocate_transient_attachments). The autotuner's choice, SYSMEM by default for passes of few draws, is a matter of bandwidth,
+-    * which does not weigh the memory: a 3048x2032 RGBA16F attachment is 48 MiB. */
+-   /* tum=s (tu_sheng_render_mode) renders even those passes in system memory, backing their transient attachments at the
+-    * pass: the colour reference for the GMEM swap trace. */
++    * (tu_allocate_transient_attachments). Under padded_linear_autotune, keep large (>12 MiB) transients in GMEM while letting
++    * small transients compete on measured GPU time via CP_ALWAYS_ON_COUNTER. */
+    const bool strict_sysmem = sheng_mode == 's';
+-   for (unsigned i = 0; !(forced_sysmem && strict_sysmem) && i < cmd->state.pass->attachment_count; i++) {
+-      const struct tu_image_view *iview = cmd->state.attachments[i];
+-      if (iview && !(iview->image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) && iview->image->mem &&
+-          iview->image->mem->lazy)
+-         return false;
++   if (!(forced_sysmem && strict_sysmem) && has_lazy &&
++       (!padded_linear_autotune || lazy_bytes > (12u << 20))) {
++      return false;
+    }
+ 
+    if (forced_sysmem) {
+@@ -1547,7 +1552,7 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+    }
+ 
+    tu_autotune::render_mode optimal_mode =
+-      cmd->device->autotune->get_optimal_mode(cmd, rp_ctx, rp_key);
++      cmd->device->autotune->get_optimal_mode(cmd, rp_ctx, rp_key, padded_linear_autotune);
+    bool use_sysmem = optimal_mode == tu_autotune::render_mode::SYSMEM;
+    if (use_sysmem)
+       cmd->state.rp.gmem_disable_reason = "Autotune selected sysmem";

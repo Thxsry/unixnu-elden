@@ -48,7 +48,7 @@
       "mirror": "https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa",
       "commit": "85fda3b36405bcaea8bffc64aa4f2651dc90770d",
       "tree": "b72ff1eb2138026ed6aba524770899faabf7d7c8",
-      "local_delta": "gpu-metal/mesa-patches/ (49 patches, listed in adreno-compiler-inputs.json)"
+      "local_delta": "gpu-metal/mesa-patches/ (50 patches, listed in adreno-compiler-inputs.json)"
     },
     "NativeMetal": {
       "url": "https://github.com/UniXNU/NativeMetal.git",
