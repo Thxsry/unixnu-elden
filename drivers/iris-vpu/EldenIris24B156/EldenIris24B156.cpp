@@ -1582,7 +1582,10 @@ struct EldenIrisDecSession {
     bool drainAck = false;
     bool drainLast = false;
     bool drainReqPending = false;
-    uint64_t drainReplyId = 0u;
+    static constexpr uint32_t kMaxDrainReplies = 8u;
+    uint64_t drainReplyIds[kMaxDrainReplies] = {};
+    uint32_t drainReplyCount = 0u;
+    uint64_t drainGraceDeadline = 0u;
     uint64_t drainDeadline = 0u;
     bool pscPending = false;
     bool opscPending = false;
@@ -2243,6 +2246,8 @@ static int handleFirstPsc(EldenIrisDecSession *s)
     if (rc == 0) {
         IOLockLock(s->lock);
         s->outputStarted = true;
+        if (s->drainReqPending && !s->draining)
+            s->drainGraceDeadline = nowUs() + 80000ULL;
         thread_wakeup((event_t)&s->waitEv);
         IOLockUnlock(s->lock);
     }
@@ -2321,24 +2326,28 @@ static void irisSessionWorker(void *param, wait_result_t)
             }
         }
         const uint64_t now = nowUs();
-        bool anyInBusy = false;
-        for (uint32_t i = 0u; i < kNumInSlots; ++i) {
-            if (s->inSlots[i].inUse) { anyInBusy = true; break; }
-        }
-        const bool allEmitted = readyIdx < 0 && !popBs && !s->pendingBsHead && !anyInBusy &&
+        const bool allEmitted = readyIdx < 0 && !popBs && !s->pendingBsHead &&
                                 !doPsc && !s->draining && !s->pscPending && !s->opscPending &&
                                 s->framesSubmitted > 0u && s->framesEmitted >= s->framesSubmitted;
         bool startDrain = !doPsc && readyIdx < 0 && !popBs && !s->pendingBsHead && !allEmitted &&
                           s->drainReqPending && !s->draining &&
-                          !closing && !failed && (s->outputStarted || now >= s->drainDeadline);
+                          !closing && !failed &&
+                          ((s->outputStarted && now >= s->drainGraceDeadline) || now >= s->drainDeadline);
         bool finishDrain = readyIdx < 0 && s->drainReqPending &&
                            (closing || failed || allEmitted ||
-                            (s->draining && (s->drainLast || now >= s->drainDeadline)));
-        uint64_t finishDrainReplyId = 0u;
+                            (s->draining && (s->drainLast || now >= s->drainDeadline ||
+                                             (!s->pendingBsHead && s->framesEmitted >= s->framesSubmitted))));
+        uint64_t finishDrainReplies[EldenIrisDecSession::kMaxDrainReplies] = {};
+        uint32_t finishDrainReplyCount = 0u;
         bool finishDrainResume = false;
         if (finishDrain) {
-            finishDrainReplyId = s->drainReplyId;
-            finishDrainResume = s->draining && s->drainAck && !failed && !closing;
+            finishDrainReplyCount = s->drainReplyCount;
+            if (finishDrainReplyCount > EldenIrisDecSession::kMaxDrainReplies)
+                finishDrainReplyCount = EldenIrisDecSession::kMaxDrainReplies;
+            for (uint32_t r = 0u; r < finishDrainReplyCount; ++r)
+                finishDrainReplies[r] = s->drainReplyIds[r];
+            s->drainReplyCount = 0u;
+            finishDrainResume = s->draining && !failed && !closing;
             s->draining = false;
             s->drainReqPending = false;
         }
@@ -2346,6 +2355,7 @@ static void irisSessionWorker(void *param, wait_result_t)
             s->draining = true;
             s->drainAck = false;
             s->drainLast = false;
+            s->drainDeadline = now + 300000ULL;
         }
         if (closing && readyIdx < 0 && !finishDrain && !toFree.desc) {
             s->workerExited = true;
@@ -2445,6 +2455,8 @@ static void irisSessionWorker(void *param, wait_result_t)
                 s->framesEmitted++;
                 s->lastEmittedFrameId = frameId;
                 s->lastEmittedValid = true;
+                if (s->drainReqPending && !s->draining)
+                    s->drainGraceDeadline = nowUs() + 80000ULL;
                 const uint64_t em = s->framesEmitted;
                 thread_wakeup((event_t)&s->waitEv);
                 IOLockUnlock(s->lock);
@@ -2503,6 +2515,12 @@ static void irisSessionWorker(void *param, wait_result_t)
                                       IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32,
                                       &resumePay, sizeof(resumePay));
             }
+            /* Reply to all waiting 'dfin' callers BEFORE replenishing output slots so the guest
+             * decoder queue is unblocked immediately and cannot deadlock against 'Dbuf'. */
+            if (s->cbs.drain_done) {
+                for (uint32_t r = 0u; r < finishDrainReplyCount; ++r)
+                    s->cbs.drain_done(s->cbCtx, finishDrainReplies[r], 0);
+            }
             /* Replenish any output slots that were left inactive during drain! */
             if (!closing && !failed && s->outputStarted) {
                 for (uint32_t idx = 0; idx < s->numOutSlots; ++idx) {
@@ -2519,8 +2537,6 @@ static void irisSessionWorker(void *param, wait_result_t)
                     }
                 }
             }
-            if (s->cbs.drain_done)
-                s->cbs.drain_done(s->cbCtx, finishDrainReplyId, 0);
         }
     }
 }
@@ -3841,18 +3857,24 @@ extern "C" int elden_iris_dec_drain(EldenIrisDecSession *s, uint64_t reply_id)
         IOLockUnlock(s->lock);
         return 1; /* Nothing to drain: never send HFI_CMD_DRAIN to an empty session! */
     }
-    bool anyInFlight = (s->pendingBsCount > 0u) || s->draining || s->pscPending || s->opscPending;
-    for (uint32_t i = 0u; !anyInFlight && i < kNumInSlots; ++i)
-        if (s->inSlots[i].inUse) anyInFlight = true;
-    for (uint32_t i = 0u; !anyInFlight && i < s->numOutSlots; ++i)
-        if (s->outSlots[i].readyToEmit) anyInFlight = true;
-    if (!anyInFlight && s->framesEmitted >= s->framesSubmitted) {
+    bool anyOutputPending = (s->pendingBsCount > 0u) || s->draining || s->pscPending || s->opscPending;
+    for (uint32_t i = 0u; !anyOutputPending && i < s->numOutSlots; ++i)
+        if (s->outSlots[i].readyToEmit) anyOutputPending = true;
+    if (!anyOutputPending && s->framesEmitted >= s->framesSubmitted) {
         IOLockUnlock(s->lock);
         return 1; /* All submitted frames already emitted: skip redundant HFI_CMD_DRAIN/RESUME! */
     }
-    s->drainReqPending = true;
-    s->drainReplyId = reply_id;
-    s->drainDeadline = nowUs() + 2000000ULL;
+    if (s->drainReplyCount >= EldenIrisDecSession::kMaxDrainReplies) {
+        IOLockUnlock(s->lock);
+        return 1;
+    }
+    s->drainReplyIds[s->drainReplyCount++] = reply_id;
+    if (!s->drainReqPending) {
+        const uint64_t now = nowUs();
+        s->drainReqPending = true;
+        s->drainGraceDeadline = now + 80000ULL;
+        s->drainDeadline = now + 500000ULL;
+    }
     thread_wakeup((event_t)&s->workerEv);
     IOLockUnlock(s->lock);
     return 0; /* Deferred: irisSessionWorker will call cbs.drain_done() after drain + 'Demt'. */
