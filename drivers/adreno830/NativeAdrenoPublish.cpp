@@ -43,6 +43,8 @@ extern "C" uint32_t elden_rot_diag_enabled(void);
 extern "C" uint32_t elden_metal_flags(void);
 extern "C" uint32_t adreno830_dcvs_touch_active(void);
 extern "C" uint32_t adreno830_dcvs_orient_active(void);
+extern "C" OSObject *native_legacy_surface_lookup(OSObject *root,uint32_t surface_id,task_t task);
+extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *surface);
 extern "C" int snprintf(char *,size_t,const char *,...) __attribute__((format(printf,3,4)));
 /* The plugin's telemetry table (rows of text the Metal bridge keeps), sent as markers: 0xC000|row starts a row, 0x8000|(a<<7)|b appends two characters. */
 extern "C" {char native_adreno_metal_rows[64][96];volatile uint32_t native_adreno_metal_rows_seq;}
@@ -337,10 +339,12 @@ class AGXDeviceUserClient : public IOUserClient {
                NativeAdrenoUserClient::isInteractiveUi(gpu_role,__atomic_load_n(&fg_prio_,__ATOMIC_ACQUIRE)) ||
                (__atomic_load_n(&ever_high_prio_,__ATOMIC_ACQUIRE)!=0u);
     }
-    IOReturn submit(const void *input,size_t input_size,void *output,size_t output_size);
+    IOReturn submit(const void *input,size_t input_size,void *output,size_t output_size,
+        const NativeAdrenoAbiSurfaceAccess *surfaces=nullptr,uint32_t surface_count=0);
     IOReturn allocBo(const void *input,size_t input_size,void *output,size_t output_size);
     IOReturn freeBo(const void *input,size_t input_size,void *output,size_t output_size);
     IOReturn importBo(const void *input,size_t input_size,void *output,size_t output_size);
+    IOReturn associateBoSurface(const void *input,size_t input_size,size_t output_size);
     IOReturn setPriority(const void *input,size_t input_size,void *output,size_t output_size);
     uint64_t allocSyncHandleLocked(NativeAdrenoSyncObj *obj);
     NativeAdrenoSyncObj *lookupSyncLocked(uint64_t handle,unsigned *out_idx=nullptr);
@@ -350,7 +354,8 @@ class AGXDeviceUserClient : public IOUserClient {
     IOReturn syncImport(const void *input,size_t input_size,void *output,size_t output_size);
     IOReturn syncWait(const void *input,size_t input_size,void *output,size_t output_size);
     IOReturn syncSignal(const void *input,size_t input_size,void *output,size_t output_size);
-    IOReturn submitSync(const void *input,size_t input_size,void *output,size_t output_size);
+    IOReturn submitSync(const void *input,size_t input_size,void *output,size_t output_size,bool with_surface=false);
+    uint32_t surfaceAssociations_=0;
 public:
     void setHandoffOnly(task_t task) {
         task_reference(task);
@@ -780,6 +785,7 @@ IOReturn AGXDeviceUserClient::clientClose()
     if(lock_) {
         IOLockLock(lock_);
         closing_=true;
+        while(surfaceAssociations_)IOLockSleep(lock_,&surfaceAssociations_,THREAD_UNINT);
         if(live_) {
             box_->releaseSyncs();
             const uint64_t peak=box_->core.windowPeak();
@@ -967,6 +973,12 @@ IOReturn AGXDeviceUserClient::locked(uint32_t method,const void *input,size_t in
     const uint64_t t1=trace?nowUs():0;
     const IOReturn status=live_?box_->core.dispatch(method,input,input_size,output,output_size,&g.clock):kIOReturnNotReady;
     IOLockUnlock(lock_);
+    if(method==NativeAdrenoMethodQuery && !status && !kernel_ && output && output_size==sizeof(NativeAdrenoAbiParams)) {
+        NativeAdrenoAbiParams params{};
+        memcpy(&params,output,sizeof(params));
+        params.flags|=NativeAdrenoParamsSurfaceAssociation|NativeAdrenoParamsSurfaceSubmit|NativeAdrenoParamsSurfaceBatch;
+        memcpy(output,&params,sizeof(params));
+    }
     if(trace) {
         const uint64_t t2=nowUs();
         if(t2>=t0 && (t2-t0)>=50000u) {
@@ -1028,7 +1040,8 @@ IOReturn AGXDeviceUserClient::waitFence(const void *input,size_t input_size,void
 /* Submit (ARCHITECTURE 5.4): the core's submission under the connection lock; a caller with nothing in flight whose submission finds the
  * ring full (or the ring halted by a recovery) is never told Busy at once: the connection lock is dropped, the thread sleeps on the
  * fence that frees room (in the ring's completion wait), and the submission is made again, for at most 200 ms. */
-IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *output,size_t output_size)
+IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *output,size_t output_size,
+    const NativeAdrenoAbiSurfaceAccess *surfaces,uint32_t surface_count)
 {
     static uint32_t sampled;
     const bool sample=!(__atomic_fetch_add(&sampled,1,__ATOMIC_RELAXED)&255);
@@ -1082,11 +1095,28 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
                 const bool allow_throttle=!high_prio && (nowUs()-submit_began<throttle_limit_us);
                 lockMetered(lock_,Adreno830WaitConnection);
                 if(live_ && !closing_) {
-                    box_->core.setAllowThrottle(allow_throttle);
-                    box_->core.setAllowHeavyPace(!focal_ui);
-                    result=box_->core.dispatch(NativeAdrenoMethodSubmit,input,input_size,output,output_size,&g.clock);
-                    box_->core.setAllowHeavyPace(true);
-                    box_->core.setAllowThrottle(true);
+                    if(!input || input_size!=sizeof(NativeAdrenoAbiSubmit) ||
+                       !output || output_size!=sizeof(NativeAdrenoAbiSubmitReply)) {
+                        result=kIOReturnBadArgument;
+                    } else {
+                        NativeAdrenoSubmitSurface resolved[NativeAdrenoSubmitMaxSurfaces]{};
+                        uint32_t resolved_count=0;
+                        result=(surfaces && surface_count)
+                            ?box_->core.resolveSubmitSurfaces(surfaces,surface_count,resolved,&resolved_count)
+                            :kIOReturnSuccess;
+                        if(result==kIOReturnSuccess) {
+                            box_->core.setAllowThrottle(allow_throttle);
+                            box_->core.setAllowHeavyPace(!focal_ui);
+                            NativeAdrenoAbiSubmitReply rep{};
+                            result=box_->core.submit(static_cast<const NativeAdrenoAbiSubmit *>(input),
+                                &rep,&g.clock,resolved_count?resolved:nullptr,resolved_count);
+                            if(result==kIOReturnSuccess)memcpy(output,&rep,sizeof(rep));
+                            box_->core.setAllowHeavyPace(true);
+                            box_->core.setAllowThrottle(true);
+                        }
+                    }
+                    if(result!=NativeAdrenoSubmitRetry)
+                        NativeAdrenoUserClient::noteMethodStat(NativeAdrenoMethodSubmit,result);
                 }
                 if(result==kIOReturnSuccess && output && output_size==sizeof(NativeAdrenoAbiSubmitReply)) {
                     NativeAdrenoAbiSubmitReply rep{};
@@ -1418,6 +1448,46 @@ IOReturn AGXDeviceUserClient::importBo(const void *input,size_t input_size,void 
     if(!status)memcpy(output,&reply,sizeof(reply));
     return status;
 }
+IOReturn AGXDeviceUserClient::associateBoSurface(const void *input,size_t input_size,size_t output_size)
+{
+    noteCall(NativeAdrenoMethodBoAssociateSurface);
+    NativeAdrenoAbiBoAssociateSurface request{};
+    if(!input || input_size!=sizeof(request) || output_size)return kIOReturnBadArgument;
+    memcpy(&request,input,sizeof(request));
+    if(!request.handle || !request.surface_id || request.reserved)return kIOReturnBadArgument;
+    if(kernel_)return kIOReturnUnsupported;
+    const task_t task=current_task();
+    if(!lock_ || !task || task==kernel_task)return kIOReturnNotReady;
+    OSDictionary *match=IOService::serviceMatching("IOSurfaceRoot");
+    if(!match)return kIOReturnNoMemory;
+    IOService *root=IOService::copyMatchingService(match);
+    match->release();
+    if(!root)return kIOReturnNotReady;
+    OSObject *surface=native_legacy_surface_lookup(root,request.surface_id,task);
+    root->release();
+    if(!surface)return kIOReturnNotPermitted;
+    IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+    IOReturn status=memory?memory->prepare():kIOReturnNotReady;
+    if(status) {surface->release();return status;}
+    const NativeAdrenoMemory *bo=nullptr;
+    lockMetered(lock_,Adreno830WaitConnection);
+    status=(live_ && !closing_)?box_->core.beginSurfaceAssociation(request.handle,&bo):kIOReturnNotReady;
+    if(!status)++surfaceAssociations_;
+    IOLockUnlock(lock_);
+    if(!status) {
+        const bool matches=NativeAdrenoUserClient::matchesSurfaceBacking(*bo,memory);
+        lockMetered(lock_,Adreno830WaitConnection);
+        if(closing_)status=kIOReturnNotReady;
+        else if(!matches)status=kIOReturnBadArgument;
+        const IOReturn finished=box_->core.finishSurfaceAssociation(request.handle,status?0u:request.surface_id);
+        if(!status)status=finished;
+        if(!--surfaceAssociations_ && closing_)IOLockWakeup(lock_,&surfaceAssociations_,false);
+        IOLockUnlock(lock_);
+    }
+    memory->complete();
+    surface->release();
+    return status;
+}
 uint64_t AGXDeviceUserClient::allocSyncHandleLocked(NativeAdrenoSyncObj *obj)
 {
     if(!box_ || !obj)return 0;
@@ -1640,13 +1710,32 @@ IOReturn AGXDeviceUserClient::syncSignal(const void *input,size_t input_size,voi
     if(status==kIOReturnSuccess)fence->poke();
     return status;
 }
-IOReturn AGXDeviceUserClient::submitSync(const void *input,size_t input_size,void *output,size_t output_size)
+IOReturn AGXDeviceUserClient::submitSync(const void *input,size_t input_size,void *output,size_t output_size,bool with_surface)
 {
     const NativeAdrenoCallTimer timer(&g.clock,Adreno830CallSubmit);
-    noteCall(NativeAdrenoMethodSubmitSync);
-    if(!input || input_size!=sizeof(NativeAdrenoAbiSubmitSync) || !output || output_size!=sizeof(NativeAdrenoAbiSubmitReply))
-        return kIOReturnBadArgument;
-    const auto *req=static_cast<const NativeAdrenoAbiSubmitSync *>(input);
+    noteCall(with_surface?NativeAdrenoMethodSubmitSurface:NativeAdrenoMethodSubmitSync);
+    if(!input || !output || output_size!=sizeof(NativeAdrenoAbiSubmitReply))return kIOReturnBadArgument;
+    const NativeAdrenoAbiSubmitSync *req=nullptr;
+    const NativeAdrenoAbiSurfaceAccess *surfaces=nullptr;
+    uint32_t surface_count=0;
+    if(!with_surface) {
+        if(input_size!=sizeof(NativeAdrenoAbiSubmitSync))return kIOReturnBadArgument;
+        req=static_cast<const NativeAdrenoAbiSubmitSync *>(input);
+    } else {
+        if(kernel_)return kIOReturnUnsupported;
+        if(input_size==sizeof(NativeAdrenoAbiSubmitSurface)) {
+            const auto *s=static_cast<const NativeAdrenoAbiSubmitSurface *>(input);
+            req=&s->batch;surfaces=&s->surface;surface_count=1u;
+        } else if(input_size==sizeof(NativeAdrenoAbiSubmitSurfaceBatch)) {
+            const auto *b=static_cast<const NativeAdrenoAbiSubmitSurfaceBatch *>(input);
+            if(b->reserved || !b->access_count || b->access_count>NativeAdrenoAbiMaxSurfaceAccesses)
+                return kIOReturnBadArgument;
+            req=&b->batch;surfaces=b->accesses;surface_count=b->access_count;
+        } else {
+            return kIOReturnBadArgument;
+        }
+        if(req->flags & NativeAdrenoSubmitSyncNoWork)return kIOReturnBadArgument;
+    }
     if(req->signal_count>NativeAdrenoAbiMaxSyncPoints || (req->flags & ~static_cast<uint32_t>(NativeAdrenoSubmitSyncNoWork)))
         return kIOReturnBadArgument;
     A830Fence *fence=A830Fence::instance();
@@ -1694,7 +1783,7 @@ IOReturn AGXDeviceUserClient::submitSync(const void *input,size_t input_size,voi
                 (void)objs[i]->signalHost(req->signals[i].value,compNow);
         }
     } else {
-        status=submit(&req->submit,sizeof(req->submit),&subReply,sizeof(subReply));
+        status=submit(&req->submit,sizeof(req->submit),&subReply,sizeof(subReply),surfaces,surface_count);
         if(status==kIOReturnSuccess) {
             const uint64_t compNow=fence->completedPair();
             const uint32_t seq=static_cast<uint32_t>(subReply.fence);
@@ -1836,7 +1925,9 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
     if(method==NativeAdrenoMethodSyncImport)return syncImport(input,input_size,output,output_size);
     if(method==NativeAdrenoMethodSyncWait)return syncWait(input,input_size,output,output_size);
     if(method==NativeAdrenoMethodSyncSignal)return syncSignal(input,input_size,output,output_size);
-    if(method==NativeAdrenoMethodSubmitSync)return submitSync(input,input_size,output,output_size);
+    if(method==NativeAdrenoMethodSubmitSync)return submitSync(input,input_size,output,output_size,false);
+    if(method==NativeAdrenoMethodBoAssociateSurface)return associateBoSurface(input,input_size,output_size);
+    if(method==NativeAdrenoMethodSubmitSurface)return submitSync(input,input_size,output,output_size,true);
     return runCore(this,method,input,input_size,output,output_size);
 }
 IOReturn AGXDeviceUserClient::action(OSObject *target,void *,IOExternalMethodArguments *arguments)
@@ -1875,7 +1966,9 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
         {&action,0,sizeof(NativeAdrenoAbiSyncPort),0,sizeof(NativeAdrenoAbiSyncHandle)},
         {&action,0,sizeof(NativeAdrenoAbiSyncWait),0,sizeof(NativeAdrenoAbiSyncWaitReply)},
         {&action,0,sizeof(NativeAdrenoAbiSyncPoint),0,0},
-        {&action,0,sizeof(NativeAdrenoAbiSubmitSync),0,sizeof(NativeAdrenoAbiSubmitReply)}};
+        {&action,0,sizeof(NativeAdrenoAbiSubmitSync),0,sizeof(NativeAdrenoAbiSubmitReply)},
+        {&action,0,sizeof(NativeAdrenoAbiBoAssociateSurface),0,0},
+        {&action,0,kIOUCVariableStructureSize,0,sizeof(NativeAdrenoAbiSubmitReply)}};
     native_adreno_metal_diag.ext_entries=native_adreno_metal_diag.ext_entries+1;
     if(selector<256)native_adreno_metal_diag.sel_bits[selector>>5]|=1u<<(selector&31);
     /* Tunnel. The sandbox resolves a filter policy for this class at open time and then admits only the selectors its profile lists,

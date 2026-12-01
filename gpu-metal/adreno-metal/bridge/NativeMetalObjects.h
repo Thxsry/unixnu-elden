@@ -158,6 +158,8 @@ void nmb_buffer_release(NmbBuffer *);
 /* The CPU pointer and the GPU address are the buffer's for its life: once either is handed out the buffer is never discarded. */
 void *nmb_buffer_contents(const NmbBuffer *);
 bool nmb_buffer_imported_by_pointer(const NmbBuffer *);
+bool nmb_buffer_associate_surface(const NmbBuffer *, uint32_t surface_id,
+                                  bool (*associate)(uint64_t memory, uint64_t bytes, uint32_t surface_id));
 uint64_t nmb_buffer_length(const NmbBuffer *);
 uint64_t nmb_buffer_gpu_address(const NmbBuffer *);
 /* A command buffer names the resource from the hold until the unhold (its completion, or its release without a commit): the

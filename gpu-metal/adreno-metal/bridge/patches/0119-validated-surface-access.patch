@@ -1,0 +1,295 @@
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -1542,6 +1542,8 @@
+     /// counted in `WorkCounts::host_imports_read_apart` and the gauge of each reason while it
+     /// lives.
+     read_apart: AtomicU16,
++    /// The Darwin backend verified this shared host import as an IOSurface.
++    native_surface: AtomicBool,
+     /// Why the device never releases it while idle, for an import it keeps: counted in that
+     /// reason's `WorkCounts` gauge while it lives. `None` for a releasable one.
+     kept_because: Option<KeptBecause>,
+@@ -1753,6 +1755,7 @@
+             lying: AtomicUsize::new(0),
+             inside: AtomicUsize::new(0),
+             read_apart: AtomicU16::new(0),
++            native_surface: AtomicBool::new(false),
+             kept_because: because,
+             unlisted: AtomicBool::new(unlisted),
+             kept: Mutex::new(None),
+@@ -1781,6 +1784,7 @@
+             lying: AtomicUsize::new(0),
+             inside: AtomicUsize::new(0),
+             read_apart: AtomicU16::new(0),
++            native_surface: AtomicBool::new(false),
+             kept_because: None,
+             unlisted: AtomicBool::new(false),
+             kept: Mutex::new(None),
+@@ -5436,6 +5440,36 @@
+         }
+     }
+
++    /// Associate this buffer's live host import and its aliases with an IOSurface.
++    pub(super) fn associate_native_host_surface(
++        &self,
++        associate: impl FnOnce(crate::VkHostMemory) -> bool,
++    ) -> bool {
++        let _held = self.held_parts();
++        let Some(cell) = self.host_cell() else {
++            return false;
++        };
++        let Lying::In(pages) = cell.lying() else {
++            return false;
++        };
++        if !pages.in_import(0).is_some_and(associate) {
++            return false;
++        }
++        pages.import.native_surface.store(true, Ordering::Release);
++        true
++    }
++
++    /// The already-pinned IOSurface import named by the recorded uses of this buffer.
++    pub(super) fn native_surface_memory(&self) -> Option<crate::VkHostMemory> {
++        let Lying::In(pages) = self.host_cell()?.lying() else {
++            return None;
++        };
++        if !pages.import.native_surface.load(Ordering::Acquire) {
++            return None;
++        }
++        pages.in_import(0)
++    }
++
+     /// The hold on the host pages the buffer's bytes lie in: a no-copy buffer's own, a buffer
+     /// of a no-copy heap its heap's buffer's; `None` for bytes of the runtime's memory or of the
+     /// caller's `VkBuffer`.
+diff --git a/crates/metal2vulkan-runtime/src/interop.rs b/crates/metal2vulkan-runtime/src/interop.rs
+--- a/crates/metal2vulkan-runtime/src/interop.rs
++++ b/crates/metal2vulkan-runtime/src/interop.rs
+@@ -284,6 +284,13 @@
+         self.host_memory_at(0)
+     }
+
++    /// Records a driver-verified IOSurface association on the shared host import.
++    #[doc(hidden)]
++    pub fn associate_vk_host_surface(&self, f: impl FnOnce(u64, u64, u64) -> bool) -> bool {
++        use ash::vk::Handle;
++        self.associate_native_host_surface(|host| f(host.memory.as_raw(), host.offset, host.size))
++    }
++
+     /// Calls a driver interop hook while retaining this buffer's imported memory generation.
+     #[doc(hidden)]
+     pub fn with_vk_host_memory_handle<R>(&self, f: impl FnOnce(u64, u64, u64) -> R) -> Option<R> {
+diff --git a/crates/metal2vulkan-runtime/src/used_resources.rs b/crates/metal2vulkan-runtime/src/used_resources.rs
+--- a/crates/metal2vulkan-runtime/src/used_resources.rs
++++ b/crates/metal2vulkan-runtime/src/used_resources.rs
+@@ -396,6 +396,14 @@
+         (registry.owners.get(&key)).map(|(owner, id, made)| (owner.clone(), *id, *made))
+     }
+
++    /// The buffer whose bytes this use names, including texture aliases over it.
++    pub(super) fn buffer_for_use(&self, key: ResourceKey) -> Option<Buffer> {
++        match self.entry(key)?.0 {
++            Owner::Buffer(buffer, _) => buffer.upgrade(),
++            Owner::Texture(_) | Owner::Heap(_) => None,
++        }
++    }
++
+     /// The identity of what owns the memory under `key`, while it lives.
+     pub(super) fn id_of(&self, key: ResourceKey) -> Option<ObjectId> {
+         let registry = lock(&self.inner);
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+--- a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+@@ -56,6 +56,7 @@
+ mod stall;
+ mod storage_form;
+ mod submit;
++mod surface_access;
+ #[cfg(unix)]
+ mod sync_file;
+
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+--- a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+@@ -227,6 +227,7 @@
+ use super::group::{After, Alone, GroupEnd, InfoParts};
+ use super::hang;
+ use super::kept_barriers::{KeptBarriers, SlotStamps};
++use super::surface_access::{enabled as surface_access_enabled, SurfaceAccesses};
+ use super::{lock, recording_error, submission_error, CommandBufferShared, State};
+ use crate::deferred::Deferred;
+ use crate::encoder::{count_shadow_copies, OverwriteBy, Recorded, RecordedSegment};
+@@ -913,6 +914,12 @@
+                 batches.push(Footprint::of(entry.iter().chain(summaries).chain(&exit)));
+             }
+         }
++        let surface_accesses = surface_access_enabled().then(|| {
++            SurfaceAccesses::from_summaries(
++                &shared.owners,
++                entry.iter().chain(summaries.clone()).chain(&exit),
++            )
++        });
+         let plan = scheduler
+             .tracker
+             .plan(entry.iter().chain(summaries).chain(&exit), at);
+@@ -1448,8 +1455,7 @@
+             (false, true) => {}
+             (false, false) => infos.push(second),
+         }
+-        let submits = &infos[..];
+-        let buffers = (submits.iter())
++        let buffers = (infos.iter())
+             .map(|info| info.command_buffer_count as usize)
+             .sum();
+         crate::stage_trace::mark(
+@@ -1480,6 +1486,14 @@
+             && !first_work.has_staged()
+             && filled.is_none()
+             && images.is_empty();
++        let surface_info = surface_accesses
++            .as_ref()
++            .filter(|_| !grouped && !scheduler.group.holds() && infos.len() == 1)
++            .and_then(|accesses| accesses.submit_info(&infos[0]));
++        if let Some(info) = &surface_info {
++            infos[0].p_next = std::ptr::from_ref(info).cast();
++        }
++        let submits = &infos[..];
+         // What the batch's submission carries, to its value, from here: the device's pending
+         // audit's (`pending_audit.rs`), where it is on.
+         let carried = (shared.queues[queue].timeline, at.value);
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/surface_access.rs b/crates/metal2vulkan-runtime/src/command_buffer/surface_access.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/command_buffer/surface_access.rs
+@@ -0,0 +1,130 @@
++//! Which shareable IOSurfaces a direct Vulkan work batch reads or writes.
++
++use crate::resource::ResourceKey;
++use crate::tracker::{Summary, UseRange};
++use crate::used_resources::Owners;
++use ash::vk::{self, Handle};
++use std::ffi::c_void;
++use std::sync::OnceLock;
++
++const MAX_ACCESSES: usize = 16;
++const READ: u32 = 1;
++const WRITE: u32 = 2;
++
++#[repr(C)]
++#[derive(Clone, Copy, Default)]
++struct SurfaceAccess {
++    memory: u64,
++    offset: u64,
++    bytes: u64,
++    access: u32,
++    reserved: u32,
++}
++
++const _: () = assert!(size_of::<SurfaceAccess>() == 32);
++
++// Copied into the patched ICD's vk_queue_submit before vkQueueSubmit returns.
++#[repr(C)]
++pub(super) struct SurfaceSubmitInfo {
++    s_type: vk::StructureType,
++    p_next: *const c_void,
++    count: u32,
++    reserved: u32,
++    entries: *const SurfaceAccess,
++}
++
++#[derive(Default)]
++pub(super) struct SurfaceAccesses {
++    entries: [SurfaceAccess; MAX_ACCESSES],
++    count: usize,
++    overflow: bool,
++}
++
++pub(super) fn enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    cfg!(target_vendor = "apple")
++        && *ENABLED.get_or_init(|| {
++            std::env::var_os("NATIVE_METAL_SURFACE_ACCESS_CARRIER").is_some_and(|value| value == "1")
++        })
++}
++
++impl SurfaceAccesses {
++    pub(super) fn from_summaries<'a>(
++        owners: &Owners,
++        summaries: impl IntoIterator<Item = &'a Summary<ResourceKey>>,
++    ) -> Self {
++        let mut accesses = Self::default();
++        for used in summaries.into_iter().flat_map(Summary::uses) {
++            let access = if !used.write.is_empty() {
++                WRITE
++            } else if !used.read.is_empty() {
++                READ
++            } else {
++                continue;
++            };
++            let Some(buffer) = owners.buffer_for_use(used.key) else {
++                continue;
++            };
++            let Some(host) = buffer.native_surface_memory() else {
++                continue;
++            };
++            let length = buffer.length().min(host.size);
++            let range = match &used.range {
++                UseRange::Bytes(range) => range.clone(),
++                UseRange::Image { place, .. } => place.range().unwrap_or(0..length),
++            };
++            let end = range.end.min(length);
++            if range.start >= end {
++                continue;
++            }
++            let Some(offset) = host.offset.checked_add(range.start) else {
++                continue;
++            };
++            accesses.add(host.memory.as_raw(), offset, end - range.start, access);
++            if accesses.overflow {
++                break;
++            }
++        }
++        accesses
++    }
++
++    fn add(&mut self, memory: u64, offset: u64, bytes: u64, access: u32) {
++        let Some(end) = offset.checked_add(bytes) else {
++            return;
++        };
++        // A reservation represents the entire surface. Keep its enclosing
++        // byte range and the strongest access across all aliases in this batch.
++        if let Some(entry) = self.entries[..self.count]
++            .iter_mut()
++            .find(|entry| entry.memory == memory)
++        {
++            let start = entry.offset.min(offset);
++            entry.bytes = (entry.offset + entry.bytes).max(end) - start;
++            entry.offset = start;
++            entry.access = entry.access.max(access);
++        } else if let Some(entry) = self.entries.get_mut(self.count) {
++            *entry = SurfaceAccess {
++                memory,
++                offset,
++                bytes,
++                access,
++                reserved: 0,
++            };
++            self.count += 1;
++        } else {
++            self.overflow = true;
++        }
++    }
++
++    pub(super) fn submit_info(&self, info: &vk::SubmitInfo<'_>) -> Option<SurfaceSubmitInfo> {
++        (!self.overflow && self.count > 0 && info.command_buffer_count > 0).then(|| {
++            SurfaceSubmitInfo {
++                s_type: vk::StructureType::from_raw(0x6e6d6201),
++                p_next: info.p_next,
++                count: self.count as u32,
++                reserved: 0,
++                entries: self.entries.as_ptr(),
++            }
++        })
++    }
++}

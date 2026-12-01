@@ -38,7 +38,8 @@ static inline unsigned NativeAdrenoMeterKindOf(uint32_t method)
     case NativeAdrenoMethodBoFree:return Adreno830CallFree;
     case NativeAdrenoMethodBoImport:return Adreno830CallImport;
     case NativeAdrenoMethodSubmit:
-    case NativeAdrenoMethodSubmitSync:return Adreno830CallSubmit;
+    case NativeAdrenoMethodSubmitSync:
+    case NativeAdrenoMethodSubmitSurface:return Adreno830CallSubmit;
     default:return Adreno830CallKinds;
     }
 }
@@ -51,7 +52,8 @@ static inline unsigned NativeAdrenoCallClassOf(uint32_t method)
     case NativeAdrenoMethodBoFree:return Adreno830ClassFree;
     case NativeAdrenoMethodBoImport:return Adreno830ClassImport;
     case NativeAdrenoMethodSubmit:
-    case NativeAdrenoMethodSubmitSync:return Adreno830ClassSubmit;
+    case NativeAdrenoMethodSubmitSync:
+    case NativeAdrenoMethodSubmitSurface:return Adreno830ClassSubmit;
     case NativeAdrenoMethodWaitFence:
     case NativeAdrenoMethodSyncWait:return Adreno830ClassWait;
     case NativeAdrenoMethodBoCpuMap:

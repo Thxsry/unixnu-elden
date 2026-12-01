@@ -63,6 +63,8 @@ class NativeAdrenoUserClient final {
         bool unreleasable=false;
         bool imported=false;
         bool scanout=false;           /* imported from the hand-off scanout (GPU writes it non-cacheable, never coherent) */
+        bool validating_surface=false;
+        uint32_t surface_id=0;        /* kernel-verified IOSurfaceID (zero retained OSObject*) */
         uint32_t metadata_bytes=0;
         uint32_t token=0;
         uint32_t mapping_leases=0;
@@ -197,6 +199,13 @@ public:
     void noteAllocFailure(IOReturn status,uint64_t bytes);
     IOReturn adoptBo(NativeAdrenoMemory &mem,bool imported,bool scanout,uint64_t import_address,uint64_t import_bytes,
         NativeAdrenoAbiBoAllocReply *reply);
+    /* Pure KMD-internal IOSurfaceID association: pin immutable BO spans under lock_, verify backing outside lock_,
+     * then record only uint32_t surface_id under lock_ (zero retained OSObject*). */
+    IOReturn beginSurfaceAssociation(uint64_t handle,const NativeAdrenoMemory **out_memory);
+    IOReturn finishSurfaceAssociation(uint64_t handle,uint32_t surface_id);
+    static bool matchesSurfaceBacking(const NativeAdrenoMemory &,IOMemoryDescriptor *);
+    IOReturn resolveSubmitSurfaces(const NativeAdrenoAbiSurfaceAccess *in,uint32_t count,
+        NativeAdrenoSubmitSurface *out,uint32_t *out_count) const;
 
     IOReturn query(NativeAdrenoAbiParams *);
     /* clock (dispatch's; optional): the contiguous backoff's time and the zero fill's. Without one nothing is remembered or timed. */
@@ -218,7 +227,8 @@ public:
     /* A submission. wait_fence is only validated (validateWaitFence): the ring orders it, there is no CPU wait. Besides the ABI's
      * answers it can return NativeAdrenoSubmitRetry (the caller has nothing in flight and the ring is full): the IOKit wrapper sleeps
      * on retryFence() without any lock and submits again (NativeAdrenoSubmitWithRetry); that status never reaches user space. */
-    IOReturn submit(const NativeAdrenoAbiSubmit *,NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *);
+    IOReturn submit(const NativeAdrenoAbiSubmit *,NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *,
+        const NativeAdrenoSubmitSurface *surfaces=nullptr,uint32_t surface_count=0);
     uint32_t retryFence() const {return retry_fence_;}
     uint32_t retryWaitUs() const {return retry_wait_us_;}
     /* A submission's wait_fence: zero, or a fence the ring already issued (at most the newest handed out); anything else is refused. */

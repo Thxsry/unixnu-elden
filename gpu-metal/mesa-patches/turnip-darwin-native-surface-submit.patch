@@ -1,0 +1,518 @@
+diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
+index e82195c..356d7de 100644
+--- a/src/freedreno/vulkan/tu_knl.h
++++ b/src/freedreno/vulkan/tu_knl.h
+@@ -63,6 +63,7 @@ struct tu_bo {
+     * CPU mapping (IOConnectMapMemory64 memory type). */
+    uint64_t darwin_handle;
+    uint32_t darwin_token;
++   uint32_t darwin_surface_id; /* Set only after kernel backing verification. */
+    /* Size of the allocation behind a cacheable BO (its size class; 0: never cached) and its GPU permissions class. */
+    uint64_t darwin_alloc_size;
+    bool darwin_read_only;
+@@ -329,6 +330,15 @@ tu_drm_submitqueue_close(struct tu_device *dev, struct tu_queue *queue);
+ void *
+ tu_submit_create(struct tu_device *dev);
+ 
++#ifdef TU_HAS_DARWIN
++struct vk_elden_surface_access;
++
++void
++tu_darwin_submit_set_surface_accesses(struct tu_device *dev, void *submit,
++                                     const struct vk_elden_surface_access *accesses,
++                                     uint32_t count);
++#endif
++
+ void
+ tu_submit_finish(struct tu_device *dev, void *submit);
+ 
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 0e09de9..1a845e2 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -25,6 +25,7 @@
+ #include "util/timespec.h"
+ #include "util/u_debug.h"
+ #include "util/u_vector.h"
++#include "vk_elden_surface_access.h"
+ #include "vk_semaphore.h"
+ #include "vk_sync_timeline.h"
+ #include "vk_util.h"
+@@ -167,6 +168,19 @@ static bool dw_priority_known;
+ static bool dw_tunnel;
+ static uint32_t dw_tunnel_selector;
+ 
++static uint32_t surface_sync_flags;
++
++extern "C" __attribute__((visibility("default"))) bool
++tu_darwin_surface_sync_enabled();
++bool
++tu_darwin_surface_sync_enabled()
++{
++   constexpr uint32_t required = NativeAdrenoParamsSurfaceAssociation |
++                                 NativeAdrenoParamsSurfaceSubmit |
++                                 NativeAdrenoParamsSurfaceBatch;
++   return (p_atomic_read(&surface_sync_flags) & required) == required;
++}
++
+ static kern_return_t
+ dw_call(uint32_t method, const void *in, size_t in_size, void *out,
+         size_t out_size)
+@@ -175,9 +189,9 @@ dw_call(uint32_t method, const void *in, size_t in_size, void *out,
+    if (!dw_tunnel)
+       return IOConnectCallStructMethod(dw.conn, method, in, in_size, out_size ? out : NULL,
+                                        out_size ? &out_bytes : NULL);
+-   /* The largest record is SubmitSync (3368 bytes); with the header it stays in-band (<= 4096). */
+-   uint8_t buffer[8 + sizeof(NativeAdrenoAbiSubmitSync)];
+-   if (in_size > sizeof(NativeAdrenoAbiSubmitSync))
++   /* The largest record is SubmitSurfaceBatch (3888 bytes); with the 8-byte header it stays in-band (<= 4096). */
++   uint8_t buffer[8 + sizeof(NativeAdrenoAbiSubmitSurfaceBatch)];
++   if (in_size > sizeof(NativeAdrenoAbiSubmitSurfaceBatch))
+       return kIOReturnBadArgument;
+    const uint32_t header[2] = {DW_TUNNEL_MAGIC, method};
+    memcpy(buffer, header, sizeof(header));
+@@ -252,6 +266,7 @@ dw_open_connection(struct tu_instance *instance)
+                                "NativeAdreno query failed: 0x%x", kr);
+    }
+    dw.open = true;
++   p_atomic_set(&surface_sync_flags, dw.params.flags);
+    dw.inflight_count = 0;
+    dw.last_fence = 0;
+ 
+@@ -335,8 +350,11 @@ tu_darwin_bo_associate_surface(uint64_t raw_memory, uint64_t bytes, uint32_t sur
+       .surface_id = surface_id,
+       .reserved = 0,
+    };
+-   return dw_call(NativeAdrenoMethodBoAssociateSurface, &req, sizeof(req),
+-                  NULL, 0) == KERN_SUCCESS;
++   if (dw_call(NativeAdrenoMethodBoAssociateSurface, &req, sizeof(req),
++               NULL, 0) != KERN_SUCCESS)
++      return false;
++   p_atomic_set(&mem->bo->darwin_surface_id, surface_id);
++   return true;
+ }
+ 
+ /* Cross-process timeline semaphore Mach port export/import (ABI 21/22). */
+@@ -455,6 +473,7 @@ tu_darwin_frame_diagnostic(uint32_t method,const void *data,uint32_t bytes)
+ static void
+ dw_close_connection(void)
+ {
++   p_atomic_set(&surface_sync_flags, 0u);
+    if (dw.open) {
+       IOServiceClose(dw.conn);
+       dw.conn = 0;
+@@ -1716,11 +1735,58 @@ struct tu_darwin_cb_start {
+    bool heavy;
+ };
+ 
++static_assert(sizeof(struct vk_elden_surface_access) == 32);
++static_assert(sizeof(NativeAdrenoAbiSurfaceAccess) == 32);
++static_assert(sizeof(NativeAdrenoAbiSubmitSurfaceBatch) == 3888);
++static_assert(ARRAY_SIZE(NativeAdrenoAbiSubmitSurfaceBatch{}.accesses) ==
++              VK_ELDEN_SURFACE_ACCESS_MAX);
++static_assert(static_cast<uint32_t>(VK_ELDEN_SURFACE_READ) == NativeAdrenoAbiSurfaceRead);
++static_assert(static_cast<uint32_t>(VK_ELDEN_SURFACE_WRITE) == NativeAdrenoAbiSurfaceWrite);
++
+ struct tu_darwin_queue_submit {
+    struct util_dynarray commands; /* NativeAdrenoAbiSubmitBuffer */
+    struct util_dynarray starts;   /* tu_darwin_cb_start: where a primary command buffer begins */
++   uint32_t surface_access_count;
++   NativeAdrenoAbiSurfaceAccess surface_accesses[VK_ELDEN_SURFACE_ACCESS_MAX];
+ };
+ 
++static bool darwin_device_uses_native_bo(struct tu_device *dev);
++
++void
++tu_darwin_submit_set_surface_accesses(struct tu_device *dev, void *_submit,
++                                     const struct vk_elden_surface_access *accesses,
++                                     uint32_t count)
++{
++   if (!darwin_device_uses_native_bo(dev) || !accesses ||
++       count > ARRAY_SIZE(NativeAdrenoAbiSubmitSurfaceBatch{}.accesses))
++      return;
++
++   auto *submit = static_cast<struct tu_darwin_queue_submit *>(_submit);
++   uint32_t accepted = 0;
++   for (uint32_t i = 0; i < count; i++) {
++      const struct vk_elden_surface_access &entry = accesses[i];
++      if (!entry.memory || !entry.bytes || entry.reserved ||
++          (entry.access != NativeAdrenoAbiSurfaceRead && entry.access != NativeAdrenoAbiSurfaceWrite))
++         return;
++      VK_FROM_HANDLE(tu_device_memory, mem, (VkDeviceMemory)(uintptr_t)entry.memory);
++      if (mem->vk.base.device != &dev->vk || !mem->bo ||
++          entry.offset > mem->size || entry.bytes > mem->size - entry.offset)
++         return;
++      struct tu_bo *bo = mem->bo;
++      if (!p_atomic_read(&bo->darwin_surface_id) || !bo->darwin_handle ||
++          entry.offset > bo->size || entry.bytes > bo->size - entry.offset)
++         continue;
++      submit->surface_accesses[accepted++] = {
++         .handle = bo->darwin_handle,
++         .offset = entry.offset,
++         .bytes = entry.bytes,
++         .access = entry.access,
++         .reserved = 0,
++      };
++   }
++   submit->surface_access_count = accepted;
++}
++
+ /* Submissions that took more than one kernel submission: [0] such submissions, [1] cuts made where a command buffer begins, [2] cuts
+  * made inside a command stream (no command buffer began within reach), [3] the most indirect buffers one submission had.
+  */
+@@ -2251,10 +2317,16 @@ tu_darwin_submit_ring_read(uint32_t from, struct tu_darwin_submit_rec *out, uint
+ static VkResult
+ darwin_submit_chunk(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *entries,
+                     unsigned count, const NativeAdrenoAbiSyncPoint *ksigs, uint32_t ksig_count,
+-                    uint32_t ksig_flags, uint32_t *fence, struct tu_darwin_submit_rec *rec)
++                    uint32_t ksig_flags, uint32_t *fence, struct tu_darwin_submit_rec *rec,
++                    const NativeAdrenoAbiSurfaceAccess *surfaces = nullptr,
++                    uint32_t surface_count = 0)
+ {
+    struct tu_device *dev = queue->device;
+-   NativeAdrenoAbiSubmitSync sync_req = {};
++   NativeAdrenoAbiSubmitSurfaceBatch request = {};
++   request.access_count = surface_count;
++   for (uint32_t i = 0; i < surface_count; i++)
++      request.accesses[i] = surfaces[i];
++   NativeAdrenoAbiSubmitSync &sync_req = request.batch;
+    sync_req.signal_count = ksig_count;
+    sync_req.flags = ksig_flags;
+    for (uint32_t i = 0; i < ksig_count; i++)
+@@ -2272,9 +2344,19 @@ darwin_submit_chunk(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *e
+       if (count && dev->physical_device->info->chip >= A8XX)
+          __asm__ volatile("dsb sy" ::: "memory");
+ #endif
+-      kern_return_t kr = (ksig_count > 0 || (ksig_flags & NativeAdrenoSubmitSyncNoWork))
+-         ? dw_call(NativeAdrenoMethodSubmitSync, &sync_req, sizeof(sync_req), &reply, sizeof(reply))
+-         : dw_call(NativeAdrenoMethodSubmit, &sync_req.submit, sizeof(sync_req.submit), &reply, sizeof(reply));
++      kern_return_t kr;
++      if (request.access_count) {
++         kr = dw_call(NativeAdrenoMethodSubmitSurface, &request, sizeof(request), &reply, sizeof(reply));
++         if (kr == kIOReturnNotFound) {
++            request.access_count = 0;
++            reply = {};
++            continue;
++         }
++      } else if (ksig_count > 0 || (ksig_flags & NativeAdrenoSubmitSyncNoWork)) {
++         kr = dw_call(NativeAdrenoMethodSubmitSync, &sync_req, sizeof(sync_req), &reply, sizeof(reply));
++      } else {
++         kr = dw_call(NativeAdrenoMethodSubmit, &sync_req.submit, sizeof(sync_req.submit), &reply, sizeof(reply));
++      }
+       rec->call_us += (uint32_t)MIN2((tu_trace_clock_ns() - began) / 1000, 0xffffffffull - rec->call_us);
+       if (kr == KERN_SUCCESS) {
+          *fence = (uint32_t)reply.fence;
+@@ -2420,10 +2502,14 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
+          uint32_t batch_ksigs = (is_last && ksig_total > 0)
+             ? MIN2(ksig_total, (uint32_t)NativeAdrenoAbiMaxSyncPoints)
+             : 0;
++         const uint32_t surface_count =
++            tu_darwin_surface_sync_enabled() ? submit->surface_access_count : 0u;
+          uint32_t chunk_fence = 0;
+          VkResult result = darwin_submit_chunk(queue, all + at, count,
+                                                batch_ksigs ? ksigs : NULL, batch_ksigs, 0,
+-                                               &chunk_fence, &rec);
++                                               &chunk_fence, &rec,
++                                               surface_count ? submit->surface_accesses : nullptr,
++                                               surface_count);
+          if (result != VK_SUCCESS)
+             return result;
+          ksig_emitted += batch_ksigs;
+@@ -2679,6 +2765,12 @@ static const struct tu_knl darwin_knl_funcs = {
+    .sparse_vma_finish = darwin_sparse_vma_finish,
+ };
+ 
++static bool
++darwin_device_uses_native_bo(struct tu_device *dev)
++{
++   return dev->physical_device->instance->knl == &darwin_knl_funcs;
++}
++
+ VkResult
+ tu_knl_darwin_load(struct tu_instance *instance)
+ {
+diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
+index 78b633b..09180e1 100644
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -459,6 +459,13 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+    if (!submit)
+       goto fail_create_submit;
+ 
++#ifdef TU_HAS_DARWIN
++   if (vk_submit->elden_surface_access_count)
++      tu_darwin_submit_set_surface_accesses(device, submit,
++                                           vk_submit->elden_surface_accesses,
++                                           vk_submit->elden_surface_access_count);
++#endif
++
+    result = resolve_vis_stream_patchpoints(queue, submit, &dump_cmds,
+                                            cmd_buffers, cmdbuf_count);
+    if (result != VK_SUCCESS)
+diff --git a/src/vulkan/runtime/vk_elden_surface_access.h b/src/vulkan/runtime/vk_elden_surface_access.h
+new file mode 100644
+index 0000000..b3a6351
+--- /dev/null
++++ b/src/vulkan/runtime/vk_elden_surface_access.h
+@@ -0,0 +1,44 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef VK_ELDEN_SURFACE_ACCESS_H
++#define VK_ELDEN_SURFACE_ACCESS_H
++
++#include <stddef.h>
++#include <vulkan/vulkan_core.h>
++
++#define VK_ELDEN_SURFACE_ACCESS_INFO ((VkStructureType) 0x6e6d6201)
++#define VK_ELDEN_SURFACE_ACCESS_MAX 16
++
++enum vk_elden_surface_access_type {
++   VK_ELDEN_SURFACE_READ = 1,
++   VK_ELDEN_SURFACE_WRITE = 2,
++};
++
++/* Runtime-translator private VkSubmitInfo/VkSubmitInfo2 extension. */
++struct vk_elden_surface_access {
++   uint64_t memory;
++   uint64_t offset;
++   uint64_t bytes;
++   uint32_t access;
++   uint32_t reserved;
++};
++
++struct vk_elden_surface_access_info {
++   VkStructureType sType;
++   const void *pNext;
++   uint32_t count;
++   uint32_t reserved;
++   const struct vk_elden_surface_access *entries;
++};
++
++static inline const struct vk_elden_surface_access_info *
++vk_elden_find_surface_access(const void *chain)
++{
++   for (const VkBaseInStructure *node = (const VkBaseInStructure *)chain;
++        node; node = node->pNext) {
++      if (node->sType == VK_ELDEN_SURFACE_ACCESS_INFO)
++         return (const struct vk_elden_surface_access_info *)node;
++   }
++   return NULL;
++}
++
++#endif
+diff --git a/src/vulkan/runtime/vk_queue.c b/src/vulkan/runtime/vk_queue.c
+index b6b8ba7..54d25ad 100644
+--- a/src/vulkan/runtime/vk_queue.c
++++ b/src/vulkan/runtime/vk_queue.c
+@@ -32,6 +32,7 @@
+ #include "vk_command_pool.h"
+ #include "vk_common_entrypoints.h"
+ #include "vk_device.h"
++#include "vk_elden_surface_access.h"
+ #include "vk_fence.h"
+ #include "vk_log.h"
+ #include "vk_physical_device.h"
+@@ -148,7 +149,8 @@ vk_queue_submit_alloc(struct vk_queue *queue,
+                       uint32_t bind_entry_count,
+                       uint32_t image_bind_entry_count,
+                       uint32_t signal_count,
+-                      bool is_protected)
++                      bool is_protected,
++                      uint32_t elden_surface_access_count)
+ {
+    VK_MULTIALLOC(ma);
+    VK_MULTIALLOC_DECL(&ma, struct vk_queue_submit, submit, 1);
+@@ -167,6 +169,8 @@ vk_queue_submit_alloc(struct vk_queue *queue,
+                       image_bind_entry_count);
+    VK_MULTIALLOC_DECL(&ma, struct vk_sync_signal, signals, signal_count);
+    VK_MULTIALLOC_DECL(&ma, struct vk_sync *, wait_temps, wait_count);
++   VK_MULTIALLOC_DECL(&ma, struct vk_elden_surface_access, surface_accesses,
++                      elden_surface_access_count);
+ 
+    struct vk_sync_timeline_point **wait_points = NULL, **signal_points = NULL;
+    if (queue->base.device->timeline_mode == VK_DEVICE_TIMELINE_MODE_EMULATED) {
+@@ -180,6 +184,8 @@ vk_queue_submit_alloc(struct vk_queue *queue,
+                              VK_SYSTEM_ALLOCATION_SCOPE_DEVICE))
+       return NULL;
+ 
++   submit->elden_surface_access_count = elden_surface_access_count;
++   submit->elden_surface_accesses = surface_accesses;
+    submit->waits           = waits;
+    submit->command_buffers = command_buffers;
+    submit->signals         = signals;
+@@ -416,6 +422,38 @@ vk_queue_submit_add_image_bind(
+    submit->image_binds[submit->image_bind_count++] = info_tmp;
+ }
+ 
++static bool
++vk_queue_add_surface_accesses(struct vk_elden_surface_access *merged,
++                              uint32_t *count,
++                              const struct vk_queue_submit *submit)
++{
++   for (uint32_t i = 0; i < submit->elden_surface_access_count; ++i) {
++      const struct vk_elden_surface_access *entry = &submit->elden_surface_accesses[i];
++      if (!entry->memory || !entry->bytes || entry->reserved ||
++          entry->offset > UINT64_MAX - entry->bytes ||
++          (entry->access != VK_ELDEN_SURFACE_READ && entry->access != VK_ELDEN_SURFACE_WRITE))
++         return false;
++
++      uint32_t at = 0;
++      while (at < *count && merged[at].memory != entry->memory)
++         ++at;
++
++      if (at == *count) {
++         if (*count == VK_ELDEN_SURFACE_ACCESS_MAX)
++            return false;
++         merged[(*count)++] = *entry;
++         continue;
++      }
++
++      const uint64_t start = MIN2(merged[at].offset, entry->offset);
++      const uint64_t end = MAX2(merged[at].offset + merged[at].bytes, entry->offset + entry->bytes);
++      merged[at].offset = start;
++      merged[at].bytes = end - start;
++      merged[at].access = MAX2(merged[at].access, entry->access);
++   }
++   return true;
++}
++
+ /* Attempts to merge two submits into one.  If the merge succeeds, the merged
+  * submit is return and the two submits passed in are destroyed.
+  */
+@@ -462,6 +500,12 @@ vk_queue_submits_merge(struct vk_queue *queue,
+    if (first->is_protected != second->is_protected)
+       return NULL;
+ 
++   struct vk_elden_surface_access surfaces[VK_ELDEN_SURFACE_ACCESS_MAX];
++   uint32_t surface_count = 0;
++   if (!vk_queue_add_surface_accesses(surfaces, &surface_count, first) ||
++       !vk_queue_add_surface_accesses(surfaces, &surface_count, second))
++      return NULL;
++
+    struct vk_queue_submit *merged = vk_queue_submit_alloc(queue,
+       first->wait_count + second->wait_count,
+       first->command_buffer_count + second->command_buffer_count,
+@@ -471,10 +515,13 @@ vk_queue_submits_merge(struct vk_queue *queue,
+       first->_bind_entry_count + second->_bind_entry_count,
+       first->_image_bind_entry_count + second->_image_bind_entry_count,
+       first->signal_count + second->signal_count,
+-      first->is_protected);
++      first->is_protected, surface_count);
+    if (merged == NULL)
+       return NULL;
+ 
++   if (surface_count)
++      typed_memcpy(merged->elden_surface_accesses, surfaces, surface_count);
++
+    merged->wait_count = first->wait_count + second->wait_count;
+    typed_memcpy(merged->waits, first->waits, first->wait_count);
+    typed_memcpy(&merged->waits[first->wait_count], second->waits, second->wait_count);
+@@ -890,6 +937,13 @@ vk_queue_submit_create(struct vk_queue *queue,
+    uint32_t signal_count = info->signal_count +
+                            (info->fence != NULL);
+ 
++   const struct vk_elden_surface_access_info *surface =
++      vk_elden_find_surface_access(info->pNext);
++   uint32_t surface_count = 0;
++   if (surface && info->command_buffer_count && !surface->reserved &&
++       surface->entries && surface->count <= VK_ELDEN_SURFACE_ACCESS_MAX)
++      surface_count = surface->count;
++
+    struct vk_queue_submit *submit =
+       vk_queue_submit_alloc(queue, info->wait_count,
+                             info->command_buffer_count,
+@@ -899,10 +953,14 @@ vk_queue_submit_create(struct vk_queue *queue,
+                             sparse_memory_bind_entry_count,
+                             sparse_memory_image_bind_entry_count,
+                             signal_count,
+-                            info->is_protected);
++                            info->is_protected, surface_count);
+    if (unlikely(submit == NULL))
+       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
++   if (surface_count)
++      typed_memcpy(submit->elden_surface_accesses,
++                   surface->entries, surface_count);
++
+    /* From the Vulkan 1.2.194 spec:
+     *
+     *    "If the VkSubmitInfo::pNext chain does not include this structure,
+@@ -1191,7 +1249,7 @@ vk_queue_signal_sync(struct vk_queue *queue,
+                      uint32_t signal_value)
+ {
+    struct vk_queue_submit *submit = vk_queue_submit_alloc(queue, 0, 0, 0, 0, 0,
+-                                                          0, 0, 1, false);
++                                                          0, 0, 1, false, 0);
+    if (unlikely(submit == NULL))
+       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+diff --git a/src/vulkan/runtime/vk_queue.h b/src/vulkan/runtime/vk_queue.h
+index 68cf649..6ca7bd2 100644
+--- a/src/vulkan/runtime/vk_queue.h
++++ b/src/vulkan/runtime/vk_queue.h
+@@ -36,6 +36,7 @@ extern "C" {
+ #endif
+ 
+ struct vk_command_buffer;
++struct vk_elden_surface_access;
+ struct vk_queue_submit;
+ struct vk_sync;
+ struct vk_sync_wait;
+@@ -299,6 +300,9 @@ struct vk_queue_submit {
+    struct vk_sync_timeline_point **_wait_points;
+    struct vk_sync_timeline_point **_signal_points;
+    bool is_protected;
++
++   uint32_t elden_surface_access_count;
++   struct vk_elden_surface_access *elden_surface_accesses;
+ };
+ 
+ static inline bool
+diff --git a/src/vulkan/runtime/vk_synchronization.c b/src/vulkan/runtime/vk_synchronization.c
+index ea789a1..f33f7b9 100644
+--- a/src/vulkan/runtime/vk_synchronization.c
++++ b/src/vulkan/runtime/vk_synchronization.c
+@@ -27,6 +27,7 @@
+ #include "vk_command_buffer.h"
+ #include "vk_common_entrypoints.h"
+ #include "vk_device.h"
++#include "vk_elden_surface_access.h"
+ #include "vk_queue.h"
+ #include "vk_semaphore.h"
+ #include "vk_util.h"
+@@ -409,6 +410,13 @@ vk_common_QueueSubmit(
+    STACK_ARRAY(VkSubmitInfo2, submit_info_2, submitCount);
+    STACK_ARRAY(VkPerformanceQuerySubmitInfoKHR, perf_query_submit_info, submitCount);
+ 
++   STACK_ARRAY(struct vk_elden_surface_access_info, surface_infos, submitCount);
++   if (!surface_infos && submitCount) {
++      STACK_ARRAY_FINISH(perf_query_submit_info);
++      STACK_ARRAY_FINISH(submit_info_2);
++      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++
+    uint32_t n_wait_semaphores = 0;
+    uint32_t n_command_buffers = 0;
+    uint32_t n_signal_semaphores = 0;
+@@ -518,6 +526,14 @@ vk_common_QueueSubmit(
+          __vk_append_struct(&submit_info_2[s], &perf_query_submit_info[s]);
+       }
+ 
++      const struct vk_elden_surface_access_info *surface =
++         vk_elden_find_surface_access(pSubmits[s].pNext);
++      if (surface) {
++         surface_infos[s] = *surface;
++         surface_infos[s].pNext = NULL;
++         __vk_append_struct(&submit_info_2[s], &surface_infos[s]);
++      }
++
+       n_wait_semaphores += pSubmits[s].waitSemaphoreCount;
+       n_command_buffers += pSubmits[s].commandBufferCount;
+       n_signal_semaphores += pSubmits[s].signalSemaphoreCount;
+@@ -531,6 +547,7 @@ vk_common_QueueSubmit(
+    STACK_ARRAY_FINISH(wait_semaphores);
+    STACK_ARRAY_FINISH(command_buffers);
+    STACK_ARRAY_FINISH(signal_semaphores);
++   STACK_ARRAY_FINISH(surface_infos);
+    STACK_ARRAY_FINISH(submit_info_2);
+    STACK_ARRAY_FINISH(perf_query_submit_info);
+ 

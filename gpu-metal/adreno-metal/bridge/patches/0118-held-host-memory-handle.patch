@@ -1,0 +1,18 @@
+diff --git a/crates/metal2vulkan-runtime/src/interop.rs b/crates/metal2vulkan-runtime/src/interop.rs
+--- a/crates/metal2vulkan-runtime/src/interop.rs
++++ b/crates/metal2vulkan-runtime/src/interop.rs
+@@ -283,6 +283,14 @@
+         let _held = self.held_parts();
+         self.host_memory_at(0)
+     }
++
++    /// Calls a driver interop hook while retaining this buffer's imported memory generation.
++    #[doc(hidden)]
++    pub fn with_vk_host_memory_handle<R>(&self, f: impl FnOnce(u64, u64, u64) -> R) -> Option<R> {
++        use ash::vk::Handle;
++        let _held = self.held_parts();
++        self.host_memory_at(0).map(|host| f(host.memory.as_raw(), host.offset, host.size))
++    }
+ }
+
+ /// No Metal counterpart: where a buffer's bytes lie in the device's import of the caller's host

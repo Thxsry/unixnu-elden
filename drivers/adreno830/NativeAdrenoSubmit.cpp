@@ -102,6 +102,115 @@ uint32_t NativeAdrenoSubmit::otherRingRangeFenceLocked(uint32_t range,uint32_t o
     }
     return newest;
 }
+uint32_t NativeAdrenoSubmit::surfaceHazardFenceLocked(const NativeAdrenoSubmitSurface *surfaces,uint32_t surface_count,uint32_t ring_id) const
+{
+    if(!surface_fences_ || !surfaces || !surface_count || !ring1_)return 0u;
+    const uint32_t other=ring_id^1u;
+    const uint32_t done_other=completedValueFor(other);
+    uint32_t hazard=0u,max_ahead=0u;
+    for(uint32_t i=0;i<surface_count;++i) {
+        const uint32_t sid=surfaces[i].surface_id;
+        for(uint32_t j=0;j<SurfaceFenceSlots;++j) {
+            const SurfaceFenceSlot &slot=surface_fences_[j];
+            if(slot.surface_id!=sid)continue;
+            const uint32_t check[2]={slot.write_fence,
+                surfaces[i].access==NativeAdrenoSubmitSurfaceWrite?slot.read_fence[other]:0u};
+            for(uint32_t k=0;k<2;++k) {
+                const uint32_t tf=check[k];
+                if(!tf || NativeAdrenoFenceRing(tf)!=other)continue;
+                const uint32_t s=NativeAdrenoFenceSeq(tf);
+                if(NativeAdrenoSeqAtOrAfter(done_other,s))continue;
+                const uint32_t ahead=(s-done_other)&NativeAdrenoFenceSeqMask;
+                if(ahead>max_ahead) {max_ahead=ahead;hazard=tf;}
+            }
+            break;
+        }
+    }
+    return hazard;
+}
+__attribute__((noinline))
+IOReturn NativeAdrenoSubmit::prepareSurfacesLocked(const NativeAdrenoSubmitSurface *surfaces,uint32_t surface_count,
+    uint32_t ring_id,uint64_t eff_now_us,uint64_t *handles,size_t *handle_count,
+    bool *flush_surface,uint32_t *retry_fence)
+{
+    if(surface_count>NativeAdrenoSubmitMaxSurfaces || (surface_count && !surfaces))return kIOReturnBadArgument;
+    for(uint32_t i=0;i<surface_count;++i) {
+        const NativeAdrenoSubmitSurface &s=surfaces[i];
+        if(!s.surface_id || (s.access!=NativeAdrenoSubmitSurfaceRead && s.access!=NativeAdrenoSubmitSurfaceWrite))
+            return kIOReturnBadArgument;
+        if(s.access==NativeAdrenoSubmitSurfaceWrite)*flush_surface=true;
+        if(s.mapping) {
+            bool known=false;
+            for(size_t j=0;j<*handle_count;++j)if(handles[j]==s.mapping) {known=true;break;}
+            if(!known)handles[(*handle_count)++]=s.mapping;
+        }
+    }
+    if(surface_count && surface_fences_) {
+        uint32_t hazard=surfaceHazardFenceLocked(surfaces,surface_count,ring_id);
+        if(hazard) {
+            const IOReturn swept=retireCompletedLocked(eff_now_us);
+            if(swept)return swept;
+            hazard=surfaceHazardFenceLocked(surfaces,surface_count,ring_id);
+            if(hazard) {
+                if(retry_fence)*retry_fence=hazard;
+                ++stats_.retries;
+                return NativeAdrenoSubmitRetry;
+            }
+        }
+    }
+    return kIOReturnSuccess;
+}
+void NativeAdrenoSubmit::recordSurfaceFencesLocked(const NativeAdrenoSubmitSurface *surfaces,uint32_t surface_count,
+    uint32_t ring_id,uint32_t fence)
+{
+    if(!surface_fences_ || !surfaces || !surface_count || !fence)return;
+    for(uint32_t i=0;i<surface_count;++i) {
+        const NativeAdrenoSubmitSurface &s=surfaces[i];
+        SurfaceFenceSlot *pick=nullptr,*oldest=&surface_fences_[0];
+        for(uint32_t j=0;j<SurfaceFenceSlots;++j) {
+            SurfaceFenceSlot &slot=surface_fences_[j];
+            if(slot.surface_id==s.surface_id) {pick=&slot;break;}
+            if(slot.lru_seq<oldest->lru_seq)oldest=&slot;
+        }
+        if(!pick) {
+            pick=oldest;
+            *pick=SurfaceFenceSlot{};
+            pick->surface_id=s.surface_id;
+        }
+        if(!++surface_lru_) {
+            memset(surface_fences_,0,sizeof(SurfaceFenceSlot)*SurfaceFenceSlots);
+            pick=&surface_fences_[0];
+            pick->surface_id=s.surface_id;
+            surface_lru_=1u;
+        }
+        if(s.pa0)pick->pa0=s.pa0;
+        pick->lru_seq=surface_lru_;
+        if(s.access==NativeAdrenoSubmitSurfaceWrite)pick->write_fence=fence;
+        else pick->read_fence[ring_id&1u]=fence;
+    }
+}
+bool NativeAdrenoSubmit::findSurfaceWriteFence(uint32_t surface_id,uint64_t pa0,uint32_t *out_fence,bool *completed) const
+{
+    if((!surface_id && !pa0) || !out_fence)return false;
+    *out_fence=0u;
+    if(completed)*completed=false;
+    NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
+    if(!attached_ || !surface_fences_)return false;
+    const SurfaceFenceSlot *best=nullptr;
+    for(uint32_t j=0;j<SurfaceFenceSlots;++j) {
+        const SurfaceFenceSlot &slot=surface_fences_[j];
+        if(!slot.surface_id || !slot.write_fence)continue;
+        if(surface_id) {
+            if(slot.surface_id==surface_id) {best=&slot;break;}
+        } else if(slot.pa0==pa0 && (!best || slot.lru_seq>best->lru_seq)) {
+            best=&slot;
+        }
+    }
+    if(!best)return false;
+    *out_fence=best->write_fence;
+    if(completed)*completed=fenceCompletedLocked(best->write_fence);
+    return true;
+}
 NativeAdrenoSubmit::Job *NativeAdrenoSubmit::findLocked(uint32_t fence)
 {
     if(fence && jobs_)for(size_t i=0;i<job_cap_;++i)if(jobs_[i].active && jobs_[i].fence==fence)return &jobs_[i];
@@ -523,8 +632,12 @@ IOReturn NativeAdrenoSubmit::attach(NativeAdrenoVm *vm,NativeAdrenoRing *ring)
     if(!vm || !ring || vm->poisoned() || ring->poisoned())return kIOReturnBadArgument;
     Job *pool=IONewData(Job,NativeAdrenoSubmitInitialJobs);
     if(!pool)return kIOReturnNoMemory;
+    SurfaceFenceSlot *sf=IONewData(SurfaceFenceSlot,SurfaceFenceSlots);
+    if(!sf) {IODeleteData(pool,Job,NativeAdrenoSubmitInitialJobs);return kIOReturnNoMemory;}
     for(size_t i=0;i<NativeAdrenoSubmitInitialJobs;++i)pool[i]=Job{};
+    memset(sf,0,sizeof(SurfaceFenceSlot)*SurfaceFenceSlots);
     jobs_=pool;job_cap_=NativeAdrenoSubmitInitialJobs;
+    surface_fences_=sf;surface_lru_=0;
     vm_=vm;table_vm_=vm;table_vm1_=vm;ring_=ring;ring1_=nullptr;attached_=true;hi_anim_active_=false;stats_={};
     __atomic_store_n(&high_prio_waiters_,0u,__ATOMIC_RELEASE);
     last_high_submit_us_=0;last_high_gap_us_=0;ema_high_gap_us_=0;last_high_complete_us_=0;last_job_complete_us_=0;last_super_heavy_submit_us_=0;
@@ -547,6 +660,8 @@ IOReturn NativeAdrenoSubmit::detach()
     if(!attached_)return kIOReturnNotReady;
     if(jobs_)IODeleteData(jobs_,Job,job_cap_);
     jobs_=nullptr;job_cap_=0;
+    if(surface_fences_)IODeleteData(surface_fences_,SurfaceFenceSlot,SurfaceFenceSlots);
+    surface_fences_=nullptr;surface_lru_=0;
     if(rot_ring_)IODeleteData(rot_ring_,RotTraceEntry,RotTraceCap);
     rot_ring_=nullptr;rot_head_=0;rot_dumped_=0;
     attached_=false;hi_anim_active_=false;vm_=nullptr;table_vm_=nullptr;table_vm1_=nullptr;ring_=nullptr;ring1_=nullptr;
@@ -640,13 +755,15 @@ size_t NativeAdrenoSubmit::outstanding() const
 }
 IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitBuffer *buffers,size_t count,uint32_t queue,
     uint32_t *fence,uint32_t *retry_fence,uint32_t context,uint32_t source,bool high_prio,uint64_t now_us,bool allow_throttle,
-    uint32_t *retry_wait_us,bool allow_heavy_pace,uint32_t wait_fence)
+    uint32_t *retry_wait_us,bool allow_heavy_pace,uint32_t wait_fence,
+    const NativeAdrenoSubmitSurface *surfaces,uint32_t surface_count)
 {
     if(!fence)return kIOReturnBadArgument;
     *fence=0;
     if(retry_fence)*retry_fence=0;
     if(retry_wait_us)*retry_wait_us=0;
     if(!buffers || !count || count>SubmitMaxBuffers)return kIOReturnBadArgument;
+    if(surface_count>NativeAdrenoSubmitMaxSurfaces || (surface_count && !surfaces))return kIOReturnBadArgument;
     const uint32_t range=queue/NativeAdrenoSubmitRangeQueues;
     NativeAdrenoSubmitGuard ring_lock(this,NativeAdrenoSubmitLockRing);
     if(!attached_ || poisoned_)return kIOReturnNotReady;
@@ -921,6 +1038,14 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         for(size_t j=0;j<handle_count;++j)if(handles[j]==buffer.handle) {known=true;break;}
         if(!known)handles[handle_count++]=buffer.handle;
     }
+    bool flush_surface=false;
+    if(surface_count) {
+        const IOReturn sst=prepareSurfacesLocked(surfaces,surface_count,ring_id,eff_now_us,handles,&handle_count,&flush_surface,retry_fence);
+        if(sst) {
+            if(sst==NativeAdrenoSubmitRetry)noteRetry(0x40u);
+            return sst;
+        }
+    }
     Job *job=slotLocked(range);
     if(!job) {
         ++stats_.sweeps;
@@ -975,7 +1100,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     const bool ring_busy=hasUnfinishedJobLocked();
     if(context)target_ring->useContext(context);
     uint32_t seq31=0;
-    status=target_ring->submitFramed(words,word_count,&seq31,source);
+    status=target_ring->submitFramed(words,word_count,&seq31,source,flush_surface);
     if(status==kIOReturnBusy) {
         dropReferences(target_vm,handles,handle_count);
         if(rangeOutstandingLocked(range*NativeAdrenoSubmitRangeQueues,NativeAdrenoSubmitRangeQueues)) {++stats_.busy;return kIOReturnBusy;}
@@ -1059,6 +1184,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         job->handles[i]=handles[i];
         (void)target_vm->noteUse(handles[i],value);
     }
+    if(surface_count)recordSurfaceFencesLocked(surfaces,surface_count,ring_id,value);
     ++stats_.submissions;
     if(high_prio) {
         __atomic_store_n(&last_high_fence_,value,__ATOMIC_RELEASE);
@@ -1282,6 +1408,10 @@ IOReturn NativeAdrenoSubmit::recover(uint32_t *abandoned_ranges)
         cp.has_ema=false;cp.ema_gpu_us=0;cp.ema_samples=0;
         cp.recent_head=0;cp.recent_count=0;cp.last_sample_us=0;
         cp.prev_heavy_us=0;cp.prev_heavy_at_us=0;
+    }
+    if(surface_fences_) {
+        memset(surface_fences_,0,sizeof(SurfaceFenceSlot)*SurfaceFenceSlots);
+        surface_lru_=0;
     }
     poisoned_=false;
     return kIOReturnSuccess;

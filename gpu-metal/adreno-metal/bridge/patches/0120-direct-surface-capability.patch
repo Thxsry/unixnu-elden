@@ -1,0 +1,59 @@
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -2633,6 +2633,8 @@
+     }
+ }
+
++static NATIVE_SURFACE_ASSOCIATED: AtomicBool = AtomicBool::new(false);
++
+ impl Buffer {
+     /// What a failed submission's line states of the buffer (`submit_failure.rs`): its identity,
+     /// length and storage mode, whether its `VkBuffer` or memory was handed out, and where its
+@@ -5440,6 +5442,11 @@
+         }
+     }
+
++    /// Whether a native host import has been associated anywhere in the process.
++    pub(super) fn any_native_surface_associated() -> bool {
++        NATIVE_SURFACE_ASSOCIATED.load(Ordering::Acquire)
++    }
++
+     /// Associate this buffer's live host import and its aliases with an IOSurface.
+     pub(super) fn associate_native_host_surface(
+         &self,
+@@ -5456,6 +5463,7 @@
+             return false;
+         }
+         pages.import.native_surface.store(true, Ordering::Release);
++        NATIVE_SURFACE_ASSOCIATED.store(true, Ordering::Release);
+         true
+     }
+
+--- a/crates/metal2vulkan-runtime/src/command_buffer/surface_access.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/surface_access.rs
+@@ -1,11 +1,11 @@
+ //! Which shareable IOSurfaces a direct Vulkan work batch reads or writes.
+
++use crate::buffer::Buffer;
+ use crate::resource::ResourceKey;
+ use crate::tracker::{Summary, UseRange};
+ use crate::used_resources::Owners;
+ use ash::vk::{self, Handle};
+ use std::ffi::c_void;
+-use std::sync::OnceLock;
+
+ const MAX_ACCESSES: usize = 16;
+ const READ: u32 = 1;
+@@ -41,11 +41,7 @@
+ }
+
+ pub(super) fn enabled() -> bool {
+-    static ENABLED: OnceLock<bool> = OnceLock::new();
+-    cfg!(target_vendor = "apple")
+-        && *ENABLED.get_or_init(|| {
+-            std::env::var_os("NATIVE_METAL_SURFACE_ACCESS_CARRIER").is_some_and(|value| value == "1")
+-        })
++    cfg!(target_vendor = "apple") && Buffer::any_native_surface_associated()
+ }
+
+ impl SurfaceAccesses {

@@ -39,6 +39,8 @@ enum {
     NativeAdrenoMethodSyncWait = 23,
     NativeAdrenoMethodSyncSignal = 24,
     NativeAdrenoMethodSubmitSync = 25,
+    NativeAdrenoMethodBoAssociateSurface = 26,
+    NativeAdrenoMethodSubmitSurface = 27,
     NativeAdrenoAbiMetadataBytes = 64,
     NativeAdrenoAbiMaxQueues = 8,
     NativeAdrenoAbiMaxSyncPoints = 16
@@ -53,7 +55,10 @@ struct NativeAdrenoAbiParams {
 enum {
     NativeAdrenoParamsHostImport = 1,  /* BoImport pins the caller's own pages (an IOSurface's) as a BO */
     NativeAdrenoParamsOwnedCoherent = 2, /* BOs are cacheable for the CPU and mapped write-back inner-shareable for the GPU (IO coherence) */
-    NativeAdrenoParamsMemoryPressure = 4   /* now: the system could not give the last user BO its memory; give cached BOs back */
+    NativeAdrenoParamsMemoryPressure = 4,  /* now: the system could not give the last user BO its memory; give cached BOs back */
+    NativeAdrenoParamsSurfaceAssociation = 8, /* BoAssociateSurface verifies and records the imported BO's IOSurfaceID */
+    NativeAdrenoParamsSurfaceSubmit = 16,     /* SubmitSurface tracks KMD-internal IOSurfaceID fences */
+    NativeAdrenoParamsSurfaceBatch = 32       /* SubmitSurface accepts up to 16 IOSurface accesses per submit */
 };
 struct NativeAdrenoAbiBoAlloc {
     uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
@@ -69,6 +74,11 @@ struct NativeAdrenoAbiBoAllocReply {
 struct NativeAdrenoAbiBoImport {
     uint64_t address;             /* 4KiB aligned */
     uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
+};
+struct NativeAdrenoAbiBoAssociateSurface {
+    uint64_t handle;              /* live task-imported BO */
+    uint32_t surface_id;          /* IOSurface visible to the calling task */
+    uint32_t reserved;            /* zero */
 };
 struct NativeAdrenoAbiBoMap {
     uint64_t handle;
@@ -175,6 +185,28 @@ struct NativeAdrenoAbiSubmitSync {
     NativeAdrenoAbiSyncPoint signals[NativeAdrenoAbiMaxSyncPoints];
     NativeAdrenoAbiSubmit submit;
 };
+enum {
+    NativeAdrenoAbiSurfaceRead = 1,
+    NativeAdrenoAbiSurfaceWrite = 2,
+    NativeAdrenoAbiMaxSurfaceAccesses = 16
+};
+struct NativeAdrenoAbiSurfaceAccess {
+    uint64_t handle;
+    uint64_t offset;
+    uint64_t bytes;
+    uint32_t access;
+    uint32_t reserved;
+};
+struct NativeAdrenoAbiSubmitSurface {
+    NativeAdrenoAbiSubmitSync batch;
+    NativeAdrenoAbiSurfaceAccess surface;
+};
+struct NativeAdrenoAbiSubmitSurfaceBatch {
+    NativeAdrenoAbiSubmitSync batch;
+    uint32_t access_count;
+    uint32_t reserved;
+    NativeAdrenoAbiSurfaceAccess accesses[NativeAdrenoAbiMaxSurfaceAccesses];
+};
 struct NativeAdrenoAbiQueue {
     uint64_t queue;               /* zero for create, an open id for close */
 };
@@ -211,6 +243,7 @@ static_assert(sizeof(NativeAdrenoAbiParams) == 24, "ABI params layout");
 static_assert(sizeof(NativeAdrenoAbiBoAlloc) == 16, "ABI alloc layout");
 static_assert(sizeof(NativeAdrenoAbiBoMap) == 32, "ABI map layout");
 static_assert(sizeof(NativeAdrenoAbiBoImport) == 16, "ABI import layout");
+static_assert(sizeof(NativeAdrenoAbiBoAssociateSurface) == 16, "ABI surface association layout");
 static_assert(sizeof(NativeAdrenoAbiSubmitBuffer) == 24, "ABI buffer layout");
 static_assert(sizeof(NativeAdrenoAbiSubmit) == 32 + 24 * NativeAdrenoAbiMaxBuffers, "ABI submit layout");
 static_assert(sizeof(NativeAdrenoAbiBoCpuMap) == 8, "ABI cpu map layout");
@@ -231,5 +264,8 @@ static_assert(sizeof(NativeAdrenoAbiSyncPoint) == 16, "ABI sync point layout");
 static_assert(sizeof(NativeAdrenoAbiSyncWait) == 272, "ABI sync wait layout");
 static_assert(sizeof(NativeAdrenoAbiSyncWaitReply) == 136, "ABI sync wait reply layout");
 static_assert(sizeof(NativeAdrenoAbiSubmitSync) == 3368, "ABI submit sync layout");
+static_assert(sizeof(NativeAdrenoAbiSurfaceAccess) == 32, "ABI surface access layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitSurface) == 3400, "ABI submit surface layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitSurfaceBatch) == 3888, "ABI submit surface batch layout");
 #endif
 #endif

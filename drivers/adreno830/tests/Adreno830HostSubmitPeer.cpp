@@ -10,8 +10,10 @@
 #include <cstdlib>
 
 extern "C" {
-bool a830_preempt_active(void) {return false;}
-uint32_t a830_preempt_level(void) {return 0;}
+bool host_preempt_active=false;
+uint32_t host_preempt_level=0;
+bool a830_preempt_active(void) {return host_preempt_active;}
+uint32_t a830_preempt_level(void) {return host_preempt_level;}
 Adreno830Status adreno830_status={.magic=Adreno830StatusMagic,.version=Adreno830StatusVersion,
                                   .bytes=uint16_t(sizeof(Adreno830Status))};
 }

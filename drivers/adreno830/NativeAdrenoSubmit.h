@@ -6,7 +6,21 @@
 #include "NativeAdrenoStatus.h"
 
 /* IBs of one submission: a whole frame, so the ring prologue runs once per frame. */
-enum : size_t {NativeAdrenoSubmitMaxBuffers=128};
+enum : size_t {
+    NativeAdrenoSubmitMaxBuffers=128,
+    NativeAdrenoSubmitMaxSurfaces=16,
+    NativeAdrenoSubmitMaxJobHandles=NativeAdrenoSubmitMaxBuffers+NativeAdrenoSubmitMaxSurfaces
+};
+enum : uint8_t {
+    NativeAdrenoSubmitSurfaceRead=1,
+    NativeAdrenoSubmitSurfaceWrite=2
+};
+struct NativeAdrenoSubmitSurface {
+    uint32_t surface_id=0;
+    uint8_t access=0;      /* NativeAdrenoSubmitSurfaceRead | Write */
+    uint64_t mapping=0;    /* NativeAdrenoVm mapping handle held for job lifetime (0 in synthetic tests) */
+    uint64_t pa0=0;        /* page-0 physical address for display lookup without private IOSurface::getID */
+};
 enum : uint32_t {
     NativeAdrenoSubmitJobs=44,
     NativeAdrenoSubmitRanges=32,
@@ -62,7 +76,7 @@ class NativeAdrenoSubmit final {
         uint64_t submit_us=0;
         uint64_t start_us=0;
         uint32_t rot_idx=UINT32_MAX;
-        uint64_t handles[NativeAdrenoSubmitMaxBuffers]{};
+        uint64_t handles[NativeAdrenoSubmitMaxJobHandles]{};
     };
     struct RotTraceEntry {
         uint64_t t_enter_us=0;
@@ -107,8 +121,18 @@ class NativeAdrenoSubmit final {
         uint32_t client_id=0;
         bool valid=false;
     };
+    enum : uint32_t {SurfaceFenceSlots=128u};
+    struct SurfaceFenceSlot {
+        uint32_t surface_id=0;
+        uint32_t write_fence=0;
+        uint32_t read_fence[2]{};
+        uint32_t lru_seq=0;
+        uint64_t pa0=0;
+    };
     Job *jobs_=nullptr;
     size_t job_cap_=0;
+    SurfaceFenceSlot *surface_fences_=nullptr;  /* dynamically allocated in attach() (0 B static __DATA) */
+    uint32_t surface_lru_=0;
     NativeAdrenoVm *vm_=nullptr;         /* default/kernel VM */
     NativeAdrenoVm *table_vm_=nullptr;   /* VM currently installed/queued on RB0 */
     NativeAdrenoVm *table_vm1_=nullptr;  /* VM currently installed/queued on RB1 */
@@ -132,7 +156,7 @@ class NativeAdrenoSubmit final {
     RotTraceEntry *rot_ring_=nullptr;
     uint32_t rot_head_=0;
     mutable uint32_t rot_dumped_=0;
-    uint64_t scratch_handles_[NativeAdrenoSubmitMaxBuffers]{};
+    uint64_t scratch_handles_[NativeAdrenoSubmitMaxJobHandles]{};
     uint32_t scratch_words_[NativeAdrenoSubmitMaxBuffers*4]{};
     HistoryEntry history_[2][NativeAdrenoSubmitHistory]{};
 
@@ -141,6 +165,11 @@ class NativeAdrenoSubmit final {
     uint32_t completedValueFor(uint32_t ring_id) const;
     bool fenceCompletedLocked(uint32_t tagged_fence) const;
     uint32_t otherRingRangeFenceLocked(uint32_t range,uint32_t other_ring) const;
+    uint32_t surfaceHazardFenceLocked(const NativeAdrenoSubmitSurface *surfaces,uint32_t surface_count,uint32_t ring_id) const;
+    IOReturn prepareSurfacesLocked(const NativeAdrenoSubmitSurface *surfaces,uint32_t surface_count,
+        uint32_t ring_id,uint64_t eff_now_us,uint64_t *handles,size_t *handle_count,
+        bool *flush_surface,uint32_t *retry_fence);
+    void recordSurfaceFencesLocked(const NativeAdrenoSubmitSurface *surfaces,uint32_t surface_count,uint32_t ring_id,uint32_t fence);
     Job *findLocked(uint32_t fence);
     Job *slotLocked(uint32_t range);
     bool growJobsLocked();
@@ -199,12 +228,20 @@ public:
     IOReturn submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitBuffer *,size_t,uint32_t queue,uint32_t *fence,
         uint32_t *retry_fence=nullptr,uint32_t context=0,uint32_t source=NativeAdrenoRingSourceExternal,
         bool high_prio=false,uint64_t now_us=0,bool allow_throttle=true,uint32_t *retry_wait_us=nullptr,
-        bool allow_heavy_pace=true,uint32_t wait_fence=0);
+        bool allow_heavy_pace=true,uint32_t wait_fence=0,
+        const NativeAdrenoSubmitSurface *surfaces=nullptr,uint32_t surface_count=0);
     IOReturn submit(const NativeAdrenoSubmitBuffer *buffers,size_t count,uint32_t queue,uint32_t *fence,
         uint32_t *retry_fence=nullptr,uint32_t context=0,uint32_t source=NativeAdrenoRingSourceExternal,
         bool high_prio=false,uint64_t now_us=0,bool allow_throttle=true,uint32_t *retry_wait_us=nullptr,
-        bool allow_heavy_pace=true,uint32_t wait_fence=0)
-    {return submit(vm_,buffers,count,queue,fence,retry_fence,context,source,high_prio,now_us,allow_throttle,retry_wait_us,allow_heavy_pace,wait_fence);}
+        bool allow_heavy_pace=true,uint32_t wait_fence=0,
+        const NativeAdrenoSubmitSurface *surfaces=nullptr,uint32_t surface_count=0)
+    {return submit(vm_,buffers,count,queue,fence,retry_fence,context,source,high_prio,now_us,allow_throttle,retry_wait_us,allow_heavy_pace,wait_fence,surfaces,surface_count);}
+
+    bool findSurfaceWriteFence(uint32_t surface_id,uint64_t pa0,uint32_t *out_fence,bool *completed=nullptr) const;
+    bool surfaceWriteFence(uint32_t surface_id,uint32_t *out_fence) const
+    {return surface_id && findSurfaceWriteFence(surface_id,0,out_fence,nullptr);}
+    bool surfaceWriteFenceByPa(uint64_t pa0,uint32_t *out_fence,bool *completed=nullptr) const
+    {return pa0 && findSurfaceWriteFence(0,pa0,out_fence,completed);}
 
     NativeAdrenoRingFence observeFence(uint32_t fence,const NativeAdrenoRingClock *,uint32_t timeout_us,uint32_t *observed) const;
 

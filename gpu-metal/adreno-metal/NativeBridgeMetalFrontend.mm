@@ -1752,6 +1752,17 @@ static void cacheInsertLocked(NBBuffer *buffer,uint32_t globalId,uint64_t base,u
  if(hasVmKey)gImportCache.byVm[vmKey]=it;
  gImportCache.totalBytes+=bytes;
 }
+using NativeSurfaceAssociate = bool (*)(uint64_t memory,uint64_t bytes,uint32_t surfaceId);
+static NativeSurfaceAssociate nativeSurfaceAssociate() {
+ if(gLoaderPath.empty())return nullptr;
+ static void *turnip=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD);
+ using Enabled=bool (*)();
+ static const auto enabled=turnip ?
+    reinterpret_cast<Enabled>(dlsym(turnip,"tu_darwin_surface_sync_enabled")) : nullptr;
+ static const auto associate=turnip ?
+    reinterpret_cast<NativeSurfaceAssociate>(dlsym(turnip,"tu_darwin_bo_associate_surface")) : nullptr;
+ return enabled && enabled() ? associate : nullptr;
+}
 static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
  struct Key {uint64_t identity,address,bytes;};
  const uint32_t globalId=IOSurfaceGetID(surface);
@@ -1819,6 +1830,8 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
  gImportMisses.fetch_add(1,std::memory_order_relaxed);
  NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface));
  if(!handle){CFRelease(surface);NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
+ if(globalId)if(const auto associate=nativeSurfaceAssociate())
+  (void)nmb_buffer_associate_surface(handle,globalId,associate);
  gSurfaceImportsMade++;
  NBBuffer *buffer=[NBBuffer new];
  buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;buffer.importedSurface=surface;

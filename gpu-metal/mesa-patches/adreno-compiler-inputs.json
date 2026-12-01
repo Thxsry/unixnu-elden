@@ -94,7 +94,9 @@
     "patches/mesa/turnip-r32l-gmem-and-bo-cache.patch",
     "patches/mesa/turnip-r33-cche-read-gate.patch",
     "patches/mesa/turnip-r35b-a830-errata-and-fixes.patch",
-    "patches/mesa/turnip-r40-linear-cost-autotune.patch"
+    "patches/mesa/turnip-r40-linear-cost-autotune.patch",
+    "patches/mesa/turnip-darwin-surface-association.patch",
+    "patches/mesa/turnip-darwin-native-surface-submit.patch"
   ],
   "integer_fma_reference": {
     "repository": "https://github.com/ucb-bar/berkeley-softfloat-3",

@@ -1,0 +1,42 @@
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -305,6 +305,38 @@
+    return sync && sync->type == &vk_darwin_ktimeline_type &&
+           vk_sync_wait(device, sync, value, VK_SYNC_WAIT_PENDING, 0) == VK_SUCCESS &&
+           !vk_device_is_lost_no_report(device);
++}
++
++/* Associate the entire existing no-copy import with its native surface. The
++ * kernel verifies owner access and the physical backing before retaining it. */
++extern "C" __attribute__((visibility("default"))) bool
++tu_darwin_surface_association_supported();
++bool
++tu_darwin_surface_association_supported()
++{
++   return dw.open && (dw.params.flags & NativeAdrenoParamsSurfaceAssociation);
++}
++
++extern "C" __attribute__((visibility("default"))) bool
++tu_darwin_bo_associate_surface(uint64_t raw_memory, uint64_t bytes, uint32_t surface_id);
++bool
++tu_darwin_bo_associate_surface(uint64_t raw_memory, uint64_t bytes, uint32_t surface_id)
++{
++   VK_FROM_HANDLE(tu_device_memory, mem, (VkDeviceMemory)(uintptr_t)raw_memory);
++   if (!tu_darwin_surface_association_supported() || !surface_id || !mem ||
++       mem->lazy || !mem->vk.host_ptr || mem->size != bytes ||
++       mem->vk.import_handle_type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
++       !mem->bo || mem->bo->size != bytes || !mem->bo->darwin_handle ||
++       vk_device_is_lost_no_report(mem->vk.base.device))
++      return false;
++
++   const struct NativeAdrenoAbiBoAssociateSurface req = {
++      .handle = mem->bo->darwin_handle,
++      .surface_id = surface_id,
++      .reserved = 0,
++   };
++   return dw_call(NativeAdrenoMethodBoAssociateSurface, &req, sizeof(req),
++                  NULL, 0) == KERN_SUCCESS;
+ }
+
+ /* Cross-process timeline semaphore Mach port export/import (ABI 21/22). */

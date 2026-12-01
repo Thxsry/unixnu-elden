@@ -1750,6 +1750,24 @@ pub extern "C" fn nmb_buffer_imported_by_pointer(buffer: *const NmbBuffer) -> bo
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nmb_buffer_associate_surface(
+    buffer: *const NmbBuffer,
+    surface_id: u32,
+    associate: Option<extern "C" fn(u64, u64, u32) -> bool>,
+) -> bool {
+    guard(false, || {
+        let Some(associate) = associate.filter(|_| surface_id != 0) else {
+            return Ok(false);
+        };
+        let buffer = &get(buffer)?.0;
+        let live = buffer.live()?;
+        Ok(live.associate_vk_host_surface(|memory, offset, size| {
+            offset == 0 && size == buffer.bytes() && associate(memory, size, surface_id)
+        }))
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nmb_buffer_contents(buffer: *const NmbBuffer) -> *mut c_void {
     guard(std::ptr::null_mut(), || {
         let buffer = get(buffer)?;

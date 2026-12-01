@@ -46,6 +46,8 @@ struct CpPeer {
 };
 static CpPeer cp;
 extern "C" uint32_t host_orient_active;
+extern "C" bool host_preempt_active;
+extern "C" uint32_t host_preempt_level;
 static uint64_t clock_us=0;
 static unsigned idles=0;
 static int cwrite(void *c,uint32_t reg,uint32_t v)
@@ -584,6 +586,88 @@ int main()
         CHECK(idle.rangesInFlight(0,1,&ranges)==kIOReturnNotReady && ranges==0);
         ++historyCases;
     }
+    /* Tier 2c Option B: KMD-internal IOSurfaceID fence table — same-ring FIFO (0 retry + CCU flush),
+     * cross-ring RAW (RB1 write -> RB0 read retries on RB1 fence), cross-ring WAR (RB0 read -> RB1 write
+     * retries on RB0 fence), cross-ring WAW, PA0 lookup, and recover() table clear. */
+    unsigned surfaceCases=0;
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        static uint32_t ringmem1[8192],fencemem1[1024];
+        std::memset(ringmem1,0,sizeof(ringmem1));std::memset(fencemem1,0,sizeof(fencemem1));
+        NativeAdrenoRing ring1;
+        ring1.setRingId(1u);
+        CHECK(ring1.attach(&ringio,&ringcache,ringmem1,sizeof(ringmem1),0x200000,fencemem1,sizeof(fencemem1),0x208000)==kIOReturnSuccess);
+        p.vm.setSecondaryFenceSource(&fencemem1[1]);
+        p.submit.attachSecondaryRing(&ring1);
+        host_preempt_active=true;
+        host_preempt_level=1;
+        NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,256};
+
+        /* 1. Same-ring FIFO (RB0 write -> RB0 read = 0 retry) + CCU flush (0x1c/0x1d) + PA0 lookup. */
+        NativeAdrenoSubmitSurface sw42{42u,NativeAdrenoSubmitSurfaceWrite,p.handle,0x42000000ull};
+        NativeAdrenoSubmitSurface sr42{42u,NativeAdrenoSubmitSurfaceRead,p.handle,0x42000000ull};
+        uint32_t f_w0=0,f_r0_same=0,retry=0,wf=0;
+        bool sdone=true;
+        CHECK(p.submit.submit(&buffer,1,0,&f_w0,&retry,1,NativeAdrenoRingSourceRender,true,1000,true,nullptr,true,0,&sw42,1)==kIOReturnSuccess);
+        CHECK(NativeAdrenoFenceRing(f_w0)==0u && NativeAdrenoFenceSeq(f_w0)==1u);
+        CHECK(p.submit.surfaceWriteFence(42u,&wf) && wf==f_w0);
+        CHECK(p.submit.surfaceWriteFenceByPa(0x42000000ull,&wf,&sdone) && wf==f_w0 && !sdone);
+        bool sawFlushDepth=false,sawFlushColor=false;
+        for(uint32_t i=0;i<cp.regs[0x0807];++i) {
+            if(ringmem[i]==0x1cu)sawFlushDepth=true;
+            if(ringmem[i]==0x1du)sawFlushColor=true;
+        }
+        CHECK(sawFlushDepth && sawFlushColor);
+        CHECK(p.submit.submit(&buffer,1,8,&f_r0_same,&retry,2,NativeAdrenoRingSourceRender,true,1100,true,nullptr,true,0,&sr42,1)==kIOReturnSuccess);
+        CHECK(NativeAdrenoFenceRing(f_r0_same)==0u && retry==0u);
+
+        /* 2. Cross-ring RAW (RB1 write -> RB0 read retries on RB1 fence, then succeeds once RB1 completes). */
+        NativeAdrenoSubmitSurface sw77{77u,NativeAdrenoSubmitSurfaceWrite,p.handle,0x77000000ull};
+        NativeAdrenoSubmitSurface sr77{77u,NativeAdrenoSubmitSurfaceRead,p.handle,0x77000000ull};
+        uint32_t f_w1=0,f_r0=0;
+        CHECK(p.submit.submit(&buffer,1,16,&f_w1,&retry,3,NativeAdrenoRingSourceExternal,false,1200,true,nullptr,true,0,&sw77,1)==kIOReturnSuccess);
+        CHECK(NativeAdrenoFenceRing(f_w1)==1u && NativeAdrenoFenceSeq(f_w1)==1u);
+        CHECK(p.submit.surfaceWriteFence(77u,&wf) && wf==f_w1);
+        CHECK(p.submit.submit(&buffer,1,0,&f_r0,&retry,1,NativeAdrenoRingSourceRender,true,1300,true,nullptr,true,0,&sr77,1)==NativeAdrenoSubmitRetry);
+        CHECK(retry==f_w1 && f_r0==0u);
+        fencemem1[0]=cp.regs[0x0807];fencemem1[1]=NativeAdrenoFenceSeq(f_w1);
+        CHECK(p.submit.surfaceWriteFenceByPa(0x77000000ull,&wf,&sdone) && wf==f_w1 && sdone);
+        CHECK(p.submit.submit(&buffer,1,0,&f_r0,&retry,1,NativeAdrenoRingSourceRender,true,1400,true,nullptr,true,0,&sr77,1)==kIOReturnSuccess);
+        CHECK(NativeAdrenoFenceRing(f_r0)==0u);
+
+        /* 3. Cross-ring WAR (RB0 read -> RB1 write retries on RB0 read fence, then succeeds once RB0 completes). */
+        NativeAdrenoSubmitSurface sr88{88u,NativeAdrenoSubmitSurfaceRead,p.handle,0x88000000ull};
+        NativeAdrenoSubmitSurface sw88{88u,NativeAdrenoSubmitSurfaceWrite,p.handle,0x88000000ull};
+        uint32_t f_r0_88=0,f_w1_88=0;
+        CHECK(p.submit.submit(&buffer,1,0,&f_r0_88,&retry,1,NativeAdrenoRingSourceRender,true,1500,true,nullptr,true,0,&sr88,1)==kIOReturnSuccess);
+        CHECK(NativeAdrenoFenceRing(f_r0_88)==0u);
+        CHECK(p.submit.submit(&buffer,1,24,&f_w1_88,&retry,4,NativeAdrenoRingSourceExternal,false,1600,true,nullptr,true,0,&sw88,1)==NativeAdrenoSubmitRetry);
+        CHECK(retry==f_r0_88 && f_w1_88==0u);
+        complete(NativeAdrenoFenceSeq(f_r0_88),cp.regs[0x0807]);
+        CHECK(p.submit.submit(&buffer,1,24,&f_w1_88,&retry,4,NativeAdrenoRingSourceExternal,false,1700,true,nullptr,true,0,&sw88,1)==kIOReturnSuccess);
+        CHECK(NativeAdrenoFenceRing(f_w1_88)==1u);
+
+        /* 4. Cross-ring WAW (RB1 write -> RB0 write retries on RB1 write fence) + recover() clears table. */
+        NativeAdrenoSubmitSurface sw99{99u,NativeAdrenoSubmitSurfaceWrite,p.handle,0x99000000ull};
+        uint32_t f_w1_99=0,f_w0_99=0;
+        CHECK(p.submit.submit(&buffer,1,32,&f_w1_99,&retry,5,NativeAdrenoRingSourceExternal,false,1800,true,nullptr,true,0,&sw99,1)==kIOReturnSuccess);
+        CHECK(NativeAdrenoFenceRing(f_w1_99)==1u);
+        CHECK(p.submit.submit(&buffer,1,0,&f_w0_99,&retry,1,NativeAdrenoRingSourceRender,true,1900,true,nullptr,true,0,&sw99,1)==NativeAdrenoSubmitRetry);
+        CHECK(retry==f_w1_99);
+        uint32_t abandoned=0,last1=0;
+        CHECK(ring1.recover(&last1)==kIOReturnSuccess);
+        CHECK(p.submit.recover(&abandoned)==kIOReturnSuccess);
+        CHECK(!p.submit.surfaceWriteFence(99u,&wf) && !p.submit.surfaceWriteFenceByPa(0x99000000ull,&wf,&sdone));
+        CHECK(p.submit.submit(&buffer,1,0,&f_w0_99,&retry,1,NativeAdrenoRingSourceRender,true,2000,true,nullptr,true,0,&sw99,1)==kIOReturnSuccess);
+        complete(NativeAdrenoFenceSeq(f_w0_99),cp.regs[0x0807]);
+        CHECK(p.submit.retireCompleted()==kIOReturnSuccess);
+        CHECK(p.submit.detach()==kIOReturnSuccess);
+        CHECK(ring1.detach()==kIOReturnSuccess);
+        host_preempt_active=false;
+        host_preempt_level=0;
+        ++surfaceCases;
+    }
+    std::printf("PASS: %u surface fence table cases (same-ring FIFO 0-retry + CCU flush, cross-ring RAW/WAR/WAW retry, PA0 lookup, recover() clear)\n",surfaceCases);
     std::printf("PASS: %u fence history cases (the client range of each issued fence for the page-fault attribution: in-flight "
         "intervals, empty, past the issued fence, a kernel fence unknown, kept after retirement, forgotten after 64 and by a new "
         "attachment, more than 64 refused) and the stamp source passed through\n",historyCases);

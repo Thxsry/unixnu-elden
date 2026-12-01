@@ -167,10 +167,10 @@ class NativeAdrenoRing final {
     bool timestampsActive() const;
     IOReturn emitPrologue(uint32_t at,bool reset,bool table,uint32_t seqno,uint32_t *end);
     IOReturn emitFence(uint32_t at,uint32_t seqno,uint32_t *end);
-    IOReturn emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end);
+    IOReturn emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end,bool flushSurface);
     IOReturn publish(uint32_t from,uint32_t to);
     uint32_t extraWords(bool framed,bool reset,bool table=false) const;
-    IOReturn submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,int kind,uint32_t source);
+    IOReturn submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,int kind,uint32_t source,bool flushSurface=false);
     NativeAdrenoRingFence poll(uint32_t fence,const NativeAdrenoRingClock *,uint32_t timeout_us,uint32_t *observed,bool retire);
     void noteCompleted(uint32_t value);
 public:
@@ -208,6 +208,7 @@ public:
      * context change, the A8XX context entry of a6xx_set_pagetable() with both SRAM init writes and the 0x19F wait. source
      * (NativeAdrenoRingSourceRender or External) changes no word: it only goes to the stamp, for the queue meter's attribution. */
     IOReturn submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence,uint32_t source=NativeAdrenoRingSourceExternal);
+    IOReturn submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence,uint32_t source,bool flushSurface);
     /* Packets without a timestamp fence (CP_ME_INIT, CP_SET_SECURE_MODE: KGSL/Linux spin on RPTR == WPTR instead). wptr
      * receives the new write index, which the CP has consumed everything at when CP_RB_RPTR equals it (A830Cp::waitIdle). */
     IOReturn submitRaw(const uint32_t *words,size_t word_count,uint32_t *wptr);

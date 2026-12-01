@@ -297,7 +297,7 @@ IOReturn NativeAdrenoRing::emitFence(uint32_t at,uint32_t seqno,uint32_t *end)
  * adreno_pm4.xml A7XX-) instead of only invalidating it (0x18/0x19, what Linux a7xx_submit does). Invalidate discards dirty colour
  * and depth lines that the command stream did not clean itself; flush writes them back first. Same packet size. */
 extern "C" {volatile uint32_t native_adreno_fence_ccu_flush=0;}
-IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end)
+IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end,bool flushSurface)
 {
     const uint32_t mask=(uint32_t)(ring_bytes_/4-1);
     const bool preempt=preemptEnabled();
@@ -322,7 +322,8 @@ IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *
     const uint64_t at4=fence_iova_+A830_MEMPTRS_FENCE,bv=fence_iova_+NativeAdrenoRingFenceBvOffset;
     const uint32_t br=RingThreadBr,bvThread=RingThreadBv,both=RingThreadBoth,depth=RingCcuInvalidateDepth,
         color=RingCcuInvalidateColor,marker=A830_CP_SET_MARKER_IFPC_ENABLE;
-    const uint32_t depthEvent=native_adreno_fence_ccu_flush?0x1cu:depth,colorEvent=native_adreno_fence_ccu_flush?0x1du:color;
+    const bool flush=flushSurface || native_adreno_fence_ccu_flush;
+    const uint32_t depthEvent=flush?0x1cu:depth,colorEvent=flush?0x1du:color;
     const uint32_t bvWrite[4]={RingFenceEvent|RingFenceEnable,(uint32_t)bv,(uint32_t)(bv>>32),seqno};
     const uint32_t bvWait[4]={0,(uint32_t)bv,(uint32_t)(bv>>32),seqno};
     const uint32_t fence[4]={RingFenceEvent|RingFenceEnable|RingFenceIrq,(uint32_t)at4,(uint32_t)(at4>>32),seqno};
@@ -418,13 +419,17 @@ IOReturn NativeAdrenoRing::submit(const uint32_t *words,size_t word_count,uint32
 }
 IOReturn NativeAdrenoRing::submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence,uint32_t source)
 {
-    return submitWords(words,word_count,fence,RingFenceFramed,source);
+    return submitFramed(words,word_count,fence,source,false);
+}
+IOReturn NativeAdrenoRing::submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence,uint32_t source,bool flushSurface)
+{
+    return submitWords(words,word_count,fence,RingFenceFramed,source,flushSurface);
 }
 IOReturn NativeAdrenoRing::submitRaw(const uint32_t *words,size_t word_count,uint32_t *wptr)
 {
     return submitWords(words,word_count,wptr,RingFenceNone,NativeAdrenoRingSourceKernel);
 }
-IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,int kind,uint32_t source)
+IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,int kind,uint32_t source,bool flushSurface)
 {
     if(!fence)return kIOReturnBadArgument;
     *fence=0;
@@ -456,7 +461,7 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
         at=(at+(uint32_t)word_count)&mask;
         uint32_t end=at;
         if(kind==RingFenceKernel)status=emitFence(at,next_seq,&end);
-        else if(kind==RingFenceFramed)status=emitFramedFence(at,next_seq,&end);
+        else if(kind==RingFenceFramed)status=emitFramedFence(at,next_seq,&end,flushSurface);
         if(status)break;
         if((status=publish(next_,end)))break;
         /* The queue meter's stamp (4.13.5) before the barrier: it is in memory before the CP can complete the work. It names whose

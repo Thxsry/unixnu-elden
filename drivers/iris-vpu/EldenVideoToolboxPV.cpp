@@ -37,6 +37,7 @@ IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *surf);
 uint32_t native_legacy_surface_planes(OSObject *surf);
 uint64_t native_legacy_surface_plane_offset(OSObject *surf, uint32_t plane);
 uint64_t native_legacy_surface_plane_stride(OSObject *surf, uint32_t plane);
+bool native_adreno_wait_surface_write(uint32_t surface_id, uint64_t timeout_ns) __attribute__((weak_import));
 }
 
 namespace {
@@ -1681,6 +1682,8 @@ void AppleVideoToolboxParavirtualizationUserClient::encWorkerLoop(VtpvEncSession
             int erc = -19;
             EldenIrisEncFrameOut fout = {};
             if (iris && avccBuf && sbufBuf) {
+                if (item.fin.surfaceId && &native_adreno_wait_surface_write)
+                    (void)native_adreno_wait_surface_write(item.fin.surfaceId, 200000000ULL);
                 fout.outBuf = avccBuf;
                 fout.outCap = avccCap;
                 fout.configBuf = cfgBox;

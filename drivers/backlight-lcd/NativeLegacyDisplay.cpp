@@ -165,6 +165,7 @@ extern "C" {volatile uint64_t (*native_legacy_swap_ring)[4]=nullptr;volatile uin
 extern "C" {volatile uint32_t native_legacy_tear[12];volatile uint64_t native_legacy_tear_ring[64][4];}
 extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired) __attribute__((weak_import));
 extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) __attribute__((weak_import));
+extern "C" bool native_adreno_surface_write_fence_pa(uint64_t pa0,uint32_t *out_fence,bool *completed) __attribute__((weak_import));
 extern "C" void adreno830_dcvs_late_frame(uint32_t late_us) __attribute__((weak_import));
 extern "C" void adreno830_dcvs_vsync(void) __attribute__((weak_import));
 extern "C" __attribute__((weak)) volatile uint32_t pagani_input_touch_events;
@@ -1296,12 +1297,32 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         const bool known=&native_adreno_fences_detail?native_adreno_fences_detail(&submitted,&retired,detail):
             (&native_adreno_fences && native_adreno_fences(&submitted,&retired));
+        uint32_t sfence=0;bool sdone=false,haveSurfaceFence=false;
+        if(request && &native_adreno_surface_write_fence_pa) {
+            OSObject *surface=nullptr;
+            memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
+            IOMemoryDescriptor *memory=surface?native_legacy_surface_descriptor(surface):nullptr;
+            uint64_t pa0=0;
+            for(const auto &wired:directSlots)if(wired.surface==surface && wired.memory==memory){pa0=wired.physical;break;}
+            if(!pa0 && memory && memory->prepare()==kIOReturnSuccess) {
+                IOByteCount segLen=0;pa0=memory->getPhysicalSegment(0,&segLen,kIOMemoryMapperNone);
+                memory->complete();
+            }
+            if(pa0)haveSurfaceFence=native_adreno_surface_write_fence_pa(pa0,&sfence,&sdone);
+        }
+        if(haveSurfaceFence && (sfence&0x80000000u) && !sdone) {
+            if(!fenceSince){fenceSince=mach_absolute_time();native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);}
+            fenceTimer->setTimeoutUS(kFencePollUs);
+            return false;
+        }
         if(known && !fenceCaptured) {
             static int useValidatedFence=-1;
             if(useValidatedFence<0){unsigned v=1;PE_parse_boot_argn("vfence",&v,sizeof(v));useValidatedFence=v?1:0;}
             uint32_t vtarget=0;
             if(useValidatedFence && validatedFenceFor(request,&vtarget))fenceTarget=vtarget;
             else fenceTarget=submitted;
+            if(haveSurfaceFence && sfence && !(sfence&0x80000000u) && !eldenDisplayFenceAtOrAfter(fenceTarget,sfence))
+                fenceTarget=sfence;
             fenceCaptured=true;
             native_legacy_tear[10]=native_legacy_tear[10]+1;
             if(eldenDisplayFenceAtOrAfter(retired,fenceTarget))native_legacy_tear[9]=native_legacy_tear[9]+1;

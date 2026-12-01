@@ -2,6 +2,7 @@
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoMeter.h"
 #include <IOKit/IOLib.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <string.h>
 #if defined(KERNEL)
 #include <kern/task.h>
@@ -150,7 +151,8 @@ void NativeAdrenoUserClient::clear(Entry &entry)
     if(entry.used && live_)--live_;
     index_.erase(entry.handle);
     entry.handle=0;entry.mapped=0;entry.iova=0;entry.used=false;
-    entry.mapped_state=false;entry.unreleasable=false;entry.imported=false;entry.scanout=false;entry.metadata_bytes=0;
+    entry.mapped_state=false;entry.unreleasable=false;entry.imported=false;entry.scanout=false;
+    entry.validating_surface=false;entry.surface_id=0;entry.metadata_bytes=0;
     entry.token=0;entry.mapping_leases=0;entry.freed_at=allocations_;
     fifo_[(fifo_head_+fifo_count_)%entry_count_]=(uint32_t)(&entry-entries_);++fifo_count_;
 }
@@ -623,7 +625,7 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
     if(!open_ || !vm_ || !submit_)return kIOReturnNotReady;
     Entry *entry=find(request->handle);
     if(!entry)return kIOReturnBadArgument;
-    if(entry->unreleasable || entry->mapping_leases) {noteFreeRefused(entry->imported,entry->handle,kIOReturnBusy);return kIOReturnBusy;}
+    if(entry->unreleasable || entry->mapping_leases || entry->validating_surface) {noteFreeRefused(entry->imported,entry->handle,kIOReturnBusy);return kIOReturnBusy;}
     if(entry->mapped_state) {
         /* Completed jobs must not pin the buffer: retire what the CP has passed before the unmap decides (one fence read; a
          * poisoned execbuf refuses and the unmap below stays refused too). */
@@ -652,7 +654,7 @@ IOReturn NativeAdrenoUserClient::detachBo(const NativeAdrenoAbiBoFree *request,N
     if(!open_ || !vm_ || !submit_)return kIOReturnNotReady;
     Entry *entry=find(request->handle);
     if(!entry)return kIOReturnBadArgument;
-    if(entry->unreleasable || entry->mapping_leases) {noteFreeRefused(entry->imported,entry->handle,kIOReturnBusy);return kIOReturnBusy;}
+    if(entry->unreleasable || entry->mapping_leases || entry->validating_surface) {noteFreeRefused(entry->imported,entry->handle,kIOReturnBusy);return kIOReturnBusy;}
     if(entry->mapped_state) {
         submit_->retireCompleted();
         const IOReturn unmap=vm_->unmap(entry->mapped);
@@ -668,6 +670,74 @@ IOReturn NativeAdrenoUserClient::detachBo(const NativeAdrenoAbiBoFree *request,N
     noteLive(queue_base_,window_bytes_,liveObjects());
     return kIOReturnSuccess;
 }
+IOReturn NativeAdrenoUserClient::beginSurfaceAssociation(uint64_t handle,const NativeAdrenoMemory **out_memory)
+{
+    if(!out_memory)return kIOReturnBadArgument;
+    *out_memory=nullptr;
+    if(!open_)return kIOReturnNotReady;
+    Entry *entry=find(handle);
+    if(!entry || !entry->imported || entry->scanout || entry->unreleasable)return kIOReturnBadArgument;
+    if(entry->validating_surface)return kIOReturnBusy;
+    entry->validating_surface=true;
+    *out_memory=&entry->memory;
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoUserClient::finishSurfaceAssociation(uint64_t handle,uint32_t surface_id)
+{
+    Entry *entry=find(handle);
+    if(!entry || !entry->validating_surface)return kIOReturnNotReady;
+    entry->validating_surface=false;
+    if(!surface_id)return kIOReturnSuccess;
+    if(entry->surface_id)return entry->surface_id==surface_id?kIOReturnSuccess:kIOReturnBadArgument;
+    entry->surface_id=surface_id;
+    return kIOReturnSuccess;
+}
+bool NativeAdrenoUserClient::matchesSurfaceBacking(const NativeAdrenoMemory &bo,IOMemoryDescriptor *memory)
+{
+    const uint64_t bytes=bo.bytes();
+    if(!memory || !bytes || memory->getLength()!=bytes)return false;
+    uint64_t offset=0;
+    for(size_t index=0;index<bo.spanCount();++index) {
+        const auto &span=bo.spans()[index];
+        if(span.offset!=offset || !span.bytes || span.bytes>bytes-offset)return false;
+        const uint64_t end=offset+span.bytes;
+        while(offset<end) {
+            IOByteCount segment_bytes=0;
+            const uint64_t physical=memory->getPhysicalSegment(offset,&segment_bytes,kIOMemoryMapperNone);
+            if(!physical || physical!=span.physical+(offset-span.offset))return false;
+            const uint64_t step=(segment_bytes<end-offset)?segment_bytes:end-offset;
+            if(!step || (step&4095))return false;
+            offset+=step;
+        }
+    }
+    return offset==bytes;
+}
+IOReturn NativeAdrenoUserClient::resolveSubmitSurfaces(const NativeAdrenoAbiSurfaceAccess *in,uint32_t count,
+    NativeAdrenoSubmitSurface *out,uint32_t *out_count) const
+{
+    if(out_count)*out_count=0;
+    if(!in || !count || count>NativeAdrenoAbiMaxSurfaceAccesses || !out || !out_count)return kIOReturnBadArgument;
+    if(!open_ || !vm_)return kIOReturnNotReady;
+    for(uint32_t i=0;i<count;++i) {
+        const NativeAdrenoAbiSurfaceAccess &a=in[i];
+        if(!a.handle || !a.bytes || a.reserved ||
+           (a.access!=NativeAdrenoAbiSurfaceRead && a.access!=NativeAdrenoAbiSurfaceWrite))
+            return kIOReturnBadArgument;
+        const Entry *entry=find(a.handle);
+        if(!entry || !entry->mapped_state)return kIOReturnBadArgument;
+        uint64_t iova=0;size_t mapped_bytes=0;unsigned permissions=0;
+        const IOReturn status=vm_->describe(entry->mapped,&iova,&mapped_bytes,&permissions);
+        if(status)return status;
+        const unsigned required=a.access==NativeAdrenoAbiSurfaceWrite?ArmSmmu4KWrite:ArmSmmu4KRead;
+        if(!(permissions&required) || a.offset>mapped_bytes || a.bytes>mapped_bytes-a.offset)
+            return kIOReturnBadArgument;
+        if(!entry->surface_id)return kIOReturnNotFound;
+        const uint64_t pa0=entry->memory.spanCount()?entry->memory.spans()[0].physical:0ull;
+        out[i]={entry->surface_id,static_cast<uint8_t>(a.access),entry->mapped,pa0};
+    }
+    *out_count=count;
+    return kIOReturnSuccess;
+}
 IOReturn NativeAdrenoUserClient::validateWaitFence(uint64_t fence) const
 {
     if(!fence)return kIOReturnSuccess;
@@ -675,7 +745,8 @@ IOReturn NativeAdrenoUserClient::validateWaitFence(uint64_t fence) const
     return submit_->issued(fence)?kIOReturnSuccess:kIOReturnBadArgument;
 }
 IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
-    NativeAdrenoAbiSubmitReply *reply,const NativeAdrenoRingClock *clock)
+    NativeAdrenoAbiSubmitReply *reply,const NativeAdrenoRingClock *clock,
+    const NativeAdrenoSubmitSurface *surfaces,uint32_t surface_count)
 {
     if(!request || !reply)return kIOReturnBadArgument;
     reply->fence=0;retry_fence_=0;retry_wait_us_=0;
@@ -701,7 +772,8 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
     const bool high_prio=effectiveHighPriority();
     const uint64_t now_us=(clock && clock->now_us)?clock->now_us(clock->cookie):0;
     const IOReturn status=submit_->submit(vm_,buffers,request->buffer_count,queue_base_+static_cast<uint32_t>(request->queue),&fence,&retry,
-        context_,source_,high_prio,now_us,allow_throttle_,&retry_wait,allow_heavy_pace_,static_cast<uint32_t>(request->wait_fence));
+        context_,source_,high_prio,now_us,allow_throttle_,&retry_wait,allow_heavy_pace_,static_cast<uint32_t>(request->wait_fence),
+        surfaces,surface_count);
     if(status==NativeAdrenoSubmitRetry) {retry_fence_=retry;retry_wait_us_=retry_wait;}
     if(status)return status;
     reply->fence=fence;

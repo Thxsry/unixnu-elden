@@ -1,0 +1,119 @@
+--- a/crates/metal2vulkan-runtime/src/command_buffer/group.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/group.rs
+@@ -133,6 +133,7 @@
+ //!   (`runtime_lane::frame_costs`, `a_frame_s_commits_allocate_within_their_bound`).
+
+ use super::submit::Submission;
++use super::surface_access::{SurfaceAccesses, SurfaceSubmitInfo};
+ use super::{submission_error, CommandBuffer, CommandBufferShared};
+ use crate::degradation::{Degradation, NoticesFor};
+ use crate::device::relay::Relayed;
+@@ -502,6 +503,7 @@
+ /// nanoseconds.
+ struct Member {
+     infos: Vec<Info>,
++    surfaces: Option<Box<SurfaceAccesses>>,
+     buffers: usize,
+     submission: Submission,
+     run: u64,
+@@ -613,10 +615,11 @@
+     /// [`BATCH_INFOS`]), with `buffers` command buffers, and its submission is published once the
+     /// group's is made; `run` its queue's expected run ([`fits`](Group::fits)). It signals each
+     /// event's semaphore it names to its index, which the group's end signals instead.
+-    pub(crate) fn hold(
++    pub(super) fn hold(
+         &mut self,
+         infos: &[InfoParts<'_>],
+         buffers: usize,
++        surfaces: Option<SurfaceAccesses>,
+         submission: Submission,
+         (run, closes): (u64, bool),
+     ) {
+@@ -637,6 +640,7 @@
+         }
+         self.members.push(Member {
+             infos: held,
++            surfaces: surfaces.filter(SurfaceAccesses::has_entries).map(Box::new),
+             buffers,
+             submission,
+             run,
+@@ -802,6 +806,22 @@
+                 .command_buffers(&info.buffers)
+                 .signal_semaphores(semaphores)
+                 .push_next(timeline);
++        }
++        // Held members have no intermediate signals. The driver keeps their access
++        // metadata when it merges the work and finale submissions.
++        let mut surface_infos: [Option<SurfaceSubmitInfo>; MOST_INFOS] = std::array::from_fn(|_| None);
++        let mut first = 0;
++        for member in &self.members {
++            let end = first + member.infos.len();
++            if let Some(surfaces) = &member.surfaces {
++                if let Some(at) = (first..end).find(|&at| submits[at].command_buffer_count > 0) {
++                    surface_infos[at] = surfaces.submit_info(&submits[at]);
++                    if let Some(info) = &surface_infos[at] {
++                        submits[at].p_next = std::ptr::from_ref(info).cast();
++                    }
++                }
++            }
++            first = end;
+         }
+         let mut buffers: usize = (self.members.iter()).map(|member| member.buffers).sum();
+         let last = &self.members[count - 1].submission;
+--- a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+@@ -1486,12 +1486,15 @@
+             && !first_work.has_staged()
+             && filled.is_none()
+             && images.is_empty();
+-        let surface_info = surface_accesses
+-            .as_ref()
+-            .filter(|_| !grouped && !scheduler.group.holds() && infos.len() == 1)
+-            .and_then(|accesses| accesses.submit_info(&infos[0]));
+-        if let Some(info) = &surface_info {
+-            infos[0].p_next = std::ptr::from_ref(info).cast();
++        // A rate-mapped piece with its own timeline signal cannot share a whole
++        // batch access list. Ordinary work and its finale merge in the driver.
++        let surface_at = (!grouped && pieces == 0)
++            .then(|| infos.iter().position(|info| info.command_buffer_count > 0))
++            .flatten();
++        let surface_info =
++            surface_at.and_then(|at| surface_accesses.as_ref()?.submit_info(&infos[at]));
++        if let (Some(at), Some(info)) = (surface_at, &surface_info) {
++            infos[at].p_next = std::ptr::from_ref(info).cast();
+         }
+         let submits = &infos[..];
+         // What the batch's submission carries, to its value, from here: the device's pending
+@@ -1845,9 +1848,13 @@
+             (false, true) => &parts[..1],
+             (false, false) => &parts[..],
+         };
+-        scheduler
+-            .group
+-            .hold(parts, buffers, submission, (run.unwrap_or(0), closes));
++        scheduler.group.hold(
++            parts,
++            buffers,
++            surface_accesses,
++            submission,
++            (run.unwrap_or(0), closes),
++        );
+         Ok(Submitting::Grouped)
+     }
+
+--- a/crates/metal2vulkan-runtime/src/command_buffer/surface_access.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/surface_access.rs
+@@ -116,8 +116,12 @@
+         }
+     }
+
++    pub(super) fn has_entries(&self) -> bool {
++        !self.overflow && self.count > 0
++    }
++
+     pub(super) fn submit_info(&self, info: &vk::SubmitInfo<'_>) -> Option<SurfaceSubmitInfo> {
+-        (!self.overflow && self.count > 0 && info.command_buffer_count > 0).then(|| {
++        (self.has_entries() && info.command_buffer_count > 0).then(|| {
+             SurfaceSubmitInfo {
+                 s_type: vk::StructureType::from_raw(0x6e6d6201),
+                 p_next: info.p_next,

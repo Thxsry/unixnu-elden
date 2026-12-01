@@ -2785,6 +2785,28 @@ extern "C" bool elden_a830_metal_fence_range(uint32_t *submitted, uint32_t *reti
     return *submitted && *retired;
 }
 
+extern "C" bool native_adreno_surface_write_fence(uint32_t surface_id, uint32_t *out_fence)
+{
+    if (!g830Ptr || adreno830_status.stage != A830SRunning) return false;
+    return g830.submit.surfaceWriteFence(surface_id, out_fence);
+}
+
+extern "C" bool native_adreno_surface_write_fence_pa(uint64_t pa0, uint32_t *out_fence, bool *completed)
+{
+    if (!g830Ptr || adreno830_status.stage != A830SRunning) return false;
+    return g830.submit.surfaceWriteFenceByPa(pa0, out_fence, completed);
+}
+
+extern "C" bool native_adreno_wait_surface_write(uint32_t surface_id, uint64_t timeout_ns)
+{
+    uint32_t wf = 0;
+    if (!native_adreno_surface_write_fence(surface_id, &wf) || g830.submit.completed(wf)) return true;
+    const uint64_t us64 = (timeout_ns + 999ull) / 1000ull;
+    const uint32_t timeout_us = us64 > 5000000ull ? 5000000u : static_cast<uint32_t>(us64);
+    uint32_t observed = 0;
+    return g830.submit.observeFence(wf, &g830.clock, timeout_us, &observed) == NativeAdrenoRingFenceComplete;
+}
+
 extern "C" void elden_a830_pwr_report(void)
 {
 #ifndef ADRENO830_HOST_TEST
