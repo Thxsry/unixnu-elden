@@ -4,6 +4,7 @@ from pathlib import Path
 tree,src,out=Path(sys.argv[1]),Path(sys.argv[2]),Path(sys.argv[3])
 rec=json.loads((tree/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
 COLD_OZ = {
+    'NativeAdrenoSubmit.cpp',
     'Adreno830Start.cpp',
     'A830PowerState.cpp',
     'EldenAdreno830MetalBoard.cpp',

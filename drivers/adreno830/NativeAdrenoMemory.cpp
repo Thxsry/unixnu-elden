@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoMemory.h"
+#include "NativeAdrenoSpanGrowth.h"
 #include "NativeAdrenoMeter.h"
 /* Where a call that never returns is stuck: the free/unmap/release path stores a stage number here, the board page shows it. */
 extern "C" {volatile uint32_t native_adreno_trace_stage;}
@@ -385,32 +386,37 @@ IOReturn NativeAdrenoMemory::allocateSystem(size_t bytes,unsigned bits,bool writ
     if(status!=kIOReturnSuccess) {descriptor_->release();descriptor_=nullptr;return status;}
     prepared_=true;system_=true;bytes_=bytes;write_combined_=write_combined;mapping_=nullptr;
     status=kIOReturnUnsupported;
-    size_t run_count=0;
-    addr64_t prev_end=0;
+    const size_t maximum_spans=bytes/4096;
+#if defined(KERNEL) && defined(KERNEL_PRIVATE)
+    // This prepared, mapper-free virtual descriptor supports an unmapped
+    // sequential walk. Keep the UPL cursor instead of restarting for each span.
+    alignas(IOMDDMAWalkSegmentArgs) IOMDDMAWalkSegmentState walk{};
+    auto *const segment=reinterpret_cast<IOMDDMAWalkSegmentArgs *>(walk);
+    bool use_cursor=true;
+#endif
     if(descriptor_->getLength()!=bytes)goto failed;
-    /* Pass 1: count merged physically contiguous runs before allocating spans_ (avoids allocating
-     * up to bytes/4096 * 24 B = 384 KiB..6 MiB of kernel heap for large pooled/dynamic BOs). */
+    /* Enumerate physical segments once. A 48 MiB fragmented IOSurface/BO
+     * can otherwise walk thousands of wired pages twice on the render path.
+     * Small/contiguous BOs still allocate only bounded metadata; grow only
+     * on an actual discontinuity, preserving all alignment/range checks. */
     for(size_t offset=0;offset<bytes;) {
         IOByteCount length=0;
-        addr64_t physical=descriptor_->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
-        if(!physical || (physical&4095) || length<4096 || physical>=limit)
-            {status=kIOReturnUnsupported;goto failed;}
-        if(length>bytes-offset)length=bytes-offset;
-        length&=~IOByteCount(4095);
-        if(length>limit-physical)
-            {status=kIOReturnUnsupported;goto failed;}
-        if(!run_count || physical!=prev_end)++run_count;
-        prev_end=physical+length;
-        offset+=length;
-    }
-    if(!run_count) {status=kIOReturnUnsupported;goto failed;}
-    span_capacity_=run_count;
-    spans_=IONewData(NativeAdrenoPhysicalSpan,span_capacity_);
-    if(!spans_) {status=kIOReturnNoMemory;goto failed;}
-    /* Pass 2: populate merged physical spans. */
-    for(size_t offset=0;offset<bytes;) {
-        IOByteCount length=0;
-        addr64_t physical=descriptor_->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
+        addr64_t physical=0;
+#if defined(KERNEL) && defined(KERNEL_PRIVATE)
+        if(use_cursor) {
+            segment->fOffset=offset;
+            segment->fLength=bytes-offset;
+            const auto operation=offset?kIOMDWalkSegments:kIOMDFirstSegment;
+            if(descriptor_->dmaCommandOperation(operation,walk,sizeof(walk))==kIOReturnSuccess) {
+                physical=segment->fIOVMAddr;
+                length=segment->fLength;
+            } else {
+                use_cursor=false;
+            }
+        }
+        if(!use_cursor)
+#endif
+            physical=descriptor_->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
         if(!physical || (physical&4095) || length<4096 || physical>=limit)
             {status=kIOReturnUnsupported;goto failed;}
         if(length>bytes-offset)length=bytes-offset;
@@ -419,11 +425,23 @@ IOReturn NativeAdrenoMemory::allocateSystem(size_t bytes,unsigned bits,bool writ
             {status=kIOReturnUnsupported;goto failed;}
         if(span_count_ && physical==spans_[span_count_-1].physical+spans_[span_count_-1].bytes)
             spans_[span_count_-1].bytes+=length;
-        else if(span_count_<span_capacity_)
+        else {
+            if(span_count_==span_capacity_) {
+                const size_t next=NativeAdrenoNextSpanCapacity(span_capacity_,maximum_spans);
+                if(!next){status=kIOReturnNoMemory;goto failed;}
+                auto *grown=IONewData(NativeAdrenoPhysicalSpan,next);
+                if(!grown){status=kIOReturnNoMemory;goto failed;}
+                if(spans_) {
+                    memcpy(grown,spans_,span_count_*sizeof(*spans_));
+                    IODeleteData(spans_,NativeAdrenoPhysicalSpan,span_capacity_);
+                }
+                spans_=grown;span_capacity_=next;
+            }
             spans_[span_count_++]={offset,physical,length};
-        else {status=kIOReturnNoMemory;goto failed;}
+        }
         offset+=length;
     }
+    if(!span_count_){status=kIOReturnUnsupported;goto failed;}
     if(!write_combined && !skip_clean) {
         status=maintainImported(0,bytes,NativeAdrenoClean);
         if(status!=kIOReturnSuccess)goto failed;
@@ -629,7 +647,7 @@ IOReturn NativeAdrenoMemory::release()
 {
     native_adreno_trace_stage=30;
     if(__atomic_load_n(&device_references_,__ATOMIC_ACQUIRE) || quarantined_)return kIOReturnBusy;
-    if(write_combined_ && (pooled_ && pool.write_combined || system_))write_combined_=false;   /* pool keeps attr; system pages return to VM */
+    if(write_combined_ && ((pooled_ && pool.write_combined) || system_))write_combined_=false;   /* pool keeps attr; system pages return to VM */
     if(write_combined_) {
         /* The pages go back to the VM cacheable, as they came. */
         const IOReturn status=NativeAdrenoSetPagesCacheMode(spans_,span_count_,false);

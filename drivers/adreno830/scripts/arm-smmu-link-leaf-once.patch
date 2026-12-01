@@ -1,0 +1,33 @@
+--- a/ArmSmmu4KLive.c
++++ b/ArmSmmu4KLive.c
+@@ -513,14 +513,22 @@
+      * cannot be had ends the update here, with no leaf written and the tables made so far kept (they are the state's, counted). The
+      * whole-verification update proves them with the rest below. */
+     if(map) {
+-        for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
+-            volatile uint64_t *entry,*leaf;
+-            status=leaf_entry(a,state,visibility,changes[i].iova+offset,1,&entry,&leaf,r);
+-            if(status==ArmSmmu4KCapacity)return status;
+-            if(status!=ArmSmmu4KSuccess)goto poisoned;
+-            /* Each leaf table holds 512 pages: skip to the next one. */
+-            const uint64_t next=((changes[i].iova+offset)|(UINT64_C(512)*PAGE-1))+1-changes[i].iova;
+-            if(next>offset+PAGE)offset=next-PAGE;
++        /* Sorted disjoint IOVA ranges can share a leaf table even when every
++         * physical page is a distinct span. Link each touched table once. */
++        uint64_t last_block=UINT64_MAX;
++        for(size_t i=0;i<change_count;++i) {
++            const uint64_t first=changes[i].iova;
++            const uint64_t end_block=(first+(changes[i].bytes-1))>>21;
++            uint64_t block=first>>21;
++            if(block==last_block)++block;
++            for(;block<=end_block;++block) {
++                volatile uint64_t *entry,*leaf;
++                const uint64_t va=block==(first>>21)?first:block<<21;
++                status=leaf_entry(a,state,visibility,va,1,&entry,&leaf,r);
++                if(status==ArmSmmu4KCapacity)return status;
++                if(status!=ArmSmmu4KSuccess)goto poisoned;
++            }
++            last_block=end_block;
+         }
+     }
+     /* All validation precedes the first leaf store. Caller keeps every master

@@ -24,6 +24,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+# The 24B156 ABI build also loads this recipe through runpy.run_path().
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from smmu_kit import stage_live_source
+
 SOURCE = Path(__file__).resolve().parents[1]
 RECORD_DIR = Path('build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837')
 CXX_RECORD = RECORD_DIR / 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
@@ -314,6 +318,13 @@ def main():
                 '-I', str(kits['AdrenoPM4']), '-I', str(kits['Sm8750Platform']), '-I', str(tree / 'drivers/AdrenoMetal'),
                 '-I', str(shim), '-I', str(tree / '.cache/xnu-work/osfmk')]
     extra = includes + WARNINGS
+    live_source = (kits['ArmSmmu4K'] / 'ArmSmmu4KLive.c').resolve()
+
+    def kernel_source(path):
+        if path.resolve() == live_source:
+            return stage_live_source(live_source, out / 'kit-source')
+        return path
+
     if args.only:
         jobs = []
         for path in args.only:
@@ -321,6 +332,7 @@ def main():
             if not path.is_file() or path.suffix not in ('.c', '.cpp'):
                 fail(f'--only {path}: not a C or C++ source')
             cxx = path.suffix == '.cpp'
+            path = kernel_source(path)
             jobs.append((cxx_record if cxx else c_record, path, out / 'obj' / (path.stem + ('.o' if cxx else '.platform.o')),
                          extra))
         with concurrent.futures.ThreadPoolExecutor(max(1, args.jobs)) as pool:
@@ -329,6 +341,7 @@ def main():
         return
     drivers, platform, notes = classify(source, args.extra)
     kit_sources = [kits['AdrenoPM4'] / 'AdrenoPM4.c'] + sorted(kits['ArmSmmu4K'].glob('ArmSmmu4K*.c'))
+    kit_sources = [kernel_source(path) for path in kit_sources]
     jobs = [(cxx_record, path, out / 'obj' / (path.stem + '.o'), extra) for path in drivers]
     jobs += [(c_record, path, out / 'obj' / (path.stem + '.platform.o'), extra) for path in platform]
     jobs += [(c_record, path, out / 'obj' / (path.stem + '.kit.o'), extra) for path in kit_sources]

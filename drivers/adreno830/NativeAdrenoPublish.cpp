@@ -20,6 +20,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOUserClient.h>
+#include <IOKit/IOKitKeys.h>
 #include <libkern/c++/OSData.h>
 #include <string.h>
 #include <kern/thread.h>
@@ -999,7 +1000,7 @@ IOReturn AGXDeviceUserClient::waitFence(const void *input,size_t input_size,void
     const uint64_t limit_us=request.timeout_ns?(request.timeout_ns+999)/1000:0;
     while(status==kIOReturnTimeout) {
         if(lost()) {native_adreno_wait_outer[5]=native_adreno_wait_outer[5]+1;status=NativeAdrenoReturnNotResponding;break;}
-        if(closing_) {status=NativeAdrenoReturnAborted;break;}
+        if(__atomic_load_n(&closingFlag_,__ATOMIC_ACQUIRE)) {status=NativeAdrenoReturnAborted;break;}
         const uint64_t waited=nowUs()-began;
         if(waited>=limit_us)break;
         const uint64_t left=limit_us-waited;
@@ -1008,7 +1009,7 @@ IOReturn AGXDeviceUserClient::waitFence(const void *input,size_t input_size,void
         const NativeAdrenoRingFence slept=g.submit->observeFence((uint32_t)request.fence,&g.clock,left>UINT32_MAX?UINT32_MAX:(uint32_t)left,
             &observed);
         status=locked(NativeAdrenoMethodWaitFence,&poll,sizeof(poll),nullptr,0);
-        if(status==kIOReturnNotReady && closing_) {status=NativeAdrenoReturnAborted;break;}   /* closed while asleep */
+        if(status==kIOReturnNotReady && __atomic_load_n(&closingFlag_,__ATOMIC_ACQUIRE)) {status=NativeAdrenoReturnAborted;break;}   /* closed while asleep */
         if(status!=kIOReturnTimeout)break;
         if(slept==NativeAdrenoRingFenceLost) {status=NativeAdrenoReturnNotResponding;break;}
         /* Not yet complete after a sleep that ended: the deadline passed or a signal interrupted it (THREAD_ABORTSAFE): Timeout. */
@@ -1114,7 +1115,7 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
         },
         [&](uint32_t fence,uint64_t deadline_us) {
             const uint64_t now=nowUs();
-            if(now>=deadline_us || closing_)return;
+            if(now>=deadline_us || __atomic_load_n(&closingFlag_,__ATOMIC_ACQUIRE))return;
             uint32_t observed=0;
             if(recovering()) {IOSleep(1);return;}
             uint64_t left=deadline_us-now;
@@ -2021,6 +2022,10 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
         native_adreno_metal_diag.bad=native_adreno_metal_diag.bad+1;
         return kIOReturnNoResources;
     }
+    /* AGXDeviceUserClient serializes its own state via lock_, g.lock, and NativeAdrenoSubmitLockRing/Memory;
+     * disable XNU IOUserClient defaultLocking so IOConnectMapMemory64/UnmapMemory64 (IORWLockWrite) never
+     * serialize behind blocking SyncWait/WaitFence/Submit calls (IORWLockRead). */
+    connection->setProperty(kIOUserClientDefaultLockingKey,kOSBooleanFalse);
     /* IOService::newUserClient attaches and starts what it creates (a client without a provider chain is also a reason for the sandbox to
      * refuse). Then the two sandbox gates IOServiceOpen would apply afterwards are run here for every opener and logged with the
      * process name and open type, so the boot page shows which processes the sandbox lets reach this class and with which type. */

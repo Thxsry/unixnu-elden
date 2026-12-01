@@ -91,14 +91,17 @@ class NativeAdrenoSubmit final {
         uint8_t recent_count=0;
         uint32_t ema_samples=0;
         uint32_t recent_gpu_us[kRecentSamples]{};
-        uint64_t ema_gpu_us=0;
-        uint64_t max_gpu_us=0;
+        uint32_t prev_heavy_us=0;      /* decayed historical >14 ms GPU-duration hint (~10 s) */
+        uint32_t ema_gpu_us=0;         /* clamped <= SubmitEmaClampUs (500 ms) */
+        uint32_t max_gpu_us=0;
         uint64_t submits=0;
         uint64_t last_submit_us=0;
         uint64_t last_sample_us=0;
         uint64_t pending_enter_us=0;
+        uint64_t prev_heavy_at_us=0;
         char name[16]{};
     };
+    static_assert(sizeof(ClientPacing)<=104,"ClientPacing keeps zero __DATA growth");
     struct HistoryEntry {
         uint32_t fence=0;
         uint32_t client_id=0;
@@ -144,8 +147,9 @@ class NativeAdrenoSubmit final {
     bool rangeOutstandingLocked(uint32_t first,uint32_t count) const;
     uint32_t oldestRangeFenceLocked(uint32_t range,uint32_t *unfinished_count=nullptr) const;
     uint32_t newestHighFenceLocked(uint32_t *unfinished_count=nullptr) const;
-    uint32_t oldestHeavyRb1FenceLocked(uint32_t *unfinished_count=nullptr) const;
+    uint32_t oldestHeavyRb1FenceLocked(uint64_t now_us=0,uint32_t *unfinished_count=nullptr) const;
     bool hasUnfinishedJobLocked() const;
+    static void expireClientSamples(ClientPacing &client,uint64_t now_us);
     bool isSuperHeavyLocked(const ClientPacing &cp,uint64_t now_us) const;
     bool isProvenLightLocked(const ClientPacing &cp,uint64_t max_ema_us,uint64_t max_recent_us) const;
     void updateClientEmaLocked(uint32_t range,uint32_t context,uint64_t dur_us,uint64_t now_us);

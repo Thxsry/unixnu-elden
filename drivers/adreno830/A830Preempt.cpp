@@ -496,11 +496,11 @@ void A830Preempt::onSwIrq()
             restore_wptr_[switched] = false;
             (void)fencedWrite(A8XX_CP_RB_WPTR, wptr_[switched], A830_AHB_FENCE_STATUS_WRITEDROPPED0);
         }
+        // Release this switch's GX vote before another CPU can start a new one.
+        (void)io_.write32(io_.cookie, A8XX_GMUCX_PWR_COL_PREEMPTION_KEEPALIVE, 0u);
+        io_.barrier(io_.cookie);
         __atomic_store_n(&state_, uint32_t(A830PreemptNone), __ATOMIC_RELEASE);
     }
-
-    (void)io_.write32(io_.cookie, A8XX_GMUCX_PWR_COL_PREEMPTION_KEEPALIVE, 0u);
-    io_.barrier(io_.cookie);
 
     /* Re-evaluate immediately in case a higher-priority submission arrived during the switch. */
     trigger();

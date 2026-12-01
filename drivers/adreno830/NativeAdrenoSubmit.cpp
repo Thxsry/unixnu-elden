@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoSubmit.h"
+#include "NativeAdrenoPacing.h"
 #include "A830Preempt.h"
 #include "Adreno830Status.h"
 #include "AdrenoPM4.h"
@@ -38,7 +39,6 @@ bool touchProtectNow() {
     return false;
 #endif
 }
-bool atOrAfter(uint32_t a,uint32_t b) {return a-b<0x80000000u;}
 }
 
 uint64_t NativeAdrenoSubmit::nowUs(uint64_t hint_us)
@@ -164,14 +164,18 @@ bool NativeAdrenoSubmit::rangeOutstandingLocked(uint32_t first,uint32_t count) c
 }
 uint32_t NativeAdrenoSubmit::oldestRangeFenceLocked(uint32_t range,uint32_t *unfinished_count) const
 {
+    // The GPU can advance each cursor while we scan. Use one observation for both tests.
+    const uint32_t done0=completedValueFor(0);
+    const uint32_t completed[2]={done0,ring1_?completedValueFor(1):done0};
     uint32_t oldest=0,distance=UINT32_MAX,count=0;
     for(size_t i=0;jobs_ && i<job_cap_;++i) {
         const Job &job=jobs_[i];
         if(!job.active || job.queue/NativeAdrenoSubmitRangeQueues!=range)continue;
-        if(!job.fence || fenceCompletedLocked(job.fence))continue;
-        ++count;
+        if(!job.fence)continue;
         const uint32_t r=NativeAdrenoFenceRing(job.fence),s=NativeAdrenoFenceSeq(job.fence);
-        const uint32_t ahead=(s-completedValueFor(r))&NativeAdrenoFenceSeqMask;
+        if(NativeAdrenoSeqAtOrAfter(completed[r],s))continue;
+        ++count;
+        const uint32_t ahead=(s-completed[r])&NativeAdrenoFenceSeqMask;
         if(ahead<distance) {distance=ahead;oldest=job.fence;}
     }
     if(unfinished_count)*unfinished_count=count;
@@ -179,44 +183,65 @@ uint32_t NativeAdrenoSubmit::oldestRangeFenceLocked(uint32_t range,uint32_t *unf
 }
 uint32_t NativeAdrenoSubmit::newestHighFenceLocked(uint32_t *unfinished_count) const
 {
+    const uint32_t done0=completedValueFor(0);
+    const uint32_t completed[2]={done0,ring1_?completedValueFor(1):done0};
     uint32_t newest=0,max_ahead=0,count=0;
     for(size_t i=0;jobs_ && i<job_cap_;++i) {
         const Job &job=jobs_[i];
-        if(!job.active || !job.high_prio || !job.fence || fenceCompletedLocked(job.fence))continue;
-        ++count;
+        if(!job.active || !job.high_prio || !job.fence)continue;
         const uint32_t r=NativeAdrenoFenceRing(job.fence),s=NativeAdrenoFenceSeq(job.fence);
-        const uint32_t ahead=(s-completedValueFor(r))&NativeAdrenoFenceSeqMask;
+        if(NativeAdrenoSeqAtOrAfter(completed[r],s))continue;
+        ++count;
+        const uint32_t ahead=(s-completed[r])&NativeAdrenoFenceSeqMask;
         if(ahead>max_ahead) {max_ahead=ahead;newest=job.fence;}
     }
     if(unfinished_count)*unfinished_count=count;
     return newest;
 }
-uint32_t NativeAdrenoSubmit::oldestHeavyRb1FenceLocked(uint32_t *unfinished_count) const
+uint32_t NativeAdrenoSubmit::oldestHeavyRb1FenceLocked(uint64_t now_us,uint32_t *unfinished_count) const
 {
+    if(unfinished_count)*unfinished_count=0;
+    if(!ring1_)return 0;
+    const uint32_t completed=completedValueFor(1u);
     uint32_t oldest=0,distance=UINT32_MAX,count=0;
     for(size_t i=0;jobs_ && i<job_cap_;++i) {
         const Job &job=jobs_[i];
-        if(!job.active || job.high_prio || !job.fence || fenceCompletedLocked(job.fence))continue;
+        if(!job.active || job.high_prio || !job.fence)continue;
         if(NativeAdrenoFenceRing(job.fence)!=1u)continue;
+        const uint32_t s=NativeAdrenoFenceSeq(job.fence);
+        if(NativeAdrenoSeqAtOrAfter(completed,s))continue;
         const uint32_t cid=job.queue/NativeAdrenoSubmitRangeQueues;
         const ClientPacing &cp=client_pacing_[cid%NativeAdrenoSubmitRanges];
         const bool heavy=job.was_super_heavy ||
-            (cp.valid && cp.range==cid && cp.has_ema && cp.ema_gpu_us>NativeAdrenoSubmitHeavyEmaUs);
+            (cp.valid && cp.range==cid && cp.has_ema && cp.ema_gpu_us>NativeAdrenoSubmitHeavyEmaUs &&
+             !NativeAdrenoPacing::samplesExpired(now_us,cp.last_sample_us));
         if(!heavy)continue;
         ++count;
-        const uint32_t s=NativeAdrenoFenceSeq(job.fence);
-        const uint32_t ahead=(s-completedValueFor(1u))&NativeAdrenoFenceSeqMask;
+        const uint32_t ahead=(s-completed)&NativeAdrenoFenceSeqMask;
         if(ahead<distance) {distance=ahead;oldest=job.fence;}
     }
     if(unfinished_count)*unfinished_count=count;
     return oldest;
+}
+void NativeAdrenoSubmit::expireClientSamples(ClientPacing &client,uint64_t now_us)
+{
+    if(client.prev_heavy_us && !NativeAdrenoPacing::prevHeavyActive(client.prev_heavy_us,client.prev_heavy_at_us,now_us)) {
+        client.prev_heavy_us=0;
+        client.prev_heavy_at_us=0;
+    }
+    if(!NativeAdrenoPacing::samplesExpired(now_us,client.last_sample_us))return;
+    client.has_ema=false;
+    client.ema_gpu_us=0;
+    client.recent_count=0;
+    client.recent_head=0;
+    client.last_sample_us=0;
 }
 bool NativeAdrenoSubmit::isSuperHeavyLocked(const ClientPacing &cp,uint64_t now_us) const
 {
     if(!cp.valid || !cp.has_ema)return false;
     /* Expire super-heavy classification after 500 ms idle so a transient heavy burst
      * (e.g. cold compile or wallpaper wake) never permanently throttles later UI work. */
-    if(now_us && cp.last_sample_us && now_us>cp.last_sample_us && (now_us-cp.last_sample_us)>=500000u)
+    if(NativeAdrenoPacing::samplesExpired(now_us,cp.last_sample_us))
         return false;
     /* Immediate fast-exit when the last 2 consecutive hardware-measured submissions are below 13.5 ms,
      * so a client transitioning from a 16-22 ms full-screen wallpaper to a 10-13 ms interactive clock
@@ -253,6 +278,7 @@ NativeAdrenoSubmit::ClientPolicy NativeAdrenoSubmit::clientPolicySnapshot(uint32
     const ClientPacing &cp=client_pacing_[range%NativeAdrenoSubmitRanges];
     if(!cp.valid || cp.range!=range)return out;
     const uint64_t eff_now=nowUs(now_us);
+    if(NativeAdrenoPacing::samplesExpired(eff_now,cp.last_sample_us))return out;
     out.super_heavy=isSuperHeavyLocked(cp,eff_now);
     out.proven_light=isProvenLightLocked(cp,2500u,4000u);
     return out;
@@ -322,10 +348,11 @@ void NativeAdrenoSubmit::updateClientEmaLocked(uint32_t range,uint32_t context,u
     } else if(context && !cp.context) {
         cp.context=context;
     }
-    const uint64_t sample=dur_us>SubmitEmaClampUs?SubmitEmaClampUs:dur_us;
+    expireClientSamples(cp,now_us);
+    const uint32_t sample=uint32_t(dur_us>SubmitEmaClampUs?SubmitEmaClampUs:dur_us);
     if(sample>cp.max_gpu_us)cp.max_gpu_us=sample;
     if(cp.ema_samples<UINT32_MAX)++cp.ema_samples;
-    cp.recent_gpu_us[cp.recent_head]=uint32_t(sample);
+    cp.recent_gpu_us[cp.recent_head]=sample;
     cp.recent_head=uint8_t((cp.recent_head+1u)%ClientPacing::kRecentSamples);
     if(cp.recent_count<ClientPacing::kRecentSamples)++cp.recent_count;
     if(now_us)cp.last_sample_us=now_us;
@@ -335,9 +362,20 @@ void NativeAdrenoSubmit::updateClientEmaLocked(uint32_t range,uint32_t context,u
     } else if(sample<cp.ema_gpu_us) {
         /* Fast downward decay (alpha=1/2) so a client leaving a heavy wallpaper/compile burst
          * recovers within 2-3 light frames instead of lingering in super-heavy pacing. */
-        cp.ema_gpu_us=(cp.ema_gpu_us+sample+1u)>>1;
+        cp.ema_gpu_us=uint32_t((uint64_t(cp.ema_gpu_us)+sample+1u)>>1);
     } else {
-        cp.ema_gpu_us=(cp.ema_gpu_us*3u+sample+2u)>>2;
+        cp.ema_gpu_us=uint32_t((uint64_t(cp.ema_gpu_us)*3u+sample+2u)>>2);
+    }
+    if(now_us) {
+        const uint32_t heavy_obs=sample>cp.ema_gpu_us?sample:cp.ema_gpu_us;
+        if(heavy_obs>NativeAdrenoPacing::kPrevHeavyThresholdUs) {
+            const uint32_t cur_prev=NativeAdrenoPacing::decayedHeavyUs(cp.prev_heavy_us,cp.prev_heavy_at_us,now_us);
+            cp.prev_heavy_us=heavy_obs>cur_prev?heavy_obs:cur_prev;
+            cp.prev_heavy_at_us=now_us;
+        } else if(cp.prev_heavy_us && isProvenLightLocked(cp,2500u,4000u)) {
+            cp.prev_heavy_us=0;
+            cp.prev_heavy_at_us=0;
+        }
     }
 }
 bool NativeAdrenoSubmit::vmOutstandingLocked(const NativeAdrenoVm *vm) const
@@ -629,6 +667,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     } else if(context && !pacing->context) {
         pacing->context=context;
     }
+    expireClientSamples(*pacing,eff_now_us);
     if(halted_) {
         if(rangeOutstandingLocked(range*NativeAdrenoSubmitRangeQueues,NativeAdrenoSubmitRangeQueues)) {++stats_.busy;return kIOReturnBusy;}
         ++stats_.retries;
@@ -731,10 +770,12 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                  *   super-heavy slot across all non-high-prio clients so 16+ ms wallpaper/preview
                  *   extensions cannot monopolize 100% of the unpreemptible ring; snaps back to full
                  *   60 Hz immediately (~80 ms) once animation settles. */
-                const bool fresh_wake=pacing && (!pacing->last_submit_us ||
+                const bool prev_heavy=pacing && NativeAdrenoPacing::prevHeavyActive(pacing->prev_heavy_us,pacing->prev_heavy_at_us,eff_now_us);
+                const bool fresh_wake=!prev_heavy && pacing && (!pacing->last_submit_us ||
                     (eff_now_us>=pacing->last_submit_us && (eff_now_us-pacing->last_submit_us)>150000u) ||
                     pacing->wake_grace>0u);
-                const bool heavy_focal=!allow_heavy_pace && pacing && pacing->has_ema && pacing->ema_gpu_us>4000u && !fresh_wake;
+                const bool heavy_focal=!allow_heavy_pace && pacing &&
+                    ((pacing->has_ema && pacing->ema_gpu_us>4000u) || prev_heavy) && !fresh_wake;
                 /* Classify super-heavy focal UI strictly from recent attributed samples (500 ms expiry,
                  * EMA >9 ms or >=2 of last 4 samples >=14 ms) so a single historical cold compile never
                  * permanently throttles light UI or interactive font-weight sliders. */
@@ -761,7 +802,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                  * clients simultaneously) so multiple concurrent wallpaper/preview processes never
                  * stack unpreemptible 15-46 ms batches back-to-back on RB1. */
                 if(still_recent && pacing && (super_heavy_focal || (pacing->has_ema && pacing->ema_gpu_us>NativeAdrenoSubmitHeavyEmaUs))) {
-                    const uint32_t heavy_oldest=oldestHeavyRb1FenceLocked();
+                    const uint32_t heavy_oldest=oldestHeavyRb1FenceLocked(eff_now_us);
                     if(heavy_oldest) {
                         if(retry_fence)*retry_fence=heavy_oldest;
                         noteRetry(0x04u);
@@ -777,11 +818,17 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                 if(hi_anim_active_ && eff_now_us>=ref_after && (eff_now_us-ref_after)>=120000u)
                     hi_anim_active_=false;
                 const bool hi_animating=hi_anim_active_ && eff_now_us>=ref_after && (eff_now_us-ref_after)<120000u;
+                // The compositor may be waiting for rotated content. After four
+                // empty 120 Hz refreshes its last completion no longer reserves
+                // a launch window. Heavy-client cadence still applies.
+                constexpr uint64_t rotationIdleUs=33334u;
+                const bool rotation_idle=orient_active && !hi_unfinished && ref_after &&
+                    eff_now_us>=ref_after && eff_now_us-ref_after>=rotationIdleUs;
+                const bool outside_post_hi_window=!rotation_idle && (!last_high_complete_us_ ||
+                    eff_now_us<last_high_complete_us_ || eff_now_us-last_high_complete_us_>NativeAdrenoSubmitPostHighWindowUs);
                 if(super_heavy_focal && still_recent) {
                     rot_hi_anim=hi_animating;
                     const bool touch_protect=touchProtectNow();
-                    const bool outside_post_hi_window=!last_high_complete_us_ || eff_now_us<last_high_complete_us_ ||
-                        (eff_now_us-last_high_complete_us_)>NativeAdrenoSubmitPostHighWindowUs;
                     /* Zero-whitelist Level-0 isolation:
                      * - Active orientation transition: 28 ms pacing + <=2.5 ms post-hi slot so
                      *   lock-screen rotation keeps smooth ~30-35 fps wallpaper/clock lockstep
@@ -812,8 +859,6 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                 if(allow_heavy_pace && still_recent && pacing && pacing->ema_gpu_us>NativeAdrenoSubmitHeavyEmaUs) {
                     const bool hi_in_flight=hi_unfinished>0;
                     const bool touch_protect=touchProtectNow();
-                    const bool outside_post_hi_window=!last_high_complete_us_ || eff_now_us<last_high_complete_us_ ||
-                        (eff_now_us-last_high_complete_us_)>NativeAdrenoSubmitPostHighWindowUs;
                     rot_hi_anim=hi_animating;
                     const uint64_t eff_pace_us=touch_protect
                         ?(hi_animating?350000u:200000u)
@@ -993,7 +1038,10 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     if(pacing) {
         ++pacing->submits;
         if(eff_now_us) {
-            if(!pacing->last_submit_us || (eff_now_us>=pacing->last_submit_us && (eff_now_us-pacing->last_submit_us)>150000u)) {
+            const bool prev_heavy=NativeAdrenoPacing::prevHeavyActive(pacing->prev_heavy_us,pacing->prev_heavy_at_us,eff_now_us);
+            if(prev_heavy) {
+                pacing->wake_grace=0u;
+            } else if(!pacing->last_submit_us || (eff_now_us>=pacing->last_submit_us && (eff_now_us-pacing->last_submit_us)>150000u)) {
                 pacing->wake_grace=1u; /* this frame is #1 of 2-frame transition/rotation grace */
             } else if(pacing->wake_grace>0u) {
                 --pacing->wake_grace;
@@ -1168,6 +1216,8 @@ IOReturn NativeAdrenoSubmit::halt(uint32_t *ranges_in_flight,uint32_t *oldest_ra
     if(!attached_)return kIOReturnNotReady;
     __atomic_store_n(&halted_,true,__ATOMIC_RELEASE);
     if(!poisoned_)(void)retireCompletedLocked();
+    const uint32_t done0=completedValueFor(0);
+    const uint32_t completed[2]={done0,ring1_?completedValueFor(1):done0};
     uint32_t ranges=0,oldest=UINT32_MAX,distance=UINT32_MAX;
     size_t id_count=0;
     for(size_t i=0;jobs_ && i<job_cap_;++i) {
@@ -1180,9 +1230,10 @@ IOReturn NativeAdrenoSubmit::halt(uint32_t *ranges_in_flight,uint32_t *oldest_ra
             for(size_t k=0;k<id_count;++k)if(client_ids[k]==cid) {seen=true;break;}
             if(!seen)client_ids[id_count++]=cid;
         }
-        if(!job.fence || fenceCompletedLocked(job.fence))continue;
+        if(!job.fence)continue;
         const uint32_t r=NativeAdrenoFenceRing(job.fence),s=NativeAdrenoFenceSeq(job.fence);
-        const uint32_t ahead=(s-completedValueFor(r))&NativeAdrenoFenceSeqMask;
+        if(NativeAdrenoSeqAtOrAfter(completed[r],s))continue;
+        const uint32_t ahead=(s-completed[r])&NativeAdrenoFenceSeqMask;
         if(ahead<distance) {distance=ahead;oldest=cid;}
     }
     if(ranges_in_flight)*ranges_in_flight=ranges;
@@ -1230,6 +1281,7 @@ IOReturn NativeAdrenoSubmit::recover(uint32_t *abandoned_ranges)
     for(auto &cp:client_pacing_) {
         cp.has_ema=false;cp.ema_gpu_us=0;cp.ema_samples=0;
         cp.recent_head=0;cp.recent_count=0;cp.last_sample_us=0;
+        cp.prev_heavy_us=0;cp.prev_heavy_at_us=0;
     }
     poisoned_=false;
     return kIOReturnSuccess;
