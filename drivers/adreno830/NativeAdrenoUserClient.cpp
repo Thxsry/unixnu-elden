@@ -696,16 +696,48 @@ bool NativeAdrenoUserClient::matchesSurfaceBacking(const NativeAdrenoMemory &bo,
 {
     const uint64_t bytes=bo.bytes();
     if(!memory || !bytes || memory->getLength()!=bytes)return false;
+#if defined(KERNEL) && defined(KERNEL_PRIVATE)
+    alignas(IOMDDMAWalkSegmentArgs) IOMDDMAWalkSegmentState walk{};
+    auto *const segment=reinterpret_cast<IOMDDMAWalkSegmentArgs *>(walk);
+    bool use_cursor=true;
+    uint64_t seg_off=0,seg_end=0,seg_pa=0;
+#endif
     uint64_t offset=0;
     for(size_t index=0;index<bo.spanCount();++index) {
         const auto &span=bo.spans()[index];
         if(span.offset!=offset || !span.bytes || span.bytes>bytes-offset)return false;
         const uint64_t end=offset+span.bytes;
         while(offset<end) {
-            IOByteCount segment_bytes=0;
-            const uint64_t physical=memory->getPhysicalSegment(offset,&segment_bytes,kIOMemoryMapperNone);
+            uint64_t physical=0;
+            uint64_t avail=0;
+#if defined(KERNEL) && defined(KERNEL_PRIVATE)
+            if(use_cursor) {
+                if(offset>=seg_end) {
+                    segment->fOffset=offset;
+                    segment->fLength=bytes-offset;
+                    const auto op=seg_end?kIOMDWalkSegments:kIOMDFirstSegment;
+                    if(memory->dmaCommandOperation(op,walk,sizeof(walk))==kIOReturnSuccess && segment->fLength>=4096) {
+                        seg_off=offset;
+                        seg_end=offset+(static_cast<uint64_t>(segment->fLength)&~uint64_t(4095));
+                        seg_pa=segment->fIOVMAddr;
+                    } else {
+                        use_cursor=false;
+                    }
+                }
+                if(use_cursor) {
+                    physical=seg_pa+(offset-seg_off);
+                    avail=seg_end-offset;
+                }
+            }
+            if(!use_cursor)
+#endif
+            {
+                IOByteCount segment_bytes=0;
+                physical=memory->getPhysicalSegment(offset,&segment_bytes,kIOMemoryMapperNone);
+                avail=segment_bytes;
+            }
             if(!physical || physical!=span.physical+(offset-span.offset))return false;
-            const uint64_t step=(segment_bytes<end-offset)?segment_bytes:end-offset;
+            const uint64_t step=(avail<end-offset)?avail:end-offset;
             if(!step || (step&4095))return false;
             offset+=step;
         }

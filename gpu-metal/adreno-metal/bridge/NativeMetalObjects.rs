@@ -335,6 +335,33 @@ fn is_render_server() -> bool {
     })
 }
 
+/// Whether the current process is a trusted Apple system UI / media compositor daemon running
+/// Apple-signed QuartzCore Liquid Glass / Metal transfer shaders (never third-party or WebKit).
+fn is_trusted_system_ui() -> bool {
+    static TRUSTED_UI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRUSTED_UI.get_or_init(|| {
+        if is_render_server() {
+            return true;
+        }
+        unsafe extern "C" {
+            fn getprogname() -> *const c_char;
+        }
+        // SAFETY: `getprogname` returns a static process-lifetime NUL-terminated string (or NULL).
+        let ptr = unsafe { getprogname() };
+        if ptr.is_null() {
+            return false;
+        }
+        let name = unsafe { CStr::from_ptr(ptr) }.to_bytes();
+        matches!(
+            name,
+            b"SpringBoard"
+                | b"PosterBoard"
+                | b"MercuryPosterExtension"
+                | b"mediaplaybackd"
+        )
+    })
+}
+
 /// Whether the current process benefits from async worker render-encoder lowering
 /// (display compositor plus SpringBoard, whose Lock Screen clock & transitions drive UI latency).
 fn wants_render_lowering_worker() -> bool {
@@ -379,13 +406,14 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         // Render imported surfaces and padded buffers directly under the board policy.
         options.policy.host_page_textures = metal2vulkan::device::HostPageTexturePolicy::InPlaceWrites;
         options.policy.pipeline_waits = metal2vulkan::device::PipelineWaitPolicy::Exact;
-        // Apple's trusted system render server (backboardd) runs QuartzCore Liquid Glass compute
-        // blur/imageblock shaders 8-20x per 120 Hz frame. Under UNTRUSTED policy, metal2vulkan
-        // injects software bounds-check CFG branches around every threadgroup/imageblock/BDA
-        // access (+64 SPIR-V words/store), costing 2.5-4.0 ms/frame on A830. Disable software
-        // guest containment/isolation for the trusted compositor alone while keeping hardware
-        // RobustImageAccess/RobustImageAccess2 enabled and third-party apps strictly UNTRUSTED.
-        if render_server && std::env::var("NATIVE_METAL_UNTRUSTED_COMPOSITOR").as_deref() != Ok("1") {
+        // Apple's trusted system UI/media daemons (backboardd, SpringBoard, PosterBoard,
+        // MercuryPosterExtension, mediaplaybackd) run Apple-signed QuartzCore Liquid Glass / Metal
+        // shaders every frame. Under UNTRUSTED policy, metal2vulkan injects software bounds-check CFG
+        // branches around every threadgroup/imageblock/BDA access (+64 SPIR-V words/store), costing
+        // 2.5-4.0+ ms/frame on A830. Disable software guest containment/isolation for these trusted
+        // system daemons while keeping hardware RobustImageAccess/RobustImageAccess2 enabled and
+        // third-party/WebKit apps strictly UNTRUSTED.
+        if is_trusted_system_ui() && std::env::var("NATIVE_METAL_UNTRUSTED_COMPOSITOR").as_deref() != Ok("1") {
             options.policy.containment = metal2vulkan::device::ContainmentPolicy::UnsafeOff;
             options.policy.isolation = metal2vulkan::device::GuestIsolation::Off;
         }

@@ -357,21 +357,21 @@ bool NativeAdrenoSubmit::isSuperHeavyLocked(const ClientPacing &cp,uint64_t now_
      * (e.g. cold compile or wallpaper wake) never permanently throttles later UI work. */
     if(NativeAdrenoPacing::samplesExpired(now_us,cp.last_sample_us))
         return false;
-    /* Immediate fast-exit when the last 2 consecutive hardware-measured submissions are below 12.2 ms,
-     * so a client transitioning from a heavy wallpaper to <=11.5 ms interactive UI
-     * exits super-heavy pacing within 2 frames instead of lingering under throttling. */
+    /* Immediate fast-exit when the last 2 consecutive hardware-measured submissions are below 16.5 ms,
+     * so interactive system UI (SpringBoard/PosterBoard ~10-15.5 ms Liquid Glass) never lingers under
+     * super-heavy throttling while genuine >18 ms runaway background renders stay isolated. */
     if(cp.recent_count>=2u) {
         const uint8_t i1=uint8_t((cp.recent_head+ClientPacing::kRecentSamples-1u)%ClientPacing::kRecentSamples);
         const uint8_t i2=uint8_t((cp.recent_head+ClientPacing::kRecentSamples-2u)%ClientPacing::kRecentSamples);
-        if(cp.recent_gpu_us[i1]<12200u && cp.recent_gpu_us[i2]<12200u)return false;
+        if(cp.recent_gpu_us[i1]<16500u && cp.recent_gpu_us[i2]<16500u)return false;
     }
-    /* Heavy animated wallpapers (including 2x-MSAA ~13.7 ms full-screen poster extensions) stay isolated
-     * as super-heavy (>12.8 ms EMA or >=2 of last 4 samples >=13.4 ms), while <=11.5 ms interactive shell
-     * UI stays on heavy_focal (yield to hi-prio, max_in_flight=1, zero super-heavy self-throttling). */
-    if(cp.ema_gpu_us>12800u)return true;
+    /* Reserve super-heavy throttling for genuinely runaway >18.0 ms EMA (or >=2 of last 4 >=18.5 ms)
+     * workloads so interactive Switcher UI (SpringBoard/PosterBoard 10-15.7 ms) stays on heavy_focal
+     * (yield to hi-prio, max_in_flight=1, zero 66-160 ms artificial pacing stalls). */
+    if(cp.ema_gpu_us>18000u)return true;
     uint32_t heavy_recent=0;
     for(uint8_t i=0;i<cp.recent_count && i<ClientPacing::kRecentSamples;++i) {
-        if(cp.recent_gpu_us[i]>=13400u)++heavy_recent;
+        if(cp.recent_gpu_us[i]>=18500u)++heavy_recent;
     }
     return heavy_recent>=2u;
 }
@@ -820,14 +820,15 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         ++stats_.retries;
         return NativeAdrenoSubmitRetry;
     }
-    /* Hardware 2-ring routing (Gen8): RB0 = high-prio/compositor/kernel + proven-light interactive UI
-     * (4 recent measured completions <=8 ms, EMA <=3.5 ms) so light UI sheets & lock-screen clocks run
-     * in strict FIFO ahead of the compositor on RB0 (preventing cross-ring RB1 lag and unfinished-surface
-     * reads), while freshly spawned or heavy wallpaper extensions stay isolated on RB1. */
+    /* Hardware 2-ring routing (Gen8): RB0 = high-prio/compositor/kernel + proven-light clients
+     * (4 recent measured completions <=6.0 ms, EMA <=3.5 ms, e.g. mediaplaybackd ~2.4 ms during screen
+     * recording, MercuryPosterEx ~1.8-2.6 ms, Photos, cameracaptured). Keeping proven-light clients on
+     * RB0 even during touch/scroll eliminates cross-ring m=0x40 CPU fence waits (6-10 ms) and Level-0
+     * RB0<->RB1 ring switches (sawtooth 15ms/3ms frame drops), while heavier workloads stay on RB1. */
     const bool hw_preempt=(ring1_!=nullptr) && (table_mode_!=1) && a830_preempt_active();
     const uint32_t hw_level=hw_preempt?a830_preempt_level():0u;
-    const bool light_interactive=!high_prio && !allow_heavy_pace && !hiAnimatingLocked(eff_now_us) && !touchProtectNow() && pacing &&
-        isProvenLightLocked(*pacing,5000u,8500u);
+    const bool light_interactive=!high_prio && pacing &&
+        isProvenLightLocked(*pacing,3500u,6000u);
     const uint32_t ring_id=(!hw_preempt || high_prio || light_interactive ||
         source==NativeAdrenoRingSourceRender || source==NativeAdrenoRingSourceKernel)?0u:1u;
     NativeAdrenoRing *target_ring=ringFor(ring_id);

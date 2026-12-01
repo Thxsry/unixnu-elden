@@ -12,17 +12,17 @@
 
 namespace {
 
-constexpr uint64_t kLargeMsaaMinPixels = 4000000ull;
+constexpr uint64_t kLargeMsaaMinPixels = 1500000ull;
 
 uint32_t parseLargeMsaaCap(bool singleSample, bool renderServer, const char *value) {
     if (singleSample || renderServer) return 0u;
-    if (!value || !*value) return 2u;
+    if (!value || !*value) return 1u;
     char *end = nullptr;
     const unsigned long parsed = strtoul(value, &end, 10);
-    if (end == value || *end != '\0') return 2u;
+    if (end == value || *end != '\0') return 1u;
     if (parsed == 0 || parsed >= 4) return 0u;
     if (parsed == 1 || parsed == 2) return static_cast<uint32_t>(parsed);
-    return 2u;
+    return 1u;
 }
 
 struct TexDesc {
@@ -120,14 +120,14 @@ bool canPipelineWaitUntilScheduled(bool renderServer,
 
 int main() {
     // 1. NATIVE_METAL_LARGE_MSAA_CAP env parsing
-    assert(parseLargeMsaaCap(false, false, nullptr) == 2u);
-    assert(parseLargeMsaaCap(false, false, "") == 2u);
+    assert(parseLargeMsaaCap(false, false, nullptr) == 1u);
+    assert(parseLargeMsaaCap(false, false, "") == 1u);
     assert(parseLargeMsaaCap(false, false, "2") == 2u);
     assert(parseLargeMsaaCap(false, false, "1") == 1u);
     assert(parseLargeMsaaCap(false, false, "0") == 0u);
     assert(parseLargeMsaaCap(false, false, "4") == 0u);
     assert(parseLargeMsaaCap(false, false, "8") == 0u);
-    assert(parseLargeMsaaCap(false, false, "bogus") == 2u);
+    assert(parseLargeMsaaCap(false, false, "bogus") == 1u);
     assert(parseLargeMsaaCap(true, false, "2") == 0u);   // singleSample overrides
     assert(parseLargeMsaaCap(false, true, "2") == 0u);   // compositor untouched
 
@@ -137,7 +137,8 @@ int main() {
     assert(isGiantMemoryless4x(mercury, 1u));
     assert(!isGiantMemoryless4x(mercury, 0u));
     assert(!isGiantMemoryless4x({4, 1904, 3040, 4, 0x4u, false}, 2u)); // Private, not Memoryless
-    assert(!isGiantMemoryless4x({4, 1024, 1024, 4, 0x4u, true}, 2u));  // < 4 Mpx
+    assert(!isGiantMemoryless4x({4, 1024, 1024, 4, 0x4u, true}, 2u));  // < 1.5 Mpx (1.05 Mpx)
+    assert(isGiantMemoryless4x({4, 1300, 2100, 4, 0x4u, true}, 1u));   // Switcher wallpaper card (2.73 Mpx >= 1.5 Mpx)
     assert(!isGiantMemoryless4x({4, 1904, 3040, 2, 0x4u, true}, 2u));  // already 2x
     assert(!isGiantMemoryless4x({4, 1904, 3040, 4, 0x5u, true}, 2u));  // ShaderRead
     assert(!isGiantMemoryless4x({2, 1904, 3040, 4, 0x4u, true}, 2u));  // not 2DMultisample

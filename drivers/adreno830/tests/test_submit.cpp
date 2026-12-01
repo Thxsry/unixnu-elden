@@ -403,9 +403,9 @@ int main()
         host_orient_active=0;
         CHECK(p.submit.detach()==kIOReturnSuccess);
     }
-    /* Track B2 (e): re-tuned super_heavy thresholds (fast-exit <12.2 ms, EMA >12.8 ms,
-     * 2-of-4 >=13.4 ms, kPrevHeavyThresholdUs=12.8 ms): 13.7 ms client is super_heavy_focal
-     * and sets prev_heavy; 11.5 ms client is NOT super_heavy_focal and keeps fresh_wake. */
+    /* Re-tuned super_heavy thresholds (fast-exit <16.5 ms, EMA >18.0 ms,
+     * 2-of-4 >=18.5 ms, kPrevHeavyThresholdUs=18.0 ms): 19.0 ms client is super_heavy_focal
+     * and sets prev_heavy; 15.0 ms client (SpringBoard/PosterBoard) is NOT super_heavy_focal and keeps fresh_wake. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};
@@ -416,28 +416,28 @@ int main()
             complete(fence,cp.regs[0x0807]);
             CHECK(p.submit.retireCompleted(start+duration)==kIOReturnSuccess);
         };
-        /* Range 0: 13.7 ms frames -> super_heavy_focal! */
-        sampleRange(0,5,1000,13700);
-        sampleRange(0,5,20000,13700);
-        CHECK(p.submit.clientPolicySnapshot(0,35000).super_heavy);
-        /* Range 2: 11.5 ms frames -> NOT super_heavy_focal! */
-        sampleRange(2,7,40000,11500);
-        sampleRange(2,7,60000,11500);
-        sampleRange(2,7,80000,11500);
-        CHECK(!p.submit.clientPolicySnapshot(2,92000).super_heavy);
-        /* Fast-exit <12.2 ms: 2 consecutive 11.5 ms frames exit super_heavy on range 0. */
-        sampleRange(0,5,100000,11500);
-        CHECK(p.submit.clientPolicySnapshot(0,112000).super_heavy);
-        sampleRange(0,5,120000,11500);
-        CHECK(!p.submit.clientPolicySnapshot(0,132000).super_heavy);
-        /* 2-of-4 recent spike >=13.4 ms re-triggers super_heavy even if EMA <=12.8 ms. */
-        sampleRange(3,8,140000,10000);
-        sampleRange(3,8,155000,13500);
-        sampleRange(3,8,175000,11000);
-        sampleRange(3,8,190000,13500);
-        CHECK(p.submit.clientPolicySnapshot(3,205000).super_heavy);
-        /* Idle 700 ms past 500 ms EMA expiry: range 0 (proved 13.7 ms > 12.8 ms) withholds
-         * fresh_wake and yields to active high-prio; range 2 (11.5 ms <= 12.8 ms) keeps fresh_wake! */
+        /* Range 0: 19.0 ms frames -> super_heavy_focal! */
+        sampleRange(0,5,1000,19000);
+        sampleRange(0,5,25000,19000);
+        CHECK(p.submit.clientPolicySnapshot(0,46000).super_heavy);
+        /* Range 2: 15.0 ms frames -> NOT super_heavy_focal! */
+        sampleRange(2,7,50000,15000);
+        sampleRange(2,7,70000,15000);
+        sampleRange(2,7,90000,15000);
+        CHECK(!p.submit.clientPolicySnapshot(2,107000).super_heavy);
+        /* Fast-exit <16.5 ms: 2 consecutive 15.0 ms frames exit super_heavy on range 0. */
+        sampleRange(0,5,115000,15000);
+        CHECK(p.submit.clientPolicySnapshot(0,132000).super_heavy);
+        sampleRange(0,5,140000,15000);
+        CHECK(!p.submit.clientPolicySnapshot(0,157000).super_heavy);
+        /* 2-of-4 recent spike >=18.5 ms re-triggers super_heavy even if EMA <=18.0 ms. */
+        sampleRange(3,8,165000,12000);
+        sampleRange(3,8,185000,19000);
+        sampleRange(3,8,210000,13000);
+        sampleRange(3,8,230000,19000);
+        CHECK(p.submit.clientPolicySnapshot(3,252000).super_heavy);
+        /* Idle 700 ms past 500 ms EMA expiry: range 0 (proved 19.0 ms > 18.0 ms) withholds
+         * fresh_wake and yields to active high-prio; range 2 (15.0 ms <= 18.0 ms) keeps fresh_wake! */
         CHECK(p.submit.submit(&buffer,1,8,&fence,nullptr,6,NativeAdrenoRingSourceRender,true,950000,true,nullptr,false)==kIOReturnSuccess);
         const uint32_t hi_f=fence;
         CHECK(p.submit.submit(&buffer,1,0,&fence,&retry,5,NativeAdrenoRingSourceExternal,false,951000,true,nullptr,false)==NativeAdrenoSubmitRetry && retry==hi_f);
@@ -466,15 +466,15 @@ int main()
             fencemem1_cap[0]=cp.regs[0x0807];fencemem1_cap[1]=ring1.lastSubmitted();
             CHECK(p.submit.retireCompleted(now)==kIOReturnSuccess);
         };
-        /* Train range 2 and range 3 as 13.7 ms super-heavy clients on RB1. */
+        /* Train range 2 and range 3 as 19.0 ms super-heavy clients on RB1. */
         CHECK(p.submit.submit(&buffer,1,16,&fence,nullptr,12,NativeAdrenoRingSourceExternal,false,1000,true,nullptr,false)==kIOReturnSuccess);
         CHECK(NativeAdrenoFenceRing(fence)==1u);
-        finishBoth(14700);
-        CHECK(p.submit.submit(&buffer,1,24,&fence,nullptr,13,NativeAdrenoRingSourceExternal,false,20000,true,nullptr,false)==kIOReturnSuccess);
+        finishBoth(20000);
+        CHECK(p.submit.submit(&buffer,1,24,&fence,nullptr,13,NativeAdrenoRingSourceExternal,false,25000,true,nullptr,false)==kIOReturnSuccess);
         CHECK(NativeAdrenoFenceRing(fence)==1u);
-        finishBoth(33700);
-        CHECK(p.submit.clientPolicySnapshot(2,35000).super_heavy);
-        CHECK(p.submit.clientPolicySnapshot(3,35000).super_heavy);
+        finishBoth(44000);
+        CHECK(p.submit.clientPolicySnapshot(2,46000).super_heavy);
+        CHECK(p.submit.clientPolicySnapshot(3,46000).super_heavy);
         /* Active high-prio compositor job on RB0 (still_recent == true, hi_unfinished == 1). */
         uint32_t hi_f=0;
         CHECK(p.submit.submit(&buffer,1,0,&hi_f,nullptr,1,NativeAdrenoRingSourceRender,true,50000,true,nullptr,false)==kIOReturnSuccess);

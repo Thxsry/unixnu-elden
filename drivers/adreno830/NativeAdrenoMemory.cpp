@@ -343,16 +343,43 @@ IOReturn NativeAdrenoMemory::allocate(size_t bytes,unsigned bits,bool contiguous
     span_capacity_=bytes/4096;
     spans_=IONewData(NativeAdrenoPhysicalSpan,span_capacity_);
     if(!spans_) {status=kIOReturnNoMemory;goto failed;}
-    for(size_t offset=0;offset<bytes;offset+=4096) {
-        IOByteCount length=0;
-        addr64_t physical=descriptor_->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
-        if(!physical || (physical&4095) || length<4096 || physical>=limit || 4096>limit-physical)
-            {status=kIOReturnUnsupported;goto failed;}
-        if(contiguous && offset && physical!=spans_[0].physical+offset)
-            {status=kIOReturnUnsupported;goto failed;}
-        if(span_count_ && physical==spans_[span_count_-1].physical+spans_[span_count_-1].bytes)
-            spans_[span_count_-1].bytes+=4096;
-        else spans_[span_count_++]={offset,physical,4096};
+    {
+#if defined(KERNEL) && defined(KERNEL_PRIVATE)
+        alignas(IOMDDMAWalkSegmentArgs) IOMDDMAWalkSegmentState walk{};
+        auto *const segment=reinterpret_cast<IOMDDMAWalkSegmentArgs *>(walk);
+        bool use_cursor=true;
+#endif
+        for(size_t offset=0;offset<bytes;) {
+            IOByteCount length=0;
+            addr64_t physical=0;
+#if defined(KERNEL) && defined(KERNEL_PRIVATE)
+            if(use_cursor) {
+                segment->fOffset=offset;
+                segment->fLength=bytes-offset;
+                const auto operation=offset?kIOMDWalkSegments:kIOMDFirstSegment;
+                if(descriptor_->dmaCommandOperation(operation,walk,sizeof(walk))==kIOReturnSuccess) {
+                    physical=segment->fIOVMAddr;
+                    length=segment->fLength;
+                } else {
+                    use_cursor=false;
+                }
+            }
+            if(!use_cursor)
+#endif
+                physical=descriptor_->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
+            if(!physical || (physical&4095) || length<4096 || physical>=limit)
+                {status=kIOReturnUnsupported;goto failed;}
+            size_t step=static_cast<size_t>(length)&~size_t(4095);
+            if(step>bytes-offset)step=bytes-offset;
+            if(step>limit-physical)
+                {status=kIOReturnUnsupported;goto failed;}
+            if(contiguous && offset && physical!=spans_[0].physical+offset)
+                {status=kIOReturnUnsupported;goto failed;}
+            if(span_count_ && physical==spans_[span_count_-1].physical+spans_[span_count_-1].bytes)
+                spans_[span_count_-1].bytes+=step;
+            else spans_[span_count_++]={offset,physical,step};
+            offset+=step;
+        }
     }
     bzero(mapping_,bytes);
     status=NativeAdrenoMaintainOwnedPages(mapping_,bytes,NativeAdrenoClean);
@@ -520,21 +547,43 @@ IOReturn NativeAdrenoMemory::importTask(void *task,uint64_t address,size_t bytes
     span_capacity_=bytes/4096;
     spans_=IONewData(NativeAdrenoPhysicalSpan,span_capacity_);
     if(!spans_) {status=kIOReturnNoMemory;goto failed;}
-    for(size_t offset=0;offset<bytes;) {
-        IOByteCount length=0;
-        addr64_t physical=imported_->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
-        if(!physical || (physical&4095) || length<4096)
-            {native_adreno_import_stage=18;native_adreno_import_fail_pa=physical;native_adreno_import_fail_offset=offset;
-             status=kIOReturnUnsupported;goto failed;}
-        size_t step=static_cast<size_t>(length)&~size_t(4095);
-        if(step>bytes-offset)step=bytes-offset;
-        if(physical>=limit || step>limit-physical)
-            {native_adreno_import_stage=18;native_adreno_import_fail_pa=physical;native_adreno_import_fail_offset=offset;
-             status=kIOReturnUnsupported;goto failed;}
-        if(span_count_ && physical==spans_[span_count_-1].physical+spans_[span_count_-1].bytes)
-            spans_[span_count_-1].bytes+=step;
-        else spans_[span_count_++]={offset,physical,step};
-        offset+=step;
+    {
+#if defined(KERNEL) && defined(KERNEL_PRIVATE)
+        alignas(IOMDDMAWalkSegmentArgs) IOMDDMAWalkSegmentState walk{};
+        auto *const segment=reinterpret_cast<IOMDDMAWalkSegmentArgs *>(walk);
+        bool use_cursor=true;
+#endif
+        for(size_t offset=0;offset<bytes;) {
+            IOByteCount length=0;
+            addr64_t physical=0;
+#if defined(KERNEL) && defined(KERNEL_PRIVATE)
+            if(use_cursor) {
+                segment->fOffset=offset;
+                segment->fLength=bytes-offset;
+                const auto operation=offset?kIOMDWalkSegments:kIOMDFirstSegment;
+                if(imported_->dmaCommandOperation(operation,walk,sizeof(walk))==kIOReturnSuccess) {
+                    physical=segment->fIOVMAddr;
+                    length=segment->fLength;
+                } else {
+                    use_cursor=false;
+                }
+            }
+            if(!use_cursor)
+#endif
+                physical=imported_->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
+            if(!physical || (physical&4095) || length<4096)
+                {native_adreno_import_stage=18;native_adreno_import_fail_pa=physical;native_adreno_import_fail_offset=offset;
+                 status=kIOReturnUnsupported;goto failed;}
+            size_t step=static_cast<size_t>(length)&~size_t(4095);
+            if(step>bytes-offset)step=bytes-offset;
+            if(physical>=limit || step>limit-physical)
+                {native_adreno_import_stage=18;native_adreno_import_fail_pa=physical;native_adreno_import_fail_offset=offset;
+                 status=kIOReturnUnsupported;goto failed;}
+            if(span_count_ && physical==spans_[span_count_-1].physical+spans_[span_count_-1].bytes)
+                spans_[span_count_-1].bytes+=step;
+            else spans_[span_count_++]={offset,physical,step};
+            offset+=step;
+        }
     }
     native_adreno_import_stage=19;
     __atomic_fetch_add(&native_adreno_pool_stats[7],(uint32_t)span_count_,__ATOMIC_RELAXED);

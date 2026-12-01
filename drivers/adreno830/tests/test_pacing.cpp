@@ -16,7 +16,7 @@ int main() {
     static_assert(prevHeavyActive(20000,1000,6999000));
     static_assert(!prevHeavyActive(20000,1000,7001000));
     static_assert(!prevHeavyActive(20000,1000,10001000));
-    static_assert(kPrevHeavyThresholdUs==12800u);
+    static_assert(kPrevHeavyThresholdUs==18000u);
     static_assert(throttleLimitUs(true,true,false,true,true,false)==90000u);
     static_assert(throttleLimitUs(true,true,false,true,false,false)==90000u);
     static_assert(throttleLimitUs(true,false,false,true,true,false)==32000u);

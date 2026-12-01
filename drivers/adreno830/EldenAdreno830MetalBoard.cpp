@@ -164,7 +164,7 @@ void fillBoard(Adreno830Board &board, uint32_t soc)
     const uint32_t chosenDyn = readChosenU32("elden-a830-dyn", 0u);
     if (chosenDyn == 2u) {
         native_adreno_dyn_mode = 2;
-        board.pool_mib = 512;
+        board.pool_mib = 1024;
     } else if (chosenDyn == 1u) {
         native_adreno_dyn_mode = 1;
         board.pool_mib = 0;
@@ -173,7 +173,7 @@ void fillBoard(Adreno830Board &board, uint32_t soc)
         board.pool_mib = 0;
     } else if (experiment & 64) {
         native_adreno_dyn_mode = 2;
-        board.pool_mib = 512;
+        board.pool_mib = 1024;
     } else {
         native_adreno_dyn_mode = 0;
         if (experiment & 16) board.pool_mib = 1024;

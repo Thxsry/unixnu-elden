@@ -9,10 +9,10 @@ constexpr bool samplesExpired(uint64_t now,uint64_t last) {
     return last && now>=last && now-last>=500000u;
 }
 
-// Lightweight decayed historical >12.8 ms GPU-duration hint (~10 s horizon).
+// Lightweight decayed historical >18.0 ms GPU-duration hint (~10 s horizon).
 // Used purely to withhold the 2-frame fresh_wake bypass after a client has
-// already proved >12.8 ms hardware GPU frames, without hardcoding process names.
-constexpr uint32_t kPrevHeavyThresholdUs=12800u;
+// already proved >18.0 ms hardware GPU frames, without hardcoding process names.
+constexpr uint32_t kPrevHeavyThresholdUs=18000u;
 constexpr uint64_t kPrevHeavyDecayUs=10000000u;
 constexpr uint32_t kPrevHeavyFloorUs=6000u;
 

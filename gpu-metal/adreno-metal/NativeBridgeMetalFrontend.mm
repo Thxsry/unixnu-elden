@@ -1337,6 +1337,8 @@ static void waitForResource(id resource);
 @property(nonatomic) uint64_t requestedType;    // caller-visible textureType when msaaCapped
 - (void)configureCappedMsaa:(const NmbTextureDescriptor &)requested;
 - (NmbTexture *)fullSampleHandle;
+- (NmbTexture *)privateSingleHandle;
+- (NmbTexture *)tiledShadowHandle;
 @property(nonatomic,strong) NBBuffer *buffer;
 @property(nonatomic) IOSurfaceRef surface;
 @property(nonatomic) NSUInteger surfacePlane;
@@ -1979,23 +1981,24 @@ static bool singleSample() {
  }();
  return enabled;
 }
-// Cap sampleCount (4 -> 2 by default) on giant (>= 4 Mpx, e.g. 1904x3040) non-compositor
-// memoryless resolve-only 4x MSAA render passes, halving MSAA sample/GMEM bin cost while
-// preserving smooth anti-aliasing. NATIVE_METAL_LARGE_MSAA_CAP=2 (default), 1 (single-sample),
-// or 0/4 (disabled). Render pipelines lazily build a matching sample-count variant on demand so
-// Vulkan render-pass and pipeline rasterizationSamples stay 100% consistent.
-static constexpr uint64_t kLargeMsaaMinPixels=4000000ull;
+// Cap sampleCount (4 -> 1 direct single-sample resolve by default) on giant (>= 4 Mpx, e.g. 1904x3040)
+// non-compositor memoryless resolve-only 4x MSAA render passes, cutting giant wallpaper GPU cost from
+// ~17-22 ms (4x) / ~13.7-19.2 ms (2x) down into <8 ms (within 120 Hz budget) while eliminating MSAA resolve
+// bandwidth. NATIVE_METAL_LARGE_MSAA_CAP=1 (default), 2, or 0/4 (disabled). Render pipelines lazily build
+// a matching sample-count variant on demand so Vulkan render-pass and pipeline rasterizationSamples stay
+// 100% consistent.
+static constexpr uint64_t kLargeMsaaMinPixels=1500000ull;
 static uint32_t largeMsaaCap() {
  static const uint32_t cap=[] {
   if(singleSample() || isRenderServer())return 0u;
   const char *value=getenv("NATIVE_METAL_LARGE_MSAA_CAP");
-  if(!value || !*value)return 2u;
+  if(!value || !*value)return 1u;
   char *end=nullptr;
   const unsigned long parsed=strtoul(value,&end,10);
-  if(end==value || *end!='\0')return 2u;
+  if(end==value || *end!='\0')return 1u;
   if(parsed==0 || parsed>=4)return 0u;
   if(parsed==1 || parsed==2)return (uint32_t)parsed;
-  return 2u;
+  return 1u;
  }();
  return cap;
 }
@@ -2058,10 +2061,13 @@ static std::optional<TextureTransferLayout> hostTransfer(MTLPixelFormat format, 
  std::atomic<uint32_t> _gpuHolds;   // command buffers that name the texture and have not completed (purgeHold: pairs)
  std::mutex _fullHandleLock;
  NmbTexture *_fullHandle;   // lazily created 4x fallback handle if a capped memoryless texture joins an uncapped pass
+ NmbTexture *_privateSingleHandle; // lazily created 1x Private handle for rotated resolve targets (avoids rotated-color/unrotated-depth mismatch)
+ NmbTexture *_tiledShadowHandle;   // lazily created Private TILED+UBWC shadow for unrotated render-server scanout IOSurfaces
  NmbTextureDescriptor _requestedDescriptor;
 @public
  std::atomic<uint64_t> _standingState;   // (1ull << 32) | last verified IOSurface seed, or 0 when unverified
  bool _externalStanding;   // rotated framebufferOnly IOSurface texture opted into seed-verified shadow standing
+ bool _tiledShadowEligible; // unrotated render-server framebufferOnly scanout IOSurface using TILED+UBWC Private shadow
 }
 - (void)configureCappedMsaa:(const NmbTextureDescriptor &)requested {
  _msaaCapped=YES;
@@ -2079,6 +2085,40 @@ static std::optional<TextureTransferLayout> hostTransfer(MTLPixelFormat format, 
                         (unsigned long long)_requestedDescriptor.format,lastError());
  }
  return _fullHandle;
+}
+- (NmbTexture *)privateSingleHandle {
+ if(!_msaaCapped)return _handle;
+ std::lock_guard<std::mutex> guard(_fullHandleLock);
+ if(!_privateSingleHandle) {
+  NmbTextureDescriptor d=_descriptor;
+  d.samples=1;
+  if(d.type==MTLTextureType2DMultisample)d.type=MTLTextureType2D;
+  if(d.type==MTLTextureType2DMultisampleArray)d.type=MTLTextureType2DArray;
+  if((d.options&MTLResourceStorageModeMask)==MTLResourceStorageModeMemoryless)
+   d.options=(d.options&~MTLResourceStorageModeMask)|MTLResourceStorageModePrivate;
+  _privateSingleHandle=nmb_texture_new(gDevice,&d);
+  if(!_privateSingleHandle)NBLOG(@"native-metal: 1x Private fallback texture (%llux%llu fmt %llu) refused: %@",
+                                 (unsigned long long)d.width,(unsigned long long)d.height,
+                                 (unsigned long long)d.format,lastError());
+ }
+ return _privateSingleHandle;
+}
+- (NmbTexture *)tiledShadowHandle {
+ if(!_tiledShadowEligible)return nullptr;
+ std::lock_guard<std::mutex> guard(_fullHandleLock);
+ if(!_tiledShadowHandle) {
+  NmbTextureDescriptor d=_descriptor;
+  d.options=(d.options&~MTLResourceStorageModeMask)|MTLResourceStorageModePrivate;
+  d.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
+  d.framebuffer_only=0;
+  d.is_drawable=0;
+  d.rotation=0;
+  _tiledShadowHandle=nmb_texture_new(gDevice,&d);
+  if(!_tiledShadowHandle)NBLOG(@"native-metal: tiled scanout shadow (%llux%llu fmt %llu) refused: %@",
+                               (unsigned long long)d.width,(unsigned long long)d.height,
+                               (unsigned long long)d.format,lastError());
+ }
+ return _tiledShadowHandle;
 }
 - (BOOL)purgeHold:(BOOL)hold {
  if(hold){_gpuHolds.fetch_add(1);return nmb_texture_hold(_handle);}
@@ -2102,6 +2142,8 @@ static std::optional<TextureTransferLayout> hostTransfer(MTLPixelFormat format, 
  DetailSpan timing(5,(uintptr_t)_handle);
  if(_purgeCounted)countPurgeable(_purgeCounted,0,nmb_texture_allocated_size(_handle));
  if(_fullHandle)nmb_texture_release(_fullHandle);
+ if(_privateSingleHandle)nmb_texture_release(_privateSingleHandle);
+ if(_tiledShadowHandle)nmb_texture_release(_tiledShadowHandle);
  nmb_texture_release(_handle);if(_surface){if(_counted)IOSurfaceDecrementUseCount(_surface);CFRelease(_surface);armImportIdleTrim();}
  // What it was made of (a viewed texture, a buffer, a heap) may be discarded now: the age timer runs again if that waits for it.
  if(_parent || _parentHeap || _buffer)armPurgeAge();
@@ -2170,10 +2212,10 @@ NB_RESOURCE_SPI
  }
  const auto transfer=hostTransfer((MTLPixelFormat)_descriptor.format,r.size,row,image);
  if(!transfer){NBLOG(@"native-metal: replaceRegion invalid transfer layout");return;}
- if(_externalStanding) {
+ if(_externalStanding || _tiledShadowEligible) {
   std::lock_guard<std::mutex> guard(gStandingSeedLock);
   _standingState.store(0,std::memory_order_release);
-  nmb_texture_invalidate_standing(_handle);
+  if(_externalStanding)nmb_texture_invalidate_standing(_handle);
  }
  if(!nmb_texture_replace(_handle,region,level,slice,bytes,row,transfer->imagePitch,transfer->length))NBLOG(@"native-metal: replaceRegion refused: %@",lastError());
 }
@@ -3502,7 +3544,10 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  uint32_t _encoderOrdinalNext;
  uint32_t _totalWorkOps;
  NBEncoder *_openEncoder;
+ NSMutableSet<NBTexture *> *_dirtyTiledShadows;
+ uint32_t _tshFlushes,_tshPreCopies,_tshShadowReads;
 }
+- (BOOL)hasDirtyTiledShadow:(NBTexture *)texture;
 @property(nonatomic) NmbCommandBuffer *handle;
 @property(nonatomic,strong) NBQueue *queue;
 @property(atomic,copy) NSString *encodeFailure;
@@ -4168,7 +4213,14 @@ static uint64_t encodeCommandOf(id object) {
   if(stage==0 && (texture.usage&MTLTextureUsageShaderWrite))[_commandBuffer.writtenSurfaces addObject:texture];
  }
  if(texture && gWatchSources)[_commandBuffer watchTexture:(NBTexture *)texture];
- ENCODE([self check:nmb_encoder_set_texture(self->_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"]);
+ NmbTexture *texHandle=texture?[(NBTexture *)texture handle]:nullptr;
+ if(texture) {
+  NBTexture *nbTex=(NBTexture *)texture;
+  if(nbTex->_tiledShadowEligible && [_commandBuffer hasDirtyTiledShadow:nbTex]) {
+   if(NmbTexture *sh=[nbTex tiledShadowHandle]){texHandle=sh;_commandBuffer->_tshShadowReads++;}
+  }
+ }
+ ENCODE([self check:nmb_encoder_set_texture(self->_handle,stage,texHandle,(uint32_t)index) what:"setTexture"]);
 }
 - (void)sampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index stage:(uint32_t)stage {
  if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
@@ -4377,7 +4429,7 @@ static void scanoutSeedBump(NSSet *surfaces) {
   if(!surface || (uint64_t)IOSurfaceGetWidth(surface)*IOSurfaceGetHeight(surface)<minPixels)continue;
   const uint64_t began=nowUs();
   uint32_t seed=0;
-  if(texture->_externalStanding) {
+  if(texture->_externalStanding || texture->_tiledShadowEligible) {
    std::lock_guard<std::mutex> guard(gStandingSeedLock);
    const uint32_t seedPre=IOSurfaceGetSeed(surface);
    if(IOSurfaceLock(surface,kIOSurfaceLockAvoidSync,&seed)!=0){texture->_standingState.store(0,std::memory_order_release);gSeedBumpFails++;continue;}
@@ -5195,6 +5247,7 @@ static std::vector<uint32_t> nbFanLoopIndices(bool fan,const uint8_t *source,uns
               toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dO {
  if(![self textures:NB_OBJECTS(s,d) count:2])return;
  if([(NBTexture *)d surface])[self.commandBuffer.writtenSurfaces addObject:d];
+ if(((NBTexture *)d)->_tiledShadowEligible)((NBTexture *)d)->_standingState.store(0,std::memory_order_release);
  self.commandBuffer->_totalWorkOps++;
  if(scanoutCoverOn() && [(NBTexture *)d surface]) {   // elden-scanout-cover: a copy into an IOSurface, its destination box
   const uint32_t box[4]={(uint32_t)dO.x,(uint32_t)dO.y,(uint32_t)(dO.x+z.width),(uint32_t)(dO.y+z.height)};
@@ -5708,6 +5761,7 @@ static char kUserDictionaryKey;
  if((self=[super init])) {
   _scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];
   _surfaces=[NSMutableSet set];_writtenSurfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];
+  _dirtyTiledShadows=[NSMutableSet set];
   _residencySets=[NSMutableSet set];_residencyMutation.store(0,std::memory_order_relaxed);
   _scheduledAtUs.store(0,std::memory_order_relaxed);
   _encoderOrdinalNext=0;_totalWorkOps=0;
@@ -6024,6 +6078,32 @@ static char kUserDictionaryKey;
 // An encoder whose runtime half `make` makes, on the encoding thread when that is on. A refused encoder is still an object: its calls
 // fail on the null handle and the buffer completes with an error. RenderBox caches the encoder's IMPs with methodForSelector:, and on
 // nil it called address 0 (i568: WidgetRenderer_Default crashed eight launches running, then hit its open cap and lost the device).
+- (BOOL)hasDirtyTiledShadow:(NBTexture *)texture {
+ return texture && [_dirtyTiledShadows containsObject:texture];
+}
+- (void)flushTiledShadows {
+ if(!_dirtyTiledShadows.count)return;
+ std::vector<SingleSampleCopy> copies;
+ for(NBTexture *t in _dirtyTiledShadows) {
+  NmbTexture *sh=[t tiledShadowHandle];
+  if(sh)copies.push_back({sh,t.handle,0,0,0,0,{0,0,0},{0,0,0},
+                         {t.descriptor.width,t.descriptor.height,1}});
+ }
+ [_dirtyTiledShadows removeAllObjects];
+ if(copies.empty())return;
+ _tshFlushes+=(uint32_t)copies.size();
+ NmbCommandBuffer *handle=_handle;
+ ENCODE(if(!self.encodeFailure && handle) {
+         NmbEncoder *blit=nmb_blit_encoder_new(handle);
+         if(!blit){[self refuse:[NSString stringWithFormat:@"tiled shadow flush: %@",lastError()]];return;}
+         for(const auto &c:copies) {
+          if(!nmb_blit_copy_texture(blit,c.source,c.sourceSlice,c.sourceLevel,c.sourceOrigin.data(),c.size.data(),
+                                    c.destination,c.destinationSlice,c.destinationLevel,c.destinationOrigin.data()))
+           [self refuse:[NSString stringWithFormat:@"tiled shadow copy: %@",lastError()]];
+         }
+         if(!nmb_encoder_end(blit))[self refuse:[NSString stringWithFormat:@"tiled shadow flush end: %@",lastError()]];
+        });
+}
 - (id)encoder:(NBEncoder *)encoder make:(NmbEncoder *(^)(void))make what:(NSString *)what {
  if(self.committed){[self refuse:[what stringByAppendingString:@" after commit"]];return nil;}
  NBEncoder *prev=nil;
@@ -6035,6 +6115,7 @@ static char kUserDictionaryKey;
   }
  }
  if(prev)[prev endEncoding];
+ if([encoder isKindOfClass:[NBBlitEncoder class]])[self flushTiledShadows];
  encoder.commandBuffer=self;
  @synchronized(self){_openEncoder=encoder;}
  encoder->_encoderOrdinal=_encoderOrdinalNext++;
@@ -6084,7 +6165,7 @@ static char kUserDictionaryKey;
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
  NmbRenderPassDescriptor pass={};
- std::vector<SingleSampleCopy> resolveCopies;
+ std::vector<SingleSampleCopy> resolveCopies,preShadowCopies;
  _dumpPasses++;
  if(dumpMaybe(self)) {
   if(!_dumpTargets)_dumpTargets=[NSMutableArray array];
@@ -6153,6 +6234,25 @@ static char kUserDictionaryKey;
   }
   if(!actualPassSamples && texSamples)actualPassSamples=texSamples;
   out.texture=texHandle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
+  if(attachmentIndex<8 && !a.resolveTexture && texture->_tiledShadowEligible && a.level==0 && a.slice==0) {
+   NmbTexture *sh=[texture tiledShadowHandle];
+   if(sh) {
+    if(![_dirtyTiledShadows containsObject:texture]) {
+     std::lock_guard<std::mutex> guard(gStandingSeedLock);
+     const uint32_t seed=texture.surface?IOSurfaceGetSeed(texture.surface):0u;
+     const uint64_t want=(1ull<<32)|seed;
+     const bool valid=texture->_standingState.load(std::memory_order_acquire)==want;
+     if(!valid && a.loadAction==MTLLoadActionLoad) {
+      preShadowCopies.push_back({texture.handle,sh,0,0,0,0,{0,0,0},{0,0,0},
+                                 {texture.descriptor.width,texture.descriptor.height,1}});
+      _tshPreCopies++;
+     }
+     texture->_standingState.store(want,std::memory_order_release);
+    }
+    out.texture=sh;
+    [_dirtyTiledShadows addObject:texture];
+   }
+  }
   if(a.resolveTexture) {
    if(![(id)a.resolveTexture isKindOfClass:[NBTexture class]])return false;
    NBTexture *resolve=(NBTexture *)a.resolveTexture;
@@ -6160,15 +6260,26 @@ static char kUserDictionaryKey;
    const bool resolves=a.storeAction==MTLStoreActionMultisampleResolve || a.storeAction==MTLStoreActionStoreAndMultisampleResolve;
    if(directSingleResolve) {
     if(resolves) {
-     if(a.loadAction!=MTLLoadActionLoad && a.storeAction==MTLStoreActionMultisampleResolve) {
-      // The source is discarded, so draw into the final attachment directly.
+     const uint64_t width=std::max<uint64_t>(1,texture.width>>a.level),height=std::max<uint64_t>(1,texture.height>>a.level);
+     const uint64_t rWidth=std::max<uint64_t>(1,resolve.width>>a.resolveLevel),rHeight=std::max<uint64_t>(1,resolve.height>>a.resolveLevel);
+     const bool directTargetOk=a.loadAction!=MTLLoadActionLoad &&
+                               a.storeAction==MTLStoreActionMultisampleResolve &&
+                               resolve.descriptor.rotation==texture.descriptor.rotation &&
+                               rWidth==width && rHeight==height;
+     if(directTargetOk) {
+      // The source is discarded and unrotated relative to the pass, so draw into the final attachment directly.
       out.texture=resolve.handle;out.level=a.resolveLevel;out.slice=a.resolveSlice;out.depth_plane=a.resolveDepthPlane;
      } else {
-      // Load and StoreAndResolve retain the source's contents across passes.
-      const uint64_t width=std::max<uint64_t>(1,texture.width>>a.level),height=std::max<uint64_t>(1,texture.height>>a.level);
+      // Load/StoreAndResolve or rotated resolve target: render into an unrotated 1x Private attachment and blit to resolve.
+      NmbTexture *copySrc=texHandle;
+      if(texture.msaaCapped) {
+       copySrc=[texture privateSingleHandle];
+       if(!copySrc)return false;
+       out.texture=copySrc;
+      }
       const uint64_t layers=d.renderTargetArrayLength?d.renderTargetArrayLength:1;
       for(uint64_t layer=0;layer<layers;layer++)
-       resolveCopies.push_back({texHandle,resolve.handle,a.level,a.slice+layer,a.resolveLevel,a.resolveSlice+layer,
+       resolveCopies.push_back({copySrc,resolve.handle,a.level,a.slice+layer,a.resolveLevel,a.resolveSlice+layer,
           {0,0,a.depthPlane},{0,0,a.resolveDepthPlane},{width,height,1}});
      }
      out.store=MTLStoreActionStore;
@@ -6220,7 +6331,25 @@ static char kUserDictionaryKey;
   _hasRateMap=YES;
  }
  NmbCommandBuffer *handle=_handle;
- id<MTLRenderCommandEncoder> made=[self encoder:[NBRenderEncoder new] make:^{return nmb_render_encoder_new(handle,&pass);} what:@"renderCommandEncoder"];
+ id<MTLRenderCommandEncoder> made=nil;
+ if(preShadowCopies.empty()) {
+  made=[self encoder:[NBRenderEncoder new] make:^{return nmb_render_encoder_new(handle,&pass);} what:@"renderCommandEncoder"];
+ } else {
+  std::vector<SingleSampleCopy> preCopies=std::move(preShadowCopies);
+  made=[self encoder:[NBRenderEncoder new] make:^{
+   NmbEncoder *blit=nmb_blit_encoder_new(handle);
+   if(!blit)return (NmbEncoder *)nullptr;
+   for(const auto &c:preCopies) {
+    if(!nmb_blit_copy_texture(blit,c.source,c.sourceSlice,c.sourceLevel,c.sourceOrigin.data(),c.size.data(),
+                              c.destination,c.destinationSlice,c.destinationLevel,c.destinationOrigin.data())) {
+     (void)nmb_encoder_end(blit);
+     return (NmbEncoder *)nullptr;
+    }
+   }
+   if(!nmb_encoder_end(blit))return (NmbEncoder *)nullptr;
+   return nmb_render_encoder_new(handle,&pass);
+  } what:@"renderCommandEncoder"];
+ }
  if(made) {
   ((NBRenderEncoder *)made).resolveCopies=std::move(resolveCopies);
   ((NBRenderEncoder *)made)->_passSamples=actualPassSamples;
@@ -6402,11 +6531,24 @@ static char kUserDictionaryKey;
    const uint64_t tDone=nowUs();
    recordSurfaceProducerExec(tDone,tDone>=schedUs?(tDone-schedUs):0);
   }
+ } else {
+  for(NBTexture *t in _writtenSurfaces)
+   if(t->_tiledShadowEligible)t->_standingState.store(0,std::memory_order_release);
  }
  // At this point GPU execution and IOSurface publication are complete. Do
  // not make a scheduling waiter queue behind resource pruning or arbitrary
  // client completion handlers on _queue.completionQueue.
  if(_surfaceReady)dispatch_group_leave(_surfaceReady);
+ if(doRotDiag && isRenderServer()) {
+  const uint64_t tDone=nowUs();
+  const uint64_t c2d=tDone>=self.committedUs?(tDone-self.committedUs):0;
+  const uint64_t enc=self.committedUs>=createdUs?(self.committedUs-createdUs):0;
+  static std::atomic<uint32_t> rsLogs{0};
+  if(c2d>=7000 && rsLogs.fetch_add(1,std::memory_order_relaxed)<64u) {
+   kernelLine("brcb#%u p%u d%u c%u b%u tf%u tp%u tr%u e%u c2d%u",self.commitIndex,encodedWork.passes,encodedWork.draws,
+              encodedWork.dispatches,encodedWork.blits,_tshFlushes,_tshPreCopies,_tshShadowReads,(unsigned)enc,(unsigned)c2d);
+  }
+ }
  if(doRotDiag && !isRenderServer()) {
   const uint64_t tDone=nowUs();
   const uint64_t c2d=tDone>=self.committedUs?(tDone-self.committedUs):0;
@@ -6459,7 +6601,7 @@ static char kUserDictionaryKey;
  // Actual GPU completion (or a local refusal that never submitted) is the
  // release point. A retained completed command must not pin every old frame.
  frontStage(traceNumber,self.commitIndex,10);
- @synchronized(self){_openEncoder=nil;[_surfaces removeAllObjects];[_writtenSurfaces removeAllObjects];}
+ @synchronized(self){_openEncoder=nil;[_surfaces removeAllObjects];[_writtenSurfaces removeAllObjects];[_dirtyTiledShadows removeAllObjects];}
  [self disown];
  self.wallpaperOutput=nil;
  @synchronized(gInFlight){[gInFlight removeObject:self];}
@@ -6540,6 +6682,7 @@ static char kUserDictionaryKey;
   }
  }
  if(open)[open endEncoding];
+ [self flushTiledShadows];
  self.committed=YES;
  self.committedUs=nowUs();
  noteIdleCacheActivity();
@@ -8197,6 +8340,37 @@ static uint64_t sandboxSafePhysicalMemory() {
   nmb_texture_enable_external_standing(texture.handle);
   texture->_externalStanding=true;
   texture->_standingState.store((1ull<<32)|IOSurfaceGetSeed(surface),std::memory_order_release);
+ } else if(isRenderServer() && !getenv("NATIVE_METAL_NO_TILED_SCANOUT") &&
+           texture.descriptor.rotation==0 && plane==0 &&
+           texture.descriptor.type==MTLTextureType2D && texture.descriptor.samples==1 &&
+           texture.descriptor.levels==1 && texture.descriptor.array_length==1 &&
+           texture.descriptor.width*texture.descriptor.height>=2000000ull &&
+           (texture.descriptor.usage&MTLTextureUsageRenderTarget)!=0 &&
+           (texture.descriptor.usage&(MTLTextureUsageShaderWrite|MTLTextureUsagePixelFormatView))==0 &&
+           (texture.descriptor.framebuffer_only || (texture.descriptor.usage&MTLTextureUsageShaderRead)==0) &&
+           (texture.descriptor.format==MTLPixelFormatBGRA8Unorm || texture.descriptor.format==MTLPixelFormatBGRA8Unorm_sRGB ||
+            texture.descriptor.format==MTLPixelFormatRGBA8Unorm || texture.descriptor.format==MTLPixelFormatRGBA8Unorm_sRGB ||
+            texture.descriptor.format==MTLPixelFormatBGR10A2Unorm) &&
+           !isYCbCrDestWrapper(texture.descriptor,plane)) {
+  texture->_tiledShadowEligible=true;
+  texture->_standingState.store(0,std::memory_order_release);
+  static std::atomic<uint32_t> tshCount{0};
+  const uint32_t n=++tshCount;
+  if(rotDiagOn() && n<=12)
+   kernelLine("tsh#%u id=%u %llux%llu f=%llu u=%llx fb=%llu",n,IOSurfaceGetID(surface),
+              (unsigned long long)texture.descriptor.width,(unsigned long long)texture.descriptor.height,
+              (unsigned long long)texture.descriptor.format,(unsigned long long)texture.descriptor.usage,
+              (unsigned long long)texture.descriptor.framebuffer_only);
+ } else if(rotDiagOn() && isRenderServer() && texture.descriptor.rotation==0 && plane==0 &&
+           texture.descriptor.width*texture.descriptor.height>=2000000ull &&
+           (texture.descriptor.usage&MTLTextureUsageRenderTarget)!=0) {
+  static std::atomic<uint32_t> tshSkip{0};
+  const uint32_t n=++tshSkip;
+  if(n<=8)
+   kernelLine("tsh-skip#%u id=%u %llux%llu f=%llu u=%llx fb=%llu",n,IOSurfaceGetID(surface),
+              (unsigned long long)texture.descriptor.width,(unsigned long long)texture.descriptor.height,
+              (unsigned long long)texture.descriptor.format,(unsigned long long)texture.descriptor.usage,
+              (unsigned long long)texture.descriptor.framebuffer_only);
  }
  return (id<MTLTexture>)texture;
 }
