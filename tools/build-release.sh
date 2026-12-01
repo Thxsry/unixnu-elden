@@ -275,6 +275,8 @@ PACK_ARGS=(
   --product-u32 dictation=0
   --product-u32 offline-dictation=0
   --product-u32 display-mirroring=1
+  --product-str graphics-featureset-class=MTL2,2
+  --product-str graphics-featureset-fallbacks=APPLE2
   --bonded-plugin "$PLUGIN"
   --turnip-sha256 "$(shasum -a 256 "${PLUGIN}/libvulkan_freedreno.dylib" | cut -d' ' -f1)"
   --iris-fw "${FW_DIR}/vpu35_4v.mbn"
