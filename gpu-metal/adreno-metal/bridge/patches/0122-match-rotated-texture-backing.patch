@@ -1,0 +1,104 @@
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2538,6 +2538,43 @@
+     }
+ }
+ 
++// The direct shader variant maps an ordinary sampled image's coordinates into the pass
++// frame. Keep rotated consumer views on the normal stored-frame binding path.
++fn rotated_read_consumer(rotation: u8) -> bool {
++    rotation == 0
++}
++
++// Same shape and format still allow different placement or row pitch within one buffer.
++fn rotated_read_same_layout(
++    read: crate::linear_plan::BufferLayout,
++    write: crate::linear_plan::BufferLayout,
++) -> bool {
++    read.rows == write.rows
++        && read.row_bytes == write.row_bytes
++        && read.row_pitch == write.row_pitch
++        && read.slices == 1
++        && write.slices == 1
++}
++
++// Separate imports can start at different addresses. Compare the actual image byte spans,
++// including their offsets within the imports, rather than the imports' overlap.
++fn rotated_read_same_bytes<K: Copy + Eq>(
++    (read_key, read): (K, &std::ops::Range<u64>),
++    (write_key, write): (K, &std::ops::Range<u64>),
++    host_range: impl Fn(K) -> Option<std::ops::Range<usize>>,
++) -> bool {
++    if read_key == write_key {
++        return read == write;
++    }
++    let absolute = |key, bytes: &std::ops::Range<u64>| {
++        let host = host_range(key)?;
++        let start = host.start.checked_add(usize::try_from(bytes.start).ok()?)?;
++        let end = host.start.checked_add(usize::try_from(bytes.end).ok()?)?;
++        (start < end && end <= host.end).then_some(start..end)
++    };
++    matches!(absolute(read_key, read).zip(absolute(write_key, write)), Some((a, b)) if a == b)
++}
++
+ impl RenderLowering {
+     /// An encoder over `core` of the pass `opening` describes, its first instance's draws
+     /// recording into `draws` (null where it records inline), made in its box: the box is
+@@ -7347,6 +7384,7 @@
+         }
+         let rec = texture.record();
+         if rec.texture_type != metal2vulkan::metal::TextureType::Type2D
++            || !rotated_read_consumer(rec.presented.rotation)
+             || rec.base_level != 0
+             || rec.level_count != 1
+             || rec.base_layer != 0
+@@ -7357,23 +7395,35 @@
+         {
+             return None;
+         }
+-        let key = texture.use_key();
+         let [w, h, _] = rec.extent();
+-        let stored_ext = if rec.presented.rotation != 0 {
+-            crate::rotated::stored_extent(rec.presented.rotation, [w, h])
+-        } else {
+-            [w, h]
+-        };
++        let read = texture.bound_use(Access::NONE, Access::NONE);
++        let tracker::UseRange::Bytes(read_bytes) = &read.range else {
++            return None;
++        };
++        let read_layout = texture.buffer_texels()?.layout;
+         let rebinds = &self.core.device().shared().rebinds;
+-        let tex_range = rebinds.host_range(key);
+         let run = self.open_rotated.iter().find(|r| {
+-            let same_bytes = r.bytes == key
+-                || tex_range.as_ref().is_some_and(|tb| {
+-                    rebinds
+-                        .host_range(r.bytes)
+-                        .is_some_and(|rb| rb.start < tb.end && tb.start < rb.end)
+-                });
+-            same_bytes && r.pixel_format == rec.pixel_format && r.stored_extent == stored_ext
++            if r.pixel_format != rec.pixel_format || r.stored_extent != [w, h] {
++                return false;
++            }
++            let Some(pass_tex) = &r.pass_texture else {
++                return false;
++            };
++            let Some((write_key, tracker::UseRange::Bytes(write_bytes))) =
++                pass_tex.shadow().map(|copies| copies.truth())
++            else {
++                return false;
++            };
++            let Some(write_texels) = pass_tex.buffer_texels() else {
++                return false;
++            };
++            let write_layout = write_texels.layout;
++            rotated_read_same_layout(read_layout, write_layout)
++                && rotated_read_same_bytes(
++                    (read.key, read_bytes),
++                    (write_key, &write_bytes),
++                    |key| rebinds.host_range(key),
++                )
+         })?;
+         // For quarter-turns, require any bound runtime sampler in this stage to have symmetric
+         // S/T address modes (constexpr samplers swap S/T inside the shader variant).

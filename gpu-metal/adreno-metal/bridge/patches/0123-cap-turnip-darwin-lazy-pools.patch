@@ -1,0 +1,25 @@
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -2913,9 +2913,21 @@
+                 .map(|_| Pool::default())
+                 .collect(),
+             block_bytes: std::array::from_fn(|type_index| {
+-                let heap = (types.get(type_index))
++                let memory_type = types.get(type_index);
++                let heap = memory_type
+                     .and_then(|ty| properties.memory_heaps.get(ty.heap_index as usize))
+                     .map_or(0, |heap| heap.size);
++                // Darwin Turnip commits the entire lazy block on its first backed attachment.
++                let block_cap = if cfg!(target_vendor = "apple")
++                    && driver == Some(DriverId::MESA_TURNIP)
++                    && memory_type.is_some_and(|ty| {
++                        ty.property_flags
++                            .contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED)
++                    }) {
++                    block_cap.min(16 << 20)
++                } else {
++                    block_cap
++                };
+                 pooled_block_bytes(heap, block_cap)
+             }),
+             types,

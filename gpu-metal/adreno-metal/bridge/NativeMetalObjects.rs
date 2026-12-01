@@ -1498,23 +1498,83 @@ pub unsafe extern "C" fn nmb_buffer_new_no_copy_releasing(device: *mut NmbDevice
 /// caches: the GPU drew the earlier pages, another text mask in a label's place (GFXBench's test list; Metal Check case 40).
 #[derive(Default)]
 pub struct NoCopyPages {
-    seen: std::collections::HashMap<(u64, u64), u64>,
-    /// Whether `seen` was ever emptied to bound it: a range without a note may then have a live buffer over it.
-    forgot: bool,
+    // Keep the identity of a range after pinning, including when it had no
+    // readable identity. A later contained view may keep this import alive.
+    seen: std::collections::HashMap<(u64, u64), Option<PageMap>>,
 }
 
 const NO_COPY_RANGES_NOTED: usize = 8192;
 /// Ranges checked, and ranges whose pages had changed (reported to the runtime as remapped).
 static NO_COPY_REMAPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// What the pages under `length` bytes at `start` are, as the kernel names them: for each map entry over the range, the leaf VM
-/// object's (hashed) id and the object offset at the range's first byte in it. A remap puts other objects there, and the object of
-/// pages a live import pinned outlives the remap (the import holds it), so no new object takes its id while it lives. `None` where
-/// a page has no object yet (memory never touched, so not what a live import pinned) or the range is not all mapped.
+#[derive(Clone, Copy)]
+struct PageSpan {
+    start: u64,
+    end: u64,
+    object: u64,
+    offset: u64,
+}
+
+struct PageMap {
+    first: PageSpan,
+    tail: Vec<PageSpan>,
+}
+
+impl PageMap {
+    fn spans(&self) -> impl Iterator<Item = &PageSpan> {
+        std::iter::once(&self.first).chain(&self.tail)
+    }
+
+    /// Compare only the overlapping pages. VM entries may split or coalesce
+    /// without changing their objects and offsets.
+    fn first_difference(&self, old: &Self, mut at: u64, end: u64) -> Option<u64> {
+        let start = at;
+        let mut before = old.spans().skip_while(|span| span.end <= start).peekable();
+        let mut after = self.spans().skip_while(|span| span.end <= start).peekable();
+        while at < end {
+            let (Some(a), Some(b)) = (before.peek(), after.peek()) else {
+                return Some(at);
+            };
+            if a.start > at || b.start > at || a.object != b.object ||
+                a.offset.checked_add(at - a.start) != b.offset.checked_add(at - b.start) {
+                return Some(at);
+            }
+            let (a_end, b_end) = (a.end, b.end);
+            at = a_end.min(b_end);
+            if at == a_end {
+                before.next();
+            }
+            if at == b_end {
+                after.next();
+            }
+        }
+        None
+    }
+}
+
 #[cfg(target_vendor = "apple")]
-fn pages_identity(start: u64, length: u64) -> Option<u64> {
-    use std::hash::{Hash, Hasher};
-    // vm_region_submap_short_info_64 (mach/vm_region.h, packed to 4).
+fn page_size() -> u64 {
+    static PAGE_SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    unsafe extern "C" {
+        fn getpagesize() -> i32;
+    }
+    // SAFETY: has no arguments and returns the task's Mach VM granule.
+    *PAGE_SIZE.get_or_init(|| unsafe { getpagesize() } as u64)
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn page_size() -> u64 {
+    1
+}
+
+fn page_window((start, length): (u64, u64)) -> (u64, u64) {
+    let page = page_size();
+    (start - start % page, start.saturating_add(length).div_ceil(page).saturating_mul(page))
+}
+
+#[cfg(target_vendor = "apple")]
+fn pages_identity((start, end): (u64, u64)) -> Option<PageMap> {
+    // mach/vm_region.h: VM_REGION_SUBMAP_INFO_V2_COUNT_64, packed to 4.
     #[repr(C, packed(4))]
     #[derive(Default)]
     struct Region {
@@ -1522,8 +1582,7 @@ fn pages_identity(start: u64, length: u64) -> Option<u64> {
         max_protection: i32,
         inheritance: u32,
         offset: u64,
-        user_tag: u32,
-        ref_count: u32,
+        statistics: [u32; 6],
         shadow_depth: u16,
         external_pager: u8,
         share_mode: u8,
@@ -1531,34 +1590,60 @@ fn pages_identity(start: u64, length: u64) -> Option<u64> {
         behavior: i32,
         object_id: u32,
         user_wired_count: u16,
+        flags: u16,
+        pages_reusable: u32,
+        object_id_full: u64,
     }
     unsafe extern "C" {
         static mach_task_self_: u32;
         fn mach_vm_region_recurse(task: u32, address: *mut u64, size: *mut u64, depth: *mut u32, info: *mut i32, count: *mut u32) -> i32;
     }
-    let end = start.checked_add(length)?;
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    let mut at = start;
-    while at < end {
-        let (mut address, mut size, mut depth) = (at, 0u64, 64u32);
-        let mut region = Region::default();
-        let mut count = (std::mem::size_of::<Region>() / 4) as u32;
-        // SAFETY: the out-parameters are this frame's, `count` words of `region`; the call reads no memory of the range.
-        let status = unsafe {
-            mach_vm_region_recurse(mach_task_self_, &mut address, &mut size, &mut depth, (&raw mut region).cast(), &mut count)
-        };
-        let (object, offset) = (region.object_id, region.offset);
-        if status != 0 || address > at || object == 0 {
-            return None;
+    let span_at = |at| {
+        let mut depth = 0;
+        for _ in 0..16 {
+            let (mut address, mut size) = (at, 0u64);
+            let mut region = Region::default();
+            let mut count = (std::mem::size_of::<Region>() / 4) as u32;
+            // SAFETY: the out-parameters are this frame's, count words of region.
+            let status = unsafe {
+                mach_vm_region_recurse(mach_task_self_, &mut address, &mut size, &mut depth, (&raw mut region).cast(), &mut count)
+            };
+            let region_end = address.checked_add(size)?;
+            if status != 0 || address > at || region_end <= at {
+                return None;
+            }
+            if region.is_submap != 0 {
+                depth += 1;
+                continue;
+            }
+            if count != (std::mem::size_of::<Region>() / 4) as u32 || region.object_id_full == 0 {
+                return None;
+            }
+            return Some(PageSpan {
+                start: at,
+                end: region_end.min(end),
+                object: region.object_id_full,
+                offset: region.offset.checked_add(at - address)?,
+            });
         }
-        (at, object, offset + (at - address)).hash(&mut hash);
-        at = address.checked_add(size)?;
+        None
+    };
+    if start >= end {
+        return None;
     }
-    Some(hash.finish())
+    let first = span_at(start)?;
+    let mut at = first.end;
+    let mut tail = Vec::new();
+    while at < end {
+        let span = span_at(at)?;
+        at = span.end;
+        tail.push(span);
+    }
+    Some(PageMap { first, tail })
 }
 
 #[cfg(not(target_vendor = "apple"))]
-fn pages_identity(_: u64, _: u64) -> Option<u64> {
+fn pages_identity(_: (u64, u64)) -> Option<PageMap> {
     None
 }
 
@@ -1600,41 +1685,50 @@ unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, opt
             use std::sync::atomic::Ordering::Relaxed;
             let mut gate = device.2.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let range = (pointer as u64, length);
-            /* Fast path: when no live host alias/import currently covers [pointer, pointer+length),
-             * this allocation cannot falsely join a stale import, so skip the 2x mach_vm_region_recurse
-             * syscalls and host_range_remapped() (eliminates ~85% of 4 KiB CA remap thrash). */
-            let live_overlap = device.0.has_live_host_alias(base, length);
-            if live_overlap {
-                let now = pages_identity(range.0, range.1);
-                let changed = match gate.seen.get(&range) {
-                    Some(&noted) => now != Some(noted),
-                    None => gate.forgot || now.is_none(),
-                };
+            // With no live overlap the allocation cannot reuse an older import, so the
+            // pre-import lookup is unnecessary. The new import still needs a baseline.
+            let window = page_window(range);
+            // The same index is used when the runtime borrows a larger import
+            // for a contained view. Nothing holds its lock during the VM walks.
+            let mut first = None;
+            let mut other = Vec::new();
+            device.0.visit_live_host_import_ranges(base, length, |candidate| {
+                if first.is_none() {
+                    first = Some(candidate);
+                } else {
+                    other.push(candidate);
+                }
+            });
+            if first.is_some() {
                 NO_COPY_REMAPS[0].fetch_add(1, Relaxed);
-                if changed {
-                    NO_COPY_REMAPS[1].fetch_add(1, Relaxed);
-                    device.0.host_range_remapped(base, length);
+                let current = pages_identity(window);
+                for candidate in first.into_iter().chain(other) {
+                    let other_window = page_window(candidate);
+                    let start = window.0.max(other_window.0);
+                    let end = window.1.min(other_window.1);
+                    let change = match (&current, gate.seen.get(&candidate)) {
+                        (Some(now), Some(Some(old))) => now.first_difference(old, start, end),
+                        _ => Some(start),
+                    };
+                    if let Some(at) = change {
+                        let (page, page_end) = page_window((at, 1));
+                        if let Some(address) = NonNull::new(page as *mut u8) {
+                            NO_COPY_REMAPS[1].fetch_add(1, Relaxed);
+                            device.0.host_range_remapped(address, page_end - page);
+                        }
+                        gate.seen.remove(&candidate);
+                    }
                 }
             }
             // SAFETY: as above.
             let buffer = unsafe { device.0.new_buffer_with_bytes_no_copy(memory, length, modes, deallocator) };
-            // Only cache page identity when a live overlap existed (or the new import succeeded while
-            // other aliases exist), avoiding needless mach_vm_region_recurse syscalls on transient 4 KiB pages.
-            if live_overlap {
-                match (&buffer, pages_identity(range.0, range.1)) {
-                    (Ok(_), Some(pages)) => {
-                        if gate.seen.len() >= NO_COPY_RANGES_NOTED && !gate.seen.contains_key(&range) {
-                            gate.seen.clear();
-                            gate.forgot = true;
-                        }
-                        gate.seen.insert(range, pages);
-                    }
-                    _ => {
-                        gate.seen.remove(&range);
-                    }
+            // Pinning may replace VM objects on a write fault. Record the
+            // resulting mapping even when this was the first buffer over it.
+            if buffer.is_ok() {
+                if gate.seen.len() >= NO_COPY_RANGES_NOTED && !gate.seen.contains_key(&range) {
+                    gate.seen.clear();
                 }
-            } else {
-                gate.seen.remove(&range);
+                gate.seen.insert(range, pages_identity(window));
             }
             buffer
         };

@@ -1,0 +1,61 @@
+--- a/crates/metal2vulkan-runtime/src/host_aliases.rs
++++ b/crates/metal2vulkan-runtime/src/host_aliases.rs
+@@ -605,6 +605,27 @@
+         has
+     }
+ 
++    /// Visit the keys used by exact and contained no-copy imports over these bytes.
++    /// The visitor must not call the runtime. No import is retained by the visitor.
++    pub(super) fn visit_live_import_ranges(
++        &self,
++        start: u64,
++        end: u64,
++        mut visit: impl FnMut((u64, u64)),
++    ) {
++        if start >= end || self.noted.load(Ordering::Relaxed) == 0 {
++            return;
++        }
++        let inner = lock(&self.inner);
++        for range in inner.memories.overlapping(start, end) {
++            if let Some(memory) = inner.memories.get(range) {
++                if memory.imports.iter().any(|(_, import)| import.strong_count() != 0) {
++                    visit(range);
++                }
++            }
++        }
++    }
++
+     pub(super) fn remapped(&self, start: u64, end: u64, unit: u64) -> usize {
+         if start >= end
+             || (self.noted.load(Ordering::Relaxed) == 0 && self.placed.load(Ordering::Relaxed) == 0)
+--- a/crates/metal2vulkan-runtime/src/buffer_descriptor.rs
++++ b/crates/metal2vulkan-runtime/src/buffer_descriptor.rs
+@@ -622,6 +622,28 @@
+         let shared = current.shared();
+         let unit = (shared.host_import.as_ref()).map_or(1, Importer::unit);
+         shared.aliases.has_live_overlap(start, end, unit)
++    }
++
++    /// Visit possible host alias keys using the same host-page window as the no-copy lookup.
++    /// The visitor must not call the runtime.
++    pub fn visit_live_host_import_ranges(
++        &self,
++        bytes: NonNull<u8>,
++        length: u64,
++        visit: impl FnMut((u64, u64)),
++    ) {
++        if length == 0 {
++            return;
++        }
++        let start = bytes.as_ptr() as u64;
++        let current = self.current();
++        let shared = current.shared();
++        let page = shared.host_import.as_ref().map_or(1, |importer| importer.page);
++        shared.aliases.visit_live_import_ranges(
++            start - start % page,
++            start.saturating_add(length).div_ceil(page).saturating_mul(page),
++            visit,
++        );
+     }
+ 
+     pub fn host_range_remapped(&self, bytes: NonNull<u8>, length: u64) {

@@ -17,7 +17,6 @@
 #include <memory>
 #include <deque>
 #include <list>
-#include <condition_variable>
 #include <cmath>
 #include <cstdarg>
 #include <atomic>
@@ -56,6 +55,9 @@
 #include "SharedShaderCache.h"
 #include "QueuePriority.h"
 #include "NativeBridgeMetalFrontend.h"
+#include "ImportSweepPolicy.h"
+#include "TextureTransferLayout.h"
+#include "EncodeWakePolicy.h"
 #include "NBCompilePool.h"
 #include "NativeGpuTrace.h"
 #include "NativeGpuLatency.h"
@@ -1439,13 +1441,14 @@ struct HeldImport {
  NBSurfVmKey vmKey;
  uint64_t lastUsedUs;
  uint64_t idleSinceUs;
+ uint64_t revision; // changes on every insertion/touch, even within one microsecond
 };
 struct NBSurfaceImportCache {
  std::list<HeldImport> lru;
  std::unordered_map<NBSurfVaKey,std::list<HeldImport>::iterator,NBSurfVaHash> byVa;
  std::unordered_map<NBSurfGlobalKey,std::list<HeldImport>::iterator,NBSurfGlobalHash> byGlobal;
  std::unordered_map<NBSurfVmKey,std::list<HeldImport>::iterator,NBSurfVmHash> byVm;
- uint64_t totalBytes=0;
+ uint64_t totalBytes=0,sequence=0;
  void eraseLocked(std::list<HeldImport>::iterator it,std::vector<NBBuffer *> &gone) {
   auto vaIt=byVa.find({it->base,it->bytes});
   if(vaIt!=byVa.end() && vaIt->second==it)byVa.erase(vaIt);
@@ -1523,94 +1526,109 @@ static bool querySurfaceVmKey(void *base,size_t bytes,NBSurfVmKey &out) {
  out={firstObj,firstOff,(uint64_t)bytes,spans>1?(multiHash|1ull):0ull};
  return true;
 }
-// Drops (into `gone`, released by the caller outside gSurfaceImportLock) purged/invalid entries and idle entries past
-// the bounded LRU caps (or every entry immediately when `all`, e.g. memory pressure). Walks LRU tail in O(evicted), no sorting.
-// Returns true if any caller-dropped entry remains in the 1 s idle grace window so the caller can arm a one-shot idle trim.
-static bool pruneHeldImports(bool all,std::vector<NBBuffer *> &gone) {
- const bool rs=isRenderServer();
- const size_t kMaxIdleEntries=rs?192:12;
- const uint64_t kMaxIdleBytes=rs?(384ull<<20):(16ull<<20);
- const uint64_t kIdleTtlUs=rs?30000000ull:3000000ull; // 30 s (rs, holds ~16 wallpaper surfaces) / 3 s (apps/extensions)
+// Full-cache validation is maintenance work, not render/submit work.  The
+// old sweep held gSurfaceImportLock across an IOSurface purge query, mapping
+// and use-count query for every cached entry. One miss could thus serialize
+// all rendering threads behind hundreds of kernel calls. Snapshot strong
+// buffers and revisions under the lock; examine backing outside it, and
+// apply only if the entry has not been touched/replaced in the meantime.
+struct ImportSweepItem {
+ NBBuffer *buffer;
+ uint64_t base,bytes,revision;
+ bool valid=false,idle=false;
+};
+static Timed gTimeImportSweep;
+static std::atomic<uint64_t> gImportSweepVisits{0},gImportSweepStale{0};
+static bool sweepHeldImports(bool all) {
+ std::vector<NBBuffer *> gone;
  if(all) {
+  std::lock_guard<std::mutex> lock(gSurfaceImportLock);
   while(!gImportCache.lru.empty()) {
    gImportCache.eraseLocked(std::prev(gImportCache.lru.end()),gone);
    gImportEvictPressure.fetch_add(1,std::memory_order_relaxed);
   }
   return false;
  }
+ const uint64_t began=nowUs();
+ const auto limits=ImportSweepPolicy::limits(isRenderServer());
+ std::vector<ImportSweepItem> items;
+ {
+  std::lock_guard<std::mutex> lock(gSurfaceImportLock);
+  items.reserve(gImportCache.lru.size());
+  for(auto it=gImportCache.lru.rbegin();it!=gImportCache.lru.rend();++it)
+   items.push_back({it->buffer,it->base,it->bytes,it->revision});
+ }
+ gImportSweepVisits.fetch_add(items.size(),std::memory_order_relaxed);
+ for(auto &item:items) {
+  IOSurfaceRef surface=item.buffer.importedSurface;
+  item.valid=surfaceBackingValid(surface,item.base,item.bytes);
+  item.idle=item.valid && !IOSurfaceIsInUse(surface) && CFGetRetainCount(surface)<=1;
+ }
  const uint64_t now=nowUs();
- size_t idleCount=0;
- uint64_t idleBytes=0;
- // Pass 1: count active idle footprint and drop purged/invalid or TTL-expired entries from LRU tail.
- for(auto it=gImportCache.lru.end();it!=gImportCache.lru.begin();) {
-  --it;
-  if(!surfaceBackingValid(it->surface,it->base,it->bytes)) {
-   auto next=it;
-   gImportCache.eraseLocked(next,gone);
-   gImportEvictInvalid.fetch_add(1,std::memory_order_relaxed);
-   it=gImportCache.lru.end(); // restart conservatively only on rare purge; keeps iterator safety trivial
-   idleCount=0;idleBytes=0;
-   continue;
-  }
-  const bool inUse=IOSurfaceIsInUse(it->surface);
-  const bool callerDropped=(CFGetRetainCount(it->surface)<=1);
-  if(inUse || !callerDropped) {
-   it->idleSinceUs=0;
-   continue;
-  }
-  if(!it->idleSinceUs)it->idleSinceUs=now;
-  if(now-it->idleSinceUs>=kIdleTtlUs) {
-   auto eraseIt=it;++it;
-   gImportCache.eraseLocked(eraseIt,gone);
-   gImportEvictTtl.fetch_add(1,std::memory_order_relaxed);
-   continue;
-  }
-  ++idleCount;
-  idleBytes+=it->bytes;
- }
- // Pass 2: if caller-dropped idle entries exceed count/byte cap, evict oldest from LRU tail.
- if(idleCount>kMaxIdleEntries || idleBytes>kMaxIdleBytes) {
-  for(auto it=gImportCache.lru.end();it!=gImportCache.lru.begin() && (idleCount>kMaxIdleEntries || idleBytes>kMaxIdleBytes);) {
-   --it;
-   if(!IOSurfaceIsInUse(it->surface) && CFGetRetainCount(it->surface)<=1) {
-    const uint64_t b=it->bytes;
-    auto eraseIt=it;++it;
-    gImportCache.eraseLocked(eraseIt,gone);
-    gImportEvictCap.fetch_add(1,std::memory_order_relaxed);
-    --idleCount;
-    idleBytes=idleBytes>=b?idleBytes-b:0;
+ size_t idleCount=0;uint64_t idleBytes=0;
+ {
+  std::lock_guard<std::mutex> lock(gSurfaceImportLock);
+  auto current=[&](const ImportSweepItem &item) {
+   auto found=gImportCache.byVa.find({item.base,item.bytes});
+   if(found==gImportCache.byVa.end())return gImportCache.lru.end();
+   auto it=found->second;
+   if(it->buffer!=item.buffer || !ImportSweepPolicy::sameRevision(item.revision,it->revision))return gImportCache.lru.end();
+   return it;
+  };
+  for(const auto &item:items) {
+   auto it=current(item);
+   if(it==gImportCache.lru.end()){gImportSweepStale++;continue;}
+   if(!item.valid) {
+    gImportCache.eraseLocked(it,gone);gImportEvictInvalid++;continue;
    }
+   if(!item.idle){it->idleSinceUs=0;continue;}
+   if(!it->idleSinceUs)it->idleSinceUs=now;
+   if(ImportSweepPolicy::expired(now,it->idleSinceUs,limits.ttlUs)) {
+    gImportCache.eraseLocked(it,gone);gImportEvictTtl++;continue;
+   }
+   ++idleCount;idleBytes+=it->bytes;
+  }
+  // Snapshot order is oldest first; recently used/replaced entries are not
+  // eligible. Dropping a cache reference never drops a live command's owner.
+  for(const auto &item:items) {
+   if(!ImportSweepPolicy::overLimit(limits,idleCount,idleBytes))break;
+   if(!item.idle)continue;
+   auto it=current(item);
+   if(it==gImportCache.lru.end())continue;
+   const uint64_t bytes=it->bytes;
+   gImportCache.eraseLocked(it,gone);gImportEvictCap++;
+   --idleCount;idleBytes=idleBytes>=bytes?idleBytes-bytes:0;
   }
  }
+ gone.clear();items.clear(); // all potentially slow release work outside lock
+ gTimeImportSweep.add(began);
  return idleCount>0;
 }
-static std::atomic<bool> gImportIdleTrimArmed{false};
+static std::atomic<bool> gImportIdleTrimArmed{false},gImportSweepQueued{false};
+static void trimHeldImports(bool all);
 static void armImportIdleTrim() {
  if(gImportIdleTrimArmed.exchange(true,std::memory_order_acq_rel))return;
  const int64_t trimMs=isRenderServer()?15050:5050;
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,trimMs*NSEC_PER_MSEC),
                 dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
   gImportIdleTrimArmed.store(false,std::memory_order_release);
-  std::vector<NBBuffer *> gone;
-  bool stillIdle=false;
-  {std::lock_guard<std::mutex> lock(gSurfaceImportLock);stillIdle=pruneHeldImports(false,gone);}
-  gone.clear();
-  if(stillIdle)armImportIdleTrim();
+  trimHeldImports(false);
  });
 }
 static void trimHeldImports(bool all) {
- if(!all) {
-  const uint64_t now=nowUs();
-  const uint64_t last=gLastImportTrimUs.load(std::memory_order_relaxed);
-  if(now-last<16000)return;
-  uint64_t expected=last;
-  if(!gLastImportTrimUs.compare_exchange_strong(expected,now,std::memory_order_relaxed))return;
- }
- std::vector<NBBuffer *> gone;
- bool hasIdle=false;
- {std::lock_guard<std::mutex> lock(gSurfaceImportLock);hasIdle=pruneHeldImports(all,gone);}
- gone.clear();   // the imports' last frontend references go here, outside the lock
- if(hasIdle)armImportIdleTrim();
+ if(all){sweepHeldImports(true);return;}
+ const uint64_t now=nowUs();
+ const uint64_t last=gLastImportTrimUs.load(std::memory_order_relaxed);
+ if(now>=last && now-last<250000u)return;
+ if(gImportSweepQueued.exchange(true,std::memory_order_acq_rel))return;
+ gLastImportTrimUs.store(now,std::memory_order_relaxed);
+ dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+  @autoreleasepool {
+   const bool hasIdle=sweepHeldImports(false);
+   gImportSweepQueued.store(false,std::memory_order_release);
+   if(hasIdle)armImportIdleTrim();
+  }
+ });
 }
 extern "C" void native_bridge_metal_trim_surface_imports(void) {trimHeldImports(false);}
 // The system's memory pressure events this process got, for the telemetry's PE row: [0] warnings, [1] critical ones, [2] the blocks
@@ -1647,6 +1665,38 @@ extern "C" uint64_t native_bridge_metal_relieve_memory(void) {
  if(gDevice)gPressureEvents[2]+=nmb_device_release_kept_memory(gDevice);
  return discarded;
 }
+// A wallpaper/gallery extension can keep its device alive long after the
+// view disappears; pressure events are rare while the backing pages are
+// wired. After a quiet period, drop only cached imports, parked objects and
+// empty/spare blocks from large *non-compositor* clients. Never discard a
+// nonvolatile texture owned by the caller, or force a GPU completion.
+static std::atomic<uint64_t> gIdleCacheActivity{0},gIdleCacheTrims{0},gIdleCacheBlocks{0};
+static std::atomic<bool> gIdleCacheArmed{false};
+static void noteIdleCacheActivity() {
+ const uint64_t now=nowUs();uint64_t old=gIdleCacheActivity.load(std::memory_order_relaxed);
+ while(now>old && !gIdleCacheActivity.compare_exchange_weak(old,now,std::memory_order_release,std::memory_order_relaxed)){}
+}
+static void armIdleCacheTrim() {
+ if(isRenderServer() || !gDevice || gIdleCacheArmed.exchange(true,std::memory_order_acq_rel))return;
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,3000*NSEC_PER_MSEC),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+  @autoreleasepool {
+   gIdleCacheArmed.store(false,std::memory_order_release);
+   const uint64_t now=nowUs(),last=gIdleCacheActivity.load(std::memory_order_acquire);
+   bool commandsPending;
+   @synchronized(gInFlight){commandsPending=gInFlight.count>0;}
+   if(commandsPending || now<last || now-last<3000000u){armIdleCacheTrim();return;}
+   uint64_t imports=0,mc[10]={};
+   {std::lock_guard<std::mutex> guard(gSurfaceImportLock);imports=gImportCache.totalBytes;}
+   const bool haveCounts=nmb_device_memory_counts(gDevice,mc);
+   const bool large=imports>=(32ull<<20) || (haveCounts && (mc[2]>=(16ull<<20) || mc[0]+mc[3]+mc[4]>=(128ull<<20)));
+   if(!large)return;
+   trimHeldImports(true);
+   const uint64_t blocks=nmb_device_release_kept_memory(gDevice);
+   gIdleCacheTrims++;gIdleCacheBlocks+=blocks;
+   kernelLine("idle-cache-trim blocks=%llu imports=%lluM",(unsigned long long)blocks,(unsigned long long)(imports>>20));
+  }
+ });
+}
 // Pressure events are rare on a system whose GPU memory is wired (one warning in the five boots of run61's log archive, with 3.1 of
 // 4.72 GiB wired), so what stays Volatile or Empty and idle for the runtime's spare block age goes by age too. The timer runs only
 // while something may still go: armed by a setPurgeableState: that leaves an object Volatile or Empty, and again by a pass that
@@ -1679,6 +1729,7 @@ static void watchImportPressure() {
 }
 static void cacheTouchLocked(std::list<HeldImport>::iterator it,uint64_t now) {
  it->lastUsedUs=now;
+ it->revision=++gImportCache.sequence;
  it->idleSinceUs=0;
  if(it!=gImportCache.lru.begin())gImportCache.lru.splice(gImportCache.lru.begin(),gImportCache.lru,it);
 }
@@ -1694,7 +1745,7 @@ static void cacheInsertLocked(NBBuffer *buffer,uint32_t globalId,uint64_t base,u
   auto vmIt=gImportCache.byVm.find(vmKey);
   if(vmIt!=gImportCache.byVm.end())gImportCache.eraseLocked(vmIt->second,gone);
  }
- gImportCache.lru.push_front({buffer,buffer.importedSurface,base,bytes,globalId,hasVmKey,vmKey,now,0});
+ gImportCache.lru.push_front({buffer,buffer.importedSurface,base,bytes,globalId,hasVmKey,vmKey,now,0,++gImportCache.sequence});
  auto it=gImportCache.lru.begin();
  gImportCache.byVa[{base,bytes}]=it;
  if(globalId)gImportCache.byGlobal[{globalId,bytes}]=it;
@@ -1797,8 +1848,8 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
   }
   if(key)[gSurfaceImports setObject:buffer forKey:key];
   cacheInsertLocked(buffer,globalId,baseAddr,bytes,hasVmKey,vmKey,now,gone);
-  if(pruneHeldImports(false,gone))armImportIdleTrim();
  }
+ if(cacheable)trimHeldImports(false);
  return buffer;
 }
 // PVRTC (PowerVR's compressed formats, MTLPixelFormatPVRTC_* 160-167) has no Vulkan format on Adreno, and metal2vulkan keeps such a
@@ -1932,6 +1983,15 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
  return true;
 }
 static std::mutex gStandingSeedLock;
+static bool dvmBlockFormat(MTLPixelFormat format, NSUInteger &bytes, NSUInteger &width, NSUInteger &height);
+static std::optional<TextureTransferLayout> hostTransfer(MTLPixelFormat format, MTLSize size, NSUInteger row,
+                                                        const NSUInteger *image) {
+ NSUInteger blockBytes=0, blockWidth=1, blockHeight=1;
+ dvmBlockFormat(format,blockBytes,blockWidth,blockHeight);
+ return textureTransferLayout(size.width,size.height,size.depth,row,
+                              image?std::optional<uint64_t>(*image):std::nullopt,
+                              blockBytes,blockWidth,blockHeight);
+}
 @implementation NBTexture {
  uint8_t _purgeCounted;   // as NBBuffer's
  std::atomic<uint32_t> _gpuHolds;   // command buffers that name the texture and have not completed (purgeHold: pairs)
@@ -2013,9 +2073,8 @@ NB_RESOURCE_SPI
  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
  return [self view:nmb_texture_new_view_swizzle(_handle,format,type,l,r,packedSwizzle(swizzle))];
 }
-- (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
+- (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row imagePitch:(const NSUInteger *)image {
  const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
- const uint64_t length=(r.size.depth>1?image*(r.size.depth-1):0)+row*r.size.height;
  if(gLogTextures && textureLogTurn())
   GLOG(@"native-metal: texture-log %llu replaceRegion origin %lu,%lu size %lux%lu level %lu slice %lu rows %lu | texture %llux%llu fmt %llu "
         @"options %llx surface %u",(unsigned long long)gTexturesLogged.load(),(unsigned long)r.origin.x,(unsigned long)r.origin.y,
@@ -2027,12 +2086,17 @@ NB_RESOURCE_SPI
    _pvrtc==160 || _pvrtc==161 || _pvrtc==164 || _pvrtc==165)];
   return;
  }
+ const auto transfer=hostTransfer((MTLPixelFormat)_descriptor.format,r.size,row,image);
+ if(!transfer){NBLOG(@"native-metal: replaceRegion invalid transfer layout");return;}
  if(_externalStanding) {
   std::lock_guard<std::mutex> guard(gStandingSeedLock);
   _standingState.store(0,std::memory_order_release);
   nmb_texture_invalidate_standing(_handle);
  }
- if(!nmb_texture_replace(_handle,region,level,slice,bytes,row,image,length))NBLOG(@"native-metal: replaceRegion refused: %@",lastError());
+ if(!nmb_texture_replace(_handle,region,level,slice,bytes,row,transfer->imagePitch,transfer->length))NBLOG(@"native-metal: replaceRegion refused: %@",lastError());
+}
+- (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
+ [self replaceRegion:r mipmapLevel:level slice:slice withBytes:bytes bytesPerRow:row imagePitch:&image];
 }
 - (void)replacePvrtcRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes length:(size_t)length {
  const bool twoBit=_pvrtc==160 || _pvrtc==161 || _pvrtc==164 || _pvrtc==165,alpha=_pvrtc>=164;
@@ -2045,15 +2109,19 @@ NB_RESOURCE_SPI
   NBLOG(@"native-metal: PVRTC replaceRegion refused: %@",lastError());
 }
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {
- [self replaceRegion:r mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:row bytesPerImage:row*r.size.height];
+ [self replaceRegion:r mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:row imagePitch:nullptr];
+}
+- (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row imagePitch:(const NSUInteger *)image fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
+ const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
+ const auto transfer=hostTransfer((MTLPixelFormat)_descriptor.format,r.size,row,image);
+ if(!transfer){NBLOG(@"native-metal: getBytes invalid transfer layout");return;}
+ if(!nmb_texture_get_bytes(_handle,bytes,row,transfer->imagePitch,transfer->length,region,level,slice))NBLOG(@"native-metal: getBytes refused: %@",lastError());
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
- const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
- const uint64_t length=(r.size.depth>1?image*(r.size.depth-1):0)+row*r.size.height;
- if(!nmb_texture_get_bytes(_handle,bytes,row,image,length,region,level,slice))NBLOG(@"native-metal: getBytes refused: %@",lastError());
+ [self getBytes:bytes bytesPerRow:row imagePitch:&image fromRegion:r mipmapLevel:level slice:slice];
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level {
- [self getBytes:bytes bytesPerRow:row bytesPerImage:row*r.size.height fromRegion:r mipmapLevel:level slice:0];
+ [self getBytes:bytes bytesPerRow:row imagePitch:nullptr fromRegion:r mipmapLevel:level slice:0];
 }
 @end
 // A command can use many independent imports/views of one IOSurface. Their
@@ -3322,6 +3390,8 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
 - (void)watchTexture:(NBTexture *)texture;
 @property(nonatomic,strong) dispatch_group_t handlers;
 @property(nonatomic,strong) dispatch_group_t schedulingHandlers;
+// Publication readiness is independent of arbitrary client completion handlers.
+@property(nonatomic,strong) dispatch_group_t surfaceReady;
 @property(nonatomic) BOOL schedulingDelivered;
 // NATIVE_METAL_DUMP_CB: the textures this command buffer wrote, met while it was encoded (dumpTargets), the render pass's attachments
 // waiting for their encoder (dumpPending), how many passes and kernels it encoded so far, and whether it is the plugin's own readback.
@@ -3596,13 +3666,27 @@ public:
   at=0;count=0;
  }
 };
+struct EncodeDrainWaiter {
+ uint64_t target=0;
+ EncodeDrainWaiter *next=nullptr;
+ dispatch_semaphore_t signal=dispatch_semaphore_create(0);
+};
 struct EncodeThread {
  std::mutex lock;
- std::condition_variable work,idle;
+ // Native semaphore wakeups are exactly edge-triggered. The old condition
+ // variables signalled on *every* batch (including when no one was waiting)
+ // and broadcast to every drain waiter on every completed batch. Backboardd
+ // under scrolling/telemetry load hit the native psynch_cvsignal -> waitq
+ // interrupt-disabled watchdog. Do not relax the watchdog or skip a drain.
+ dispatch_semaphore_t work=dispatch_semaphore_create(0);
+ EncodeWakePolicy::Consumer consumer;
+ EncodeDrainWaiter *waiters=nullptr;
  std::deque<EncodeBatch *> batches;
  std::vector<EncodeBatch *> spare;
  uint64_t queued=0,done=0;
 };
+static std::atomic<uint64_t> gEncodeBatches{0},gEncodeWakes{0},gEncodeDrains{0},gEncodeDrainWakes{0};
+static Timed gEncodeDrainWait;
 static thread_local bool tOnEncodeThread;
 static thread_local EncodeBatch *tBatch;
 // The encoding thread does the render server's frame work for CoreAnimation's render thread, so it runs at that thread's scheduling
@@ -3631,7 +3715,10 @@ static EncodeThread &encodeThread() {
    pthread_setname_np("native-metal-encode");traceThread(2);
    std::unique_lock<std::mutex> lock(t.lock);
    for(;;) {
-    t.work.wait(lock,[&]{return !t.batches.empty();});
+    while(t.batches.empty()) {
+     t.consumer.arm();
+     lock.unlock();dispatch_semaphore_wait(t.work,DISPATCH_TIME_FOREVER);lock.lock();
+    }
     EncodeBatch *batch=t.batches.front();t.batches.pop_front();
     const uint32_t depth=(uint32_t)t.batches.size(),tasks=(uint32_t)batch->count;
     lock.unlock();tEncodeBatchId=batch->serial;
@@ -3640,7 +3727,21 @@ static EncodeThread &encodeThread() {
     const uint64_t cpuBefore=diagOn()?threadCpuUs():0;
     @autoreleasepool {batch->run();}
     batchStage(batch->serial,3,batch->enqueuedUs,tasks,depth,diagOn()?(uint32_t)(threadCpuUs()-cpuBefore):0);tEncodeBatchId=0;
-    lock.lock();t.spare.push_back(batch);t.done++;t.idle.notify_all();
+    lock.lock();t.done=batch->serial;t.spare.push_back(batch);
+    EncodeDrainWaiter *ready=EncodeWakePolicy::takeReady(t.waiters,t.done);
+    // No signal with the queue lock held, and no wake before the target's
+    // entire batch has run and released its captured objects. A waiter may
+    // destroy its stack node as soon as signalled, so read next first.
+    if(ready) {
+     lock.unlock();
+     while(ready) {
+      EncodeDrainWaiter *next=ready->next;
+      dispatch_semaphore_t signal=ready->signal;
+      gEncodeDrainWakes++;dispatch_semaphore_signal(signal);
+      ready=next;
+     }
+     lock.lock();
+    }
    }
    return nullptr;
   },t);
@@ -3654,13 +3755,16 @@ static void encodeFlush() {
  if(!tBatch || !tBatch->count)return;
  EncodeThread &t=encodeThread();
  uint64_t serial,queuedUs;uint32_t tasks,depth;
+ bool wake;
  {std::lock_guard<std::mutex> lock(t.lock);
   tBatch->serial=serial=++t.queued;tBatch->enqueuedUs=queuedUs=nowUs();
   tasks=(uint32_t)tBatch->count;depth=(uint32_t)t.batches.size();
   t.batches.push_back(tBatch);tBatch=nullptr;
+  wake=t.consumer.takeWake();
  }
+ gEncodeBatches++;
  batchStage(serial,1,queuedUs,tasks,depth);
- t.work.notify_one();
+ if(wake){gEncodeWakes++;dispatch_semaphore_signal(t.work);}
 }
 // A closure takes what it uses by value (C arrays as std::array) or strongly (the objects whose handles it passes), as the call made it.
 template<class F> static void encodeLaterRaw(F &&work) {
@@ -3679,7 +3783,15 @@ static void encodeDrain() {
  EncodeThread &t=encodeThread();
  std::unique_lock<std::mutex> lock(t.lock);
  const uint64_t target=t.queued;
- t.idle.wait(lock,[&]{return t.done>=target;});
+ if(t.done>=target)return;
+ EncodeDrainWaiter waiter;
+ EncodeWakePolicy::push(t.waiters,&waiter,target);
+ gEncodeDrains++;
+ const uint64_t began=nowUs();
+ lock.unlock();
+ dispatch_semaphore_wait(waiter.signal,DISPATCH_TIME_FOREVER);
+ gEncodeDrainWait.add(began);
+ lock.lock(); // pair with the completion's queue-lock release
 }
 template<class F> struct TracedEncodeCall {
  std::optional<F> work;const char *label;uint32_t line;uint64_t id,command,parent,queued;
@@ -5400,7 +5512,13 @@ static char kUserDictionaryKey;
   _encoderOrdinalNext=0;_totalWorkOps=0;
   _handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();
  }
- if(self){traceNumber=++gFrameNumber;createdUs=nowUs();createCpu=threadCpuUs();createTid=threadIdLow();earlyEligible=isRenderServer();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
+ if(self) {
+  traceNumber=++gFrameNumber;createdUs=nowUs();
+  if(traceWanted()){createCpu=threadCpuUs();createTid=threadIdLow();}
+  earlyEligible=isRenderServer();
+  if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}
+  frontStage(traceNumber,0,1);
+ }
  return self;
 }
 - (void)unregisterCounterWriters {
@@ -6034,7 +6152,16 @@ static char kUserDictionaryKey;
    }
   }
  }
- if(scanoutSeedBumpOn() && !self.failedLocally && _writtenSurfaces.count && !_seedBumped){_seedBumped=YES;scanoutSeedBump(_writtenSurfaces);}
+ // A command admitted by the frontend can still fail before its GPU write completes.
+ if(scanoutSeedBumpOn() && !self.failedLocally && _writtenSurfaces.count && !_seedBumped &&
+    nmb_command_buffer_status(_handle)==MTLCommandBufferStatusCompleted) {
+  _seedBumped=YES;
+  scanoutSeedBump(_writtenSurfaces);
+ }
+ // At this point GPU execution and IOSurface publication are complete. Do
+ // not make a scheduling waiter queue behind resource pruning or arbitrary
+ // client completion handlers on _queue.completionQueue.
+ if(_surfaceReady)dispatch_group_leave(_surfaceReady);
  if(doRotDiag && !isRenderServer()) {
   const uint64_t tDone=nowUs();
   const uint64_t c2d=tDone>=self.committedUs?(tDone-self.committedUs):0;
@@ -6091,6 +6218,7 @@ static char kUserDictionaryKey;
  [_surfaces removeAllObjects];[_writtenSurfaces removeAllObjects];[self disown];
  self.wallpaperOutput=nil;
  @synchronized(gInFlight){[gInFlight removeObject:self];}
+ noteIdleCacheActivity();armIdleCacheTrim();
  // Surfaces this command buffer kept alive may now have no other owner: their held imports go.
  // Rate-limit routine import pruning off every 8.3ms frame completion (keep <=250ms responsiveness).
  {
@@ -6169,7 +6297,8 @@ static char kUserDictionaryKey;
  if(open)[open endEncoding];
  self.committed=YES;
  self.committedUs=nowUs();
- commitCpu=threadCpuUs();commitTid=threadIdLow();
+ noteIdleCacheActivity();
+ if(traceWanted()){commitCpu=threadCpuUs();commitTid=threadIdLow();}
  if(encodedWork.pixels>=2000000)noteFrameGap(self.committedUs,createdUs);   // a frame's (the FG rows)
  {
   std::lock_guard<std::mutex> lock(gCommitLock);
@@ -6245,6 +6374,11 @@ static char kUserDictionaryKey;
   if(capture && dumpAtPassEnd()){self.dumpAppIndex=appIndex;dumpReadback(self,appIndex);}
   frontStage(traceNumber,self.commitIndex,6);
   kernelGate=(earlyEligible ? _surfaces.count : _writtenSurfaces.count) && kernelGateOn() && nativeScanoutPending() && nmb_command_buffer_track_scanout_submission(_handle);
+  // Encoding is drained before any state-reading wait. Install this group
+  // before the runtime can call finish, and keep it for the CB's lifetime.
+  if(!isRenderServer() && _writtenSurfaces.count) {
+   _surfaceReady=dispatch_group_create();dispatch_group_enter(_surfaceReady);
+  }
   if(nmb_command_buffer_on_completed(_handle,completed,context) &&
      nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle)) {
    frontStage(traceNumber,self.commitIndex,7);
@@ -6295,9 +6429,9 @@ static NativeScanoutPending nativeScanoutPending() {
   gWaitTimeouts++;
   NBLOG(@"native-metal: completion wait failed (status %llu)",(unsigned long long)nmb_command_buffer_status(_handle));
  }
- const uint32_t cpuStart=threadCpuUs();
+ const uint32_t cpuStart=traceWanted()?threadCpuUs():0;
  dispatch_group_wait(_handlers,DISPATCH_TIME_FOREVER);
- {
+ if(traceWanted()) {
   TraceRec rec={};rec.type=2;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)caller;
   rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
  }
@@ -6333,17 +6467,18 @@ static NativeScanoutPending nativeScanoutPending() {
  /* Cross-ring RB1->RB0 synchronization for CAMetalLayer.presentsWithTransaction=YES clients:
   * Under 2-ring HW preemption, RB0 (backboardd) can preempt RB1 (wallpaper/UI clients) immediately
   * after [cb waitUntilScheduled] -> [drawable present] commits CATransaction. Waiting for GPU
-  * completion + -finish (which runs flushSurfaces + scanoutSeedBump) whenever a non-render-server
-  * command buffer wrote IOSurfaces guarantees backboardd never composites unwritten pixels or a stale seed. */
- const bool syncWrittenSurface=!isRenderServer() && !self.failedLocally && _writtenSurfaces.count>0;
- if(syncWrittenSurface) {
+  * completion + IOSurface publication (flushSurfaces + scanoutSeedBump) whenever a non-render-server
+  * command buffer wrote IOSurfaces guarantees backboardd never composites unwritten pixels or a stale seed.
+  * The stable readiness group avoids reading a set that finish is concurrently clearing. */
+ dispatch_group_t ready=_surfaceReady;
+ if(ready && !self.failedLocally) {
   if(nmb_command_buffer_wait(_handle,0)!=0) {
    gWaitTimeouts++;
    NBLOG(@"native-metal: waitUntilScheduled(surface) wait failed (status %llu)",(unsigned long long)nmb_command_buffer_status(_handle));
   }
-  const uint32_t cpuStart=threadCpuUs();
-  dispatch_group_wait(_handlers,DISPATCH_TIME_FOREVER);
-  {
+  const uint32_t cpuStart=traceWanted()?threadCpuUs():0;
+  dispatch_group_wait(ready,DISPATCH_TIME_FOREVER);
+  if(traceWanted()) {
    TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
    rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
   }
@@ -6357,9 +6492,9 @@ static NativeScanoutPending nativeScanoutPending() {
  if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
   NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
  }
- const uint32_t cpuStart=threadCpuUs();
+ const uint32_t cpuStart=traceWanted()?threadCpuUs():0;
  dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
- {
+ if(traceWanted()) {
   TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
   rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
  }
@@ -6391,6 +6526,26 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs) {
   if(commandBuffer.committed && !commandBuffer.failedLocally && commandBuffer.committedUs<=beforeUs)nmb_command_buffer_wait(commandBuffer.handle,0);
 }
 static void scheduled(void *context) {[(__bridge NBCommandBuffer *)context didSchedule];}
+// A large extension can reach its Jetsam limit without system memory pressure.
+// Sample its live footprint on a utility worker so cache reclamation cannot
+// hold the GPU completion thread. Admit one check per second per process.
+static void scheduleFootprintCheck() {
+ if(isRenderServer())return;
+ static std::atomic<uint64_t> nextCheckUs{0};
+ const uint64_t now=nowUs();
+ uint64_t due=nextCheckUs.load(std::memory_order_relaxed);
+ if(now<due || !nextCheckUs.compare_exchange_strong(due,UINT64_MAX,std::memory_order_relaxed))return;
+ dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+  @autoreleasepool {
+   task_vm_info_data_t vmInfo{};
+   mach_msg_type_number_t count=TASK_VM_INFO_COUNT;
+   if(task_info(mach_task_self(),TASK_VM_INFO,(task_info_t)&vmInfo,&count)==KERN_SUCCESS &&
+      vmInfo.phys_footprint>=(288ull<<20))
+    native_bridge_metal_relieve_memory();
+  }
+  nextCheckUs.store(nowUs()+1000000ull,std::memory_order_relaxed);
+ });
+}
 // The runtime's completion: the command buffer's own reference, taken at commit, is given back here.
 static void completed(void *context) {
  gCompleted++;
@@ -6420,7 +6575,7 @@ static void completed(void *context) {
   CommitRecord &r=gCommitRing[commandBuffer.commitIndex%32];
   if(r.index==commandBuffer.commitIndex) {
    r.callbackUs=took;
-   {
+   if(traceWanted()) {
     traceStartWriter();traceNote(commandBuffer->createTid);
     if(commandBuffer->commitTid!=commandBuffer->createTid)traceNote(commandBuffer->commitTid);
     TraceRec rec={};rec.type=1;rec.idx=r.index;rec.t0=commandBuffer->createdUs;rec.t1=r.committedUs;rec.t2=r.scheduledUs>=0?r.committedUs+(uint64_t)r.scheduledUs:0;
@@ -6442,23 +6597,7 @@ static void completed(void *context) {
   }
  }
  [commandBuffer finish];
- // Self-monitored per-process Jetsam guard for non-render-server clients/extensions:
- // On a 16 GiB tablet, system-wide MEMORYPRESSURE never fires before a single 512 MiB extension
- // crosses its per-process Jetsam watermark. Check phys_footprint at most once per second and
- // flush idle caches proactively above 288 MiB.
- if(!isRenderServer()) {
-  static std::atomic<uint64_t> lastCheckUs{0};
-  const uint64_t now=nowUs();
-  uint64_t prev=lastCheckUs.load(std::memory_order_relaxed);
-  if(now>=prev+1000000ull && lastCheckUs.compare_exchange_strong(prev,now,std::memory_order_relaxed)) {
-   task_vm_info_data_t vmInfo{};
-   mach_msg_type_number_t count=TASK_VM_INFO_COUNT;
-   if(task_info(mach_task_self(),TASK_VM_INFO,(task_info_t)&vmInfo,&count)==KERN_SUCCESS &&
-      vmInfo.phys_footprint>=(288ull<<20)) {
-    native_bridge_metal_relieve_memory();
-   }
-  }
- }
+ scheduleFootprintCheck();
 }
 
 @implementation NBQueue
@@ -8938,6 +9077,9 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
    row("PE warn %llu crit %llu freed %llu | imports held %llu %lluM | tuc flush %llu",(ull)gPressureEvents[0].load(),
     (ull)gPressureEvents[1].load(),(ull)gPressureEvents[2].load(),(ull)held,(ull)(heldBytes>>20),(ull)bc[4]);
   }
+  row("IMT sweep n%llu %llums max%lluus visit%llu stale%llu",(ull)gTimeImportSweep.count.load(),
+      ms(gTimeImportSweep.total.load()),(ull)gTimeImportSweep.slowest.load(),(ull)gImportSweepVisits.load(),(ull)gImportSweepStale.load());
+  row("IMT idle n%llu blocks%llu",(ull)gIdleCacheTrims.load(),(ull)gIdleCacheBlocks.load());
   // Two-plane YCbCr surface textures (video frames; bridge patch 0035): made over their planes alone and made with a converted
   // image, images made later at a slot binding that could not read the planes in place, textures another call made whole, the
   // converted images alive and their MiB; then why a texture kept its image: the device, the layout, a swizzle, the planes'
@@ -9172,6 +9314,7 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
   }
  }
  row("J scheduled wait n=%llu total=%llums max=%llums",(ull)gTimeWaitScheduled.count.load(),ms(gTimeWaitScheduled.total.load()),ms(gTimeWaitScheduled.slowest.load()));
+ row("EQ batch n%llu wake%llu drain%llu dw%llu us%llu max%llu",(ull)gEncodeBatches.load(),(ull)gEncodeWakes.load(),(ull)gEncodeDrains.load(),(ull)gEncodeDrainWakes.load(),(ull)gEncodeDrainWait.total.load(),(ull)gEncodeDrainWait.slowest.load());
  row("J completed wait n=%llu total=%llums max=%llums t=%llu",(ull)gTimeWaitCompleted.count.load(),ms(gTimeWaitCompleted.total.load()),ms(gTimeWaitCompleted.slowest.load()),(ull)gWaitTimeouts.load());
  row("K kernel gate n=%llu total=%llums max=%lluus declined=%llu",(ull)gTimeKernelGate.count.load(),ms(gTimeKernelGate.total.load()),(ull)gTimeKernelGate.slowest.load(),(ull)gKernelGateDeclined.load());
  row("Kb pub %llums max%lluus | tu %llums max%lluus | 1st %llu/wait %llu %s",ms(gGatePublishUs.load()),(ull)gGatePublishMax.load(),ms(gGatePendingUs.load()),(ull)gGatePendingMax.load(),(ull)gGateFirstHit.load(),(ull)gGateWaited.load(),kernelGateOn()?"on":"off");
