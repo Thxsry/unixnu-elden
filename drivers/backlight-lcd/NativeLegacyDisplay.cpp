@@ -344,6 +344,10 @@ extern "C" volatile uint64_t native_gop_gpu_offers,native_gop_gpu_completions;
 extern "C" volatile uint64_t native_gop_gpu_failures,native_gop_gpu_abandoned;
 extern "C" void native_legacy_direct_snapshot(void);
 class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+    struct FrameInfoLatch {
+        uint64_t time;
+        uint32_t line;
+    };
     OSDeclareDefaultStructors(NativeLegacyDisplay)
     IOMemoryMap *bootMapping=nullptr;
     void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;
@@ -503,7 +507,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         NativeLegacyDisplay *d=__atomic_load_n(&gDirectDisplay,__ATOMIC_ACQUIRE);
         if(!d || !__atomic_load_n(&d->fenceWaiting,__ATOMIC_ACQUIRE))return;
         const uint32_t target=__atomic_load_n(&d->fenceTargetAtomic,__ATOMIC_RELAXED);
-        if(int32_t(retired-target)>=0 && d->fenceIrqEvent) {
+        if(eldenDisplayFenceAtOrAfter(retired,target) && d->fenceIrqEvent) {
             __atomic_store_n(&d->fenceWaiting,0u,__ATOMIC_RELEASE);
             __atomic_fetch_add(&d->fenceIrqWakes,1u,__ATOMIC_RELAXED);
             d->fenceIrqEvent->interruptOccurred(nullptr,nullptr,0);
@@ -1300,9 +1304,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             else fenceTarget=submitted;
             fenceCaptured=true;
             native_legacy_tear[10]=native_legacy_tear[10]+1;
-            if(int32_t(retired-fenceTarget)>=0)native_legacy_tear[9]=native_legacy_tear[9]+1;
+            if(eldenDisplayFenceAtOrAfter(retired,fenceTarget))native_legacy_tear[9]=native_legacy_tear[9]+1;
         }
-        if(known && int32_t(retired-fenceTarget)>=0) {
+        if(known && eldenDisplayFenceAtOrAfter(retired,fenceTarget)) {
             __atomic_store_n(&fenceWaiting,0u,__ATOMIC_RELEASE);
             if(fenceTimer)fenceTimer->cancelTimeout();
             traceGpuComplete=true;gpuDoneUs=nowUs();
@@ -1333,7 +1337,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             uint32_t s2=0,r2=0,d2[3]={0,0,4};
             const bool k2=&native_adreno_fences_detail?native_adreno_fences_detail(&s2,&r2,d2):
                 (&native_adreno_fences && native_adreno_fences(&s2,&r2));
-            if(k2 && int32_t(r2-fenceTarget)>=0) {
+            if(k2 && eldenDisplayFenceAtOrAfter(r2,fenceTarget)) {
                 __atomic_store_n(&fenceWaiting,0u,__ATOMIC_RELEASE);
                 if(fenceTimer)fenceTimer->cancelTimeout();
                 traceGpuComplete=true;gpuDoneUs=nowUs();
@@ -1370,8 +1374,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),mdp[kCtlFlush/4],ns,shownSlot,pendingSlot);
         if((mdp[kCtlFlush/4]&0x3) && ns<50000000ull){latchTimer->setTimeoutUS(latchPollIntervalUs(ns<8500000ull));return;}
         if(latchTimer)latchTimer->cancelTimeout();
+        FrameInfoLatch timing{};
 #if !(defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS)
-        fiLatchContTime=currentHardwareVsyncContTime(&fiLatchLine);
+        timing.time=currentHardwareVsyncContTime(&timing.line);
 #endif
         if(ns>=50000000ull)native_legacy_direct[3]=native_legacy_direct[3]+1;
         const uint32_t us=uint32_t(ns/1000);
@@ -1397,7 +1402,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
         native_legacy_swap_stage(2);
-        finishTransfer(request,true);
+        finishTransfer(request,true,timing);
     }
     // ---- Direct Flip (elden-direct-flip). Work loop only. One engine owns VIG0/VIG1 and CTL0 FLUSH. Rules:
     // a surface is flipped only after its validated GPU fence passed; a flip is one CTL0 FLUSH write after CTL_FLUSH and CTL_SW_RESET read
@@ -1536,8 +1541,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void dflipUpdateTransferred() {
         transferred=dfCopy.valid || dfReady.valid || (dfPending.valid && dfPending.request && !dfPending.retired);
     }
-    bool dflipRetire(const OriginalLegacySwapRequest *request,int held) {
-        if(!request || !isValidated(request) || !retireSwap(request,true))return false;
+    bool dflipRetire(const OriginalLegacySwapRequest *request,int held,FrameInfoLatch timing={}) {
+        if(!request || !isValidated(request) || !retireSwap(request,true,timing))return false;
         dflipHeld=held;
         return true;
     }
@@ -1557,6 +1562,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         if(f.direct && dflipCheckConfig())dflipCheckFlip(f.slot,f.fmt);
         native_legacy_swap_stage(1);
+        // Arm the VSync wake before CTL_FLUSH can latch. The workloop gate
+        // keeps the latch handler behind the MMIO write and dfPending setup.
+        __atomic_store_n(&dfAwait,true,__ATOMIC_RELEASE);
         flip(f.iova,f.stride,f.width,f.height,f.fmt,f.unpack);
         directBoot=false;
         f.flippedAt=nowUs();f.flipFrame=dflipFrameCount();f.overdue=false;
@@ -1568,7 +1576,6 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(f.request){note(4,f.slot,f.request);noteFlipDelay(f.request);}
         latchStart=mach_absolute_time();
         dflipStallFrame=f.flipFrame;dflipStallSince=latchStart;
-        __atomic_store_n(&dfAwait,true,__ATOMIC_RELEASE);
         latchTimer->setTimeoutUS(latchPollIntervalUs(true));
     }
     void dflipSubmit(const DflipFrame &f) {
@@ -1608,8 +1615,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         __atomic_store_n(&dfAwait,false,__ATOMIC_RELEASE);
         if(latchTimer)latchTimer->cancelTimeout();
+        FrameInfoLatch timing{};
 #if !(defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS)
-        fiLatchContTime=currentHardwareVsyncContTime(&fiLatchLine);
+        timing.time=currentHardwareVsyncContTime(&timing.line);
 #endif
         uint64_t ns=0;absolutetime_to_nanoseconds(now-latchStart,&ns);
         const uint32_t us=uint32_t(ns/1000);
@@ -1649,7 +1657,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         if(done.request && !done.retired) {
             if(!done.direct)dfCount(15);
-            (void)dflipRetire(done.request,done.direct?done.slot+1:0);
+            (void)dflipRetire(done.request,done.direct?done.slot+1:0,timing);
         }
         if(dfReady.valid && !__atomic_load_n(&displaySleeping,__ATOMIC_ACQUIRE)){const DflipFrame n=dfReady;dfReady={};dflipFlipNow(n);}
         dflipUpdateTransferred();
@@ -1896,7 +1904,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
             self->hwVsyncPrevAbs=edgeAbs;
             const uint32_t seq=__atomic_load_n(&self->hwVsyncSeq,__ATOMIC_RELAXED);
-            __atomic_store_n(&self->hwVsyncSeq,seq+1u,__ATOMIC_RELEASE);
+            __atomic_store_n(&self->hwVsyncSeq,seq+1u,__ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
             __atomic_store_n(&self->hwVsyncAbs,edgeAbs,__ATOMIC_RELAXED);
             __atomic_store_n(&self->hwVsyncCont,edgeCont,__ATOMIC_RELAXED);
             __atomic_store_n(&self->hwVsyncFrame,frame,__ATOMIC_RELAXED);
@@ -1909,7 +1918,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(self->vsyncIrqEvent &&
                (!__atomic_load_n(&self->hwVsyncActive,__ATOMIC_RELAXED) ||
                 self->vsyncWanted() ||
-                __atomic_load_n(&self->latchRequest,__ATOMIC_RELAXED) || __atomic_load_n(&self->dfAwait,__ATOMIC_RELAXED) ||
+                __atomic_load_n(&self->latchRequest,__ATOMIC_RELAXED) || __atomic_load_n(&self->dfAwait,__ATOMIC_ACQUIRE) ||
                 (self->dpuAvrAuto && ((cnt&31u)==0u || (self->dpuAvrActive && (!self->dpuAvrWant60 || pagani_input_touch_events!=self->dpuAvrTouchSeen)))) ||
                 cnt==1 || cnt==2 || cnt==120 || cnt==600 || (cnt%3600)==0)) {
                 self->vsyncIrqEvent->interruptOccurred(nullptr,nullptr,0);
@@ -1948,6 +1957,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!cnt)return;
         uint64_t absNow=0,contNow=0;
         uint32_t frame=0,line=0;
+        bool validSnapshot=false;
         for(unsigned tries=0;tries<4;++tries) {
             const uint32_t s0=__atomic_load_n(&hwVsyncSeq,__ATOMIC_ACQUIRE);
             if(s0&1u)continue;
@@ -1955,13 +1965,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             contNow=__atomic_load_n(&hwVsyncCont,__ATOMIC_RELAXED);
             frame=__atomic_load_n(&hwVsyncFrame,__ATOMIC_RELAXED);
             line=__atomic_load_n(&hwVsyncLine,__ATOMIC_RELAXED);
-            if(__atomic_load_n(&hwVsyncSeq,__ATOMIC_ACQUIRE)==s0)break;
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if(__atomic_load_n(&hwVsyncSeq,__ATOMIC_RELAXED)==s0) {
+                validSnapshot=true;
+                break;
+            }
         }
         if(!__atomic_load_n(&hwVsyncActive,__ATOMIC_RELAXED)) {
             __atomic_store_n(&hwVsyncActive,1u,__ATOMIC_RELEASE);
             if(vsyncTimer && vsyncArmed){vsyncTimer->cancelTimeout();vsyncArmed=false;}
         }
-        if(cnt==1 || cnt==2 || cnt==120 || cnt==600 || (cnt%3600)==0) {
+        if(validSnapshot && (cnt==1 || cnt==2 || cnt==120 || cnt==600 || (cnt%3600)==0)) {
             IOLog("ELDEN-VSYNC-IRQ: tick count=%llu frame=%u line=%u dt_us=%u min=%u max=%u underrun=%u spurious=%u\n",
                   (unsigned long long)cnt,frame,line,
                   __atomic_load_n(&hwVsyncDtLast,__ATOMIC_RELAXED),
@@ -1969,7 +1983,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                   __atomic_load_n(&hwVsyncDtMax,__ATOMIC_RELAXED),
                   __atomic_load_n(&hwUnderruns,__ATOMIC_RELAXED),__atomic_load_n(&hwIrqSpuriousTotal,__ATOMIC_RELAXED));
         }
-        if(vsyncWanted()) {
+        if(validSnapshot && vsyncWanted()) {
             const uint64_t effInterval=dpuAvrActive?(vsyncInterval*2ull):vsyncInterval;
             const uint32_t effHz=dpuAvrActive?60u:vsyncHz;
             native_legacy_vsync_notify(this,absNow,contNow,effInterval);
@@ -2638,6 +2652,9 @@ public:
     }
 #endif
     bool start(IOService *provider) override {
+#if !(defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS)
+        fiCompletion=nullptr;
+#endif
         if(!startDisplay(provider))return false;
         publishOneLayer();
         startVsync();startDirect();return true;
@@ -3015,8 +3032,27 @@ public:
         native_legacy_gpu_fallback_observed(status);
         transferred=false;gpuBypass=true;kickSwapQueue();
     }
+    void completeSwapWithFrameInfo(const OriginalLegacySwapRequest *request,FrameInfoLatch timing) {
+#if !(defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS)
+        // The gated family call reports the current request synchronously
+        // before releasing it. Untimed retirements have no stamp to publish.
+        if(!timing.time) {
+            IOMobileFramebufferLegacy::completeCurrentSwap();
+            return;
+        }
+        FrameInfoCompletion scoped{request,timing,fiCompletion};
+        fiCompletion=&scoped;
+#else
+        (void)request;
+        (void)timing;
+#endif
+        IOMobileFramebufferLegacy::completeCurrentSwap();
+#if !(defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS)
+        if(fiCompletion==&scoped)fiCompletion=scoped.previous;
+#endif
+    }
     // Hands the pending head to the unchanged family's completion. Leaves transferred alone: the callers decide when the next frame may go.
-    bool retireSwap(const OriginalLegacySwapRequest *request,bool force) {
+    bool retireSwap(const OriginalLegacySwapRequest *request,bool force,FrameInfoLatch timing={}) {
         unsigned retire=0,cpuPresent=0;
         PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));
         PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));
@@ -3024,15 +3060,15 @@ public:
         if(!activateOnlyPendingSwap(request))return false;
         stat(11);note(6,-1,request);
         removeValidated(request);
-        IOMobileFramebufferLegacy::completeCurrentSwap();
+        completeSwapWithFrameInfo(request,timing);
         native_legacy_retirement_observed(this);
         return true;
     }
     // Separately gated retirement after a real scanout store, shared by copied and blank frames.
-    void finishTransfer(const OriginalLegacySwapRequest *request,bool force=false) {
+    void finishTransfer(const OriginalLegacySwapRequest *request,bool force=false,FrameInfoLatch timing={}) {
         // Only after the real copy and store barrier: select the actual pending head and let the unchanged family release it and wake
         // waiters. This reports memory scanout completion, not a panel vblank or hardware fence.
-        if(!retireSwap(request,force))return;
+        if(!retireSwap(request,force,timing))return;
         // The unchanged family has retired this generation and released its current reference. Permit the next independently validated
         // single pending frame. Keep the latch set while completion can reenter this method, and whenever retirement remains disabled.
         transferred=false;
@@ -3137,8 +3173,13 @@ public:
     static constexpr unsigned kLegacySwapInfoClients=0x1a98,kNotifyAsyncRef=0x18,kFrameInfoMaxClients=8;
     void *fiClients[kFrameInfoMaxClients];
     uint32_t fiMasks[kFrameInfoMaxClients];
-    uint64_t fiLatchContTime;
-    uint32_t fiLatchLine,fiSent,fiFail,fiReg,fiMaskCalls,fiLineMax;
+    struct FrameInfoCompletion {
+        const OriginalLegacySwapRequest *request;
+        FrameInfoLatch timing;
+        FrameInfoCompletion *previous;
+    };
+    FrameInfoCompletion *fiCompletion;
+    uint32_t fiSent,fiFail,fiReg,fiMaskCalls,fiLineMax;
     int fiEnabled;
     bool frameInfoOn() {
         if(!fiEnabled) {
@@ -3206,9 +3247,18 @@ public:
     IOReturn collectCompletionReports(uint32_t swapID,void *,uint32_t *count,uint32_t) override {
         if(count)*count=0;
         if(!frameInfoOn())return kIOReturnUnsupported;
-        uint64_t pres=fiLatchContTime;
-        uint32_t line=fiLatchLine;
-        fiLatchContTime=0;fiLatchLine=0;
+        uint32_t line=0;
+        uint64_t pres=0;
+        if(fiCompletion && fiCompletion->timing.time) {
+            const OriginalLegacySwapRequest *current=nullptr;
+            memcpy(&current,reinterpret_cast<const unsigned char *>(this)+kLegacyCurrentSwap,sizeof(current));
+            if(current==fiCompletion->request) {
+                pres=fiCompletion->timing.time;
+                line=fiCompletion->timing.line;
+                // Remove the consumed stack reference before notifying clients.
+                fiCompletion=fiCompletion->previous;
+            }
+        }
         if(!pres)pres=currentHardwareVsyncContTime(&line);
         void *req=nullptr;
         memcpy(&req,reinterpret_cast<const unsigned char *>(this)+kLegacySwapInfoClients,sizeof(req));

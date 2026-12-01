@@ -319,7 +319,7 @@ struct Controller {
     uint32_t resumeCount = 0;
     volatile uint32_t *tlmmRegs = nullptr;
     volatile uint32_t irqEvent = 0;
-    volatile uint32_t irqPending = 0;
+    volatile uint64_t pendingIrqTime = 0;   // Latest unconsumed GPIO edge, cleared by the SPI reader.
     volatile uint32_t irqUnconsumed = 0;
     volatile uint32_t irqCount = 0;
     volatile uint32_t irqStorms = 0;
@@ -406,7 +406,7 @@ struct Controller {
             thread_wakeup((event_t)&c->irqEvent);
             return;
         }
-        __atomic_store_n(&c->irqPending, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&c->pendingIrqTime, now, __ATOMIC_RELEASE);
         thread_wakeup((event_t)&c->irqEvent);
     }
 
@@ -534,7 +534,7 @@ struct Controller {
             regs[kTouchGpioStatusOff / 4u] = 0u;
             __asm__ volatile("dsb oshst" ::: "memory");
         }
-        __atomic_store_n(&irqPending, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&pendingIrqTime, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&irqUnconsumed, 0u, __ATOMIC_RELEASE);
 
         struct elden_touch_firmware_info info = {};
@@ -575,7 +575,7 @@ struct Controller {
             irqWinBadStreak = 0u;
             irqFallbackLogged = false;
             __atomic_store_n(&irqStormMasked, 0u, __ATOMIC_RELEASE);
-            __atomic_store_n(&irqPending, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&pendingIrqTime, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&irqUnconsumed, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&irqLastTs, 0ull, __ATOMIC_RELEASE);
             if (regs && bootArg("elden-touch-irq", 1) != 0) {
@@ -595,15 +595,17 @@ struct Controller {
         uint64_t frameTs = 0;
         if (__atomic_load_n(&irqStormMasked, __ATOMIC_ACQUIRE) != 0u) {
             irqMode = false;
-            __atomic_store_n(&irqPending, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&pendingIrqTime, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&irqUnconsumed, 0u, __ATOMIC_RELEASE);
             if (!irqFallbackLogged) {
                 irqFallbackLogged = true;
                 printf("elden-touch: IRQ storm guard tripped (irqs=%u storms=%u), falling back to polling\n",
                        irqCount, irqStorms);
             }
-        } else if (irqMode && __atomic_exchange_n(&irqPending, 0u, __ATOMIC_ACQ_REL) != 0u) {
-            frameTs = __atomic_load_n(&irqLastTs, __ATOMIC_ACQUIRE);
+        } else if (irqMode) {
+            frameTs = __atomic_exchange_n(&pendingIrqTime, 0ull, __ATOMIC_ACQ_REL);
+        }
+        if (frameTs) {
             __atomic_store_n(&irqUnconsumed, 0u, __ATOMIC_RELEASE);
             event = 1;
         }
@@ -881,7 +883,7 @@ void pollThread(void *context, wait_result_t) {
             c->consecutiveProto = 0u;
             c->pendingHidRelease = false;
             c->hidDeliveredSlots = false;
-            __atomic_store_n(&c->irqPending, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&c->pendingIrqTime, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&c->suspendAck, 1u, __ATOMIC_RELEASE);
             if (__atomic_load_n(&inputState, __ATOMIC_ACQUIRE) == InputPending) {
                 __atomic_store_n(&inputState, InputRunning, __ATOMIC_RELAXED);
@@ -918,7 +920,7 @@ void pollThread(void *context, wait_result_t) {
             if (c->stopping || __atomic_load_n(&c->suspendReq, __ATOMIC_ACQUIRE) != 0u) return true;
             if (__atomic_load_n(&inputState, __ATOMIC_ACQUIRE) == InputPending) return true;
             if (c->retryAt != 0u) return ts >= c->retryAt;
-            return c->irqMode && (__atomic_load_n(&c->irqPending, __ATOMIC_ACQUIRE) != 0u);
+            return c->irqMode && (__atomic_load_n(&c->pendingIrqTime, __ATOMIC_ACQUIRE) != 0u);
         };
         uint64_t now = mach_absolute_time();
         if (workActionableNow(now)) continue;
@@ -1167,7 +1169,7 @@ static void touchResumeWorker(thread_call_param_t p0, thread_call_param_t) {
         regs[Controller::kTouchGpioStatusOff / 4u] = 0u;
         __asm__ volatile("dsb oshst" ::: "memory");
     }
-    __atomic_store_n(&c->irqPending, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&c->pendingIrqTime, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&c->irqUnconsumed, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&c->irqLastTs, 0ull, __ATOMIC_RELEASE);
     __atomic_store_n(&c->irqStormMasked, 0u, __ATOMIC_RELEASE);

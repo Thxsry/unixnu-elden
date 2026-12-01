@@ -187,7 +187,6 @@ for base, (name, suffix) in abi['names'].items():
 leaves = ' '.join(f'LEAF({i})' for i in abi['leaves'])
 # The macOS family's swap request and notification fields (gen-board-abi.py); the iPadOS header has none of them.
 MACOS_CONSTANTS = ('#define NATIVE_LEGACY_MACOS 1\n'
-    f"static constexpr unsigned kLegacyCurrentSwap={D['current']};\n"
     f"static constexpr unsigned kRequestDropReasons={R.get('drop_reasons', 0)},kRequestSwapInfoA={R.get('swap_info_a', 0)},kRequestSwapInfoB={R.get('swap_info_b', 0)};\n"
     f"static constexpr unsigned kLegacySwapInfoTime={D.get('swap_info_time', 0)},kLegacySwapInfoHeld={D.get('swap_info_held', 0)};\n"
     f"static constexpr unsigned kNotifyAsyncReference={N.get('async_reference', 0)},kNotifyMask={N.get('mask', 0)},kNotifyLastTime={N.get('last_time', 0)};\n"
@@ -202,13 +201,15 @@ header = f'''// SPDX-License-Identifier: BSD-2-Clause-Patent
 extern "C" OSObject *native_legacy_default_surface_create(OSObject *,uint32_t,uint32_t);
 struct OriginalLegacySwapRequest;
 struct OriginalLegacyStateRequest {{uint32_t skipRequested,requested,skipPowered,powered;uint8_t changed;uint8_t pad[11];}};
-static constexpr unsigned kLegacyVsyncClients={D['vsync_clients']};
+static constexpr unsigned kLegacyVsyncClients={D['vsync_clients']},kLegacyCurrentSwap={D['current']};
 static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},kRequestMasks={R['masks']},kRequestOptions={R['options']},kRequestDims={R['dims']},kRequestSurfaces={R['surfaces']};
 #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
 #define NATIVE_LEGACY_CANCEL_SWAPS 1
 #define NATIVE_LEGACY_RELEASE_CONSOLE 1
 #define NATIVE_LEGACY_ELDEN_LCD_DIAGNOSTIC {int(not PLACEHOLDER)}
+// native_adreno_fences below and A830's display IRQ expose RB0 seq31.
+#define NATIVE_LEGACY_A830_RB0_SEQ31 1
 {MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
 {''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)

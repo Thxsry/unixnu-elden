@@ -2,6 +2,19 @@
 #pragma once
 #include <stdint.h>
 
+// The 24B156 board's native_adreno_fences and display IRQ hook both expose
+// untagged RB0 fence sequences. NativeAdrenoSeqAtOrAfter in NativeAdrenoRing.h
+// orders these modulo 2^31, not 2^32 (bit 31 is reserved for the RB1 tag).
+// Other display backends retain their existing full-width fence comparison.
+static inline bool eldenDisplayFenceAtOrAfter(uint32_t completed,uint32_t target)
+{
+#if defined(NATIVE_LEGACY_A830_RB0_SEQ31) && NATIVE_LEGACY_A830_RB0_SEQ31
+    return static_cast<int32_t>((completed-target)<<1)>=0;
+#else
+    return static_cast<int32_t>(completed-target)>=0;
+#endif
+}
+
 // Serialized on the display work loop. A DPU submission changes the programmed
 // slot immediately. The previous slot remains owned until paired completed
 // frame evidence passes its release boundary.
