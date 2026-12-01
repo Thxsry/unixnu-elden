@@ -7,11 +7,14 @@
 // Layouts below are those the framework reads and writes; where a field's meaning is not known it is left zero. Every request is written
 // to the log (type, direction, length) and a request that is not handled is refused, so which ones the framework needs shows in the log.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOUserClient.h>
+#include <kern/clock.h>
 #include <libkern/OSAtomic.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSerialize.h>
@@ -38,6 +41,7 @@ extern "C" {
 #include <sys/systm.h>
 #include <stdarg.h>
 #include "nw_abi.h"
+#include "nw_awdl_probe.h"
 #include "nw_control_endpoint.h"
 #include "WifiScan.h"
 #include "WifiScanResult.h"
@@ -58,6 +62,13 @@ extern "C" ifnet_t sheng_ethernet_ifnet(void);
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size);
 extern "C" void sheng_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends the queued frame now
+extern "C" int in6_domifattach(ifnet_t ifp);
+extern "C" int in6_ifattach_aliasreq(ifnet_t ifp, ifnet_t altifp, void *ifra0);
+extern "C" int in6_setscope(struct in6_addr *in6, ifnet_t ifp, uint32_t *ret_id);
+extern "C" void nd6_cache_lladdr(ifnet_t ifp, struct in6_addr *from, char *lladdr, int lladdrlen, int type, int code, int *did_update);
+#ifndef IFEF_AWDL
+#define IFEF_AWDL 0x00100000u
+#endif
 
 #define SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
 #define SIOCGA80211 0xc02869c9UL   // _IOWR('i', 201, struct apple80211req)
@@ -86,8 +97,9 @@ enum {
   kSsid = 1, kAuthType = 2, kCipherKey = 3, kChannel = 4, kPowerSave = 5, kTxPower = 7, kRate = 8, kBssid = 9, kScanReq = 10, kScanResult = 11,
   kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20, kAssociateResult = 21,
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
-  kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kRssiBounds = 106, kChannelsInfo = 207, kHwSupportedChannels = 254,
-  kAbortScan = 382,
+  kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kVirtualIfCreate = 94, kVirtualIfDelete = 95,
+  kVirtualIfRole = 96, kVirtualIfParent = 97, kCurrentNetwork = 103, kRssiBounds = 106, kChannelsInfo = 207,
+  kHwSupportedChannels = 254, kAbortScan = 382, kVirtualIfState = 503,
 };
 // The scan request's type field (offset 0x34): 3 asks for the results already held; the framework reads them at once, without waiting
 // for the scan-done event.
@@ -177,6 +189,12 @@ void log(int level, const char *fmt, ...) {
   native_wifi_logf(level, "%s", line);
 }
 
+#if !SHENG_WIFI_ETHERNET
+void push_uc_event(bool toAwdl, uint32_t code, const void *payload, uint16_t len);
+#else
+inline void push_uc_event(bool, uint32_t, const void *, uint16_t) {}
+#endif
+
 // ---- events to the framework: class IEEE 802.11 (6), subclass 1, data starting with the interface name ----
 void post_event(uint32_t code, const void *payload, size_t length) {
   char name[16] = "en0";
@@ -185,6 +203,7 @@ void post_event(uint32_t code, const void *payload, size_t length) {
   msg.dv[0].data_length = sizeof name; msg.dv[0].data_ptr = name;
   msg.dv[1].data_length = static_cast<uint32_t>(length); msg.dv[1].data_ptr = const_cast<void *>(payload);
   const int error = sheng_kev_post(&msg);
+  push_uc_event(false, code, payload, static_cast<uint16_t>(length <= NW_AWDL_RING_MAX_PAYLOAD ? length : NW_AWDL_RING_MAX_PAYLOAD));
   if (code != kEvScanDone || error) log(6, "wifi-net: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);
 }
 // link state for the network configuration: the interface's flags and the stack's own link events
@@ -607,6 +626,18 @@ void country(char cc[3]) {
 }
 int map_state(unsigned s) { switch (s) { case NW_STA_SCANNING: return 1; case NW_STA_AUTH: return 2; case NW_STA_ASSOC: case NW_STA_KEYS: return 3; case NW_STA_UP: return 4; default: return 0; } }
 
+#if !SHENG_WIFI_ETHERNET
+inline void push_awdl_event(uint32_t code, const void *payload, uint16_t len) { push_uc_event(true, code, payload, len); }
+void copy_awdl_mac(uint8_t out[6]);
+#else
+inline void push_awdl_event(uint32_t, const void *, uint16_t) {}
+inline void copy_awdl_mac(uint8_t out[6]) {
+  memcpy(out, gMac, 6);
+  out[0] = static_cast<uint8_t>((out[0] | 0x02u) & ~0x01u);
+  out[5] ^= 0x01u;
+}
+#endif
+
 int apple80211(bool set, apple80211req &rq) {
   nw_wifi_status st; visible_status(st);
   const int type = rq.req_type;
@@ -754,6 +785,24 @@ int apple80211(bool set, apple80211req &rq) {
       sheng_wifi_wake();
       return 0;
     }
+    case kVirtualIfCreate: {
+      uint8_t buf[32];
+      if (copy_in(rq, buf, sizeof buf)) return EFAULT;
+      uint32_t role = 0;
+      memcpy(&role, buf + 0x0c, 4);
+      if (role != 6u) return EOPNOTSUPP;
+      copy_awdl_mac(buf + 0x04);
+      memset(buf + 0x10, 0, 16);
+      strlcpy(reinterpret_cast<char *>(buf + 0x10), "awdl0", 16);
+      return copy_out(rq, buf, sizeof buf);
+    }
+    case kVirtualIfDelete:
+      return 0;
+    case kVirtualIfState: {
+      uint32_t in[5];
+      if (!copy_in(rq, in, sizeof in) && in[0] == 1u && in[1] == 6u) push_awdl_event(46u, nullptr, 0u);
+      return 0;
+    }
     case kScanCacheClear: case kLocale: case kCountryCode: case kAuthType: case kCipherKey:
     case 473: case 481: case 483: case 485: case 512: case 564: case 566: case 572: case 582:
       return 0;
@@ -772,7 +821,12 @@ int apple80211(bool set, apple80211req &rq) {
   case kOpMode: return answer_value(rq, 1);   // station
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
   case kPowerSave: return answer_value(rq, gPowerSave);
-  case kCardCaps: sheng_wifi_caps_fill(out.raw); return answer_bytes(rq, out.raw, SHENG_WIFI_CAPS_BYTES);   // WifiScan.h
+  case kCardCaps: {
+    sheng_wifi_caps_fill(out.raw);
+    const uint32_t n = (rq.req_len && rq.req_len < SHENG_WIFI_CAPS_BYTES) ? rq.req_len : SHENG_WIFI_CAPS_BYTES;
+    return answer_bytes(rq, out.raw, n);
+  }
+  case kVirtualIfRole: return answer_value(rq, 0u);   // Infrastructure
   case kPhyMode: w[0] = 1; w[1] = SHENG_WIFI_PHY_SUPPORTED_MASK; w[2] = st.state == NW_STA_UP ? sheng_wifi_apple_phymode(st.phy_mode, st.freq_mhz) : 0; return copy_out(rq, w, 12);
   case kSsid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.ssid, st.ssid_len);
   case kBssid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.bssid, 6);
@@ -888,19 +942,412 @@ errno_t if_ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
 }  // namespace
 #if !SHENG_WIFI_ETHERNET
 
+namespace {
+
+struct apple80211_uc_ioctl_hdr {
+  uint32_t ioctl_cmd;             // +0x0000: SIOCGA80211 or SIOCSA80211
+  uint32_t data_len;              // +0x0004: payload bytes in inline_data
+};
+static constexpr uint32_t kUcInlineSmall = 0x3c00u;
+static constexpr uint32_t kUcInlineLarge = 0x3c000u;
+static constexpr uint32_t kUcReqOffSmall = sizeof(apple80211_uc_ioctl_hdr) + kUcInlineSmall;
+static constexpr uint32_t kUcReqOffLarge = sizeof(apple80211_uc_ioctl_hdr) + kUcInlineLarge;
+static_assert(sizeof(apple80211_uc_ioctl_hdr) == 8u &&
+              kUcReqOffSmall == 0x3c08u && kUcReqOffSmall + sizeof(apple80211req) == 0x3c30u &&
+              kUcReqOffLarge == 0x3c008u && kUcReqOffLarge + sizeof(apple80211req) == 0x3c030u,
+              "uc ioctl layout");
+static_assert(sizeof(nw_awdl_ring_hdr) == 0x30 &&
+              __builtin_offsetof(nw_awdl_ring_hdr, payload_len) == 0x18 &&
+              __builtin_offsetof(nw_awdl_ring_hdr, event_code) == 0x1c &&
+              __builtin_offsetof(nw_awdl_ring_hdr, ifname) == 0x20, "ring hdr layout");
+
+static constexpr unsigned kMaxUcClients = 32u;
+static constexpr unsigned kMaxAwdlPeers = 8u;
+static ifnet_t gAwdlIf = nullptr;
+static uint8_t gAwdlMac[6];
+static uint8_t gAwdlPeers[kMaxAwdlPeers][6];
+static unsigned gAwdlPeerCount;
+static uint32_t gAwdlOperMode = 1u;
+static uint8_t gAwdlP2pOpts[16];
+static unsigned gAwdlIoctlShown;
+
+int awdl_apple80211(bool set, apple80211req &rq);
+
+}  // namespace
+
+class IO80211APIUserClient : public IOUserClient {
+  OSDeclareDefaultStructors(IO80211APIUserClient);
+ private:
+  bool isAwdl_;
+  bool ringArmed_;
+  bool hasAsyncRef_;
+  uint16_t seq_;
+  IOBufferMemoryDescriptor *ringMem_;
+  IOBufferMemoryDescriptor *metaMem_;
+  OSAsyncReference64 asyncRef_;
+
+  void detachClient();
+  static IOReturn writeOut(IOExternalMethodArguments *args, const void *src, uint32_t len);
+  IOReturn handleIoctl(IOExternalMethodArguments *args, bool isLarge);
+ public:
+  static constexpr uint32_t kRingSize = 32768u;
+  bool initWithAwdl(task_t task, void *security, UInt32 type, bool isAwdl);
+  bool isAwdl() const { return isAwdl_; }
+  bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+  void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+  IOReturn clientClose() APPLE_KEXT_OVERRIDE;
+  void free() APPLE_KEXT_OVERRIDE;
+  IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
+  IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+                          IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
+  void pushEventLocked(uint32_t code, const char *ifname, const void *payload, uint16_t len,
+                       uint64_t ts_sec, uint64_t ts_usec);
+};
+OSDefineMetaClassAndStructors(IO80211APIUserClient, IOUserClient);
+
+namespace {
+static IO80211APIUserClient *gUcClients[kMaxUcClients];
+
+void push_uc_event(bool toAwdl, uint32_t code, const void *payload, uint16_t len) {
+  if (!gLock) return;
+  clock_sec_t sec = 0; clock_usec_t usec = 0;
+  clock_get_calendar_microtime(&sec, &usec);
+  const char *ifname = toAwdl ? "awdl0" : "en0";
+  lck_mtx_lock(gLock);
+  for (unsigned i = 0; i < kMaxUcClients; ++i) {
+    if (gUcClients[i] && gUcClients[i]->isAwdl() == toAwdl)
+      gUcClients[i]->pushEventLocked(code, ifname, payload, len, static_cast<uint64_t>(sec), static_cast<uint64_t>(usec));
+  }
+  lck_mtx_unlock(gLock);
+}
+
+void copy_awdl_mac(uint8_t out[6]) {
+  if (gAwdlIf) {
+    memcpy(out, gAwdlMac, 6);
+  } else {
+    memcpy(out, gMac, 6);
+    out[0] = static_cast<uint8_t>((out[0] | 0x02u) & ~0x01u);
+    out[5] ^= 0x01u;
+  }
+}
+}  // namespace
+
+bool IO80211APIUserClient::initWithAwdl(task_t task, void *security, UInt32 type, bool isAwdl) {
+  if (!IOUserClient::initWithTask(task, security, type)) return false;
+  isAwdl_ = isAwdl;
+  ringArmed_ = false;
+  hasAsyncRef_ = false;
+  seq_ = 0;
+  ringMem_ = nullptr;
+  metaMem_ = nullptr;
+  memset(asyncRef_, 0, sizeof asyncRef_);
+  return true;
+}
+
+bool IO80211APIUserClient::start(IOService *provider) {
+  if (!IOUserClient::start(provider)) return false;
+  setProperty("NativeSandboxGrantAll", kOSBooleanTrue);
+  const IOOptionBits memOpts =
+      static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared);
+  ringMem_ = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, memOpts, kRingSize, page_size);
+  metaMem_ = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, memOpts, page_size, page_size);
+  if (!ringMem_ || !metaMem_) {
+    OSSafeReleaseNULL(ringMem_);
+    OSSafeReleaseNULL(metaMem_);
+    return false;
+  }
+  memset(ringMem_->getBytesNoCopy(), 0, kRingSize);
+  memset(metaMem_->getBytesNoCopy(), 0, page_size);
+  if (gLock) {
+    lck_mtx_lock(gLock);
+    for (unsigned i = 0; i < kMaxUcClients; ++i) {
+      if (!gUcClients[i]) { gUcClients[i] = this; break; }
+    }
+    lck_mtx_unlock(gLock);
+  }
+  return true;
+}
+
+void IO80211APIUserClient::detachClient() {
+  OSAsyncReference64 oldRef{};
+  bool releaseRef = false;
+  if (gLock) lck_mtx_lock(gLock);
+  for (unsigned i = 0; i < kMaxUcClients; ++i) {
+    if (gUcClients[i] == this) gUcClients[i] = nullptr;
+  }
+  ringArmed_ = false;
+  if (hasAsyncRef_) {
+    memcpy(oldRef, asyncRef_, sizeof oldRef);
+    memset(asyncRef_, 0, sizeof asyncRef_);
+    hasAsyncRef_ = false;
+    releaseRef = true;
+  }
+  if (gLock) lck_mtx_unlock(gLock);
+  if (releaseRef) releaseAsyncReference64(oldRef);
+}
+
+void IO80211APIUserClient::stop(IOService *provider) {
+  detachClient();
+  IOUserClient::stop(provider);
+}
+
+IOReturn IO80211APIUserClient::clientClose() {
+  detachClient();
+  terminate();
+  return kIOReturnSuccess;
+}
+
+void IO80211APIUserClient::free() {
+  detachClient();
+  OSSafeReleaseNULL(ringMem_);
+  OSSafeReleaseNULL(metaMem_);
+  IOUserClient::free();
+}
+
+IOReturn IO80211APIUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) {
+  if (!memory) return kIOReturnBadArgument;
+  IOBufferMemoryDescriptor *m = nullptr;
+  if (type == 1u) {
+    m = ringMem_;
+    if (options) *options = kIOMapReadOnly;
+  } else if (type == 2u) {
+    m = metaMem_;
+    if (options) *options = 0;
+  } else {
+    return kIOReturnBadArgument;
+  }
+  if (!m) return kIOReturnNoMemory;
+  m->retain();
+  *memory = m;
+  return kIOReturnSuccess;
+}
+
+void IO80211APIUserClient::pushEventLocked(uint32_t code, const char *ifname, const void *payload, uint16_t len,
+                                           uint64_t ts_sec, uint64_t ts_usec) {
+  if (!ringArmed_ || !ringMem_ || !metaMem_) return;
+  uint8_t *ring = static_cast<uint8_t *>(ringMem_->getBytesNoCopy());
+  nw_awdl_ring_meta *meta = static_cast<nw_awdl_ring_meta *>(metaMem_->getBytesNoCopy());
+  if (!ring || !meta) return;
+  if (nw_awdl_ring_push(ring, kRingSize, meta, &seq_, ts_sec, ts_usec, code, ifname, payload, len) == 0 && hasAsyncRef_) {
+    (void)sendAsyncResult64WithOptions(asyncRef_, kIOReturnSuccess, nullptr, 0, kIOUserNotifyOptionCanDrop);
+  }
+}
+
+IOReturn IO80211APIUserClient::writeOut(IOExternalMethodArguments *args, const void *src, uint32_t len) {
+  if (args->structureOutputDescriptor) {
+    const uint32_t cap = static_cast<uint32_t>(args->structureOutputDescriptor->getLength());
+    const uint32_t n = len < cap ? len : cap;
+    IOReturn pr = args->structureOutputDescriptor->prepare(kIODirectionIn);
+    if (pr != kIOReturnSuccess) return pr;
+    const IOByteCount put = n ? args->structureOutputDescriptor->writeBytes(0, src, n) : 0;
+    args->structureOutputDescriptor->complete(kIODirectionIn);
+    if (put < n) return kIOReturnError;
+    args->structureOutputDescriptorSize = n;
+    return kIOReturnSuccess;
+  }
+  if (args->structureOutput) {
+    const uint32_t n = len < args->structureOutputSize ? len : args->structureOutputSize;
+    if (n) memcpy(args->structureOutput, src, n);
+    args->structureOutputSize = n;
+    return kIOReturnSuccess;
+  }
+  return kIOReturnSuccess;
+}
+
+IOReturn IO80211APIUserClient::handleIoctl(IOExternalMethodArguments *args, bool isLarge) {
+  const uint32_t maxInline = isLarge ? kUcInlineLarge : kUcInlineSmall;
+  const uint32_t reqOff = isLarge ? kUcReqOffLarge : kUcReqOffSmall;
+  const uint32_t minInLen = reqOff + static_cast<uint32_t>(sizeof(apple80211req));
+
+  IOMemoryDescriptor *inDesc = args->structureInputDescriptor;
+  const uint8_t *inPtr = static_cast<const uint8_t *>(args->structureInput);
+  bool descPrepared = false;
+  struct CompleteDesc {
+    IOMemoryDescriptor *d;
+    bool *prepared;
+    ~CompleteDesc() { if (d && *prepared) d->complete(kIODirectionOut); }
+  } finishIn{inDesc, &descPrepared};
+
+  if (inDesc) {
+    if (inDesc->getLength() < minInLen) return kIOReturnBadArgument;
+    IOReturn pr = inDesc->prepare(kIODirectionOut);
+    if (pr != kIOReturnSuccess) return pr;
+    descPrepared = true;
+  } else if (!inPtr || args->structureInputSize < minInLen) {
+    return kIOReturnBadArgument;
+  }
+
+  auto readIn = [inDesc, inPtr](uint32_t off, void *dst, uint32_t len) -> bool {
+    if (len == 0u) return true;
+    if (inDesc) return inDesc->readBytes(off, dst, len) == len;
+    memcpy(dst, inPtr + off, len);
+    return true;
+  };
+
+  apple80211_uc_ioctl_hdr hdr{};
+  apple80211req rq{};
+  if (!readIn(0u, &hdr, sizeof hdr) || !readIn(reqOff, &rq, sizeof rq))
+    return kIOReturnBadArgument;
+
+  if (hdr.ioctl_cmd != SIOCGA80211 && hdr.ioctl_cmd != SIOCSA80211) return kIOReturnBadArgument;
+  const bool isSet = (hdr.ioctl_cmd == SIOCSA80211);
+  const uint32_t outCap = args->structureOutputDescriptor
+                              ? static_cast<uint32_t>(args->structureOutputDescriptor->getLength())
+                              : args->structureOutputSize;
+
+  rq.req_kernel = 1;
+  // IO80211 _Apple80211IOCTLGetWrapper leaves rq.req_len == 0:
+  // - Scalar GET (req_len == 0 || !req_data): data_len == 0 and outCap == 4 (&req_val).
+  // - Buffer GET (incl. BindToInterfaceWithService IOC 43 with outCap == 0x180): data_len == req_len or outCap.
+  const bool isScalarGet = (!isSet) && (hdr.data_len == 0u) && (rq.req_len == 0u) && (outCap == 4u);
+  uint32_t eff = 0u;
+  if (!isScalarGet) {
+    eff = isSet ? (rq.req_len ? rq.req_len : hdr.data_len)
+                : (rq.req_len ? rq.req_len : (hdr.data_len ? hdr.data_len : outCap));
+    if (eff > maxInline) eff = maxInline;
+  }
+
+  uint8_t *buf = nullptr;
+  struct FreeBuf {
+    uint8_t *p;
+    uint32_t sz;
+    ~FreeBuf() { if (p && sz) IOFreeData(p, sz); }
+  } freeBuf{nullptr, 0u};
+
+  if (eff > 0u) {
+    buf = static_cast<uint8_t *>(IOMallocData(eff));
+    if (!buf) return kIOReturnNoMemory;
+    freeBuf.p = buf;
+    freeBuf.sz = eff;
+    memset(buf, 0, eff);
+    const uint32_t copyInLen = isSet ? eff : (hdr.data_len < eff ? hdr.data_len : eff);
+    if (copyInLen > 0u && !readIn(static_cast<uint32_t>(sizeof hdr), buf, copyInLen))
+      return kIOReturnBadArgument;
+    rq.req_len = eff;
+    rq.req_data = reinterpret_cast<user_addr_t>(buf);
+  } else {
+    rq.req_len = 0u;
+    rq.req_data = 0;
+  }
+
+  if (descPrepared) {
+    inDesc->complete(kIODirectionOut);
+    descPrepared = false;
+  }
+
+  const bool toAwdl = isAwdl_ || (strncmp(rq.req_if_name, "awdl", 4) == 0);
+  const int e = toAwdl ? awdl_apple80211(isSet, rq) : if_ioctl(kKernelRequest, hdr.ioctl_cmd, &rq);
+  if (e != 0) return static_cast<IOReturn>(e);
+
+  if (isScalarGet) {
+    int32_t v = rq.req_val;
+    return writeOut(args, &v, sizeof v);
+  }
+  if (outCap > 0u && buf && eff > 0u) {
+    uint32_t n = rq.req_len ? rq.req_len : outCap;
+    if (n > eff) n = eff;
+    if (n > outCap) n = outCap;
+    return writeOut(args, buf, n);
+  }
+  return kIOReturnSuccess;
+}
+
+IOReturn IO80211APIUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+                                              IOExternalMethodDispatch *, OSObject *, void *) {
+  if (!args) return kIOReturnBadArgument;
+  switch (selector) {
+  case 0u:
+    return handleIoctl(args, false);
+  case 1u: {  // useIOUCWhenPossible (BindToInterfaceWithService)
+    const uint8_t one = 1u;
+    return writeOut(args, &one, sizeof one);
+  }
+  case 2u: {  // async event notification port + callback registration
+    if (args->asyncWakePort == MACH_PORT_NULL || !args->asyncReference || args->asyncReferenceCount < 1u)
+      return kIOReturnBadArgument;
+    OSAsyncReference64 oldRef{};
+    bool releaseOld = false;
+    clock_sec_t sec = 0; clock_usec_t usec = 0;
+    clock_get_calendar_microtime(&sec, &usec);
+    unsigned peerCount = 0u;
+    if (gLock) lck_mtx_lock(gLock);
+    if (hasAsyncRef_) {
+      memcpy(oldRef, asyncRef_, sizeof oldRef);
+      releaseOld = true;
+    }
+    memset(asyncRef_, 0, sizeof asyncRef_);
+    const uint32_t cnt = args->asyncReferenceCount < kOSAsyncRef64Count ? args->asyncReferenceCount : kOSAsyncRef64Count;
+    memcpy(asyncRef_, args->asyncReference, cnt * sizeof(io_user_reference_t));
+    hasAsyncRef_ = true;
+    ringArmed_ = true;
+    if (isAwdl_ && gAwdlIf) {
+      peerCount = gAwdlPeerCount;
+      pushEventLocked(46u, "awdl0", nullptr, 0u, static_cast<uint64_t>(sec), static_cast<uint64_t>(usec));
+      for (unsigned i = 0; i < gAwdlPeerCount; ++i) {
+        uint8_t ev[68];
+        memset(ev, 0, sizeof ev);
+        memcpy(ev, gAwdlPeers[i], 6);
+        const uint32_t present = 1u;
+        memcpy(ev + 8, &present, 4);
+        pushEventLocked(47u, "awdl0", ev, sizeof ev, static_cast<uint64_t>(sec), static_cast<uint64_t>(usec));
+      }
+    }
+    if (gLock) lck_mtx_unlock(gLock);
+    if (releaseOld) releaseAsyncReference64(oldRef);
+    static unsigned sel2Logged;
+    if (sel2Logged++ < 32u)
+      log(6, "wifi-net: user client %s armed event ring (sel 2, peers=%u)", isAwdl_ ? "awdl0" : "en0", peerCount);
+    return kIOReturnSuccess;
+  }
+  case 3u: {  // arm event delivery
+    if (gLock) lck_mtx_lock(gLock);
+    ringArmed_ = true;
+    if (gLock) lck_mtx_unlock(gLock);
+    static unsigned sel3Logged;
+    if (sel3Logged++ < 32u)
+      log(6, "wifi-net: user client %s armed event ring (sel 3)", isAwdl_ ? "awdl0" : "en0");
+    return kIOReturnSuccess;
+  }
+  case 5u: {  // ring buffer supported (EventMonitoringInitIOUC)
+    const uint8_t one = 1u;
+    return writeOut(args, &one, sizeof one);
+  }
+  case 6u:
+    return handleIoctl(args, true);
+  case 7u: {  // isDKSupported (BindToInterfaceWithService)
+    const uint8_t zero = 0u;
+    return writeOut(args, &zero, sizeof zero);
+  }
+  default:
+    return kIOReturnUnsupported;
+  }
+}
+
 class IO80211Controller : public IOService { OSDeclareDefaultStructors(IO80211Controller); };
 OSDefineMetaClassAndStructors(IO80211Controller, IOService);
 class IONetworkInterface : public IOService { OSDeclareDefaultStructors(IONetworkInterface); };
 OSDefineMetaClassAndStructors(IONetworkInterface, IOService);
 // SCNetworkInterfaceCopyAll / configd InterfaceNamer / IPConfiguration match IONetworkInterface,
-// while wifid matches IO80211Interface. Inherit IO80211Interface from IONetworkInterface so
-// configd creates the en0 NetworkService and runs DHCP when link comes up.
+// while wifid / wifip2pd match IO80211Interface. Inherit IO80211Interface from IONetworkInterface so
+// configd creates the en0 NetworkService and runs DHCP when link comes up, and offer IO80211APIUserClient
+// on both en0 and awdl0.
 class IO80211Interface : public IONetworkInterface {
   OSDeclareDefaultStructors(IO80211Interface);
  public:
-  IOReturn newUserClient(task_t, void *, UInt32 type, OSDictionary *, IOUserClient **) APPLE_KEXT_OVERRIDE {
-    static unsigned said; if (said++ < 4) log(6, "wifi-net: a user client of type %u was asked for: none offered (ioctl path)", static_cast<unsigned>(type));
-    return kIOReturnUnsupported;
+  bool isAwdl_;
+  IOReturn newUserClient(task_t task, void *security, UInt32 type, OSDictionary *, IOUserClient **handler) APPLE_KEXT_OVERRIDE {
+    if (!handler) return kIOReturnBadArgument;
+    IO80211APIUserClient *client = OSTypeAlloc(IO80211APIUserClient);
+    if (!client || !client->initWithAwdl(task, security, type, isAwdl_)) {
+      OSSafeReleaseNULL(client);
+      return kIOReturnNoMemory;
+    }
+    if (!client->attach(this)) { client->release(); return kIOReturnError; }
+    if (!client->start(this)) { client->detach(this); client->release(); return kIOReturnError; }
+    static unsigned opened;
+    if (opened++ < 32u) log(6, "wifi-net: user client opened on %s (type %u)", isAwdl_ ? "awdl0" : "en0", static_cast<unsigned>(type));
+    *handler = client;
+    return kIOReturnSuccess;
   }
 };
 OSDefineMetaClassAndStructors(IO80211Interface, IONetworkInterface);
@@ -947,25 +1394,319 @@ IOService *publish(IOService *service, IOService *provider, const char *name) {
   service->registerService();
   return service;
 }
+static IO80211Controller *gController = nullptr;
+
+static void publish_iface(IO80211Controller *ctrl, const char *ifname, const char *prefix, const char *role,
+                          const char *svc, bool primary, const uint8_t mac[6]) {
+  IO80211Interface *w = OSTypeAlloc(IO80211Interface);
+  if (!ctrl || !w || !w->init()) { OSSafeReleaseNULL(w); return; }
+  w->isAwdl_ = !primary;
+  w->setProperty("IOInterfaceName", ifname); w->setProperty("BSD Name", ifname); w->setProperty("IOInterfaceNamePrefix", prefix);
+  if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(IFT_ETHER), 32)) { w->setProperty("IOInterfaceType", n); n->release(); }
+  if (OSNumber *n = OSNumber::withNumber(0ULL, 32)) { w->setProperty("IOInterfaceUnit", n); n->release(); }
+  if (mac) {
+    if (OSData *md = OSData::withBytes(mac, 6)) { w->setProperty("IOMACAddress", md); md->release(); }
+  }
+  w->setProperty("IOBuiltin", true);
+  if (primary) {
+    w->setProperty("IOPrimaryInterface", true);
+  } else {
+    w->setProperty("IO80211VirtualInterfaceRole", role);
+  }
+  w->setProperty("IO80211InterfaceRole", role);
+  w->setProperty("IOUserClientClass", "IO80211APIUserClient");
+  w->setProperty("NativeSandboxGrantAll", kOSBooleanTrue);
+  if (publish(w, ctrl, svc)) w->release();
+}
+
 void publish_registry(const char *ifname) {
   IOService *platform = IOService::getPlatform();
   if (IONetworkStack *stack = OSTypeAlloc(IONetworkStack)) {
     if (!stack->init() || !publish(stack, platform, "IONetworkStack")) log(3, "wifi-net: the network stack service did not start"); else stack->release();
   }
   IO80211Controller *controller = OSTypeAlloc(IO80211Controller);
-  IO80211Interface *wlan = OSTypeAlloc(IO80211Interface);
-  if (!platform || !controller || !wlan || !controller->init() || !wlan->init()) { OSSafeReleaseNULL(controller); OSSafeReleaseNULL(wlan); log(3, "wifi-net: registry objects not made"); return; }
+  if (!platform || !controller || !controller->init()) { OSSafeReleaseNULL(controller); return; }
   if (OSData *mac = OSData::withBytes(gMac, 6)) { controller->setProperty("IOMACAddress", mac); mac->release(); }
   controller->setProperty("IOBuiltin", true);
   controller = static_cast<IO80211Controller *>(publish(controller, platform, "EldenWLANController"));
-  if (!controller) { wlan->release(); log(3, "wifi-net: the controller did not start"); return; }
-  wlan->setProperty("IOInterfaceName", ifname); wlan->setProperty("BSD Name", ifname); wlan->setProperty("IOInterfaceNamePrefix", "en");
-  if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(IFT_ETHER), 32)) { wlan->setProperty("IOInterfaceType", n); n->release(); }
-  if (OSNumber *n = OSNumber::withNumber(0ULL, 32)) { wlan->setProperty("IOInterfaceUnit", n); n->release(); }
-  wlan->setProperty("IOBuiltin", true); wlan->setProperty("IOPrimaryInterface", true); wlan->setProperty("IO80211InterfaceRole", "Infrastructure");
-  if (!publish(wlan, controller, "EldenWLAN")) log(3, "wifi-net: the interface service did not start"); else wlan->release();
-  controller->release();
+  if (!controller) return;
+  publish_iface(controller, ifname, "en", "Infrastructure", "EldenWLAN", true, gMac);
+  gController = controller;
 }
+
+static ifnet_t attach_wifi_ifnet(const char *name, uint32_t mtu, uint64_t baud, ifnet_offload_t offload, uint32_t eflags,
+                                 ifnet_start_func startFn, ifnet_ioctl_func ioctlFn, const uint8_t mac[6]) {
+  static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+  struct ifnet_init_eparams p; memset(&p, 0, sizeof p);
+  p.ver = IFNET_INIT_CURRENT_VERSION; p.len = sizeof p; p.flags = IFNET_INIT_NX_NOAUTO;
+  p.name = name; p.family = IFNET_FAMILY_ETHERNET; p.subfamily = IFNET_SUBFAMILY_WIFI; p.type = IFT_ETHER;
+  p.start = startFn; p.output_sched_model = IFNET_SCHED_MODEL_NORMAL; p.sndq_maxlen = eflags ? 256 : 1024;
+  p.demux = ether_demux; p.add_proto = ether_add_proto; p.del_proto = ether_del_proto;
+  p.check_multi = ether_check_multi; p.framer = ether_frameout;
+  p.ioctl = ioctlFn; p.event = if_event_stub; p.broadcast_addr = bcast; p.broadcast_len = 6;
+  ifnet_t ifp = nullptr;
+  if (ifnet_allocate_extended(&p, &ifp) || !ifp) return nullptr;
+  ifnet_set_mtu(ifp, mtu);
+  ifnet_set_flags(ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff);
+  ifnet_set_baudrate(ifp, baud); ifnet_set_hdrlen(ifp, 14); ifnet_set_addrlen(ifp, 6);
+  (void)ifnet_set_offload(ifp, offload);
+  if (eflags) ifnet_set_eflags(ifp, eflags, eflags);
+  if (ifnet_attach(ifp, nullptr)) { ifnet_release(ifp); return nullptr; }
+  ifnet_set_lladdr(ifp, mac, 6);
+  (void)bpf_attach(ifp, DLT_EN10MB, 14, nullptr, nullptr);
+  return ifp;
+}
+
+/* ---- Native XNU awdl0 interface backed by WCN7861 nw_awdl_probe ---- */
+static void awdl_start(ifnet_t) { sheng_wifi_wake(); }
+
+int awdl_apple80211(bool set, apple80211req &rq) {
+  const int t = rq.req_type;
+  if (gAwdlIoctlShown < 32u) {
+    gAwdlIoctlShown++;
+    log(6, "ELDEN-AWDL-PROBE: io %c t=%d l=%u", set ? 'S' : 'G', t, rq.req_len);
+  }
+  if (set) {
+    switch (t) {
+    case 120: {  // APPLE80211_IOC_AWDL_PEER_SERVICE_REQUEST
+      if (rq.req_len < 20u || !rq.req_data) return EINVAL;
+      const uint32_t copyLen = rq.req_len <= 4096u ? rq.req_len : 4096u;
+      uint8_t *buf = static_cast<uint8_t *>(IOMallocData(copyLen));
+      if (!buf) return ENOMEM;
+      struct FreeBuf { uint8_t *p; uint32_t sz; ~FreeBuf() { IOFreeData(p, sz); } } freeBuf{buf, copyLen};
+      if (copy_in(rq, buf, copyLen)) return EFAULT;
+      const uint8_t is_remove = buf[0x0a];
+      const uint16_t dlen = nw_awdl_rd16_le(buf + 0x10);
+      if (20u + static_cast<uint32_t>(dlen) > copyLen) return EINVAL;
+      const uint8_t op = dlen ? buf[20] : 0u;
+      const uint16_t klen = dlen >= 3u ? nw_awdl_rd16_le(buf + 21) : 0u;
+      const uint16_t vlen = (op == 2u && dlen >= 5u) ? nw_awdl_rd16_le(buf + 23) : 0u;
+      log(6, "ELDEN-AWDL-PROBE: svc120 rm=%u op=%u klen=%u vlen=%u", is_remove, op, klen, vlen);
+      const int rc = nw_wifi_awdl_service_req(is_remove, dlen ? (buf + 20) : nullptr, dlen);
+      if (rc == -ENOMEM) return ENOMEM;
+      return rc ? EINVAL : 0;
+    }
+    case 217: {  // APPLE80211_IOC_AWDL_OPER_MODE
+      uint32_t in[2];
+      if (!copy_in(rq, in, sizeof in)) gAwdlOperMode = in[1];
+      return 0;
+    }
+    case 389: {  // APPLE80211_IOC_USERSPACE_P2P_OPTIONS
+      if (rq.req_len >= sizeof(gAwdlP2pOpts) && rq.req_data) (void)copy_in(rq, gAwdlP2pOpts, sizeof gAwdlP2pOpts);
+      return 0;
+    }
+    case 503: {  // APPLE80211_IOC_VIRTUAL_IF_STATE
+      uint32_t in[5];
+      if (!copy_in(rq, in, sizeof in) && in[0] == 1u) push_awdl_event(46u, nullptr, 0u);
+      return 0;
+    }
+    case 19: case 95: case 163: case 164: case 229: case 415: case 417:
+    case 450: case 451: case 466: case 558: case 566: case 570: case 598:
+    default:
+      return 0;
+    }
+  }
+  switch (t) {
+  case 12: {  // APPLE80211_IOC_CARD_CAPABILITIES
+    uint8_t caps[SHENG_WIFI_CAPS_BYTES];
+    sheng_wifi_caps_fill(caps);
+    const uint32_t n = (rq.req_len && rq.req_len < SHENG_WIFI_CAPS_BYTES) ? rq.req_len : SHENG_WIFI_CAPS_BYTES;
+    return answer_bytes(rq, caps, n);
+  }
+  case 19: {  // APPLE80211_IOC_POWER
+    if (rq.req_len == 0u || !rq.req_data) { rq.req_val = 1; return 0; }
+    const uint32_t pwr[6] = { 1u, 1u, 1u, 0u, 0u, 0u };
+    return copy_out(rq, pwr, sizeof pwr);
+  }
+  case 43: {  // APPLE80211_IOC_DRIVER_VERSION
+    char ver[256]; memset(ver, 0, sizeof ver);
+    strlcpy(ver, "elden-awdl 1", sizeof ver);
+    return copy_out(rq, ver, sizeof ver);
+  }
+  case 51: {  // APPLE80211_IOC_COUNTRY_CODE
+    static const char cc[3] = { 'C', 'N', 0 };
+    return answer_bytes(rq, cc, 3u);
+  }
+  case 96:    // APPLE80211_IOC_VIRTUAL_IF_ROLE
+    return answer_value(rq, 6u);  // APPLE80211_VIF_AWDL
+  case 97: {  // APPLE80211_IOC_VIRTUAL_IF_PARENT
+    char par[16]; memset(par, 0, sizeof par);
+    strlcpy(par, "en0", sizeof par);
+    return copy_out(rq, par, sizeof par);
+  }
+  case 117: { // APPLE80211_IOC_AWDL_SYNC_ENABLED
+    rq.req_val = 1;
+    if (rq.req_len == 0u || !rq.req_data) return 0;
+    const uint32_t sync[3] = { 1u, 1u, 0u };
+    return copy_out(rq, sync, sizeof sync);
+  }
+  case 129: { // APPLE80211_IOC_AWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE (400B)
+    uint8_t *z = static_cast<uint8_t *>(IOMallocData(400u));
+    if (!z) return ENOMEM;
+    struct FreeZ { uint8_t *p; ~FreeZ() { IOFreeData(p, 400u); } } freeZ{z};
+    memset(z, 0, 400u);
+    const uint32_t ver = 1u;
+    memcpy(z + 0x00, &ver, 4);
+    z[0x04] = 3u;   // step_count = 3
+    z[0x05] = 16u;  // length = 16
+    z[0x06] = 1u;   // encoding = 1 (12B apple80211_channel array at +0x0c)
+    for (unsigned i = 0; i < 16u; ++i) {
+      channel c{ 1u, 6u, 0x18u };
+      memcpy(z + 0x0c + i * sizeof(channel), &c, sizeof(channel));
+    }
+    return copy_out(rq, z, 400u);
+  }
+  case 148: { // APPLE80211_IOC_AWDL_STRATEGY
+    const uint32_t s[6] = { 1u, 0u, 0u, 0u, 0u, 0u };
+    return copy_out(rq, s, sizeof s);
+  }
+  case 217: { // APPLE80211_IOC_AWDL_OPER_MODE
+    const uint32_t m[2] = { 0u, gAwdlOperMode };
+    return copy_out(rq, m, sizeof m);
+  }
+  case 223:   // APPLE80211_IOC_AWDL_STATISTICS (3752B)
+  case 343: { // APPLE80211_IOC_AWDL_LOW_LATENCY_STATISTICS (4024B)
+    const uint32_t sz = (t == 223) ? 3752u : 4024u;
+    uint8_t *z = static_cast<uint8_t *>(IOMallocData(sz));
+    if (!z) return ENOMEM;
+    struct FreeZ { uint8_t *p; uint32_t s; ~FreeZ() { IOFreeData(p, s); } } freeZ{z, sz};
+    memset(z, 0, sz);
+    const uint32_t ver = 1u;
+    memcpy(z, &ver, 4);
+    return copy_out(rq, z, sz);
+  }
+  case 244: { // APPLE80211_IOC_AWDL_PREFERRED_CHANNELS
+    const uint32_t ch[3] = { 1u, 6u, 0x18u };
+    return copy_out(rq, ch, sizeof ch);
+  }
+  case 389: { // APPLE80211_IOC_USERSPACE_P2P_OPTIONS (16B)
+    uint8_t out[16];
+    memcpy(out, gAwdlP2pOpts, sizeof out);
+    if ((out[0] | out[1] | out[2] | out[3]) == 0u) out[0] = 1u;
+    return copy_out(rq, out, sizeof out);
+  }
+  default:
+    return EOPNOTSUPP;
+  }
+}
+
+static errno_t awdl_ioctl(ifnet_t, unsigned long cmd, void *data) {
+  if (cmd == SIOCGIFMEDIA) {
+    struct ifmediareq *m = static_cast<struct ifmediareq *>(data);
+    m->ifm_current = m->ifm_active = IFM_IEEE80211 | IFM_AUTO;
+    m->ifm_mask = 0; m->ifm_status = IFM_AVALID | IFM_ACTIVE; m->ifm_count = 1;
+    return 0;
+  }
+  if (cmd == SIOCGIFDEVMTU) {
+    struct ifreq *ifr = static_cast<struct ifreq *>(data);
+    ifr->ifr_devmtu.ifdm_current = 1400;
+    ifr->ifr_devmtu.ifdm_min = 68;
+    ifr->ifr_devmtu.ifdm_max = 1400;
+    return 0;
+  }
+  if (cmd == SIOCGA80211 || cmd == SIOCSA80211) {
+    apple80211req *rq = static_cast<apple80211req *>(data);
+    rq->req_kernel = 0;
+    return awdl_apple80211(cmd == SIOCSA80211, *rq);
+  }
+  return (cmd & 0x40000000UL) ? EOPNOTSUPP : 0;
+}
+
+static void awdl_on_start(const uint8_t mac[6]) {
+  if (gAwdlIf) return;
+  memcpy(gAwdlMac, mac, 6);
+  ifnet_t ifp = attach_wifi_ifnet("awdl", 1400, 150000000ULL, static_cast<ifnet_offload_t>(0), IFEF_AWDL, awdl_start, awdl_ioctl, mac);
+  if (!ifp) return;
+  ifnet_set_flags(ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
+  const int e1 = in6_domifattach(ifp);
+  const int e2 = in6_ifattach_aliasreq(ifp, nullptr, nullptr);
+  gAwdlIf = ifp;
+  publish_iface(gController, "awdl0", "awdl", "AirLink", "EldenAWDL", false, mac);
+  log(6, "ELDEN-AWDL-PROBE: awdl0 READY e1=%d e2=%d fe80::%02x%02x:%02xff:fe%02x:%02x%02x",
+      e1, e2, mac[0] ^ 0x02u, mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+static void awdl_on_peer(const uint8_t mac[6]) {
+  if (!gAwdlIf) return;
+  struct in6_addr ip6; memset(&ip6, 0, sizeof ip6);
+  ip6.s6_addr[0] = 0xfe; ip6.s6_addr[1] = 0x80;
+  memcpy(&ip6.s6_addr[8], mac, 3); ip6.s6_addr[8] ^= 0x02u;
+  ip6.s6_addr[11] = 0xff; ip6.s6_addr[12] = 0xfe;
+  memcpy(&ip6.s6_addr[13], mac + 3, 3);
+  (void)in6_setscope(&ip6, gAwdlIf, nullptr);
+  nd6_cache_lladdr(gAwdlIf, &ip6, reinterpret_cast<char *>(const_cast<uint8_t *>(mac)), 6, 136, 0, nullptr);
+
+  if (gLock) {
+    lck_mtx_lock(gLock);
+    bool seen = false;
+    for (unsigned i = 0; i < gAwdlPeerCount; ++i) {
+      if (memcmp(gAwdlPeers[i], mac, 6) == 0) { seen = true; break; }
+    }
+    if (!seen) {
+      const unsigned slot = gAwdlPeerCount < kMaxAwdlPeers ? gAwdlPeerCount++ : 0u;
+      memcpy(gAwdlPeers[slot], mac, 6);
+    }
+    lck_mtx_unlock(gLock);
+  }
+  uint8_t ev[68];
+  memset(ev, 0, sizeof ev);
+  memcpy(ev, mac, 6);
+  const uint32_t present = 1u;
+  memcpy(ev + 8, &present, 4);
+  push_awdl_event(47u, ev, sizeof ev);
+}
+
+static void awdl_on_action_rx(const uint8_t sa[6], const uint8_t bssid[6], const uint8_t *body, uint32_t body_len) {
+  if (!gAwdlIf || !body || body_len == 0u) return;
+  const uint32_t maxBody = NW_AWDL_RING_MAX_PAYLOAD - 0x48u;
+  if (body_len > maxBody) body_len = maxBody;
+  const uint32_t total = 0x48u + body_len;
+  uint8_t *buf = static_cast<uint8_t *>(IOMallocData(total));
+  if (!buf) return;
+  memset(buf, 0, 0x48u);
+  memcpy(buf + 0x00, sa, 6);
+  memcpy(buf + 0x06, bssid, 6);
+  const uint32_t ch = 6u, chFlags = 0x18u;
+  const int32_t flen = static_cast<int32_t>(body_len);
+  memcpy(buf + 0x10, &ch, 4);
+  memcpy(buf + 0x14, &chFlags, 4);
+  memcpy(buf + 0x40, &flen, 4);
+  memcpy(buf + 0x48, body, body_len);
+  push_awdl_event(48u, buf, static_cast<uint16_t>(total));
+  IOFreeData(buf, total);
+}
+
+static void awdl_on_rx(const uint8_t da[6], const uint8_t sa[6], const uint8_t *ip6, uint32_t ip6_len) {
+  if (!gAwdlIf || ip6_len < 40 || ip6_len > 1480) return;
+  const size_t length = 14u + ip6_len;
+  mbuf_t m = allocate_rx(length + 2u);
+  if (!m) return;
+  uint8_t *dst = static_cast<uint8_t *>(mbuf_data(m)) + 2u;
+  mbuf_setdata(m, dst, length);
+  memcpy(dst, da, 6); memcpy(dst + 6, sa, 6); dst[12] = 0x86; dst[13] = 0xdd;
+  memcpy(dst + 14, ip6, ip6_len);
+  mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gAwdlIf);
+  bpf_tap_in(gAwdlIf, DLT_EN10MB, m, nullptr, 0);
+  mbuf_pkthdr_setheader(m, dst); mbuf_adj(m, 14);
+  struct ifnet_stat_increment_param inc{}; inc.packets_in = 1; inc.bytes_in = length;
+  if (ifnet_input(gAwdlIf, m, &inc) != 0) mbuf_freem(m);
+}
+
+static void awdl_pull_tx() {
+  if (!gAwdlIf) return;
+  mbuf_t m = nullptr;
+  uint8_t buf[1424];
+  for (int i = 0; i < 8 && ifnet_dequeue(gAwdlIf, &m) == 0 && m; i++, m = nullptr) {
+    const size_t plen = mbuf_pkthdr_len(m);
+    if (plen >= 54u && plen <= 1414u && mbuf_copydata(m, 0, plen, buf) == 0) {
+      bpf_tap_out(gAwdlIf, DLT_EN10MB, m, nullptr, 0);
+      (void)nw_wifi_awdl_tx_eth(buf, static_cast<uint32_t>(plen));
+    }
+    mbuf_freem(m);
+  }
+}
+
+static const struct nw_awdl_ops gAwdlOps = { awdl_on_start, awdl_on_peer, awdl_on_rx, awdl_pull_tx, awdl_on_action_rx };
 
 }  // namespace
 #endif  // !SHENG_WIFI_ETHERNET
@@ -1277,28 +2018,13 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   log(6, "wifi-net: carried by en0 (ShengEthernet), hardware address %02x:%02x:%02x:%02x:%02x:%02x, ifnet %s", mac[0], mac[1], mac[2], mac[3],
       mac[4], mac[5], gIf ? "attached" : "not yet named");
 #else
-  struct ifnet_init_eparams p; memset(&p, 0, sizeof p);
-  p.ver = IFNET_INIT_CURRENT_VERSION; p.len = sizeof p; p.flags = IFNET_INIT_NX_NOAUTO; p.name = "en"; p.unit = 0; p.family = IFNET_FAMILY_ETHERNET; p.subfamily = IFNET_SUBFAMILY_WIFI; p.type = IFT_ETHER;
-  p.start = if_start; p.output_sched_model = IFNET_SCHED_MODEL_NORMAL; p.sndq_maxlen = 1024;
-  p.demux = ether_demux; p.add_proto = ether_add_proto; p.del_proto = ether_del_proto; p.check_multi = ether_check_multi; p.framer = ether_frameout;
-  p.ioctl = if_ioctl; p.event = if_event_stub; static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }; p.broadcast_addr = bcast; p.broadcast_len = 6;
-  // Without NX_NOAUTO the stack puts a compatibility nexus in front of a Wi-Fi "en" interface, and its input no longer goes through the
-  // interface's own input thread.
-  ifnet_t ifp = nullptr; errno_t e = ifnet_allocate_extended(&p, &ifp);
-  if (e || !ifp) { log(3, "wifi-net: ifnet allocation failed: %d", e); return; }
-  ifnet_set_mtu(ifp, 1500); ifnet_set_flags(ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff); ifnet_set_baudrate(ifp, 2400000000ULL);
-  ifnet_set_hdrlen(ifp, 14); ifnet_set_addrlen(ifp, 6);
   const ifnet_offload_t offload = static_cast<ifnet_offload_t>(
       IFNET_CSUM_IP | IFNET_CSUM_TCP | IFNET_CSUM_UDP | IFNET_CSUM_TCPIPV6 | IFNET_CSUM_UDPIPV6);
-  e = ifnet_set_offload(ifp, offload);
-  if (e) log(4, "wifi-net: ifnet_set_offload(0x%x) failed: %d", static_cast<unsigned>(offload), e);
-  e = ifnet_attach(ifp, nullptr);
-  if (e) { log(3, "wifi-net: ifnet attach failed: %d", e); ifnet_release(ifp); return; }
-  ifnet_set_lladdr(ifp, mac, 6);
-  // A driver of its own interface attaches the packet filter itself: the DHCP client sends through it while the interface has no address.
-  e = bpf_attach(ifp, DLT_EN10MB, 14, nullptr, nullptr); if (e) log(3, "wifi-net: packet filter attach failed: %d", e);
+  ifnet_t ifp = attach_wifi_ifnet("en", 1500, 2400000000ULL, offload, 0, if_start, if_ioctl, mac);
+  if (!ifp) { log(3, "wifi-net: ifnet attach failed"); return; }
   gIf = ifp; ifnet_set_flags(ifp, IFF_UP, IFF_UP);
   nw_wifi_set_events(&gEvents);
+  nw_wifi_awdl_set_ops(&gAwdlOps);
   publish_registry("en0");
   // Unattended test credentials are used only with an explicit opt-in.
   { uint32_t aj = 0; PE_parse_boot_argn("wifi-aj", &aj, sizeof aj);

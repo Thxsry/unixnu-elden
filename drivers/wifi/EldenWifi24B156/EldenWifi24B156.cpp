@@ -1284,6 +1284,10 @@ static bool containsSubstr(const char *hay, const char *needle)
 void rtLog(int level, const char *line)
 {
     if (!gPlat || !line) return;
+    if (strncmp(line, "ELDEN-AWDL-PROBE:", 17) == 0) {
+        printf("%s\n", line);
+        return;
+    }
     static uint32_t stuckProbed = 0;
     if (containsSubstr(line, "stuck: wmi credits") && __atomic_exchange_n(&stuckProbed, 1u, __ATOMIC_ACQ_REL) == 0u) {
         logWifiDiag(gPlat, "stuck", true);
@@ -1868,6 +1872,9 @@ void runPhase2(WifiPlatform *p, unsigned mode)
         uint32_t wifiPm = 0xfu;
         PE_parse_boot_argn("wifipm", &wifiPm, sizeof(wifiPm));
         p->wifiPmMask = wifiPm;
+        uint32_t awdlProbe = 0u;
+        PE_parse_boot_argn("awdl-probe", &awdlProbe, sizeof(awdlProbe));
+        nw_wifi_awdl_probe_set((int)awdlProbe);
 
         bool scanTriggered = false, apsLogged = false, firstTickDiag = false;
         bool lastScreenOff = false;

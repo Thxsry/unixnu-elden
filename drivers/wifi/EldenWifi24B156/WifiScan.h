@@ -13,15 +13,16 @@
 #include <stdint.h>
 #include <string.h>
 
-#define SHENG_WIFI_CAPS_BYTES 12u
-// AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval at 20 MHz, scans that name networks, and
-// the end of a scan reported by the scan-done event.
+#define SHENG_WIFI_CAPS_BYTES 24u
+// AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval at 20 MHz, scans that name networks,
+// AWDL (bit 32 = caps[4] |= 0x01; keep bit 72 / NAN = 0), and the end of a scan reported by the scan-done event.
 #define SHENG_WIFI_CAP_NAMED_SCAN 22u
+#define SHENG_WIFI_CAP_AWDL 32u
 #define SHENG_WIFI_CAP_SCAN_DONE_EVENT 46u
 
 static inline void sheng_wifi_caps_fill(uint8_t caps[SHENG_WIFI_CAPS_BYTES])
 {
-    static const uint8_t has[] = {2, 3, 6, 9, 10, 14, 17, 19, SHENG_WIFI_CAP_NAMED_SCAN, SHENG_WIFI_CAP_SCAN_DONE_EVENT};
+    static const uint8_t has[] = {2, 3, 6, 9, 10, 14, 17, 19, SHENG_WIFI_CAP_NAMED_SCAN, SHENG_WIFI_CAP_AWDL, SHENG_WIFI_CAP_SCAN_DONE_EVENT};
     memset(caps, 0, SHENG_WIFI_CAPS_BYTES);
     for (size_t i = 0; i < sizeof has; ++i) caps[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
 }

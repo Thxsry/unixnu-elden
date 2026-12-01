@@ -107,6 +107,21 @@ typedef struct {
     uint8_t  pass_qca_vsc;          /* Default 0: reject all OGF 0x3f locally; 1: allow explicit QCA EDL opcodes */
     uint8_t  saw_reset;
     uint8_t  le_mask_noted;         /* Logged once per connection when 0x2001 LE Event Mask is expanded */
+    uint8_t  le_adv_noted;          /* Bit0: first 0x2006->0x2036 CC logged; Bit1: first 0x200a(1)->0x2039(1) CC logged */
+    uint8_t  le_rand_addr[6];       /* Cached HCI_LE_Set_Random_Address (0x2005) for 0x2035 handle-0 sync */
+    uint8_t  le_rand_addr_valid;
+    uint8_t  le_adv_rand_dirty;
+    uint8_t  le_adv_emulated;
+    uint8_t  le_adv_handle_ready;
+    uint8_t  le_adv_enabled;
+    uint8_t  le_adv_tx_enabled;
+    uint8_t  le_adv_scannable;
+    uint8_t  le_adv_directed;
+    uint8_t  le_adv_own_addr_type;
+    uint8_t  xlat_adv_enable_pend;
+    uint16_t own_internal_op;
+    uint16_t xlat_wire_op;
+    uint16_t xlat_orig_op;
     uint32_t unit;
     int      pid;
     int      kill_pid;
@@ -150,6 +165,7 @@ typedef struct {
     uint32_t tx_dropped;
     uint32_t rx_paused;
     uint32_t up_full;
+    uint32_t le_adv_xlat;
 } PbBridge;
 
 void pb_bridge_init(PbBridge *b, const PbBridgeIo *io, const uint8_t address[6]);

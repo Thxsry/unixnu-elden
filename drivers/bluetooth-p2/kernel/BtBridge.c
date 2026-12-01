@@ -16,12 +16,28 @@ enum {
     NoteInitSlow,
     NoteGuard,
     NoteLeMask,
+    NoteLeAdv,
 };
 
 enum {
-    kRingMask            = PbBridgeRingBytes - 1,
-    kOpReadSupportedCmds = 0x1002u,
-    kOpLeSetEventMask    = 0x2001u,
+    kRingMask              = PbBridgeRingBytes - 1,
+    kRingFlagInternal      = 0x8000u,
+    kRingFlagXlat          = 0x4000u,
+    kRingLenMask           = 0x3fffu,
+    kOpReadSupportedCmds   = 0x1002u,
+    kOpLeSetEventMask      = 0x2001u,
+    kOpLeSetRandAddr       = 0x2005u,
+    kOpLeSetAdvParams      = 0x2006u,
+    kOpLeReadAdvTxPower    = 0x2007u,
+    kOpLeSetAdvData        = 0x2008u,
+    kOpLeSetScanRspData    = 0x2009u,
+    kOpLeSetAdvEnable      = 0x200au,
+    kOpLeSetAdvSetRandAddr = 0x2035u,
+    kOpLeSetExtAdvParams   = 0x2036u,
+    kOpLeSetExtAdvData     = 0x2037u,
+    kOpLeSetExtScanRspData = 0x2038u,
+    kOpLeSetExtAdvEnable   = 0x2039u,
+    kLeSubEvtAdvSetTerm    = 0x12u,
 };
 
 /* Standard BLE 4.1-5.1 LE meta-event mask matching UniXNU/QcaBluetooth#6 (279e1ca):
@@ -43,25 +59,70 @@ static void ring_in(PbRing *r, const uint8_t *data, uint32_t bytes)
     for (uint32_t i = 0; i < bytes; ++i) r->data[r->tail++ & kRingMask] = data[i];
 }
 
-static int ring_put(PbRing *r, const uint8_t *data, uint32_t bytes)
+static int ring_put_flags(PbRing *r, const uint8_t *data, uint32_t bytes, uint16_t flags)
 {
     if (bytes == 0 || bytes > PbH4FrameMax || ring_free(r) < bytes + 2u) return 0;
-    const uint8_t sz[2] = { (uint8_t)bytes, (uint8_t)(bytes >> 8) };
+    const uint16_t hdr = (uint16_t)((bytes & kRingLenMask) | (flags & (uint16_t)(kRingFlagInternal | kRingFlagXlat)));
+    const uint8_t sz[2] = { (uint8_t)hdr, (uint8_t)(hdr >> 8) };
     ring_in(r, sz, 2u);
     ring_in(r, data, bytes);
     return 1;
 }
 
-static uint32_t ring_peek(const PbRing *r, uint8_t *out)
+static int ring_put(PbRing *r, const uint8_t *data, uint32_t bytes)
 {
-    if (!ring_used(r)) return 0;
-    const uint32_t bytes = (uint32_t)r->data[r->head & kRingMask] |
-                           ((uint32_t)r->data[(r->head + 1u) & kRingMask] << 8);
+    return ring_put_flags(r, data, bytes, 0u);
+}
+
+static uint32_t ring_peek_flags(const PbRing *r, uint8_t *out, uint16_t *flags_out)
+{
+    if (!ring_used(r)) {
+        if (flags_out) *flags_out = 0u;
+        return 0;
+    }
+    const uint16_t hdr = (uint16_t)((uint32_t)r->data[r->head & kRingMask] |
+                                    ((uint32_t)r->data[(r->head + 1u) & kRingMask] << 8));
+    const uint32_t bytes = (uint32_t)(hdr & kRingLenMask);
+    if (flags_out) *flags_out = (uint16_t)(hdr & (uint16_t)(kRingFlagInternal | kRingFlagXlat));
     for (uint32_t i = 0; i < bytes; ++i) out[i] = r->data[(r->head + 2u + i) & kRingMask];
     return bytes;
 }
 
+static uint32_t ring_peek(const PbRing *r, uint8_t *out)
+{
+    return ring_peek_flags(r, out, NULL);
+}
+
 static void ring_drop(PbRing *r, uint32_t bytes) { r->head += bytes + 2u; }
+
+static void clear_le_adv_state(PbBridge *b)
+{
+    pb_zero(b->le_rand_addr, sizeof(b->le_rand_addr));
+    b->le_rand_addr_valid = 0u;
+    b->le_adv_rand_dirty = 0u;
+    b->le_adv_emulated = 0u;
+    b->le_adv_handle_ready = 0u;
+    b->le_adv_enabled = 0u;
+    b->le_adv_tx_enabled = 0u;
+    b->le_adv_scannable = 0u;
+    b->le_adv_directed = 0u;
+    b->le_adv_own_addr_type = 0u;
+    b->xlat_adv_enable_pend = 0u;
+    b->own_internal_op = 0u;
+    b->xlat_wire_op = 0u;
+    b->xlat_orig_op = 0u;
+}
+
+static uint16_t xlat_legacy_op(uint16_t wire_op)
+{
+    switch (wire_op) {
+    case kOpLeSetExtAdvParams:   return kOpLeSetAdvParams;
+    case kOpLeSetExtAdvData:     return kOpLeSetAdvData;
+    case kOpLeSetExtScanRspData: return kOpLeSetScanRspData;
+    case kOpLeSetExtAdvEnable:   return kOpLeSetAdvEnable;
+    default:                     return 0u;
+    }
+}
 
 static void note(PbBridge *b, uint32_t kind, uint32_t a, uint32_t c)
 {
@@ -78,16 +139,16 @@ static void note(PbBridge *b, uint32_t kind, uint32_t a, uint32_t c)
 static void say(PbBridge *b, const PbBridgeNote *n)
 {
     if (!b->io->log) return;
-    static const char kTags[] = "crgvurxigm"; /* compact tag per note kind */
+    static const char kTags[] = "crgvurxigme"; /* compact tag per note kind */
     char line[128];
     PbText t;
     pb_text_start(&t, line, sizeof(line));
     pb_text_str(&t, "BTB:");
-    pb_text_char(&t, n->kind < 10u ? kTags[n->kind] : '?');
+    pb_text_char(&t, n->kind < 11u ? kTags[n->kind] : '?');
     if (n->kind == NoteVsc || n->kind == NoteRefusedCmd) {
         pb_text_kx(&t, "op", n->a);
         pb_text_kx(&t, "v", n->b);
-    } else if (n->kind == NoteLeMask) {
+    } else if (n->kind == NoteLeMask || n->kind == NoteLeAdv) {
         pb_text_kx(&t, "a", n->a);
         pb_text_kx(&t, "b", n->b);
     } else {
@@ -193,6 +254,215 @@ static int is_explicit_qca_vsc(uint16_t op)
     return op == PbOpEdl || op == PbOpAddOn || op == PbOpLog;
 }
 
+static int translate_le_adv_tx(PbBridge *b, uint16_t op, const uint8_t *p, uint32_t bytes)
+{
+    if (op == kOpLeSetRandAddr && bytes == 10u && p[3] == 6u) {
+        pb_copy(b->le_rand_addr, &p[4], 6u);
+        b->le_rand_addr_valid = 1u;
+        b->le_adv_rand_dirty = 1u;
+        return 0; /* pass 0x2005 through untouched */
+    }
+    if (op == kOpLeSetExtAdvParams && bytes >= 5u && p[4] == 0u) {
+        /* Client is taking native ownership of handle 0; stop legacy emulation on handle 0. */
+        b->le_adv_emulated = 0u;
+        b->le_adv_handle_ready = 0u;
+        b->le_adv_enabled = 0u;
+        b->le_adv_tx_enabled = 0u;
+        return 0;
+    }
+    if (op == kOpLeReadAdvTxPower && bytes == 4u && p[3] == 0u) {
+        const uint8_t rsp[8] = { PbH4Evt, PbEvtCommandComplete, 5u, 1u, 0x07u, 0x20u, 0x00u, 0x00u };
+        b->le_adv_xlat++;
+        answer(b, rsp, sizeof(rsp));
+        return 1;
+    }
+    if (op == kOpLeSetAdvParams && bytes == 19u && p[3] == 15u) {
+        if (b->link == PbLinkDead) {
+            b->tx_dropped++;
+            return 1;
+        }
+        /* Reserve room atomically for optional pre-disable (6+2) + 0x2036 (29+2) before enqueuing. */
+        if (!room_for(b, &b->to_uart, 8u + 29u)) {
+            b->tx_dropped++;
+            return 1;
+        }
+        if (b->le_adv_enabled || b->le_adv_tx_enabled ||
+            (b->xlat_wire_op == kOpLeSetExtAdvEnable && b->xlat_adv_enable_pend)) {
+            const uint8_t dis[6] = { PbH4Cmd, 0x39u, 0x20u, 0x02u, 0x00u, 0x00u };
+            (void)ring_put_flags(&b->to_uart, dis, sizeof(dis), kRingFlagInternal);
+            b->le_adv_enabled = 0u;
+            b->le_adv_tx_enabled = 0u;
+        }
+        uint16_t props = 0x0010u;
+        uint8_t scannable = 0u;
+        uint8_t directed = 0u;
+        switch (p[8]) {
+        case 0x00u: props = 0x0013u; scannable = 1u; break; /* ADV_IND */
+        case 0x01u: props = 0x001du; directed  = 1u; break; /* ADV_DIRECT_IND HDC */
+        case 0x02u: props = 0x0012u; scannable = 1u; break; /* ADV_SCAN_IND */
+        case 0x03u: props = 0x0010u; break;                 /* ADV_NONCONN_IND */
+        case 0x04u: props = 0x0015u; directed  = 1u; break; /* ADV_DIRECT_IND LDC */
+        default:    props = 0x0010u; break;
+        }
+        uint32_t int_min = (uint32_t)p[4] | ((uint32_t)p[5] << 8);
+        uint32_t int_max = (uint32_t)p[6] | ((uint32_t)p[7] << 8);
+        if (!directed && int_min < 0x20u) int_min = 0x20u;
+        if (int_max < int_min) int_max = int_min;
+
+        uint8_t cmd[29];
+        cmd[0]  = PbH4Cmd;
+        cmd[1]  = 0x36u;
+        cmd[2]  = 0x20u;
+        cmd[3]  = 25u;
+        cmd[4]  = 0x00u;                                /* Advertising_Handle = 0 */
+        cmd[5]  = (uint8_t)props;
+        cmd[6]  = (uint8_t)(props >> 8);
+        cmd[7]  = (uint8_t)int_min;
+        cmd[8]  = (uint8_t)(int_min >> 8);
+        cmd[9]  = 0x00u;
+        cmd[10] = (uint8_t)int_max;
+        cmd[11] = (uint8_t)(int_max >> 8);
+        cmd[12] = 0x00u;
+        cmd[13] = (p[17] & 0x07u) ? (uint8_t)(p[17] & 0x07u) : 0x07u;
+        cmd[14] = p[9];                                 /* Own_Address_Type */
+        cmd[15] = p[10];                                /* Peer_Address_Type */
+        pb_copy(&cmd[16], &p[11], 6u);                  /* Peer_Address */
+        cmd[22] = p[18];                                /* Filter_Policy */
+        cmd[23] = 0x7fu;                                /* Tx_Power = no preference */
+        cmd[24] = 0x01u;                                /* Primary_PHY = LE 1M */
+        cmd[25] = 0x00u;                                /* Secondary_Max_Skip = 0 */
+        cmd[26] = 0x01u;                                /* Secondary_PHY = LE 1M */
+        cmd[27] = 0x00u;                                /* Advertising_SID = 0 */
+        cmd[28] = 0x00u;                                /* Scan_Req_Notify = 0 */
+
+        if (ring_put_flags(&b->to_uart, cmd, sizeof(cmd), kRingFlagXlat)) {
+            b->le_adv_emulated = 1u;
+            b->le_adv_scannable = scannable;
+            b->le_adv_directed = directed;
+            b->le_adv_own_addr_type = p[9];
+            b->le_adv_rand_dirty = b->le_rand_addr_valid;
+            b->le_adv_xlat++;
+            b->io->kick(b->io->ctx);
+        } else {
+            b->tx_dropped++;
+        }
+        return 1;
+    }
+    if (op == kOpLeSetAdvData && bytes == 36u && p[3] == 32u) {
+        if (!b->le_adv_emulated || b->le_adv_directed) {
+            const uint8_t rsp[7] = { PbH4Evt, PbEvtCommandComplete, 4u, 1u, 0x08u, 0x20u, 0x00u };
+            b->le_adv_xlat++;
+            answer(b, rsp, sizeof(rsp));
+            return 1;
+        }
+        if (b->link == PbLinkDead) {
+            b->tx_dropped++;
+            return 1;
+        }
+        const uint8_t len = p[4] <= 31u ? p[4] : 31u;
+        uint8_t cmd[40];
+        cmd[0] = PbH4Cmd;
+        cmd[1] = 0x37u;
+        cmd[2] = 0x20u;
+        cmd[3] = (uint8_t)(4u + len);
+        cmd[4] = 0x00u; /* Handle = 0 */
+        cmd[5] = 0x03u; /* Operation = Complete */
+        cmd[6] = 0x01u; /* Fragment_Preference = Minimize */
+        cmd[7] = len;
+        if (len) pb_copy(&cmd[8], &p[5], len);
+        const uint32_t out_len = 8u + len;
+        if (room_for(b, &b->to_uart, out_len) && ring_put_flags(&b->to_uart, cmd, out_len, kRingFlagXlat)) {
+            b->le_adv_xlat++;
+            b->io->kick(b->io->ctx);
+        } else {
+            b->tx_dropped++;
+        }
+        return 1;
+    }
+    if (op == kOpLeSetScanRspData && bytes == 36u && p[3] == 32u) {
+        if (!b->le_adv_emulated || !b->le_adv_scannable) {
+            const uint8_t rsp[7] = { PbH4Evt, PbEvtCommandComplete, 4u, 1u, 0x09u, 0x20u, 0x00u };
+            b->le_adv_xlat++;
+            answer(b, rsp, sizeof(rsp));
+            return 1;
+        }
+        if (b->link == PbLinkDead) {
+            b->tx_dropped++;
+            return 1;
+        }
+        const uint8_t len = p[4] <= 31u ? p[4] : 31u;
+        uint8_t cmd[40];
+        cmd[0] = PbH4Cmd;
+        cmd[1] = 0x38u;
+        cmd[2] = 0x20u;
+        cmd[3] = (uint8_t)(4u + len);
+        cmd[4] = 0x00u; /* Handle = 0 */
+        cmd[5] = 0x03u; /* Operation = Complete */
+        cmd[6] = 0x01u; /* Fragment_Preference = Minimize */
+        cmd[7] = len;
+        if (len) pb_copy(&cmd[8], &p[5], len);
+        const uint32_t out_len = 8u + len;
+        if (room_for(b, &b->to_uart, out_len) && ring_put_flags(&b->to_uart, cmd, out_len, kRingFlagXlat)) {
+            b->le_adv_xlat++;
+            b->io->kick(b->io->ctx);
+        } else {
+            b->tx_dropped++;
+        }
+        return 1;
+    }
+    if (op == kOpLeSetAdvEnable && bytes == 5u && p[3] == 1u) {
+        if (p[4] == 0x00u) {
+            if (b->link == PbLinkDead) {
+                b->tx_dropped++;
+                return 1;
+            }
+            const uint8_t cmd[6] = { PbH4Cmd, 0x39u, 0x20u, 0x02u, 0x00u, 0x00u };
+            if (room_for(b, &b->to_uart, sizeof(cmd)) &&
+                ring_put_flags(&b->to_uart, cmd, sizeof(cmd), kRingFlagXlat)) {
+                b->le_adv_tx_enabled = 0u;
+                b->le_adv_xlat++;
+                b->io->kick(b->io->ctx);
+            } else {
+                b->tx_dropped++;
+            }
+            return 1;
+        }
+        if (p[4] == 0x01u) {
+            if (b->link == PbLinkDead) {
+                b->tx_dropped++;
+                return 1;
+            }
+            /* Reserve room atomically for optional 0x2035 (11+2) + 0x2039(1) (10+2). */
+            if (!room_for(b, &b->to_uart, 13u + 10u)) {
+                b->tx_dropped++;
+                return 1;
+            }
+            if (b->le_rand_addr_valid && b->le_adv_rand_dirty &&
+                (b->le_adv_own_addr_type == 1u || b->le_adv_own_addr_type == 3u)) {
+                uint8_t raddr[11];
+                raddr[0] = PbH4Cmd;
+                raddr[1] = 0x35u;
+                raddr[2] = 0x20u;
+                raddr[3] = 0x07u;
+                raddr[4] = 0x00u; /* Handle = 0 */
+                pb_copy(&raddr[5], b->le_rand_addr, 6u);
+                (void)ring_put_flags(&b->to_uart, raddr, sizeof(raddr), kRingFlagInternal);
+                b->le_adv_rand_dirty = 0u;
+            }
+            const uint8_t en[10] = { PbH4Cmd, 0x39u, 0x20u, 0x06u, 0x01u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u };
+            if (ring_put_flags(&b->to_uart, en, sizeof(en), kRingFlagXlat)) {
+                b->le_adv_tx_enabled = 1u;
+                b->le_adv_xlat++;
+                b->io->kick(b->io->ctx);
+            } else {
+                b->tx_dropped++;
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void from_client_packet(PbBridge *b)
 {
     uint8_t *p = b->from_client.buf;
@@ -218,6 +488,7 @@ static void from_client_packet(PbBridge *b)
                 }
             }
         }
+        if (translate_le_adv_tx(b, op, p, bytes)) return;
         if (b->pass_qca_vsc && is_explicit_qca_vsc(op)) {
             if (b->link == PbLinkDead) {
                 b->tx_dropped++;
@@ -243,7 +514,7 @@ static void from_client_packet(PbBridge *b)
     }
 }
 
-static void after_write(PbBridge *b, uint64_t now)
+static void after_write(PbBridge *b, uint64_t now, uint32_t bytes, uint16_t out_flags)
 {
     b->packets_out++;
     const uint8_t *p = b->out;
@@ -253,12 +524,27 @@ static void after_write(PbBridge *b, uint64_t now)
     if (!b->pending) b->pending_at = now;
     b->pending++;
     b->pending_opcode = opcode;
+    b->own_internal_op = 0u;
+    b->xlat_wire_op = 0u;
+    b->xlat_orig_op = 0u;
+    b->xlat_adv_enable_pend = 0u;
+    if (out_flags & kRingFlagInternal) {
+        b->own_internal_op = opcode;
+    } else if (out_flags & kRingFlagXlat) {
+        b->xlat_wire_op = opcode;
+        b->xlat_orig_op = xlat_legacy_op(opcode);
+        if (opcode == kOpLeSetExtAdvEnable && bytes >= 5u) {
+            b->xlat_adv_enable_pend = p[4] ? 1u : 0u;
+        }
+    }
 }
 
-static int command_answered(PbBridge *b, const uint8_t *f, uint32_t bytes, uint64_t now)
+static int command_answered(PbBridge *b, uint8_t *f, uint32_t *bytes_io, uint64_t now)
 {
+    const uint32_t bytes = *bytes_io;
     uint16_t opcode = 0;
     uint8_t status = 0;
+    int is_cc = 0;
     if (f[0] != PbH4Evt) return 0;
     if (f[1] == PbEvtCommandComplete) {
         if (bytes < 6u) { trip(b, PbGuardCommand); return 1; }
@@ -268,6 +554,7 @@ static int command_answered(PbBridge *b, const uint8_t *f, uint32_t bytes, uint6
             trip(b, PbGuardCommand);
             return 1;
         }
+        is_cc = 1;
     } else if (f[1] == PbEvtCommandStatus) {
         if (bytes < 7u) { trip(b, PbGuardCommand); return 1; }
         opcode = (uint16_t)(f[5] | ((uint16_t)f[6] << 8));
@@ -286,15 +573,61 @@ static int command_answered(PbBridge *b, const uint8_t *f, uint32_t bytes, uint6
     if (!b->pending || b->pending_opcode != opcode) return 1; /* stale reply */
     b->pending_at = now;
 
+    if (b->own_internal_op && opcode == b->own_internal_op) {
+        if (opcode == kOpLeSetExtAdvEnable && is_cc && !status) {
+            b->le_adv_enabled = 0u;
+        }
+        b->own_internal_op = 0u;
+        if (b->pending) b->pending--;
+        return 1;
+    }
+
+    if (b->xlat_wire_op && opcode == b->xlat_wire_op) {
+        const uint16_t orig = b->xlat_orig_op;
+        const uint8_t en_pend = b->xlat_adv_enable_pend;
+        b->xlat_wire_op = 0u;
+        b->xlat_orig_op = 0u;
+        b->xlat_adv_enable_pend = 0u;
+        if (is_cc && !status) {
+            if (opcode == kOpLeSetExtAdvParams) {
+                b->le_adv_handle_ready = 1u;
+                if (!(b->le_adv_noted & 1u)) {
+                    b->le_adv_noted |= 1u;
+                    note(b, NoteLeAdv, orig, opcode);
+                }
+            } else if (opcode == kOpLeSetExtAdvEnable) {
+                b->le_adv_enabled = en_pend;
+                if (en_pend && !(b->le_adv_noted & 2u)) {
+                    b->le_adv_noted |= 2u;
+                    note(b, NoteLeAdv, orig, opcode);
+                }
+            }
+        }
+        if (is_cc) {
+            f[4] = (uint8_t)orig;
+            f[5] = (uint8_t)(orig >> 8);
+            if (opcode == kOpLeSetExtAdvParams && bytes >= 8u) {
+                f[2] = 4u;
+                *bytes_io = 7u;
+            }
+        } else {
+            f[5] = (uint8_t)orig;
+            f[6] = (uint8_t)(orig >> 8);
+        }
+        if (b->pending) b->pending--;
+        return 0;
+    }
+
     if (opcode == PbOpReset) {
         b->pending = 0;
+        clear_le_adv_state(b);
         if (b->own_reset) {
             b->own_reset = 0;
             return 1;
         }
-        if (!status && f[1] == PbEvtCommandComplete) b->saw_reset = 1u;
+        if (!status && is_cc) b->saw_reset = 1u;
     } else {
-        if (!status && f[1] == PbEvtCommandComplete) {
+        if (!status && is_cc) {
             /* Non-fatal 24B156 init readiness: 0x0c5b may be skipped when SUPPORT[18]&0x08==0,
              * so mark ready once standard post-reset queries (0x1002/0x1009) or 0x0c5b succeed. */
             if (opcode == PbOpErroneousData ||
@@ -307,14 +640,21 @@ static int command_answered(PbBridge *b, const uint8_t *f, uint32_t bytes, uint6
     return 0;
 }
 
-static void on_frame(PbBridge *b, const uint8_t *f, uint32_t bytes, uint64_t now)
+static void on_frame(PbBridge *b, uint8_t *f, uint32_t bytes, uint64_t now)
 {
     b->frames_in++;
     if (pb_frame_crashed(f, bytes)) {
         trip(b, PbGuardCrash);
         return;
     }
-    const int own = command_answered(b, f, bytes, now);
+    if (b->le_adv_emulated && f[0] == PbH4Evt && f[1] == PbEvtLeMeta &&
+        bytes >= 6u && f[3] == kLeSubEvtAdvSetTerm && f[5] == 0u) {
+        b->le_adv_enabled = 0u;
+        b->le_adv_tx_enabled = 0u;
+        b->frames_dropped++;
+        return;
+    }
+    const int own = command_answered(b, f, &bytes, now);
     const int verdict = pb_h4_filter_rx(f, bytes);
     if (verdict == PbFilterDrop) {
         b->frames_dropped++;
@@ -388,7 +728,8 @@ int pb_bridge_connect(PbBridge *b, uint32_t unit, int pid)
         b->client = 1u;
         b->unit = unit;
         b->pid = pid;
-        b->ready = b->ready_noted = b->init_slow_noted = b->saw_reset = b->le_mask_noted = 0u;
+        b->ready = b->ready_noted = b->init_slow_noted = b->saw_reset = b->le_mask_noted = b->le_adv_noted = 0u;
+        clear_le_adv_state(b);
         b->connected_at = now_ms(b);
         b->connections++;
         pb_h4_tx_reset(&b->from_client);
@@ -412,6 +753,8 @@ void pb_bridge_disconnect(PbBridge *b, uint32_t unit)
         return;
     }
     b->client = 0u;
+    b->le_adv_noted = 0u;
+    clear_le_adv_state(b);
     ring_clear(&b->to_client);
     ring_clear(&b->to_uart);
     if (b->link == PbLinkUp) {
@@ -491,7 +834,8 @@ int pb_bridge_step(PbBridge *b)
         unlock(b);
         return stop ? PbBridgeStop : PbBridgeIdlePollMs;
     }
-    uint32_t bytes = ring_peek(&b->to_uart, b->out);
+    uint16_t out_flags = 0u;
+    uint32_t bytes = ring_peek_flags(&b->to_uart, b->out, &out_flags);
     if (bytes && b->out[0] == PbH4Cmd && b->pending &&
         (uint16_t)(b->out[1] | ((uint16_t)b->out[2] << 8)) != PbOpHostCompleted) {
         bytes = 0;
@@ -525,7 +869,7 @@ int pb_bridge_step(PbBridge *b)
         lock(b);
         if (rc) trip(b, PbGuardWrite);
         else {
-            after_write(b, now);
+            after_write(b, now, bytes, out_flags);
             if (b->ibs.sleep_enabled) pb_ibs_tx_done(&b->ibs, now);
         }
         unlock(b);
