@@ -23,6 +23,9 @@ extern "C" uint32_t adreno830_dcvs_touch_active(void);
 extern "C" uint32_t adreno830_dcvs_orient_active(void);
 #endif
 
+#if !defined(KERNEL)
+extern "C" uint32_t native_adreno_host_touch_active=0;
+#endif
 namespace {
 enum : uint32_t {RotTraceCap=1024u};
 bool rotDiagOn() {
@@ -36,7 +39,7 @@ bool touchProtectNow() {
 #if defined(KERNEL)
     return (adreno830_dcvs_orient_active()==0u) && (adreno830_dcvs_touch_active()!=0u);
 #else
-    return false;
+    return (adreno830_dcvs_orient_active()==0u) && (native_adreno_host_touch_active!=0u);
 #endif
 }
 }
@@ -322,8 +325,10 @@ uint32_t NativeAdrenoSubmit::oldestHeavyRb1FenceLocked(uint64_t now_us,uint32_t 
         const uint32_t cid=job.queue/NativeAdrenoSubmitRangeQueues;
         const ClientPacing &cp=client_pacing_[cid%NativeAdrenoSubmitRanges];
         const bool heavy=job.was_super_heavy ||
-            (cp.valid && cp.range==cid && cp.has_ema && cp.ema_gpu_us>NativeAdrenoSubmitHeavyEmaUs &&
-             !NativeAdrenoPacing::samplesExpired(now_us,cp.last_sample_us));
+            (cp.valid && cp.range==cid &&
+             ((cp.has_ema && cp.ema_gpu_us>NativeAdrenoSubmitHeavyEmaUs &&
+               !NativeAdrenoPacing::samplesExpired(now_us,cp.last_sample_us)) ||
+              NativeAdrenoPacing::prevHeavyActive(cp.prev_heavy_us,cp.prev_heavy_at_us,now_us)));
         if(!heavy)continue;
         ++count;
         const uint32_t ahead=(s-completed)&NativeAdrenoFenceSeqMask;
@@ -352,23 +357,30 @@ bool NativeAdrenoSubmit::isSuperHeavyLocked(const ClientPacing &cp,uint64_t now_
      * (e.g. cold compile or wallpaper wake) never permanently throttles later UI work. */
     if(NativeAdrenoPacing::samplesExpired(now_us,cp.last_sample_us))
         return false;
-    /* Immediate fast-exit when the last 2 consecutive hardware-measured submissions are below 13.5 ms,
-     * so a client transitioning from a 16-22 ms full-screen wallpaper to a 10-13 ms interactive clock
-     * exits super-heavy pacing within 2 frames instead of lingering under 120 ms throttling. */
+    /* Immediate fast-exit when the last 2 consecutive hardware-measured submissions are below 12.2 ms,
+     * so a client transitioning from a heavy wallpaper to <=11.5 ms interactive UI
+     * exits super-heavy pacing within 2 frames instead of lingering under throttling. */
     if(cp.recent_count>=2u) {
         const uint8_t i1=uint8_t((cp.recent_head+ClientPacing::kRecentSamples-1u)%ClientPacing::kRecentSamples);
         const uint8_t i2=uint8_t((cp.recent_head+ClientPacing::kRecentSamples-2u)%ClientPacing::kRecentSamples);
-        if(cp.recent_gpu_us[i1]<13500u && cp.recent_gpu_us[i2]<13500u)return false;
+        if(cp.recent_gpu_us[i1]<12200u && cp.recent_gpu_us[i2]<12200u)return false;
     }
-    /* Full-screen animated wallpapers measure 16-22 ms hardware GPU time and stay isolated as super-heavy;
-     * interactive Liquid Glass clocks measure 10-13.7 ms and stay on heavy_focal (yield to hi-prio,
-     * max_in_flight=1, zero 120-150 ms self-throttling) so rotation & font sliders animate continuously. */
-    if(cp.ema_gpu_us>14000u)return true;
+    /* Heavy animated wallpapers (including 2x-MSAA ~13.7 ms full-screen poster extensions) stay isolated
+     * as super-heavy (>12.8 ms EMA or >=2 of last 4 samples >=13.4 ms), while <=11.5 ms interactive shell
+     * UI stays on heavy_focal (yield to hi-prio, max_in_flight=1, zero super-heavy self-throttling). */
+    if(cp.ema_gpu_us>12800u)return true;
     uint32_t heavy_recent=0;
     for(uint8_t i=0;i<cp.recent_count && i<ClientPacing::kRecentSamples;++i) {
-        if(cp.recent_gpu_us[i]>=15500u)++heavy_recent;
+        if(cp.recent_gpu_us[i]>=13400u)++heavy_recent;
     }
     return heavy_recent>=2u;
+}
+bool NativeAdrenoSubmit::hiAnimatingLocked(uint64_t eff_now_us) const
+{
+    if(!hi_anim_active_)return false;
+    const uint64_t ref=last_high_complete_us_>last_high_submit_us_?last_high_complete_us_:last_high_submit_us_;
+    if(!eff_now_us || !ref)return false;
+    return eff_now_us>=ref && (eff_now_us-ref)<80000u;
 }
 bool NativeAdrenoSubmit::isProvenLightLocked(const ClientPacing &cp,uint64_t max_ema_us,uint64_t max_recent_us) const
 {
@@ -379,17 +391,35 @@ bool NativeAdrenoSubmit::isProvenLightLocked(const ClientPacing &cp,uint64_t max
     }
     return true;
 }
+bool NativeAdrenoSubmit::isLightNonFocalLocked(const ClientPacing &cp,uint64_t now_us) const
+{
+    if(!cp.valid)return true;
+    if(NativeAdrenoPacing::prevHeavyActive(cp.prev_heavy_us,cp.prev_heavy_at_us,now_us))return false;
+    if(NativeAdrenoPacing::samplesExpired(now_us,cp.last_sample_us) || cp.recent_count==0u)return true;
+    if(!cp.has_ema)return true;
+    const uint8_t latest_idx=uint8_t((cp.recent_head+ClientPacing::kRecentSamples-1u)%ClientPacing::kRecentSamples);
+    const uint32_t latest_sample=cp.recent_gpu_us[latest_idx];
+    return cp.ema_gpu_us<=3000u && latest_sample<=4000u;
+}
 NativeAdrenoSubmit::ClientPolicy NativeAdrenoSubmit::clientPolicySnapshot(uint32_t range,uint64_t now_us) const
 {
     NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
     ClientPolicy out{};
     if(!attached_)return out;
-    const ClientPacing &cp=client_pacing_[range%NativeAdrenoSubmitRanges];
-    if(!cp.valid || cp.range!=range)return out;
     const uint64_t eff_now=nowUs(now_us);
-    if(NativeAdrenoPacing::samplesExpired(eff_now,cp.last_sample_us))return out;
+    out.hi_animating=hiAnimatingLocked(eff_now);
+    const ClientPacing &cp=client_pacing_[range%NativeAdrenoSubmitRanges];
+    if(!cp.valid || cp.range!=range) {
+        out.light_non_focal=true;
+        return out;
+    }
+    if(NativeAdrenoPacing::samplesExpired(eff_now,cp.last_sample_us)) {
+        out.light_non_focal=!NativeAdrenoPacing::prevHeavyActive(cp.prev_heavy_us,cp.prev_heavy_at_us,eff_now);
+        return out;
+    }
     out.super_heavy=isSuperHeavyLocked(cp,eff_now);
     out.proven_light=isProvenLightLocked(cp,2500u,4000u);
+    out.light_non_focal=out.proven_light || isLightNonFocalLocked(cp,eff_now);
     return out;
 }
 bool NativeAdrenoSubmit::hasUnfinishedJobLocked() const
@@ -638,7 +668,7 @@ IOReturn NativeAdrenoSubmit::attach(NativeAdrenoVm *vm,NativeAdrenoRing *ring)
     memset(sf,0,sizeof(SurfaceFenceSlot)*SurfaceFenceSlots);
     jobs_=pool;job_cap_=NativeAdrenoSubmitInitialJobs;
     surface_fences_=sf;surface_lru_=0;
-    vm_=vm;table_vm_=vm;table_vm1_=vm;ring_=ring;ring1_=nullptr;attached_=true;hi_anim_active_=false;stats_={};
+    vm_=vm;table_vm_=vm;table_vm1_=vm;ring_=ring;ring1_=nullptr;attached_=true;hi_anim_active_=false;hi_anim_streak_=0;stats_={};
     __atomic_store_n(&high_prio_waiters_,0u,__ATOMIC_RELEASE);
     last_high_submit_us_=0;last_high_gap_us_=0;ema_high_gap_us_=0;last_high_complete_us_=0;last_job_complete_us_=0;last_super_heavy_submit_us_=0;
     for(auto &cp:client_pacing_)cp=ClientPacing{};
@@ -664,7 +694,7 @@ IOReturn NativeAdrenoSubmit::detach()
     surface_fences_=nullptr;surface_lru_=0;
     if(rot_ring_)IODeleteData(rot_ring_,RotTraceEntry,RotTraceCap);
     rot_ring_=nullptr;rot_head_=0;rot_dumped_=0;
-    attached_=false;hi_anim_active_=false;vm_=nullptr;table_vm_=nullptr;table_vm1_=nullptr;ring_=nullptr;ring1_=nullptr;
+    attached_=false;hi_anim_active_=false;hi_anim_streak_=0;vm_=nullptr;table_vm_=nullptr;table_vm1_=nullptr;ring_=nullptr;ring1_=nullptr;
     __atomic_store_n(&high_prio_waiters_,0u,__ATOMIC_RELEASE);
     last_high_submit_us_=0;last_high_gap_us_=0;ema_high_gap_us_=0;last_high_complete_us_=0;last_job_complete_us_=0;last_super_heavy_submit_us_=0;
     for(auto &cp:client_pacing_)cp=ClientPacing{};
@@ -796,7 +826,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
      * reads), while freshly spawned or heavy wallpaper extensions stay isolated on RB1. */
     const bool hw_preempt=(ring1_!=nullptr) && (table_mode_!=1) && a830_preempt_active();
     const uint32_t hw_level=hw_preempt?a830_preempt_level():0u;
-    const bool light_interactive=!high_prio && !allow_heavy_pace && !hi_anim_active_ && !touchProtectNow() && pacing &&
+    const bool light_interactive=!high_prio && !allow_heavy_pace && !hiAnimatingLocked(eff_now_us) && !touchProtectNow() && pacing &&
         isProvenLightLocked(*pacing,5000u,8500u);
     const uint32_t ring_id=(!hw_preempt || high_prio || light_interactive ||
         source==NativeAdrenoRingSourceRender || source==NativeAdrenoRingSourceKernel)?0u:1u;
@@ -860,17 +890,59 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
             (eff_now_us && last_high_ref && eff_now_us>=last_high_ref &&
              (eff_now_us-last_high_ref)<NativeAdrenoSubmitHighContentionUs);
         if(high_waiting || high_recent) {
+            const IOReturn swept=retireCompletedLocked(eff_now_us);
+            if(swept)return swept;
+            hi_unfinished=0;
+            hi_newest=newestHighFenceLocked(&hi_unfinished);
+            const uint64_t ref_after=last_high_complete_us_>last_high_submit_us_?last_high_complete_us_:last_high_submit_us_;
+            const bool still_recent=hi_unfinished>0 ||
+                (eff_now_us && ref_after && eff_now_us>=ref_after &&
+                 (eff_now_us-ref_after)<NativeAdrenoSubmitHighContentionUs);
+            uint32_t own_unfinished=0;
+            const uint32_t own_oldest=oldestRangeFenceLocked(range,&own_unfinished);
+            /* Physics-based single-ring / Level-0 isolation:
+             * - Light focal UI (<=4 ms EMA): up to 2 in-flight for 120 Hz pipelining.
+             * - Medium-heavy focal UI (4..12.8 ms EMA): 1 in-flight, yield while high-prio is active.
+             * - Super-heavy focal UI (>12.8 ms EMA or >=2 of last 4 >=13.4 ms): paced during active
+             *   high-prio animation bursts or orientation transitions; snaps back immediately once idle. */
+            const bool prev_heavy=pacing && NativeAdrenoPacing::prevHeavyActive(pacing->prev_heavy_us,pacing->prev_heavy_at_us,eff_now_us);
+            const bool fresh_wake=!prev_heavy && pacing && (!pacing->last_submit_us ||
+                (eff_now_us>=pacing->last_submit_us && (eff_now_us-pacing->last_submit_us)>150000u) ||
+                pacing->wake_grace>0u);
+            const bool heavy_focal=!allow_heavy_pace && pacing &&
+                ((pacing->has_ema && pacing->ema_gpu_us>4000u) || prev_heavy) && !fresh_wake;
+            /* Classify super-heavy focal UI strictly from recent attributed samples (500 ms expiry,
+             * EMA >12.8 ms or >=2 of last 4 samples >=13.4 ms) so a single historical cold compile never
+             * permanently throttles light UI or interactive font-weight sliders. */
+            const bool super_heavy_any=pacing && isSuperHeavyLocked(*pacing,eff_now_us);
+            const bool super_heavy_focal=!allow_heavy_pace && super_heavy_any;
+            rot_fresh_wake=fresh_wake;
+            rot_super_heavy=super_heavy_focal;
+            const bool heavy_non_focal=allow_heavy_pace && pacing && pacing->has_ema && pacing->ema_gpu_us>4000u;
+            const uint32_t max_in_flight=(heavy_non_focal || heavy_focal || super_heavy_focal)?1u:2u;
+            /* Non-bypassable hardware concurrency caps under high-prio contention:
+             * even when allow_throttle == false (anti-starvation bypass), never exceed max_in_flight
+             * per client or stack >1 active heavy (>6 ms) RB1 job across all clients simultaneously.
+             * Waiting on an already-executing RB1 fence wakes immediately on fence IRQ (<=16 ms) and
+             * remains bounded by NativeAdrenoSubmitWithRetry's 1 s ceiling. */
+            if(still_recent && own_unfinished>=max_in_flight) {
+                if(retry_fence)*retry_fence=own_oldest;
+                noteRetry(0x04u);
+                __atomic_fetch_add(&native_adreno_prio_stats[4],1u,__ATOMIC_RELAXED);
+                ++stats_.retries;
+                return NativeAdrenoSubmitRetry;
+            }
+            if(still_recent && pacing && (super_heavy_any || prev_heavy || (pacing->has_ema && pacing->ema_gpu_us>NativeAdrenoSubmitHeavyEmaUs))) {
+                const uint32_t heavy_oldest=oldestHeavyRb1FenceLocked(eff_now_us);
+                if(heavy_oldest) {
+                    if(retry_fence)*retry_fence=heavy_oldest;
+                    noteRetry(0x04u);
+                    __atomic_fetch_add(&native_adreno_prio_stats[4],1u,__ATOMIC_RELAXED);
+                    ++stats_.retries;
+                    return NativeAdrenoSubmitRetry;
+                }
+            }
             if(allow_throttle) {
-                const IOReturn swept=retireCompletedLocked(eff_now_us);
-                if(swept)return swept;
-                hi_unfinished=0;
-                hi_newest=newestHighFenceLocked(&hi_unfinished);
-                const uint64_t ref_after=last_high_complete_us_>last_high_submit_us_?last_high_complete_us_:last_high_submit_us_;
-                const bool still_recent=hi_unfinished>0 ||
-                    (eff_now_us && ref_after && eff_now_us>=ref_after &&
-                     (eff_now_us-ref_after)<NativeAdrenoSubmitHighContentionUs);
-                uint32_t own_unfinished=0;
-                const uint32_t own_oldest=oldestRangeFenceLocked(range,&own_unfinished);
                 if(high_waiting) {
                     if(retry_fence)*retry_fence=own_oldest;
                     if(retry_wait_us)*retry_wait_us=350u;
@@ -879,26 +951,6 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                     ++stats_.retries;
                     return NativeAdrenoSubmitRetry;
                 }
-                /* Round 30 physics-based single-ring isolation:
-                 * - Light focal UI (<=4 ms EMA): up to 2 in-flight for 120 Hz pipelining.
-                 * - Medium-heavy focal UI (4..10 ms EMA): 1 in-flight, yield while high-prio is active.
-                 * - Super-heavy focal UI (>10 ms EMA, larger than a full 8.33 ms 120 Hz frame!):
-                 *   during active >=30 Hz high-prio animation bursts, share a 95 ms (~10.5 Hz) global
-                 *   super-heavy slot across all non-high-prio clients so 16+ ms wallpaper/preview
-                 *   extensions cannot monopolize 100% of the unpreemptible ring; snaps back to full
-                 *   60 Hz immediately (~80 ms) once animation settles. */
-                const bool prev_heavy=pacing && NativeAdrenoPacing::prevHeavyActive(pacing->prev_heavy_us,pacing->prev_heavy_at_us,eff_now_us);
-                const bool fresh_wake=!prev_heavy && pacing && (!pacing->last_submit_us ||
-                    (eff_now_us>=pacing->last_submit_us && (eff_now_us-pacing->last_submit_us)>150000u) ||
-                    pacing->wake_grace>0u);
-                const bool heavy_focal=!allow_heavy_pace && pacing &&
-                    ((pacing->has_ema && pacing->ema_gpu_us>4000u) || prev_heavy) && !fresh_wake;
-                /* Classify super-heavy focal UI strictly from recent attributed samples (500 ms expiry,
-                 * EMA >9 ms or >=2 of last 4 samples >=14 ms) so a single historical cold compile never
-                 * permanently throttles light UI or interactive font-weight sliders. */
-                const bool super_heavy_focal=!allow_heavy_pace && pacing && isSuperHeavyLocked(*pacing,eff_now_us);
-                rot_fresh_wake=fresh_wake;
-                rot_super_heavy=super_heavy_focal;
                 if((heavy_focal || super_heavy_focal) && hi_unfinished>0) {
                     if(retry_fence)*retry_fence=hi_newest;
                     noteRetry(0x02u);
@@ -906,66 +958,53 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                     ++stats_.retries;
                     return NativeAdrenoSubmitRetry;
                 }
-                const bool heavy_non_focal=allow_heavy_pace && pacing && pacing->has_ema && pacing->ema_gpu_us>4000u;
-                const uint32_t max_in_flight=(heavy_non_focal || heavy_focal || super_heavy_focal)?1u:2u;
-                if(still_recent && own_unfinished>=max_in_flight) {
-                    if(retry_fence)*retry_fence=own_oldest;
-                    noteRetry(0x04u);
-                    __atomic_fetch_add(&native_adreno_prio_stats[4],1u,__ATOMIC_RELAXED);
-                    ++stats_.retries;
-                    return NativeAdrenoSubmitRetry;
-                }
-                /* Global RB1 heavy-client concurrency cap (<=1 heavy >6 ms job in flight across ALL
-                 * clients simultaneously) so multiple concurrent wallpaper/preview processes never
-                 * stack unpreemptible 15-46 ms batches back-to-back on RB1. */
-                if(still_recent && pacing && (super_heavy_focal || (pacing->has_ema && pacing->ema_gpu_us>NativeAdrenoSubmitHeavyEmaUs))) {
-                    const uint32_t heavy_oldest=oldestHeavyRb1FenceLocked(eff_now_us);
-                    if(heavy_oldest) {
-                        if(retry_fence)*retry_fence=heavy_oldest;
-                        noteRetry(0x04u);
-                        __atomic_fetch_add(&native_adreno_prio_stats[4],1u,__ATOMIC_RELAXED);
-                        ++stats_.retries;
-                        return NativeAdrenoSubmitRetry;
-                    }
-                }
                 const bool orient_active=adreno830_dcvs_orient_active()!=0u;
-                /* Single hysteresis animation state: enters on high-prio <35 ms gap or <45 ms EMA,
-                 * stays active across paced 66.7 ms gaps, and exits after 120 ms without high-prio
-                 * activity (eliminates the 233 ms closed-loop pacing oscillation). */
-                if(hi_anim_active_ && eff_now_us>=ref_after && (eff_now_us-ref_after)>=120000u)
+                /* Hysteresis animation state: latches only after >=4 consecutive high-prio submits
+                 * at <20 ms spacing (true 60-120 Hz animation, never 30 Hz wallpaper recomposite),
+                 * resets streak on >=35 ms gap, and exits after 80 ms without high-prio activity. */
+                if(hi_anim_active_ && eff_now_us>=ref_after && (eff_now_us-ref_after)>=80000u) {
                     hi_anim_active_=false;
-                const bool hi_animating=hi_anim_active_ && eff_now_us>=ref_after && (eff_now_us-ref_after)<120000u;
+                    hi_anim_streak_=0u;
+                }
+                const bool hi_animating=hi_anim_active_ && eff_now_us>=ref_after && (eff_now_us-ref_after)<80000u;
                 // The compositor may be waiting for rotated content. After four
                 // empty 120 Hz refreshes its last completion no longer reserves
                 // a launch window. Heavy-client cadence still applies.
                 constexpr uint64_t rotationIdleUs=33334u;
                 const bool rotation_idle=orient_active && !hi_unfinished && ref_after &&
                     eff_now_us>=ref_after && eff_now_us-ref_after>=rotationIdleUs;
+                const uint64_t post_hi_window_us=orient_active?5000u:NativeAdrenoSubmitPostHighWindowUs;
                 const bool outside_post_hi_window=!rotation_idle && (!last_high_complete_us_ ||
-                    eff_now_us<last_high_complete_us_ || eff_now_us-last_high_complete_us_>NativeAdrenoSubmitPostHighWindowUs);
+                    eff_now_us<last_high_complete_us_ || eff_now_us-last_high_complete_us_>post_hi_window_us);
                 if(super_heavy_focal && still_recent) {
                     rot_hi_anim=hi_animating;
                     const bool touch_protect=touchProtectNow();
                     /* Zero-whitelist Level-0 isolation:
-                     * - Active orientation transition: 28 ms pacing + <=2.5 ms post-hi slot so
-                     *   lock-screen rotation keeps smooth ~30-35 fps wallpaper/clock lockstep
-                     *   (restored from R32L's 120 ms regression which starved rotation to 2-3 frames).
-                     * - All other active 120 Hz animations (Notification Center / Spotlight / CC /
-                     *   App gestures): defer unpreemptible >14 ms L0 RB1 jobs up to 550 ms so
-                     *   17 ms indivisible wallpaper draws never inject paired 21-29 ms spikes into
-                     *   120 Hz compositor swipes; resumes immediately (~120 ms) when motion stops. */
-                    const uint64_t sh_pace_us=orient_active?28000u:550000u;
-                    const bool within_sh_pace=last_super_heavy_submit_us_ && eff_now_us>=last_super_heavy_submit_us_ &&
-                        (eff_now_us-last_super_heavy_submit_us_)<sh_pace_us;
-                    const bool active_gesture=hi_animating || (!orient_active && touch_protect);
-                    const bool gate_hit=within_sh_pace || outside_post_hi_window || (!orient_active && touch_protect);
+                     * - Active orientation transition: 64 ms (~15.6 Hz) per-client pacing + 5 ms post-hi
+                     *   slot with <=1 ms wait for next completion (<=10 ms cap) so rotated wallpapers
+                     *   catch the next compositor completion cleanly without bouncing into bypass.
+                     * - Active 60-120 Hz animations (hi_animating && !orient_active): per-client
+                     *   120 ms (160 ms under touch_protect) pacing so concurrent Switcher cards
+                     *   share turns fairly instead of starving behind one global timestamp.
+                     * - Stationary touch / non-animating (!hi_animating && !orient_active):
+                     *   zero super-heavy gate (normal heavy_focal yield + max_in_flight=1 only),
+                     *   so Lock-Screen long-press never freezes live wallpaper previews to 1.8 FPS. */
+                    const uint64_t sh_pace_us=orient_active?64000u:(touch_protect?160000u:120000u);
+                    const uint64_t last_sh_us=pacing->last_submit_us;
+                    const bool within_sh_pace=last_sh_us && eff_now_us>=last_sh_us &&
+                        (eff_now_us-last_sh_us)<sh_pace_us;
+                    const bool active_gesture=hi_animating || orient_active;
+                    const bool gate_hit=within_sh_pace || outside_post_hi_window;
                     if(active_gesture && gate_hit) {
                         if(!within_sh_pace && hi_unfinished>0) {
                             if(retry_fence)*retry_fence=hi_newest;
-                        } else {
-                            const uint64_t rem=within_sh_pace?(sh_pace_us-(eff_now_us-last_super_heavy_submit_us_)):1000u;
+                        } else if(!within_sh_pace) {
                             if(retry_fence)*retry_fence=0;
-                            if(retry_wait_us)*retry_wait_us=uint32_t(rem<40000u?(rem<500u?500u:rem):40000u);
+                            if(retry_wait_us)*retry_wait_us=orient_active?1000u:2000u;
+                        } else {
+                            const uint64_t rem=sh_pace_us-(eff_now_us-last_sh_us);
+                            if(retry_fence)*retry_fence=0;
+                            if(retry_wait_us)*retry_wait_us=uint32_t(rem<10000u?(rem<500u?500u:rem):10000u);
                         }
                         noteRetry(within_sh_pace?0x08u:0x10u);
                         __atomic_fetch_add(&native_adreno_prio_stats[8],1u,__ATOMIC_RELAXED);
@@ -977,14 +1016,14 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                     const bool hi_in_flight=hi_unfinished>0;
                     const bool touch_protect=touchProtectNow();
                     rot_hi_anim=hi_animating;
-                    const uint64_t eff_pace_us=touch_protect
-                        ?(hi_animating?350000u:200000u)
+                    const bool active_touch_anim=touch_protect && hi_animating;
+                    const uint64_t eff_pace_us=active_touch_anim
+                        ?180000u
                         :(orient_active?48000u:(hi_animating?100000u:48000u));
-                    const uint64_t last_heavy_ref=pacing->last_submit_us>last_super_heavy_submit_us_
-                        ?pacing->last_submit_us:last_super_heavy_submit_us_;
+                    const uint64_t last_heavy_ref=pacing->last_submit_us;
                     const bool within_pace_interval=last_heavy_ref && eff_now_us>=last_heavy_ref &&
                         (eff_now_us-last_heavy_ref)<eff_pace_us;
-                    const bool post_hi_block=(touch_protect || hi_animating) && outside_post_hi_window;
+                    const bool post_hi_block=hi_animating && outside_post_hi_window;
                     if(hi_in_flight || post_hi_block || within_pace_interval) {
                         uint32_t wait_us=0;
                         if(hi_in_flight) {
@@ -994,10 +1033,11 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                             const uint64_t until_idle=(eff_now_us>=ref_after &&
                                 (eff_now_us-ref_after)<NativeAdrenoSubmitHighContentionUs)
                                 ?(NativeAdrenoSubmitHighContentionUs-(eff_now_us-ref_after)):1000u;
-                            uint64_t want_us=4000u;
+                            uint64_t want_us=orient_active?2000u:4000u;
                             if(within_pace_interval) {
                                 const uint64_t pace_rem=eff_pace_us-(eff_now_us-last_heavy_ref);
-                                want_us=pace_rem<40000u?pace_rem:40000u;
+                                const uint64_t cap=orient_active?10000u:40000u;
+                                want_us=pace_rem<cap?pace_rem:cap;
                             }
                             if(want_us>until_idle)want_us=until_idle;
                             if(want_us<350u)want_us=350u;
@@ -1197,10 +1237,12 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                 } else {
                     ema_high_gap_us_=last_high_gap_us_;
                 }
-                if(gap<35000u || (ema_high_gap_us_>0 && ema_high_gap_us_<45000u)) {
-                    hi_anim_active_=true;
-                } else if(gap>=120000u) {
-                    hi_anim_active_=false;
+                if(gap<20000u) {
+                    if(hi_anim_streak_<255u)++hi_anim_streak_;
+                    if(hi_anim_streak_>=4u)hi_anim_active_=true;
+                } else if(gap>=35000u) {
+                    hi_anim_streak_=0u;
+                    if(gap>=80000u)hi_anim_active_=false;
                 }
             }
             last_high_submit_us_=eff_now_us;
@@ -1404,6 +1446,7 @@ IOReturn NativeAdrenoSubmit::recover(uint32_t *abandoned_ranges)
     last_job_complete_us_=0;
     last_super_heavy_submit_us_=0;
     hi_anim_active_=false;
+    hi_anim_streak_=0;
     for(auto &cp:client_pacing_) {
         cp.has_ema=false;cp.ema_gpu_us=0;cp.ema_samples=0;
         cp.recent_head=0;cp.recent_count=0;cp.last_sample_us=0;

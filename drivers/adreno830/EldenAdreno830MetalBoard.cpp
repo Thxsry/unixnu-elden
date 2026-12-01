@@ -154,7 +154,7 @@ void fillBoard(Adreno830Board &board, uint32_t soc)
 
     /* a830x: bit0 S8 self-test decides I/O coherence (no forced 0), bit1 512 MiB BO pool, bit2 SMMU ACTLR 0x303,
      * bit3 LLCC GPU slices 9/11, bit4 1024 MiB BO pool (supersedes bit1), bit5 dyn=1 (all non-contig BOs dynamic pageable,
-     * pool_mib=64), bit6 dyn=2 (hybrid 256 MiB hot pool + dynamic pageable overflow), bit7 cohtest=1 + OwnedCoherent opt-in.
+     * pool_mib=64), bit6 dyn=2 (hybrid 512 MiB hot pool + dynamic pageable overflow), bit7 cohtest=1 + OwnedCoherent opt-in.
      * Default 0x1f (proven in Root-246..266). */
     uint32_t experiment = 0x1f;
     PE_parse_boot_argn("a830x", &experiment, sizeof(experiment));
@@ -164,7 +164,7 @@ void fillBoard(Adreno830Board &board, uint32_t soc)
     const uint32_t chosenDyn = readChosenU32("elden-a830-dyn", 0u);
     if (chosenDyn == 2u) {
         native_adreno_dyn_mode = 2;
-        board.pool_mib = 256;
+        board.pool_mib = 512;
     } else if (chosenDyn == 1u) {
         native_adreno_dyn_mode = 1;
         board.pool_mib = 0;
@@ -173,7 +173,7 @@ void fillBoard(Adreno830Board &board, uint32_t soc)
         board.pool_mib = 0;
     } else if (experiment & 64) {
         native_adreno_dyn_mode = 2;
-        board.pool_mib = 256;
+        board.pool_mib = 512;
     } else {
         native_adreno_dyn_mode = 0;
         if (experiment & 16) board.pool_mib = 1024;

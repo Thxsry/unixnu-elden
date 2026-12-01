@@ -3,6 +3,7 @@
  * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp NativeAdrenoSubmit.cpp */
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoSubmit.h"
+#include "NativeAdrenoPacing.h"
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -46,6 +47,7 @@ struct CpPeer {
 };
 static CpPeer cp;
 extern "C" uint32_t host_orient_active;
+extern "C" uint32_t native_adreno_host_touch_active;
 extern "C" bool host_preempt_active;
 extern "C" uint32_t host_preempt_level;
 static uint64_t clock_us=0;
@@ -237,6 +239,10 @@ int main()
         };
         host_orient_active=1;
         CHECK(submit(false,1000)==kIOReturnSuccess);finish(21000);
+        /* Establish active 120 Hz compositor animation (>=4 gaps <20 ms). */
+        CHECK(submit(true,56000)==kIOReturnSuccess);finish(58000);
+        CHECK(submit(true,64000)==kIOReturnSuccess);finish(66000);
+        CHECK(submit(true,72000)==kIOReturnSuccess);finish(74000);
         CHECK(submit(true,80000)==kIOReturnSuccess);finish(82000);
         CHECK(submit(true,90000)==kIOReturnSuccess);
         CHECK(submit(false,130000)==NativeAdrenoSubmitRetry);
@@ -249,6 +255,287 @@ int main()
         CHECK(submit(false,176000)==kIOReturnSuccess);finish(194000);
         CHECK(submit(false,195000)==NativeAdrenoSubmitRetry);
         host_orient_active=0;
+        CHECK(p.submit.detach()==kIOReturnSuccess);
+    }
+    /* Track B2 (a): 30 Hz wallpaper recomposite does NOT latch hi_anim_active_;
+     * requires >=4 consecutive high-prio gaps <20 ms, resets on >=35 ms, exits after 80 ms idle. */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};
+        uint32_t fence=0;
+        auto hiFrame=[&](uint64_t t) {
+            CHECK(p.submit.submit(&buffer,1,8,&fence,nullptr,6,NativeAdrenoRingSourceRender,true,t)==kIOReturnSuccess);
+            complete(fence,cp.regs[0x0807]);
+            CHECK(p.submit.retireCompleted(t+2000)==kIOReturnSuccess);
+        };
+        /* 10 frames at 30 Hz (33.3 ms gap): must never latch hi_animating. */
+        uint64_t t=100000;
+        for(unsigned i=0;i<10;++i,t+=33333) {
+            hiFrame(t);
+            CHECK(!p.submit.clientPolicySnapshot(0,t+3000).hi_animating);
+        }
+        /* 3 fast gaps (<20 ms) -> streak=3, not latched; 40 ms gap resets streak to 0. */
+        t+=10000; hiFrame(t);
+        t+=10000; hiFrame(t);
+        t+=10000; hiFrame(t);
+        CHECK(!p.submit.clientPolicySnapshot(0,t+3000).hi_animating);
+        t+=40000; hiFrame(t);
+        t+=10000; hiFrame(t);
+        t+=10000; hiFrame(t);
+        t+=10000; hiFrame(t);
+        CHECK(!p.submit.clientPolicySnapshot(0,t+3000).hi_animating);
+        /* 4th consecutive fast gap latches hi_animating; stays latched <80 ms idle, exits at >=80 ms. */
+        t+=10000; hiFrame(t);
+        CHECK(p.submit.clientPolicySnapshot(0,t+3000).hi_animating);
+        CHECK(p.submit.clientPolicySnapshot(0,t+81000).hi_animating);  /* t+2000 complete -> 79 ms idle */
+        CHECK(!p.submit.clientPolicySnapshot(0,t+82000).hi_animating); /* t+2000 complete -> 80 ms idle */
+        CHECK(p.submit.detach()==kIOReturnSuccess);
+    }
+    /* Track B2 (b): stationary touch_protect without hi_animating must NOT freeze super_heavy_focal;
+     * active hi_animating + touch_protect paces at 160 ms per-client (Switcher fairness). */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};
+        uint32_t fence=0,retry=0,wait_us=0;
+        auto finish=[&](uint64_t now) {
+            complete(p.ring.lastSubmitted(),cp.regs[0x0807]);
+            CHECK(p.submit.retireCompleted(now)==kIOReturnSuccess);
+        };
+        /* Range 0 and range 2 both prove super-heavy (20 ms GPU time). */
+        CHECK(p.submit.submit(&buffer,1,0,&fence,nullptr,5,NativeAdrenoRingSourceExternal,false,1000,true,nullptr,false)==kIOReturnSuccess);
+        finish(21000);
+        CHECK(p.submit.submit(&buffer,1,0,&fence,nullptr,5,NativeAdrenoRingSourceExternal,false,22000,true,nullptr,false)==kIOReturnSuccess);
+        finish(42000);
+        CHECK(p.submit.submit(&buffer,1,16,&fence,nullptr,7,NativeAdrenoRingSourceExternal,false,43000,true,nullptr,false)==kIOReturnSuccess);
+        finish(63000);
+        CHECK(p.submit.submit(&buffer,1,16,&fence,nullptr,7,NativeAdrenoRingSourceExternal,false,64000,true,nullptr,false)==kIOReturnSuccess);
+        finish(84000);
+        CHECK(p.submit.clientPolicySnapshot(0,85000).super_heavy);
+        CHECK(p.submit.clientPolicySnapshot(2,85000).super_heavy);
+
+        /* Stationary Lock-Screen long-press: touch_protect=1, orient=0, 30 Hz high-prio (!hi_animating). */
+        host_orient_active=0;
+        native_adreno_host_touch_active=1;
+        CHECK(p.submit.submit(&buffer,1,8,&fence,nullptr,6,NativeAdrenoRingSourceRender,true,100000)==kIOReturnSuccess);
+        const uint32_t hi_f=fence;
+        /* While high-prio is in flight, heavy_focal still yields cleanly. */
+        CHECK(p.submit.submit(&buffer,1,0,&fence,&retry,5,NativeAdrenoRingSourceExternal,false,101000,true,&wait_us,false)==NativeAdrenoSubmitRetry && retry==hi_f);
+        finish(102000);
+        /* 10 ms after high-prio completion (outside 2.5 ms post-hi window) and 90 ms after last submit:
+         * must succeed immediately with ZERO 550 ms super-heavy freeze! */
+        CHECK(p.submit.submit(&buffer,1,0,&fence,&retry,5,NativeAdrenoRingSourceExternal,false,112000,true,&wait_us,false)==kIOReturnSuccess);
+        finish(132000);
+        /* Repeat at 30 Hz (133333 -> 135333): still !hi_animating -> range 0 succeeds at 145000 (33 ms after last submit). */
+        CHECK(p.submit.submit(&buffer,1,8,&fence,nullptr,6,NativeAdrenoRingSourceRender,true,133333)==kIOReturnSuccess);
+        finish(135333);
+        CHECK(p.submit.submit(&buffer,1,0,&fence,&retry,5,NativeAdrenoRingSourceExternal,false,145000,true,&wait_us,false)==kIOReturnSuccess);
+        finish(165000);
+
+        /* Now start a real 120 Hz compositor animation (5 fast submits -> hi_animating=true). */
+        for(unsigned i=0;i<5;++i) {
+            const uint64_t ht=200000+uint64_t(i)*10000;
+            CHECK(p.submit.submit(&buffer,1,8,&fence,nullptr,6,NativeAdrenoRingSourceRender,true,ht)==kIOReturnSuccess);
+            finish(ht+2000);
+        }
+        CHECK(p.submit.clientPolicySnapshot(0,243000).hi_animating);
+        /* Range 0 last submitted at 145000 -> at 243000 (98 ms < 160 ms touch_protect pace): retries! */
+        CHECK(p.submit.submit(&buffer,1,0,&fence,&retry,5,NativeAdrenoRingSourceExternal,false,243000,true,&wait_us,false)==NativeAdrenoSubmitRetry);
+        CHECK(wait_us<=10000u);
+        /* Per-client Switcher fairness: range 2 last submitted at 64000 (179 ms >= 160 ms) and we are
+         * inside the 2.5 ms post-hi window (243000 - 242000 = 1000 us) -> range 2 succeeds! */
+        CHECK(p.submit.submit(&buffer,1,16,&fence,&retry,7,NativeAdrenoRingSourceExternal,false,243000,true,&wait_us,false)==kIOReturnSuccess);
+        finish(263000);
+        /* Keep animation alive at 305000 -> range 0 (last=145000 -> 162 ms >= 160 ms) succeeds in post-hi window
+         * even though range 2 just submitted at 243000 (64 ms ago)! */
+        CHECK(p.submit.submit(&buffer,1,8,&fence,nullptr,6,NativeAdrenoRingSourceRender,true,305000)==kIOReturnSuccess);
+        finish(307000);
+        CHECK(p.submit.submit(&buffer,1,0,&fence,&retry,5,NativeAdrenoRingSourceExternal,false,308000,true,&wait_us,false)==kIOReturnSuccess);
+        finish(328000);
+        native_adreno_host_touch_active=0;
+        CHECK(p.submit.detach()==kIOReturnSuccess);
+    }
+    /* Track B2 (c): orient_active 5 ms post-hi window + 64 ms sh_pace_us + <=2 ms / <=10 ms retry_wait_us caps
+     * + 90 ms (super_heavy_focal) / 32 ms (non-super-heavy focal_ui) throttle_limit_us. */
+    {
+        CHECK(NativeAdrenoPacing::throttleLimitUs(true,true,false,true,true,false)==90000u);
+        CHECK(NativeAdrenoPacing::throttleLimitUs(true,false,false,true,true,false)==32000u);
+        CHECK(NativeAdrenoPacing::throttleLimitUs(true,false,false,false,true,false)==16000u);
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};
+        uint32_t fence=0,retry=0,wait_us=0;
+        auto finish=[&](uint64_t now) {
+            complete(p.ring.lastSubmitted(),cp.regs[0x0807]);
+            CHECK(p.submit.retireCompleted(now)==kIOReturnSuccess);
+        };
+        CHECK(p.submit.submit(&buffer,1,0,&fence,nullptr,5,NativeAdrenoRingSourceExternal,false,1000,true,nullptr,false)==kIOReturnSuccess);
+        finish(21000);
+        CHECK(p.submit.submit(&buffer,1,0,&fence,nullptr,5,NativeAdrenoRingSourceExternal,false,22000,true,nullptr,false)==kIOReturnSuccess);
+        finish(42000);
+        host_orient_active=1;
+        for(unsigned i=0;i<5;++i) {
+            const uint64_t ht=100000+uint64_t(i)*10000;
+            CHECK(p.submit.submit(&buffer,1,8,&fence,nullptr,6,NativeAdrenoRingSourceRender,true,ht)==kIOReturnSuccess);
+            finish(ht+2000);
+        }
+        /* Last high-prio completed at 142000. At 146500 (+4.5 ms, inside widened 5 ms window): succeeds! */
+        CHECK(p.submit.submit(&buffer,1,0,&fence,&retry,5,NativeAdrenoRingSourceExternal,false,146500,true,&wait_us,false)==kIOReturnSuccess);
+        finish(164500);
+        /* At 165000 (18.5 ms < 64 ms orient sh_pace_us): within_sh_pace retry with wait_us <= 10000 us. */
+        CHECK(p.submit.submit(&buffer,1,0,&fence,&retry,5,NativeAdrenoRingSourceExternal,false,165000,true,&wait_us,false)==NativeAdrenoSubmitRetry);
+        CHECK(wait_us>=500u && wait_us<=10000u);
+        /* Even at 205000 (58.5 ms < 64 ms) inside a fresh 5 ms post-hi window (hi completes at 203000):
+         * still paced by 64 ms orient sh_pace_us! */
+        CHECK(p.submit.submit(&buffer,1,8,&fence,nullptr,6,NativeAdrenoRingSourceRender,true,201000)==kIOReturnSuccess);
+        finish(203000);
+        CHECK(p.submit.submit(&buffer,1,0,&fence,&retry,5,NativeAdrenoRingSourceExternal,false,205000,true,&wait_us,false)==NativeAdrenoSubmitRetry);
+        CHECK(wait_us>=500u && wait_us<=10000u);
+        /* Next high-prio completes at 206000. At 212000 (!within_sh_pace since 65.5 ms >= 64 ms,
+         * but outside 5 ms window since 6 ms > 5 ms): retry with wait_us <= 2000 us! */
+        CHECK(p.submit.submit(&buffer,1,8,&fence,nullptr,6,NativeAdrenoRingSourceRender,true,205500)==kIOReturnSuccess);
+        finish(206000);
+        CHECK(p.submit.submit(&buffer,1,0,&fence,&retry,5,NativeAdrenoRingSourceExternal,false,212000,true,&wait_us,false)==NativeAdrenoSubmitRetry);
+        CHECK(wait_us>0u && wait_us<=2000u);
+        /* Next high-prio completes at 214000; waking <=2 ms later at 215500 catches the 5 ms window with zero bypass. */
+        CHECK(p.submit.submit(&buffer,1,8,&fence,nullptr,6,NativeAdrenoRingSourceRender,true,212500)==kIOReturnSuccess);
+        finish(214000);
+        CHECK(p.submit.submit(&buffer,1,0,&fence,&retry,5,NativeAdrenoRingSourceExternal,false,215500,true,&wait_us,false)==kIOReturnSuccess);
+        finish(233500);
+        host_orient_active=0;
+        CHECK(p.submit.detach()==kIOReturnSuccess);
+    }
+    /* Track B2 (e): re-tuned super_heavy thresholds (fast-exit <12.2 ms, EMA >12.8 ms,
+     * 2-of-4 >=13.4 ms, kPrevHeavyThresholdUs=12.8 ms): 13.7 ms client is super_heavy_focal
+     * and sets prev_heavy; 11.5 ms client is NOT super_heavy_focal and keeps fresh_wake. */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};
+        uint32_t fence=0,retry=0;
+        auto sampleRange=[&](uint32_t range,uint32_t ctx,uint64_t start,uint64_t duration) {
+            CHECK(p.submit.submit(&buffer,1,range*NativeAdrenoSubmitRangeQueues,&fence,nullptr,ctx,
+                                  NativeAdrenoRingSourceExternal,false,start,true,nullptr,false)==kIOReturnSuccess);
+            complete(fence,cp.regs[0x0807]);
+            CHECK(p.submit.retireCompleted(start+duration)==kIOReturnSuccess);
+        };
+        /* Range 0: 13.7 ms frames -> super_heavy_focal! */
+        sampleRange(0,5,1000,13700);
+        sampleRange(0,5,20000,13700);
+        CHECK(p.submit.clientPolicySnapshot(0,35000).super_heavy);
+        /* Range 2: 11.5 ms frames -> NOT super_heavy_focal! */
+        sampleRange(2,7,40000,11500);
+        sampleRange(2,7,60000,11500);
+        sampleRange(2,7,80000,11500);
+        CHECK(!p.submit.clientPolicySnapshot(2,92000).super_heavy);
+        /* Fast-exit <12.2 ms: 2 consecutive 11.5 ms frames exit super_heavy on range 0. */
+        sampleRange(0,5,100000,11500);
+        CHECK(p.submit.clientPolicySnapshot(0,112000).super_heavy);
+        sampleRange(0,5,120000,11500);
+        CHECK(!p.submit.clientPolicySnapshot(0,132000).super_heavy);
+        /* 2-of-4 recent spike >=13.4 ms re-triggers super_heavy even if EMA <=12.8 ms. */
+        sampleRange(3,8,140000,10000);
+        sampleRange(3,8,155000,13500);
+        sampleRange(3,8,175000,11000);
+        sampleRange(3,8,190000,13500);
+        CHECK(p.submit.clientPolicySnapshot(3,205000).super_heavy);
+        /* Idle 700 ms past 500 ms EMA expiry: range 0 (proved 13.7 ms > 12.8 ms) withholds
+         * fresh_wake and yields to active high-prio; range 2 (11.5 ms <= 12.8 ms) keeps fresh_wake! */
+        CHECK(p.submit.submit(&buffer,1,8,&fence,nullptr,6,NativeAdrenoRingSourceRender,true,950000,true,nullptr,false)==kIOReturnSuccess);
+        const uint32_t hi_f=fence;
+        CHECK(p.submit.submit(&buffer,1,0,&fence,&retry,5,NativeAdrenoRingSourceExternal,false,951000,true,nullptr,false)==NativeAdrenoSubmitRetry && retry==hi_f);
+        CHECK(p.submit.submit(&buffer,1,16,&fence,&retry,7,NativeAdrenoRingSourceExternal,false,952000,true,nullptr,false)==kIOReturnSuccess);
+        complete(p.ring.lastSubmitted(),cp.regs[0x0807]);
+        CHECK(p.submit.retireCompleted(955000)==kIOReturnSuccess);
+        CHECK(p.submit.detach()==kIOReturnSuccess);
+    }
+    /* Track B2 (f): non-bypassable RB1 concurrency caps (own_unfinished >= max_in_flight and
+     * global <=1 heavy RB1 job via oldestHeavyRb1FenceLocked) even when allow_throttle == false. */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        static uint32_t ringmem1_cap[8192],fencemem1_cap[1024];
+        std::memset(ringmem1_cap,0,sizeof(ringmem1_cap));std::memset(fencemem1_cap,0,sizeof(fencemem1_cap));
+        NativeAdrenoRing ring1;
+        ring1.setRingId(1u);
+        CHECK(ring1.attach(&ringio,&ringcache,ringmem1_cap,sizeof(ringmem1_cap),0x200000,fencemem1_cap,sizeof(fencemem1_cap),0x208000)==kIOReturnSuccess);
+        p.vm.setSecondaryFenceSource(&fencemem1_cap[1]);
+        p.submit.attachSecondaryRing(&ring1);
+        host_preempt_active=true;
+        host_preempt_level=0; /* Level-0 dual-ring mode */
+        NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,256};
+        uint32_t fence=0,retry=0;
+        auto finishBoth=[&](uint64_t now) {
+            fencemem[0]=cp.regs[0x0807];fencemem[1]=p.ring.lastSubmitted();
+            fencemem1_cap[0]=cp.regs[0x0807];fencemem1_cap[1]=ring1.lastSubmitted();
+            CHECK(p.submit.retireCompleted(now)==kIOReturnSuccess);
+        };
+        /* Train range 2 and range 3 as 13.7 ms super-heavy clients on RB1. */
+        CHECK(p.submit.submit(&buffer,1,16,&fence,nullptr,12,NativeAdrenoRingSourceExternal,false,1000,true,nullptr,false)==kIOReturnSuccess);
+        CHECK(NativeAdrenoFenceRing(fence)==1u);
+        finishBoth(14700);
+        CHECK(p.submit.submit(&buffer,1,24,&fence,nullptr,13,NativeAdrenoRingSourceExternal,false,20000,true,nullptr,false)==kIOReturnSuccess);
+        CHECK(NativeAdrenoFenceRing(fence)==1u);
+        finishBoth(33700);
+        CHECK(p.submit.clientPolicySnapshot(2,35000).super_heavy);
+        CHECK(p.submit.clientPolicySnapshot(3,35000).super_heavy);
+        /* Active high-prio compositor job on RB0 (still_recent == true, hi_unfinished == 1). */
+        uint32_t hi_f=0;
+        CHECK(p.submit.submit(&buffer,1,0,&hi_f,nullptr,1,NativeAdrenoRingSourceRender,true,50000,true,nullptr,false)==kIOReturnSuccess);
+        CHECK(NativeAdrenoFenceRing(hi_f)==0u);
+        /* Range 2 with allow_throttle == false bypasses discretionary hi_unfinished yield because
+         * RB1 currently has 0 active heavy jobs -> succeeds and occupies the single heavy RB1 slot! */
+        uint32_t f_r2=0;
+        CHECK(p.submit.submit(&buffer,1,16,&f_r2,&retry,12,NativeAdrenoRingSourceExternal,false,51000,false,nullptr,false)==kIOReturnSuccess);
+        CHECK(NativeAdrenoFenceRing(f_r2)==1u);
+        /* While f_r2 is still running on RB1, allow_throttle == false MUST NOT bypass:
+         * 1) range 2's own max_in_flight == 1 cap -> retries on f_r2;
+         * 2) range 3's global <=1 heavy RB1 cap (oldestHeavyRb1FenceLocked) -> retries on f_r2! */
+        uint32_t f_r2_dup=0,f_r3=0;
+        CHECK(p.submit.submit(&buffer,1,16,&f_r2_dup,&retry,12,NativeAdrenoRingSourceExternal,false,52000,false,nullptr,false)==NativeAdrenoSubmitRetry);
+        CHECK(retry==f_r2 && f_r2_dup==0u);
+        CHECK(p.submit.submit(&buffer,1,24,&f_r3,&retry,13,NativeAdrenoRingSourceExternal,false,52500,false,nullptr,false)==NativeAdrenoSubmitRetry);
+        CHECK(retry==f_r2 && f_r3==0u);
+        /* Once f_r2 completes on RB1 (even while RB0 hi_f is STILL active!):
+         * - with allow_throttle == true, range 3 still yields discretionarily to hi_f;
+         * - with allow_throttle == false, range 3 passes both hardware concurrency caps, skips
+         *   discretionary waits, and submits cleanly into the single RB1 slot! */
+        fencemem1_cap[0]=cp.regs[0x0807];fencemem1_cap[1]=NativeAdrenoFenceSeq(f_r2);
+        CHECK(p.submit.submit(&buffer,1,24,&f_r3,&retry,13,NativeAdrenoRingSourceExternal,false,64500,true,nullptr,false)==NativeAdrenoSubmitRetry);
+        CHECK(retry==hi_f && f_r3==0u);
+        CHECK(p.submit.submit(&buffer,1,24,&f_r3,&retry,13,NativeAdrenoRingSourceExternal,false,65000,false,nullptr,false)==kIOReturnSuccess);
+        CHECK(NativeAdrenoFenceRing(f_r3)==1u);
+        finishBoth(79000);
+        uint32_t obs1=0;
+        CHECK(ring1.wait(ring1.lastSubmitted(),&ringclock,0,&obs1)==NativeAdrenoRingFenceComplete);
+        CHECK(p.submit.detach()==kIOReturnSuccess);
+        CHECK(ring1.detach()==kIOReturnSuccess);
+        host_preempt_active=false;
+        host_preempt_level=0;
+    }
+    /* Track B2 (d): role=2 light non-focal client (e.g. PosterBoard) qualifies for 8 ms ceiling on fresh wake
+     * and sample 1 (ema <= 3 ms, latest <= 4 ms), without requiring 4 samples every 500 ms; heavy clients do not. */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};
+        auto sampleRange=[&](uint32_t range,uint32_t ctx,uint64_t start,uint64_t duration) {
+            uint32_t fence=0;
+            CHECK(p.submit.submit(&buffer,1,range*NativeAdrenoSubmitRangeQueues,&fence,nullptr,ctx,
+                                  NativeAdrenoRingSourceExternal,false,start)==kIOReturnSuccess);
+            complete(fence,cp.regs[0x0807]);
+            CHECK(p.submit.retireCompleted(start+duration)==kIOReturnSuccess);
+        };
+        /* Fresh wake (recent_count == 0): qualifies immediately. */
+        CHECK(p.submit.clientPolicySnapshot(3,10000).light_non_focal);
+        /* Sample 1 (2 ms): qualifies on sample 1! */
+        sampleRange(3,10,10000,2000);
+        CHECK(p.submit.clientPolicySnapshot(3,12500).light_non_focal);
+        /* After 500 ms idle expiry: still qualifies on fresh wake! */
+        CHECK(p.submit.clientPolicySnapshot(3,620000).light_non_focal);
+        /* A heavy 8 ms frame immediately revokes light_non_focal. */
+        sampleRange(3,10,620000,8000);
+        CHECK(!p.submit.clientPolicySnapshot(3,629000).light_non_focal);
+        /* A client with active prev_heavy_us (>14 ms) does NOT qualify on fresh wake or sample 1. */
+        sampleRange(4,11,1000,20000);
+        CHECK(!p.submit.clientPolicySnapshot(4,600000).light_non_focal);
+        sampleRange(4,11,600000,2000);
+        CHECK(!p.submit.clientPolicySnapshot(4,603000).light_non_focal);
         CHECK(p.submit.detach()==kIOReturnSuccess);
     }
     /* Refusals precede references, ring bytes and WPTR updates. */

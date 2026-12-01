@@ -79,19 +79,6 @@ index 9e96246..73f0b2e 100644
              break;
          }
          named.extend(part.summary.keys());
-diff --git a/crates/metal2vulkan-runtime/src/copied.rs b/crates/metal2vulkan-runtime/src/copied.rs
-index 4dc5ee9..aed3501 100644
---- a/crates/metal2vulkan-runtime/src/copied.rs
-+++ b/crates/metal2vulkan-runtime/src/copied.rs
-@@ -2231,7 +2231,7 @@ fn split_threads() -> usize {
-         0 => {}
-         threads => return host.min(threads),
-     }
--    let cap = if crate::memory::is_render_server() { SPLIT_THREADS } else { 2 };
-+    let cap = if crate::memory::is_render_server() { SPLIT_THREADS } else { 4 };
-     host.min(cap)
- }
- 
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
 index 52ecb6a..6d99cab 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
@@ -105,7 +92,7 @@ index 52ecb6a..6d99cab 100644
 +/// 1904x3040 surfaces without pool churn), 40 MiB for regular Apple client/extension processes
 +/// (keeps 13-16 MiB UBWC BGRA10_XR Liquid Glass clock attachments <= 20 MiB half-block cutoff
 +/// pooled without per-tick BoAlloc/BoFree churn while kept_empty_bytes_limit stays capped at
-+/// 48 MiB / 15 s trim).
++/// 48 MiB / 5 s trim).
  pub(super) fn max_pooled_block_bytes() -> u64 {
      #[cfg(target_vendor = "apple")]
      {
@@ -123,9 +110,9 @@ index 52ecb6a..6d99cab 100644
  
 -/// Per-process cap on kept empty block bytes: 160 MiB for the Apple render server, 16 MiB for
 -/// regular Apple client/extension processes.
-+/// Per-process cap on kept empty block bytes: 160 MiB for the Apple render server, 88 MiB for
-+/// regular Apple client/extension processes (holds two 40 MiB pooled client blocks warm across
-+/// rapid clock rotation & slider frames without 20-31 ms reallocation stalls).
++/// Per-process cap on kept empty block bytes: 160 MiB for the Apple render server, 48 MiB for
++/// regular Apple client/extension processes (holds one 40 MiB pooled client block warm across
++/// rapid clock rotation & slider frames while curbing multi-extension Jetsam footprint).
  pub(super) fn kept_empty_bytes_limit() -> u64 {
      #[cfg(target_vendor = "apple")]
      {
@@ -133,7 +120,7 @@ index 52ecb6a..6d99cab 100644
              160 << 20
          } else {
 -            16 << 20
-+            88 << 20
++            48 << 20
          }
      }
      #[cfg(not(target_vendor = "apple"))]
@@ -143,8 +130,8 @@ index 52ecb6a..6d99cab 100644
  /// Per-process idle duration before a kept empty block is released: 60 s for the Apple render
 -/// server (prevents cold-drain across 30-50 s UI pauses), 3 s for regular Apple clients/extensions
 -/// so background/idle poster extensions promptly return GPU RAM and iokit_mapped footprint.
-+/// server (prevents cold-drain across 30-50 s UI pauses), 15 s for regular Apple clients/extensions
-+/// so rotation/slider pools stay warm during interaction while still freeing idle extensions.
++/// server (prevents cold-drain across 30-50 s UI pauses), 5 s for regular Apple clients/extensions
++/// so rotation/slider pools stay warm during interaction while promptly freeing idle extensions.
  pub(super) fn kept_empty_for_process() -> Duration {
      #[cfg(target_vendor = "apple")]
      {
@@ -152,7 +139,7 @@ index 52ecb6a..6d99cab 100644
              Duration::from_secs(60)
          } else {
 -            Duration::from_secs(3)
-+            Duration::from_secs(15)
++            Duration::from_secs(5)
          }
      }
      #[cfg(not(target_vendor = "apple"))]
@@ -284,19 +271,6 @@ index 7e2ee17..97cc88b 100644
          if let Some(named) = dont_care.named.clone() {
              device.degrade(Degradation::DontCareLoadTiles, || {
                  (
-diff --git a/crates/metal2vulkan-runtime/src/scheduler/steps.rs b/crates/metal2vulkan-runtime/src/scheduler/steps.rs
-index c40e4d3..3d5ee84 100644
---- a/crates/metal2vulkan-runtime/src/scheduler/steps.rs
-+++ b/crates/metal2vulkan-runtime/src/scheduler/steps.rs
-@@ -72,7 +72,7 @@ pub(super) fn post(shared: &Arc<SchedulerShared>, work: Work) -> bool {
-     let (buffer, index) = &work;
-     buffer.begin_step(*index);
-     let mut state = lock(&shared.steps.state);
--    let cap = if crate::memory::is_render_server() { THREADS } else { 2 };
-+    let cap = if crate::memory::is_render_server() { THREADS } else { 4 };
-     if state.free <= state.work.len() && state.threads < cap {
-         let thread = Arc::clone(shared);
-         let first = state.threads == 0;
 diff --git a/crates/metal2vulkan-runtime/src/shader_cache/worker.rs b/crates/metal2vulkan-runtime/src/shader_cache/worker.rs
 index 98284a6..fcb7a66 100644
 --- a/crates/metal2vulkan-runtime/src/shader_cache/worker.rs

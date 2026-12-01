@@ -125,7 +125,9 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     __atomic_store_n(&published_,0u,__ATOMIC_RELEASE);
     policy_=level_;
     haveSample_=false;down_=saturated_=0;raisedLast_=false;idle_=false;
-    wakeUntil_=touchUntil_=touchStart_=lastTouchNs_=lateUntil_=retryAt_=0;lateLevel_=0;lastBusyPermille_=0;
+    wakeUntil_=touchUntil_=touchStart_=lastTouchNs_=lateUntil_=heavyUntil_=retryAt_=0;lateLevel_=0;lastBusyPermille_=0;
+    __atomic_store_n(&heavyFlag_,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&orientUntilNs_,0ull,__ATOMIC_RELEASE);
     submits_=seenSubmits_=vsyncs_=windowVsyncs_=late_=seenLate_=underrunTotal_=seenUnderruns_=0;
     lastSubmitNs_=lastVsyncNs_=lastWindow_=0;touchPrimed_=false;touchHook_=touchHookSeen_=0;
     seenSeqno_=power->submittedSeqno();hookedSubmits_=0;
@@ -467,7 +469,7 @@ void A830Dcvs::noteOrientChange()
     if(!initialized_ || !env_.nowNs)return;
     if(power_ && power_->screenOff())return;
     const uint64_t now=env_.nowNs(env_.context);
-    __atomic_store_n(&orientUntilNs_,now+ms(1500),__ATOMIC_RELEASE);
+    __atomic_store_n(&orientUntilNs_,now+ms(2500),__ATOMIC_RELEASE);
     /* Pre-boost GPU on physical rotation before Frame 1 submits so cold gyro wakes never run at 389 MHz. */
     if(config_.governor && env_.wake) {
         __atomic_store_n(&heavyFlag_,1u,__ATOMIC_RELEASE);
@@ -643,6 +645,11 @@ uint8_t A830Dcvs::wanted(uint64_t now) const
     uint8_t level=policy_;
     if(now<wakeUntil_)level=max8(level,levelAtLeast(config_.wakeBoostKhz));
     if(now<heavyUntil_)level=max8(level,levelAtLeast(thermalPressure()?734000u:1050000u));
+    const uint64_t orientUntil=__atomic_load_n(&orientUntilNs_,__ATOMIC_ACQUIRE);
+    if(orientUntil && now<orientUntil &&
+       ((orientUntil-now)>ms(1000) || !__atomic_load_n(&idle_,__ATOMIC_ACQUIRE))) {
+        level=max8(level,levelAtLeast(thermalPressure()?734000u:1050000u));
+    }
     if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));
     if(now<lateUntil_)level=max8(level,lateLevel_);
     level=max8(level,floor_);

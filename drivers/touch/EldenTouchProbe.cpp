@@ -795,6 +795,37 @@ int runInput(Controller *c, const EldenInputRequest &request) {
 
     struct elden_touch_frame frame = {}, empty = {};
     frame.active_slots = 1;
+    if (request.kind == EldenInputKind::Hold) {
+        const uint16_t holdMs = (request.holdMs >= 50u && request.holdMs <= 5000u) ? request.holdMs : 1000u;
+        const uint64_t started = mach_absolute_time();
+        uint64_t holdTicks = 0, stepTicks = 0;
+        nanoseconds_to_absolutetime(static_cast<uint64_t>(holdMs) * NSEC_PER_MSEC, &holdTicks);
+        nanoseconds_to_absolutetime(20ull * NSEC_PER_MSEC, &stepTicks);
+        const uint64_t endAt = started + holdTicks;
+        frame.contacts[0] = {static_cast<uint16_t>(request.x1 * ELDEN_TOUCH_MAX_X / 32767),
+                             static_cast<uint16_t>(request.y1 * ELDEN_TOUCH_MAX_Y / 32767), 20};
+        unsigned samples = 0;
+        int status = 0;
+        for (uint64_t nextTick = started; !status && !c->stopping; ) {
+            status = deliverFrame(&frame);
+            ++samples;
+            if (status || c->stopping) break;
+            nextTick += stepTicks;
+            const uint64_t now = mach_absolute_time();
+            if (now >= endAt) break;
+            const uint64_t target = nextTick < endAt ? nextTick : endAt;
+            clock_delay_until(target);
+            if (target >= endAt) break;
+        }
+        int release = deliverFrame(&empty);
+        if (!status && !release && bootArg("elden-present-trace", 1) == 1) {
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time() - started, &ns);
+            printf("ELDEN INPUT hold x=%u y=%u ms=%u samples=%u elapsed_us=%llu\n",
+                   request.x1, request.y1, holdMs, samples, (unsigned long long)(ns / 1000ull));
+        }
+        return status ? status : release;
+    }
     const bool swiping = request.kind == EldenInputKind::Swipe;
     const bool paced = swiping && request.paced120;
     const unsigned sampleMs = swiping ? request.sampleMs : 20;

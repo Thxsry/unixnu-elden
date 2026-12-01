@@ -58,6 +58,7 @@
 #include "ImportSweepPolicy.h"
 #include "TextureTransferLayout.h"
 #include "EncodeWakePolicy.h"
+#include "SurfaceSyncPolicy.h"
 #include "NBCompilePool.h"
 #include "NativeGpuTrace.h"
 #include "NativeGpuLatency.h"
@@ -1324,12 +1325,18 @@ static void waitForResource(id resource);
 @property(nonatomic) NSUInteger heapOffset;
 // A surface import's own surface object, which the runtime buffer retains until it is freed (surfaceBuffer); nullptr otherwise.
 @property(nonatomic) IOSurfaceRef importedSurface;
+@property(nonatomic) BOOL surfaceAssociated;   // verified via KMD BoAssociateSurface for SubmitSurface sync
 @end
 @interface NBTexture : NBObject
 @property(nonatomic) NmbTexture *handle;
 @property(nonatomic) uint32_t pvrtc;   // the PVRTC format the texture was asked for, decoded into its RGBA8 (0: none)
 - (void)replacePvrtcRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes length:(size_t)length;
 @property(nonatomic) NmbTextureDescriptor descriptor;
+@property(nonatomic) BOOL msaaCapped;          // giant memoryless 4x MSAA created at largeMsaaCap() samples
+@property(nonatomic) uint32_t requestedSamples; // caller-visible sampleCount when msaaCapped
+@property(nonatomic) uint64_t requestedType;    // caller-visible textureType when msaaCapped
+- (void)configureCappedMsaa:(const NmbTextureDescriptor &)requested;
+- (NmbTexture *)fullSampleHandle;
 @property(nonatomic,strong) NBBuffer *buffer;
 @property(nonatomic) IOSurfaceRef surface;
 @property(nonatomic) NSUInteger surfacePlane;
@@ -1753,15 +1760,25 @@ static void cacheInsertLocked(NBBuffer *buffer,uint32_t globalId,uint64_t base,u
  gImportCache.totalBytes+=bytes;
 }
 using NativeSurfaceAssociate = bool (*)(uint64_t memory,uint64_t bytes,uint32_t surfaceId);
-static NativeSurfaceAssociate nativeSurfaceAssociate() {
+static void *nativeTurnipHandle() {
  if(gLoaderPath.empty())return nullptr;
  static void *turnip=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD);
+ if(!turnip)turnip=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD);
+ return turnip;
+}
+static bool nativeSurfaceSyncEnabled() {
+ void *turnip=nativeTurnipHandle();
+ if(!turnip)return false;
  using Enabled=bool (*)();
- static const auto enabled=turnip ?
-    reinterpret_cast<Enabled>(dlsym(turnip,"tu_darwin_surface_sync_enabled")) : nullptr;
- static const auto associate=turnip ?
-    reinterpret_cast<NativeSurfaceAssociate>(dlsym(turnip,"tu_darwin_bo_associate_surface")) : nullptr;
- return enabled && enabled() ? associate : nullptr;
+ static const auto enabled=reinterpret_cast<Enabled>(dlsym(turnip,"tu_darwin_surface_sync_enabled"));
+ return enabled && enabled();
+}
+static NativeSurfaceAssociate nativeSurfaceAssociate() {
+ if(!nativeSurfaceSyncEnabled())return nullptr;
+ void *turnip=nativeTurnipHandle();
+ if(!turnip)return nullptr;
+ static const auto associate=reinterpret_cast<NativeSurfaceAssociate>(dlsym(turnip,"tu_darwin_bo_associate_surface"));
+ return associate;
 }
 static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
  struct Key {uint64_t identity,address,bytes;};
@@ -1830,11 +1847,13 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
  gImportMisses.fetch_add(1,std::memory_order_relaxed);
  NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface));
  if(!handle){CFRelease(surface);NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
+ bool associated=false;
  if(globalId)if(const auto associate=nativeSurfaceAssociate())
-  (void)nmb_buffer_associate_surface(handle,globalId,associate);
+  associated=nmb_buffer_associate_surface(handle,globalId,associate);
  gSurfaceImportsMade++;
  NBBuffer *buffer=[NBBuffer new];
  buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;buffer.importedSurface=surface;
+ buffer.surfaceAssociated=associated;
  if(cacheable) {
   std::lock_guard<std::mutex> lock(gSurfaceImportLock);
   // Check if another thread imported the exact same backing concurrently; keep the winner and drop the duplicate outside lock.
@@ -1960,6 +1979,35 @@ static bool singleSample() {
  }();
  return enabled;
 }
+// Cap sampleCount (4 -> 2 by default) on giant (>= 4 Mpx, e.g. 1904x3040) non-compositor
+// memoryless resolve-only 4x MSAA render passes, halving MSAA sample/GMEM bin cost while
+// preserving smooth anti-aliasing. NATIVE_METAL_LARGE_MSAA_CAP=2 (default), 1 (single-sample),
+// or 0/4 (disabled). Render pipelines lazily build a matching sample-count variant on demand so
+// Vulkan render-pass and pipeline rasterizationSamples stay 100% consistent.
+static constexpr uint64_t kLargeMsaaMinPixels=4000000ull;
+static uint32_t largeMsaaCap() {
+ static const uint32_t cap=[] {
+  if(singleSample() || isRenderServer())return 0u;
+  const char *value=getenv("NATIVE_METAL_LARGE_MSAA_CAP");
+  if(!value || !*value)return 2u;
+  char *end=nullptr;
+  const unsigned long parsed=strtoul(value,&end,10);
+  if(end==value || *end!='\0')return 2u;
+  if(parsed==0 || parsed>=4)return 0u;
+  if(parsed==1 || parsed==2)return (uint32_t)parsed;
+  return 2u;
+ }();
+ return cap;
+}
+static bool isGiantMemoryless4xDescriptor(const NmbTextureDescriptor &d) {
+ const uint32_t cap=largeMsaaCap();
+ if(!cap || d.samples!=4)return false;
+ if(d.type!=MTLTextureType2DMultisample && d.type!=MTLTextureType2DMultisampleArray)return false;
+ if((d.options&MTLResourceStorageModeMask)!=MTLResourceStorageModeMemoryless)return false;
+ if((d.usage&(MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite))!=0)return false;
+ if(d.height==0 || d.width>(UINT64_MAX/d.height))return false;
+ return d.width*d.height>=kLargeMsaaMinPixels;
+}
 static uint64_t packedSwizzle(MTLTextureSwizzleChannels s) {
  return (1ull<<32)|(uint64_t)s.red|((uint64_t)s.green<<8)|((uint64_t)s.blue<<16)|((uint64_t)s.alpha<<24);
 }
@@ -2008,9 +2056,29 @@ static std::optional<TextureTransferLayout> hostTransfer(MTLPixelFormat format, 
 @implementation NBTexture {
  uint8_t _purgeCounted;   // as NBBuffer's
  std::atomic<uint32_t> _gpuHolds;   // command buffers that name the texture and have not completed (purgeHold: pairs)
+ std::mutex _fullHandleLock;
+ NmbTexture *_fullHandle;   // lazily created 4x fallback handle if a capped memoryless texture joins an uncapped pass
+ NmbTextureDescriptor _requestedDescriptor;
 @public
  std::atomic<uint64_t> _standingState;   // (1ull << 32) | last verified IOSurface seed, or 0 when unverified
  bool _externalStanding;   // rotated framebufferOnly IOSurface texture opted into seed-verified shadow standing
+}
+- (void)configureCappedMsaa:(const NmbTextureDescriptor &)requested {
+ _msaaCapped=YES;
+ _requestedSamples=(uint32_t)requested.samples;
+ _requestedType=requested.type;
+ _requestedDescriptor=requested;
+}
+- (NmbTexture *)fullSampleHandle {
+ if(!_msaaCapped)return _handle;
+ std::lock_guard<std::mutex> guard(_fullHandleLock);
+ if(!_fullHandle) {
+  _fullHandle=nmb_texture_new(gDevice,&_requestedDescriptor);
+  if(!_fullHandle)NBLOG(@"native-metal: 4x MSAA fallback texture (%llux%llu fmt %llu) refused: %@",
+                        (unsigned long long)_requestedDescriptor.width,(unsigned long long)_requestedDescriptor.height,
+                        (unsigned long long)_requestedDescriptor.format,lastError());
+ }
+ return _fullHandle;
 }
 - (BOOL)purgeHold:(BOOL)hold {
  if(hold){_gpuHolds.fetch_add(1);return nmb_texture_hold(_handle);}
@@ -2033,19 +2101,20 @@ static std::optional<TextureTransferLayout> hostTransfer(MTLPixelFormat format, 
 - (void)dealloc {
  DetailSpan timing(5,(uintptr_t)_handle);
  if(_purgeCounted)countPurgeable(_purgeCounted,0,nmb_texture_allocated_size(_handle));
+ if(_fullHandle)nmb_texture_release(_fullHandle);
  nmb_texture_release(_handle);if(_surface){if(_counted)IOSurfaceDecrementUseCount(_surface);CFRelease(_surface);armImportIdleTrim();}
  // What it was made of (a viewed texture, a buffer, a heap) may be discarded now: the age timer runs again if that waits for it.
  if(_parent || _parentHeap || _buffer)armPurgeAge();
 }
 // Texture creation does not pin IOSurfaceIsInUse(); active command buffers own the IOSurface use count in NBCommandBuffer own:/disown.
 - (void)countUse {}
-- (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
+- (MTLTextureType)textureType {return (MTLTextureType)(_msaaCapped?_requestedType:_descriptor.type);}
 - (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:_descriptor.format);}
 - (NSUInteger)width {return _descriptor.width;}
 - (NSUInteger)height {return _descriptor.height;}
 - (NSUInteger)depth {return _descriptor.depth;}
 - (NSUInteger)mipmapLevelCount {return _descriptor.levels;}
-- (NSUInteger)sampleCount {return _descriptor.samples;}
+- (NSUInteger)sampleCount {return _msaaCapped?(NSUInteger)_requestedSamples:(NSUInteger)_descriptor.samples;}
 - (NSUInteger)arrayLength {return _descriptor.array_length;}
 - (MTLTextureUsage)usage {return (MTLTextureUsage)_descriptor.usage;}
 - (MTLResourceOptions)resourceOptions {return (MTLResourceOptions)_descriptor.options;}
@@ -2851,19 +2920,54 @@ static bool fillRateMapDescriptor(MTLRasterizationRateMapDescriptor *d,NmbRateMa
  if(error)*error=nil;return (id<MTLComputePipelineState>)state;
 }
 @end
+static NmbRenderPipeline *buildCappedRenderPipeline(id descriptor,MTLPipelineOption options,uint32_t samples);
 @interface NBRenderPipeline : NBObject
 @property(nonatomic) NmbRenderPipeline *handle;
 @property(nonatomic,copy) NSString *dumpInfo;   // NATIVE_METAL_DUMP_CB: its functions, formats and vertex layout
 @property(nonatomic) uint32_t stateFormat;   // its colour 0 pixel format (the DF rows)
+@property(nonatomic) uint32_t rasterSamples; // actual sample count of self.handle
 @property(nonatomic,copy) NSString *traceInfo;   // client processes: functions, GL IR, colour 0 mask/blend, vertex layout (bd# lines)
 @property(nonatomic) std::array<uint32_t,31> traceStrides;   // its vertex layouts' strides, buffers 0-30
 // Its vertex function is one of Apple's OpenGL ES front end (made by newFunctionWithGLESIR:: GL IR or an ES1 state program), whose
 // position the translator stores in OpenGL's clip volume (`z' = (z + w) / 2`, metal2vulkan lower::stage_io::gl_clip_z): an encoder
 // gives the viewport the depth range [2n - f, f] for Metal's [n, f] while it is bound (NBRenderEncoder -sendViewport:).
 @property(nonatomic) BOOL glClip;
+- (void)configureCappedMsaa:(uint32_t)cap options:(MTLPipelineOption)options descriptor:(id)descriptor;
+- (NmbRenderPipeline *)handleForSampleCount:(uint32_t)samples;
 @end
-@implementation NBRenderPipeline
-- (void)dealloc {DetailSpan timing(11,(uintptr_t)_handle);nmb_render_pipeline_release(_handle);}
+@implementation NBRenderPipeline {
+ std::mutex _variantLock;
+ std::atomic<NmbRenderPipeline *> _cappedHandle;
+ uint32_t _cappedSamples;
+ BOOL _cappedAttempted;
+ MTLPipelineOption _sourceOptions;
+ id _sourceDescriptor;
+}
+- (void)configureCappedMsaa:(uint32_t)cap options:(MTLPipelineOption)options descriptor:(id)descriptor {
+ _cappedSamples=cap;
+ _sourceOptions=options;
+ _sourceDescriptor=[descriptor respondsToSelector:@selector(copyWithZone:)]?[descriptor copy]:descriptor;
+}
+- (NmbRenderPipeline *)handleForSampleCount:(uint32_t)samples {
+ if(!samples || samples==_rasterSamples || samples!=_cappedSamples)return _handle;
+ if(NmbRenderPipeline *cached=_cappedHandle.load(std::memory_order_acquire))return cached;
+ std::lock_guard<std::mutex> guard(_variantLock);
+ if(NmbRenderPipeline *cached=_cappedHandle.load(std::memory_order_relaxed))return cached;
+ if(_cappedAttempted || !_sourceDescriptor)return _handle;
+ _cappedAttempted=YES;
+ NmbRenderPipeline *made=buildCappedRenderPipeline(_sourceDescriptor,_sourceOptions,samples);
+ if(made) {
+  _cappedHandle.store(made,std::memory_order_release);
+  _sourceDescriptor=nil;
+  return made;
+ }
+ return _handle;
+}
+- (void)dealloc {
+ DetailSpan timing(11,(uintptr_t)_handle);
+ if(NmbRenderPipeline *capped=_cappedHandle.load(std::memory_order_acquire))nmb_render_pipeline_release(capped);
+ nmb_render_pipeline_release(_handle);
+}
 // The threadgroup size a tile dispatch of this pipeline could use: the device's limit (no tile shaders are offered).
 - (NSUInteger)maxTotalThreadsPerThreadgroup {
  uint64_t s[3]={};if(!nmb_device_max_threads_per_threadgroup(gDevice,s))return 0;
@@ -2899,6 +3003,17 @@ static bool fillRateMapDescriptor(MTLRasterizationRateMapDescriptor *d,NmbRateMa
  NmbRenderPipeline *h=nmb_render_pipeline_add_binary_functions(_handle,v.data(),v.size(),f.data(),f.size(),t.data(),t.size());
  if(!h){if(error)*error=nbError([NSString stringWithFormat:@"add render binary functions: %@",lastError()]);return nil;}
  NBRenderPipeline *state=[NBRenderPipeline new];state.handle=h;state.label=self.label;state.stateFormat=self.stateFormat;
+ state.rasterSamples=self.rasterSamples;
+ if(self->_cappedSamples) {
+  NmbRenderPipeline *baseCapped=[self handleForSampleCount:self->_cappedSamples];
+  if(baseCapped && baseCapped!=self->_handle) {
+   if(NmbRenderPipeline *cappedAdded=nmb_render_pipeline_add_binary_functions(baseCapped,v.data(),v.size(),f.data(),f.size(),t.data(),t.size())) {
+    state->_cappedSamples=self->_cappedSamples;
+    state->_cappedAttempted=YES;
+    state->_cappedHandle.store(cappedAdded,std::memory_order_release);
+   }
+  }
+ }
  state.glClip=self.glClip;state.traceInfo=self.traceInfo;state.traceStrides=self.traceStrides;state.dumpInfo=self.dumpInfo;
  gPipelines++;if(error)*error=nil;return (id<MTLRenderPipelineState>)state;
 }
@@ -3369,6 +3484,11 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  BOOL earlyEligible;   // made by the render server's thread: its completed handlers may run at submission (see fireEarly)
  BOOL scheduleStuckReported;   // the scheduling watchdog reported this command buffer (watchdogAt:)
  BOOL _seedBumped;     // written IOSurfaces already received scanoutSeedBump (in didSchedule or finish)
+ BOOL _kmdSurfaceSync; // KMD SubmitSurface enforces cross-ring ordering; waitUntilScheduled pipelines
+ BOOL _hasRateMap;     // render pass attached a rasterizationRateMap (pieces>0 omits SubmitSurface)
+ BOOL _hasMsaaCappedPass; // render pass attached an msaaCapped texture (forces synchronous _surfaceReady)
+ uint32_t _writtenSurfaceCount;   // snapshot at submit for lock-free rotDiag logging
+ std::atomic<uint64_t> _scheduledAtUs; // post-waitKernelAccepted timestamp (excludes KMD pacing wait)
  uint32_t rotKGatePubUs,rotKGatePendUs;
  BOOL rotKGateDeclined;
  std::vector<WatchedSource> watched;
@@ -4194,6 +4314,7 @@ static void nbComputeMemoryBarrierResources(NBEncoder *encoder,const id<MTLResou
  // draws ran under (empty until a draw), for the SA row.
  uint32_t _targetW,_targetH,_scissor[4],_drawn[4];
  uint32_t _tileW,_tileH;   // the pass's tile size (tileWidth, tileHeight)
+ uint32_t _passSamples;    // actual Vulkan sample count of this render pass (1, 2, or 4)
  uint32_t _covSurface,_covLS;   // elden-scanout-cover: colour 0's IOSurface ID (the resolve's if colour 0 has none), load | store << 8
  bool _covSmall;   // elden-scanout-cover: an IOSurface target under 2 MP whose draw box is kept for the cover alone (not in the SA row)
  bool _covScissored,_covResolve;   // elden-scanout-cover: the pass set a scissor; its surface is colour 0's resolve target
@@ -4418,7 +4539,9 @@ static void scanoutCoverRows(const std::function<void(const char *)> &emit) {
  }
  noteFormats(self.passKey|((uint64_t)((NBRenderPipeline *)state).stateFormat<<32));
  if(gDrawStats)[self noteState:kDSPipeline key:0 object:(__bridge const void *)state value:0];
- ENCODE([self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"]);
+ NBRenderPipeline *pipeline=(NBRenderPipeline *)state;
+ NmbRenderPipeline *pipelineHandle=[pipeline handleForSampleCount:_passSamples];
+ ENCODE((void)pipeline;[self check:nmb_render_set_pipeline(self.handle,pipelineHandle) what:"setRenderPipelineState"]);
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:1];}
 - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:2];}
@@ -4554,7 +4677,7 @@ static void glDepthRange(double &n,double &f) {
 - (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level
                        atIndex:(NSUInteger)index {
  if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[self.commandBuffer refuse:@"foreign resolve texture"];return;}
- if(singleSample()){static std::atomic<int> told{0};if(told.fetch_add(1)<4)NBLOG(@"native-metal: late resolve target ignored (single-sample mode)");return;}
+ if(singleSample() || _passSamples==1){static std::atomic<int> told{0};if(told.fetch_add(1)<4)NBLOG(@"native-metal: late resolve target ignored (single-sample mode)");return;}
  NBTexture *target=(NBTexture *)texture;
  if(target)[self.commandBuffer own:target];
  if(target.surface){[self.commandBuffer.surfaces addObject:target];[self.commandBuffer.writtenSurfaces addObject:target];}
@@ -5215,6 +5338,70 @@ static void scheduled(void *context);
 using NativeScanoutPending = bool (*)(uint64_t device,uint64_t semaphore,uint64_t value);
 static NativeScanoutPending nativeScanoutPending();
 // kgate=0 on the boot-args turns the gate off (A/B of its cost; the display then flips unrendered surfaces again).
+static bool renderPassQualifiesForLargeMsaaCap(MTLRenderPassDescriptor *d) {
+ if(!largeMsaaCap() || !d)return false;
+ bool hasResolvedColor=false;
+ for(unsigned i=0;i<8;i++) {
+  MTLRenderPassColorAttachmentDescriptor *c=d.colorAttachments[i];
+  if(!c.texture)continue;
+  if(![(id)c.texture isKindOfClass:[NBTexture class]])return false;
+  NBTexture *t=(NBTexture *)c.texture;
+  if(!t.msaaCapped)return false;
+  if(c.loadAction==MTLLoadActionLoad)return false;
+  if(c.storeAction==MTLStoreActionMultisampleResolve) {
+   if(!c.resolveTexture || ![(id)c.resolveTexture isKindOfClass:[NBTexture class]])return false;
+   hasResolvedColor=true;
+  } else if(c.storeAction!=MTLStoreActionDontCare) {
+   return false;
+  }
+ }
+ if(!hasResolvedColor)return false;
+ for(MTLRenderPassAttachmentDescriptor *ds in @[d.depthAttachment,d.stencilAttachment]) {
+  if(!ds.texture)continue;
+  if(![(id)ds.texture isKindOfClass:[NBTexture class]])return false;
+  NBTexture *t=(NBTexture *)ds.texture;
+  if(!t.msaaCapped)return false;
+  if(ds.loadAction==MTLLoadActionLoad)return false;
+  if(ds.storeAction!=MTLStoreActionDontCare || ds.resolveTexture!=nil)return false;
+ }
+ return true;
+}
+// KMD SubmitSurface (ABI 26/27) carries up to 16 distinct surface BOs per batch
+// (VK_ELDEN_SURFACE_ACCESS_MAX). Pipelined waitUntilScheduled is safe iff every
+// written IOSurface has a non-zero global ID verified via BoAssociateSurface and
+// the batch does not exceed the 16-surface access table limit.
+static bool writtenSurfacesKmdSynced(NSSet *writtenSurfaces,NSSet *allSurfaces) {
+ if(!writtenSurfaces.count)return false;
+ for(NBTexture *texture in writtenSurfaces) {
+  IOSurfaceRef surface=texture.surface;
+  if(!surface || IOSurfaceGetID(surface)==0)return false;
+  NBBuffer *buf=texture.buffer;
+  if(!buf || !buf.surfaceAssociated)return false;
+ }
+ if(allSurfaces.count>16) {
+  std::vector<NBBuffer *> distinct;
+  distinct.reserve(16);
+  for(NBTexture *texture in allSurfaces) {
+   NBBuffer *buf=texture.buffer;
+   if(!buf || !buf.surfaceAssociated)continue;
+   if(std::find(distinct.begin(),distinct.end(),buf)==distinct.end()) {
+    if(distinct.size()>=16)return false;
+    distinct.push_back(buf);
+   }
+  }
+ }
+ return true;
+}
+static std::mutex gSurfaceExecLock;
+static SurfaceSyncPolicy::ProducerWindow gSurfaceExecWindow;
+static void recordSurfaceProducerExec(uint64_t now,uint64_t execUs) {
+ std::lock_guard<std::mutex> guard(gSurfaceExecLock);
+ gSurfaceExecWindow.record(now,execUs);
+}
+static bool heavySurfaceProducer(uint64_t now) {
+ std::lock_guard<std::mutex> guard(gSurfaceExecLock);
+ return gSurfaceExecWindow.isHeavy(now);
+}
 static bool kernelGateOn() {
  static const bool on=[]{size_t n=0;sysctlbyname("kern.bootargs",nullptr,&n,nullptr,0);std::string s(n,'\0');
   if(n && !sysctlbyname("kern.bootargs",s.data(),&n,nullptr,0))return (" "+std::string(s.c_str())+" ").find(" kgate=0 ")==std::string::npos;return true;}();
@@ -5522,6 +5709,7 @@ static char kUserDictionaryKey;
   _scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];
   _surfaces=[NSMutableSet set];_writtenSurfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];
   _residencySets=[NSMutableSet set];_residencyMutation.store(0,std::memory_order_relaxed);
+  _scheduledAtUs.store(0,std::memory_order_relaxed);
   _encoderOrdinalNext=0;_totalWorkOps=0;
   _handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();
  }
@@ -5936,6 +6124,17 @@ static char kUserDictionaryKey;
    if(pixels>=2000000)gFullScreenPasses++;
   }
  }
+ const uint32_t msaaCap=renderPassQualifiesForLargeMsaaCap(d)?largeMsaaCap():0u;
+ const bool directSingleResolve=singleSample() || msaaCap==1u;
+ uint32_t actualPassSamples=0;
+ if(msaaCap) {
+  static std::atomic<int> told{0};
+  if(told.fetch_add(1)<4) {
+   id<MTLTexture> c0=d.colorAttachments[0].texture;
+   NBLOG(@"native-metal: large memoryless MSAA pass %lux%lu capped 4x -> %ux",
+         (unsigned long)(c0?c0.width:0),(unsigned long)(c0?c0.height:0),msaaCap);
+  }
+ }
  unsigned traceAttachment=0;
  auto attachment=[&](MTLRenderPassAttachmentDescriptor *a,NmbPassAttachment &out)->bool {
   const unsigned attachmentIndex=traceAttachment++;
@@ -5944,13 +6143,22 @@ static char kUserDictionaryKey;
   NBTexture *texture=(NBTexture *)a.texture;if(texture.surface){[_surfaces addObject:texture];if(a.storeAction!=MTLStoreActionDontCare)[_writtenSurfaces addObject:texture];nbVerifyStanding(texture);}
   [self own:texture];
   const size_t copiesBefore=resolveCopies.size();
-  out.texture=texture.handle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
+  NmbTexture *texHandle=texture.handle;
+  uint32_t texSamples=(uint32_t)texture.descriptor.samples;
+  if(texture.msaaCapped)_hasMsaaCappedPass=YES;
+  if(texture.msaaCapped && !msaaCap) {
+   texHandle=[texture fullSampleHandle];
+   if(!texHandle)return false;
+   texSamples=texture.requestedSamples;
+  }
+  if(!actualPassSamples && texSamples)actualPassSamples=texSamples;
+  out.texture=texHandle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
   if(a.resolveTexture) {
    if(![(id)a.resolveTexture isKindOfClass:[NBTexture class]])return false;
    NBTexture *resolve=(NBTexture *)a.resolveTexture;
    [self own:resolve];if(resolve.surface){[_surfaces addObject:resolve];if(a.storeAction==MTLStoreActionMultisampleResolve || a.storeAction==MTLStoreActionStoreAndMultisampleResolve)[_writtenSurfaces addObject:resolve];nbVerifyStanding(resolve);}
    const bool resolves=a.storeAction==MTLStoreActionMultisampleResolve || a.storeAction==MTLStoreActionStoreAndMultisampleResolve;
-   if(singleSample()) {
+   if(directSingleResolve) {
     if(resolves) {
      if(a.loadAction!=MTLLoadActionLoad && a.storeAction==MTLStoreActionMultisampleResolve) {
       // The source is discarded, so draw into the final attachment directly.
@@ -5960,7 +6168,7 @@ static char kUserDictionaryKey;
       const uint64_t width=std::max<uint64_t>(1,texture.width>>a.level),height=std::max<uint64_t>(1,texture.height>>a.level);
       const uint64_t layers=d.renderTargetArrayLength?d.renderTargetArrayLength:1;
       for(uint64_t layer=0;layer<layers;layer++)
-       resolveCopies.push_back({texture.handle,resolve.handle,a.level,a.slice+layer,a.resolveLevel,a.resolveSlice+layer,
+       resolveCopies.push_back({texHandle,resolve.handle,a.level,a.slice+layer,a.resolveLevel,a.resolveSlice+layer,
           {0,0,a.depthPlane},{0,0,a.resolveDepthPlane},{width,height,1}});
      }
      out.store=MTLStoreActionStore;
@@ -5972,9 +6180,9 @@ static char kUserDictionaryKey;
   }
   if(diagOn()) {
    TraceRec rec{};rec.type=16;rec.t0=nowUs();rec.t1=traceNumber;rec.t2=(uintptr_t)out.texture;rec.t3=(uintptr_t)out.resolve_texture;
-   rec.a=_dumpPasses;rec.b=attachmentIndex;rec.c=(uint32_t)out.load|((uint32_t)out.store<<8)|((uint32_t)texture.descriptor.samples<<16);
+   rec.a=_dumpPasses;rec.b=attachmentIndex;rec.c=(uint32_t)out.load|((uint32_t)out.store<<8)|((uint32_t)texSamples<<16);
    rec.d=(uint32_t)a.texture.pixelFormat;rec.tid=(uint32_t)texture.width;rec.cpu0=texture.height;
-   rec.cpu1=texture.surface?IOSurfaceGetID(texture.surface):0;rec.tid2=(uint32_t)a.texture.sampleCount;tracePush(rec);
+   rec.cpu1=texture.surface?IOSurfaceGetID(texture.surface):0;rec.tid2=texSamples;tracePush(rec);
   }
   if(freezeWallpaperOn() && attachmentIndex<8) {
    auto output=[&](NBTexture *written) {
@@ -5983,7 +6191,7 @@ static char kUserDictionaryKey;
      self.wallpaperOutput=written;
    };
    if(out.store==MTLStoreActionStore || out.store==MTLStoreActionStoreAndMultisampleResolve)
-    output(out.texture==texture.handle?texture:(NBTexture *)a.resolveTexture);
+    output(out.texture==texHandle?texture:(NBTexture *)a.resolveTexture);
    if(out.resolve_texture || resolveCopies.size()>copiesBefore)output((NBTexture *)a.resolveTexture);
   }
   return true;
@@ -5996,7 +6204,9 @@ static char kUserDictionaryKey;
  if(!attachment(d.depthAttachment,pass.depth) || !attachment(d.stencilAttachment,pass.stencil)){[self refuse:@"foreign depth/stencil attachment"];return nil;}
  pass.depth.clear[0]=d.depthAttachment.clearDepth;pass.stencil.clear[0]=d.stencilAttachment.clearStencil;
  pass.depth.resolve_filter=d.depthAttachment.depthResolveFilter;pass.stencil.resolve_filter=d.stencilAttachment.stencilResolveFilter;
- pass.width=d.renderTargetWidth;pass.height=d.renderTargetHeight;pass.array_length=d.renderTargetArrayLength;pass.samples=singleSample() && d.defaultRasterSampleCount?1:d.defaultRasterSampleCount;
+ pass.width=d.renderTargetWidth;pass.height=d.renderTargetHeight;pass.array_length=d.renderTargetArrayLength;
+ pass.samples=singleSample() && d.defaultRasterSampleCount?1:(msaaCap && d.defaultRasterSampleCount==4?msaaCap:d.defaultRasterSampleCount);
+ if(!actualPassSamples)actualPassSamples=(uint32_t)pass.samples;
  pass.tile_width=d.tileWidth;pass.tile_height=d.tileHeight;pass.imageblock_sample_length=d.imageblockSampleLength;pass.threadgroup_memory_length=d.threadgroupMemoryLength;
  if(d.visibilityResultBuffer) {
   if(![(id)d.visibilityResultBuffer isKindOfClass:[NBBuffer class]]){[self refuse:@"foreign visibility result buffer"];return nil;}
@@ -6007,16 +6217,18 @@ static char kUserDictionaryKey;
   if(![(id)d.rasterizationRateMap isKindOfClass:[NBRasterizationRateMap class]]){[self refuse:@"foreign rasterization rate map"];return nil;}
   [self own:d.rasterizationRateMap];
   pass.rate_map=[(NBRasterizationRateMap *)d.rasterizationRateMap handle];
+  _hasRateMap=YES;
  }
  NmbCommandBuffer *handle=_handle;
  id<MTLRenderCommandEncoder> made=[self encoder:[NBRenderEncoder new] make:^{return nmb_render_encoder_new(handle,&pass);} what:@"renderCommandEncoder"];
  if(made) {
   ((NBRenderEncoder *)made).resolveCopies=std::move(resolveCopies);
+  ((NBRenderEncoder *)made)->_passSamples=actualPassSamples;
   if(gDrawTraceArmed.load(std::memory_order_relaxed))((NBRenderEncoder *)made).tracePass=[d copy];
   id<MTLTexture> t0=d.colorAttachments[0].texture;
   {
    // tileWidth and tileHeight: the descriptor's, or Metal's default for the pass's samples (32, and 16 at 4 samples).
-   const NSUInteger samples=t0?t0.sampleCount:(NSUInteger)pass.samples;
+   const NSUInteger samples=actualPassSamples?(NSUInteger)actualPassSamples:(t0?t0.sampleCount:(NSUInteger)pass.samples);
    const uint32_t fallback=samples>=4?16:32;
    ((NBRenderEncoder *)made)->_tileW=d.tileWidth?(uint32_t)d.tileWidth:fallback;
    ((NBRenderEncoder *)made)->_tileH=d.tileHeight?(uint32_t)d.tileHeight:fallback;
@@ -6094,6 +6306,18 @@ static char kUserDictionaryKey;
 }
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {[self event:event value:value signal:true];}
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {[self event:event value:value signal:false];}
+// Atomically bump IOSurface seeds at most once (either in didSchedule when KMD SubmitSurface
+// enforces cross-ring RB1->RB0 write-before-read ordering, or in finish on GPU completion).
+- (void)bumpWrittenSurfaceSeeds {
+ if(!scanoutSeedBumpOn() || self.failedLocally)return;
+ NSSet *toBump=nil;
+ @synchronized(self) {
+  if(_seedBumped || !_writtenSurfaces.count)return;
+  _seedBumped=YES;
+  toBump=[_writtenSurfaces copy];
+ }
+ scanoutSeedBump(toBump);
+}
 // The runtime has submitted the work. Deliver scheduling without waiting for GPU completion.
 - (void)didSchedule {
  {
@@ -6116,9 +6340,13 @@ static char kUserDictionaryKey;
  // deadlock checks. The queue's completionQueue routes completed handlers only.
  if(kernelGate) {
   [self waitKernelAccepted];
-  /* Do NOT bump IOSurface seed or set _seedBumped in -didSchedule: waitKernelAccepted only
-   * guarantees the IB entered the kernel FIFO, not GPU completion (especially with 2-ring HW
-   * preemption where RB0 can preempt RB1). -finish bumps the seed once the GPU fence retires. */
+  if(!rotKGateDeclined)_scheduledAtUs.store(nowUs(),std::memory_order_release);
+  if(_kmdSurfaceSync && !rotKGateDeclined) {
+   /* KMD SubmitSurface (ABI 26/27) already registered the RB1 write hazard fence in the kernel
+    * FIFO. kIOSurfaceLockAvoidSync only increments the seed counter without touching pixels, so
+    * bumping here lets waitUntilScheduled return without blocking on GPU completion. */
+   [self bumpWrittenSurfaceSeeds];
+  }
  }
  run();
 }
@@ -6166,10 +6394,14 @@ static char kUserDictionaryKey;
   }
  }
  // A command admitted by the frontend can still fail before its GPU write completes.
- if(scanoutSeedBumpOn() && !self.failedLocally && _writtenSurfaces.count && !_seedBumped &&
-    nmb_command_buffer_status(_handle)==MTLCommandBufferStatusCompleted) {
-  _seedBumped=YES;
-  scanoutSeedBump(_writtenSurfaces);
+ const bool completed=!self.failedLocally && nmb_command_buffer_status(_handle)==MTLCommandBufferStatusCompleted;
+ if(completed) {
+  [self bumpWrittenSurfaceSeeds];
+  const uint64_t schedUs=_scheduledAtUs.load(std::memory_order_acquire);
+  if(!isRenderServer() && _writtenSurfaceCount>0 && schedUs>0) {
+   const uint64_t tDone=nowUs();
+   recordSurfaceProducerExec(tDone,tDone>=schedUs?(tDone-schedUs):0);
+  }
  }
  // At this point GPU execution and IOSurface publication are complete. Do
  // not make a scheduling waiter queue behind resource pruning or arbitrary
@@ -6227,8 +6459,8 @@ static char kUserDictionaryKey;
  // Actual GPU completion (or a local refusal that never submitted) is the
  // release point. A retained completed command must not pin every old frame.
  frontStage(traceNumber,self.commitIndex,10);
- @synchronized(self){_openEncoder=nil;}
- [_surfaces removeAllObjects];[_writtenSurfaces removeAllObjects];[self disown];
+ @synchronized(self){_openEncoder=nil;[_surfaces removeAllObjects];[_writtenSurfaces removeAllObjects];}
+ [self disown];
  self.wallpaperOutput=nil;
  @synchronized(gInFlight){[gInFlight removeObject:self];}
  noteIdleCacheActivity();armIdleCacheTrim();
@@ -6386,10 +6618,21 @@ static char kUserDictionaryKey;
   const bool capture=appIndex && range.first && appIndex>=range.first && appIndex<(uint64_t)range.first+range.second;
   if(capture && dumpAtPassEnd()){self.dumpAppIndex=appIndex;dumpReadback(self,appIndex);}
   frontStage(traceNumber,self.commitIndex,6);
+  _writtenSurfaceCount=(uint32_t)_writtenSurfaces.count;
   kernelGate=(earlyEligible ? _surfaces.count : _writtenSurfaces.count) && kernelGateOn() && nativeScanoutPending() && nmb_command_buffer_track_scanout_submission(_handle);
+  // When KMD SubmitSurface (ABI 26/27) is active and every written IOSurface has a verified
+  // global ID (<= 16 tracked surfaces, no rate-map split, and kernelGate ensures the
+  // SubmitSurface ioctl reached KMD before didSchedule returns), cross-ring RB1->RB0
+  // write-before-read ordering is enforced in KMD. Gate waitUntilScheduled pipelining to
+  // light/normal (<= 8.5 ms) non-msaaCapped surface producers and bump seeds in didSchedule;
+  // heavy producers and msaaCapped passes preserve the synchronous _surfaceReady wait.
+  const bool kmdSurfaceSync=!isRenderServer() && _writtenSurfaces.count && kernelGate && !_hasRateMap &&
+   !_hasMsaaCappedPass && !heavySurfaceProducer(nowUs()) &&
+   nativeSurfaceSyncEnabled() && writtenSurfacesKmdSynced(_writtenSurfaces,_surfaces);
+  _kmdSurfaceSync=kmdSurfaceSync;
   // Encoding is drained before any state-reading wait. Install this group
   // before the runtime can call finish, and keep it for the CB's lifetime.
-  if(!isRenderServer() && _writtenSurfaces.count) {
+  if(!isRenderServer() && _writtenSurfaces.count && !kmdSurfaceSync) {
    _surfaceReady=dispatch_group_create();dispatch_group_enter(_surfaceReady);
   }
   if(nmb_command_buffer_on_completed(_handle,completed,context) &&
@@ -6478,11 +6721,12 @@ static NativeScanoutPending nativeScanoutPending() {
  encodeDrain();
  const uint64_t began=nowUs();
  /* Cross-ring RB1->RB0 synchronization for CAMetalLayer.presentsWithTransaction=YES clients:
-  * Under 2-ring HW preemption, RB0 (backboardd) can preempt RB1 (wallpaper/UI clients) immediately
-  * after [cb waitUntilScheduled] -> [drawable present] commits CATransaction. Waiting for GPU
-  * completion + IOSurface publication (flushSurfaces + scanoutSeedBump) whenever a non-render-server
-  * command buffer wrote IOSurfaces guarantees backboardd never composites unwritten pixels or a stale seed.
-  * The stable readiness group avoids reading a set that finish is concurrently clearing. */
+  * When KMD SubmitSurface (ABI 26/27) is NOT active or a written IOSurface lacks a verified
+  * global ID (id==0), _surfaceReady is installed in -submit and we wait for full GPU completion +
+  * IOSurface publication so RB0 (backboardd) never composites unwritten pixels or a stale seed.
+  * When KMD SubmitSurface IS active with verified global IOSurface IDs, _surfaceReady is nil,
+  * -didSchedule waits for kernelGate (SubmitSurface in KMD FIFO) + bumps the seed, and this call
+  * waits only for scheduling so CPU frame N+1 pipelines over GPU frame N. */
  dispatch_group_t ready=_surfaceReady;
  if(ready && !self.failedLocally) {
   if(nmb_command_buffer_wait(_handle,0)!=0) {
@@ -6498,7 +6742,7 @@ static NativeScanoutPending nativeScanoutPending() {
   gTimeWaitScheduled.add(began);
   if(rotDiagOn()) {
    const uint64_t waited=nowUs()-began;
-   kernelLine("rwus#%u w%u sync=1 wsf%u",self.commitIndex,(unsigned)waited,(unsigned)_writtenSurfaces.count);
+   kernelLine("rwus#%u w%u sync=1 wsf%u",self.commitIndex,(unsigned)waited,_writtenSurfaceCount);
   }
   return;
  }
@@ -6507,6 +6751,15 @@ static NativeScanoutPending nativeScanoutPending() {
  }
  const uint32_t cpuStart=traceWanted()?threadCpuUs():0;
  dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
+ if(_kmdSurfaceSync && rotKGateDeclined && !self.failedLocally) {
+  // Rare 50 ms kernelGate timeout fallback: wait for GPU completion before presenting.
+  if(nmb_command_buffer_wait(_handle,0)!=0) {
+   gWaitTimeouts++;
+   NBLOG(@"native-metal: waitUntilScheduled(kgate-fallback) wait failed (status %llu)",(unsigned long long)nmb_command_buffer_status(_handle));
+  } else if(nmb_command_buffer_status(_handle)==MTLCommandBufferStatusCompleted) {
+   [self bumpWrittenSurfaceSeeds];
+  }
+ }
  if(traceWanted()) {
   TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
   rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
@@ -6514,8 +6767,8 @@ static NativeScanoutPending nativeScanoutPending() {
  gTimeWaitScheduled.add(began);
  if(rotDiagOn() && !isRenderServer()) {
   const uint64_t waited=nowUs()-began;
-  if(_writtenSurfaces.count || waited>=5000)
-   kernelLine("rwus#%u w%u kg%d dec%d wsf%u",self.commitIndex,(unsigned)waited,kernelGate?1:0,rotKGateDeclined?1:0,(unsigned)_writtenSurfaces.count);
+  if(_writtenSurfaceCount || waited>=5000)
+   kernelLine("rwus#%u w%u kg%d dec%d wsf%u",self.commitIndex,(unsigned)waited,kernelGate?1:0,rotKGateDeclined?1:0,_writtenSurfaceCount);
  }
 }
 @end
@@ -7564,6 +7817,83 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
  return true;
 }
 
+static NmbRenderPipeline *buildCappedRenderPipeline(id descriptor,MTLPipelineOption options,uint32_t samples) {
+ if(!descriptor || !samples)return nullptr;
+ NSError *err=nil;
+ if([descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]]) {
+  MTLRenderPipelineDescriptor *d=(MTLRenderPipelineDescriptor *)descriptor;
+  auto *p=new NBRenderDescriptor();
+  if(!renderDescriptor(d,p,&err)){delete p;return nullptr;}
+  p->samples=samples;
+  std::vector<NmbBinaryArchive *> archives;
+  if(!pipelineArchives(d.binaryArchives,archives,&err)){delete p;return nullptr;}
+  const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
+  const uint64_t began=nowUs();
+  NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);
+  gTimePipeline.add(began);
+  delete p;
+  if(!handle) {
+   static std::atomic<int> told{0};
+   if(told.fetch_add(1)<16)NBLOG(@"native-metal: %ux MSAA render pipeline variant refused (frag %@): %@",samples,d.fragmentFunction.name,lastError());
+  }
+  return handle;
+ }
+ if([descriptor isKindOfClass:[MTLMeshRenderPipelineDescriptor class]]) {
+  MTLMeshRenderPipelineDescriptor *d=(MTLMeshRenderPipelineDescriptor *)descriptor;
+  auto *p=new NBMeshDescriptor();
+  if(!meshDescriptor(d,p,&err)){delete p;return nullptr;}
+  p->samples=samples;
+  std::vector<NmbBinaryArchive *> archives;
+  if(!pipelineArchives(d.binaryArchives,archives,&err)){delete p;return nullptr;}
+  const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
+  const uint64_t began=nowUs();
+  NmbRenderPipeline *handle=nmb_mesh_pipeline_new(gDevice,p,&creation);
+  gTimePipeline.add(began);
+  delete p;
+  if(!handle) {
+   static std::atomic<int> told{0};
+   if(told.fetch_add(1)<16)NBLOG(@"native-metal: %ux MSAA mesh pipeline variant refused: %@",samples,lastError());
+  }
+  return handle;
+ }
+ if([descriptor isKindOfClass:[MTLTileRenderPipelineDescriptor class]]) {
+  MTLTileRenderPipelineDescriptor *d=(MTLTileRenderPipelineDescriptor *)descriptor;
+  NBFunction *tile=[(id)d.tileFunction isKindOfClass:[NBFunction class]]?(NBFunction *)d.tileFunction:nil;
+  if(!tile)return nullptr;
+  NmbTilePipelineDescriptor p={};
+  p.tile=tile.handle;
+  for(unsigned i=0;i<8;i++)p.formats[i]=d.colorAttachments[i].pixelFormat;
+  p.samples=samples;
+  p.threadgroup_matches_tile=d.threadgroupSizeMatchesTileSize;
+  p.max_threads=d.maxTotalThreadsPerThreadgroup;
+  p.max_call_stack_depth=d.maxCallStackDepth;
+  p.adding_binary_functions=d.supportAddingBinaryFunctions;
+  for(unsigned i=0;i<31;i++)p.mutability[i]=d.tileBuffers[i].mutability;
+  std::vector<NmbFunction *> linkedStore,privateStore,binaryStore;
+  std::vector<NmbDynamicLibrary *> preloadedStore;
+  MTLLinkedFunctions *linked=d.linkedFunctions;
+  if(!linkedHandles(linked.functions,linkedStore) || !linkedHandles(linked.privateFunctions,privateStore) ||
+     !linkedHandles(linked.binaryFunctions,binaryStore))return nullptr;
+  if(!dynamicLibraryHandles(d.preloadedLibraries,preloadedStore))return nullptr;
+  p.linked=linkedStore.data();p.linked_count=linkedStore.size();
+  p.private_linked=privateStore.data();p.private_linked_count=privateStore.size();
+  p.binary_linked=binaryStore.data();p.binary_linked_count=binaryStore.size();
+  p.preloaded=preloadedStore.data();p.preloaded_count=preloadedStore.size();
+  std::vector<NmbBinaryArchive *> archives;
+  if(!pipelineArchives(d.binaryArchives,archives,&err))return nullptr;
+  const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
+  const uint64_t began=nowUs();
+  NmbRenderPipeline *handle=nmb_tile_pipeline_new(gDevice,&p,&creation);
+  gTimePipeline.add(began);
+  if(!handle) {
+   static std::atomic<int> told{0};
+   if(told.fetch_add(1)<16)NBLOG(@"native-metal: %ux MSAA tile pipeline variant refused: %@",samples,lastError());
+  }
+  return handle;
+ }
+ return nullptr;
+}
+
 // The target's own _MTLDevice method that writes stitching graphs as the DAG text Metal's compiler reads (the base class of the device).
 @protocol NBOriginalStitching
 - (NSString *)newDagStringWithGraphs:(NSArray<MTLFunctionStitchingGraph *> *)graphs;
@@ -7805,6 +8135,16 @@ static uint64_t sandboxSafePhysicalMemory() {
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
  TimedScope timing{gTimeAlloc,"newTex",d?(uint64_t)d.width*d.height:0};   // the FG rows
  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
+ const NmbTextureDescriptor requestedDescriptor=descriptor;
+ const bool msaaCapped=isGiantMemoryless4xDescriptor(descriptor);
+ if(msaaCapped) {
+  const uint32_t cap=largeMsaaCap();
+  descriptor.samples=cap;
+  if(cap==1u) {
+   if(descriptor.type==MTLTextureType2DMultisample)descriptor.type=MTLTextureType2D;
+   if(descriptor.type==MTLTextureType2DMultisampleArray)descriptor.type=MTLTextureType2DArray;
+  }
+ }
  NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);
  if(gLogTextures && textureLogTurn())
   GLOG(@"native-metal: texture-log %llu texture %llux%llu fmt %llu type %llu levels %llu usage %llx options %llx %s",
@@ -7813,6 +8153,7 @@ static uint64_t sandboxSafePhysicalMemory() {
         (unsigned long long)descriptor.usage,(unsigned long long)descriptor.options,handle?"made":"REFUSED");
  if(!handle){NBLOG(@"native-metal: texture (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());return nil;}
  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+ if(msaaCapped)[texture configureCappedMsaa:requestedDescriptor];
  if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
  return (id<MTLTexture>)texture;
 }
@@ -8254,6 +8595,9 @@ static NSData *stitchBitcode(NBFunction *function,NSString **why) {
   return nil;
  }
  NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;state.stateFormat=(uint32_t)d.colorAttachments[0].pixelFormat;
+ const uint32_t builtSamples=(uint32_t)(singleSample()?1:(d.rasterSampleCount?:1));
+ state.rasterSamples=builtSamples;
+ if(const uint32_t cap=largeMsaaCap();cap && builtSamples==4)[state configureCappedMsaa:cap options:options descriptor:d];
  state.glClip=d.vertexFunction && objc_getAssociatedObject(d.vertexFunction,sel_registerName("nbGLESIRBlob"))!=nil;gPipelines++;if(error)*error=nil;
  if(!isRenderServer() && gDrawTraceArmed.load(std::memory_order_relaxed)){std::array<uint32_t,31> strides{};state.traceInfo=pipelineTraceInfo(d,strides);state.traceStrides=strides;}
  if(dumpRange().first)state.dumpInfo=renderDumpInfo(d);
@@ -8304,6 +8648,9 @@ static NSData *stitchBitcode(NBFunction *function,NSString **why) {
   return nil;
  }
  NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;state.stateFormat=(uint32_t)d.colorAttachments[0].pixelFormat;
+ const uint32_t builtSamples=(uint32_t)(singleSample()?1:(d.rasterSampleCount?:1));
+ state.rasterSamples=builtSamples;
+ if(const uint32_t cap=largeMsaaCap();cap && builtSamples==4)[state configureCappedMsaa:cap options:options descriptor:d];
  gPipelines++;gTilePipelines++;if(error)*error=nil;
  return (id<MTLRenderPipelineState>)state;
 }
@@ -8339,6 +8686,9 @@ static NSData *stitchBitcode(NBFunction *function,NSString **why) {
   return nil;
  }
  NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;state.label=d.label;state.stateFormat=(uint32_t)d.colorAttachments[0].pixelFormat;
+ const uint32_t builtSamples=(uint32_t)(singleSample()?1:(d.rasterSampleCount?:1));
+ state.rasterSamples=builtSamples;
+ if(const uint32_t cap=largeMsaaCap();cap && builtSamples==4)[state configureCappedMsaa:cap options:options descriptor:d];
  gPipelines++;if(error)*error=nil;
  return (id<MTLRenderPipelineState>)state;
 }

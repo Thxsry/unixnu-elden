@@ -44,6 +44,7 @@ extern "C" {
 #include "SensorsSsc.h"
 #include "ShengAdsp.h"
 void adreno830_dcvs_orient_change(void);
+void elden_cpugov_note_orient(void) __attribute__((weak_import));
 
 extern const char *elden_gpu_system_root_get(void);
 extern void elden_bind_ncc0(unsigned core);
@@ -1691,8 +1692,9 @@ static void sensorsMainThread(void *arg, wait_result_t)
                 {
                     const unsigned ori = snsClassifyOrient(fixed[0], fixed[1]);
                     if (ori != rotLastOrient || accelOv != rotLastOv) {
-                        if (ori != 0u && rotLastOrient != 99u && ori != rotLastOrient) {
+                        if (ori != 0u && ori != rotLastOrient && (rotLastOrient != 99u || loggedAccel > 0u)) {
                             adreno830_dcvs_orient_change();
+                            if (&elden_cpugov_note_orient) elden_cpugov_note_orient();
                         }
                         if (st->rotDiag) {
                             printf("ELDEN-ROT-SNS: t=%llu orient=%u->%u q16=(%d,%d,%d) ov=0 a_us=%u g_us=%u\n",
@@ -1748,8 +1750,9 @@ static void sensorsMainThread(void *arg, wait_result_t)
                 }
                 const unsigned ori = snsClassifyOrient(fx, fy);
                 if (ori != rotLastOrient || rotLastOv != accelOvNow) {
-                    if (ori != 0u && rotLastOrient != 99u && ori != rotLastOrient) {
+                    if (ori != 0u && ori != rotLastOrient) {
                         adreno830_dcvs_orient_change();
+                        if (&elden_cpugov_note_orient) elden_cpugov_note_orient();
                     }
                     if (st->rotDiag) {
                         printf("ELDEN-ROT-SNS: t=%llu orient=%u->%u q16=(%d,%d,%d) ov=1 mg=(%d,%d,%d) a_us=%u g_us=%u\n",

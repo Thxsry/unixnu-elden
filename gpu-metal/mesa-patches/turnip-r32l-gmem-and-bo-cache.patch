@@ -114,9 +114,9 @@ index cbb9fef..a9edf72 100644
 -       * non-compositor clients/extensions cap at 24 MiB so 4-6 concurrent PosterBoard extensions
 -       * never cross XNU's 512 MB Jetsam high watermark. */
 -      const int64_t default_mb = darwin_is_compositor() ? 224 : 24;
-+       * non-compositor clients/extensions keep 96 MiB so two 40 MiB pooled client blocks (used by
-+       * 13-16 MiB Liquid Glass clock textures across rotation & slider frames) stay warm without eviction. */
-+      const int64_t default_mb = darwin_is_compositor() ? 224 : 96;
++       * non-compositor clients/extensions keep 48 MiB so one 40 MiB pooled client block stays warm
++       * across rotation & slider frames without starving concurrent PosterBoard extensions. */
++      const int64_t default_mb = darwin_is_compositor() ? 224 : 48;
        budget = (uint64_t)debug_get_num_option("TU_DARWIN_BO_CACHE_MB", default_mb) << 20;
     });
     return budget;
@@ -134,7 +134,7 @@ index cbb9fef..a9edf72 100644
        return;
     retire->cache_cleaned_s = now;
 -   const uint64_t ttl = darwin_is_compositor() ? 120u : 3u;
-+   const uint64_t ttl = darwin_is_compositor() ? 120u : 15u;
++   const uint64_t ttl = darwin_is_compositor() ? 120u : 5u;
     for (unsigned i = retire->cache_count; i-- > 0;) {
        if (now - retire->cache[i].freed_s > ttl) {
           if (!darwin_cache_queue_evict_locked(retire, i))

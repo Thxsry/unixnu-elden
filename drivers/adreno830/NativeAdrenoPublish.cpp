@@ -28,6 +28,7 @@
 #include <kern/task.h>
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoPublish.h"
+#include "NativeAdrenoPacing.h"
 #include "NativeAdrenoGpuContext.h"
 #include "NativeAdrenoSync.h"
 #include "NativeGOPFlipWire.h"
@@ -1055,20 +1056,21 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
      * full 250ms contention + 400-900ms heavy-pacing isolation. */
     const bool focal_ui=!high_prio && isInteractiveClient(gpu_role,false);
     /* Ring-locked policy snapshot: recent 4-sample window + 500 ms expiry (no lifetime peak branding).
-     * - Proven-light non-focal UI helpers (4 recent samples <=4 ms, EMA <=2.5 ms, e.g. thumbnail builders)
-     *   get an 8 ms discretionary wait ceiling while staying on RB1 with bounded depth & cross-ring ordering.
-     * - Super-heavy focal clients (>9 ms EMA or >=2 of last 4 samples >=14 ms) keep 48 ms rotation / 550 ms scroll ceilings.
-     * - Normal focal UI clients keep a 16 ms ceiling with zero heavy pacing. */
+     * - Light non-focal UI helpers get an 8 ms discretionary wait ceiling while staying on RB1
+     *   with bounded depth & cross-ring ordering.
+     * - Super-heavy focal clients (>12.8 ms EMA or >=2 of last 4 samples >=13.4 ms) get a 90 ms
+     *   rotation ceiling (matching 64 ms orient cadence) and 140/180 ms scroll ceilings.
+     * - Normal focal UI clients keep a 32 ms rotation / 16 ms steady ceiling with zero heavy pacing. */
     const NativeAdrenoSubmit::ClientPolicy policy=g.submit
         ?g.submit->clientPolicySnapshot(client_id_,submit_began)
         :NativeAdrenoSubmit::ClientPolicy{};
     const bool super_heavy_focal=focal_ui && policy.super_heavy;
-    const bool light_non_focal=!focal_ui && policy.proven_light;
+    const bool light_non_focal=!focal_ui && policy.light_non_focal;
+    const bool hi_animating=policy.hi_animating;
     const bool orient_active=adreno830_dcvs_orient_active()!=0u;
     const bool touch_protect=!orient_active && (adreno830_dcvs_touch_active()!=0u);
-    const uint64_t throttle_limit_us=!focal_ui
-        ?(light_non_focal?8000u:(touch_protect?380000u:(orient_active?120000u:160000u)))
-        :(super_heavy_focal?(orient_active?48000u:550000u):16000u);
+    const uint64_t throttle_limit_us=NativeAdrenoPacing::throttleLimitUs(
+        focal_ui,super_heavy_focal,light_non_focal,orient_active,hi_animating,touch_protect);
     uint32_t retry_wait_us=0;
     const IOReturn status=NativeAdrenoSubmitWithRetry(
         [&](uint32_t *retry_fence)->IOReturn {
@@ -1448,6 +1450,23 @@ IOReturn AGXDeviceUserClient::importBo(const void *input,size_t input_size,void 
     if(!status)memcpy(output,&reply,sizeof(reply));
     return status;
 }
+static IOService *cachedSurfaceRoot()
+{
+    static IOService *gSurfaceRoot=nullptr;
+    IOService *root=__atomic_load_n(&gSurfaceRoot,__ATOMIC_ACQUIRE);
+    if(root)return root;
+    OSDictionary *match=IOService::serviceMatching("IOSurfaceRoot");
+    if(!match)return nullptr;
+    IOService *found=IOService::copyMatchingService(match);
+    match->release();
+    if(!found)return nullptr;
+    IOService *expected=nullptr;
+    if(!__atomic_compare_exchange_n(&gSurfaceRoot,&expected,found,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+        found->release();
+        return expected;
+    }
+    return found;
+}
 IOReturn AGXDeviceUserClient::associateBoSurface(const void *input,size_t input_size,size_t output_size)
 {
     noteCall(NativeAdrenoMethodBoAssociateSurface);
@@ -1458,13 +1477,9 @@ IOReturn AGXDeviceUserClient::associateBoSurface(const void *input,size_t input_
     if(kernel_)return kIOReturnUnsupported;
     const task_t task=current_task();
     if(!lock_ || !task || task==kernel_task)return kIOReturnNotReady;
-    OSDictionary *match=IOService::serviceMatching("IOSurfaceRoot");
-    if(!match)return kIOReturnNoMemory;
-    IOService *root=IOService::copyMatchingService(match);
-    match->release();
+    IOService *root=cachedSurfaceRoot();
     if(!root)return kIOReturnNotReady;
     OSObject *surface=native_legacy_surface_lookup(root,request.surface_id,task);
-    root->release();
     if(!surface)return kIOReturnNotPermitted;
     IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
     IOReturn status=memory?memory->prepare():kIOReturnNotReady;

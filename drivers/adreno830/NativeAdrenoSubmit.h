@@ -144,6 +144,7 @@ class NativeAdrenoSubmit final {
     IOReturn (*write_table_)(void *,uint64_t)=nullptr;
     void *table_cookie_=nullptr;
     bool attached_=false,poisoned_=false,halted_=false,hi_anim_active_=false;
+    uint8_t hi_anim_streak_=0;
     volatile uint32_t high_prio_waiters_=0;
     volatile uint32_t last_high_fence_=0;
     uint64_t last_high_submit_us_=0;
@@ -179,8 +180,10 @@ class NativeAdrenoSubmit final {
     uint32_t oldestHeavyRb1FenceLocked(uint64_t now_us=0,uint32_t *unfinished_count=nullptr) const;
     bool hasUnfinishedJobLocked() const;
     static void expireClientSamples(ClientPacing &client,uint64_t now_us);
+    bool hiAnimatingLocked(uint64_t eff_now_us) const;
     bool isSuperHeavyLocked(const ClientPacing &cp,uint64_t now_us) const;
     bool isProvenLightLocked(const ClientPacing &cp,uint64_t max_ema_us,uint64_t max_recent_us) const;
+    bool isLightNonFocalLocked(const ClientPacing &cp,uint64_t now_us) const;
     void updateClientEmaLocked(uint32_t range,uint32_t context,uint64_t dur_us,uint64_t now_us);
     bool vmOutstandingLocked(const NativeAdrenoVm *vm) const;
     size_t outstandingLocked() const;
@@ -221,6 +224,8 @@ public:
     struct ClientPolicy {
         bool super_heavy=false;
         bool proven_light=false;
+        bool light_non_focal=false;
+        bool hi_animating=false;
     };
     ClientPolicy clientPolicySnapshot(uint32_t range,uint64_t now_us=0) const;
     bool clientIsSuperHeavy(uint32_t range) const {return clientPolicySnapshot(range).super_heavy;}

@@ -16,7 +16,19 @@ int main() {
     static_assert(prevHeavyActive(20000,1000,6999000));
     static_assert(!prevHeavyActive(20000,1000,7001000));
     static_assert(!prevHeavyActive(20000,1000,10001000));
+    static_assert(kPrevHeavyThresholdUs==12800u);
+    static_assert(throttleLimitUs(true,true,false,true,true,false)==90000u);
+    static_assert(throttleLimitUs(true,true,false,true,false,false)==90000u);
+    static_assert(throttleLimitUs(true,false,false,true,true,false)==32000u);
+    static_assert(throttleLimitUs(true,false,false,false,true,false)==16000u);
+    static_assert(throttleLimitUs(true,true,false,false,true,true)==180000u);
+    static_assert(throttleLimitUs(true,true,false,false,true,false)==140000u);
+    static_assert(throttleLimitUs(true,true,false,false,false,true)==16000u);
+    static_assert(throttleLimitUs(false,false,true,true,true,true)==8000u);
+    static_assert(throttleLimitUs(false,false,false,true,true,true)==120000u);
+    static_assert(throttleLimitUs(false,false,false,false,true,true)==200000u);
+    static_assert(throttleLimitUs(false,false,false,false,true,false)==160000u);
     assert(prevHeavyActive(16000,100000,5100000));
     assert(!prevHeavyActive(16000,100000,7000000));
-    std::puts("PASS: GPU sample 500 ms expiry and 10 s decayed prev_heavy_us fresh_wake guard");
+    std::puts("PASS: GPU sample 500 ms expiry, 10 s decayed prev_heavy_us (>12.8 ms) and throttle_limit_us policy");
 }
