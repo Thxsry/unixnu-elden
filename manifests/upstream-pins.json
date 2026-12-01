@@ -41,7 +41,7 @@
       "url": "https://github.com/UniXNU/metal2vulkan.git",
       "commit": "46e7cc96a284150bdf19b4a6a7890b0a8bc0ef71",
       "v2_upstream_commit": "87a869f7fc4b73265d4812c40d8cccb6a83c7b17",
-      "local_delta": "gpu-metal/adreno-metal/bridge/patches/0065..0117 (51 patches)"
+      "local_delta": "gpu-metal/adreno-metal/bridge/patches/0065..0117, 0122..0125 (55 patches)"
     },
     "Mesa": {
       "url": "https://gitlab.freedesktop.org/mesa/mesa",

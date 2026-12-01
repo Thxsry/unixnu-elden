@@ -1,0 +1,2330 @@
+diff --git a/crates/metal2vulkan-runtime/src/argument_table.rs b/crates/metal2vulkan-runtime/src/argument_table.rs
+index f42f673..f9dd5ec 100644
+--- a/crates/metal2vulkan-runtime/src/argument_table.rs
++++ b/crates/metal2vulkan-runtime/src/argument_table.rs
+@@ -852,6 +852,11 @@ impl ArgumentTable {
+         self.stamp
+     }
+ 
++    /// The texture currently bound at Metal texture slot `index`, if any.
++    pub(super) fn texture(&self, index: u32) -> Option<&Texture> {
++        self.textures.get(&index)
++    }
++
+     /// A call that may change the slots of `class` at `indices` (before its checks: a refused one
+     /// may have changed nothing, which a reader then reads again): a fresh stamp, and the slots
+     /// noted ([`Changes`]). A call that binds each slot as it is bound already ([`binds_as`])
+diff --git a/crates/metal2vulkan-runtime/src/compute.rs b/crates/metal2vulkan-runtime/src/compute.rs
+index 79f9703..d28382a 100644
+--- a/crates/metal2vulkan-runtime/src/compute.rs
++++ b/crates/metal2vulkan-runtime/src/compute.rs
+@@ -108,8 +108,8 @@ use metal2vulkan::bind::{
+     ImageblockSize, StageInRegion, UseTarget,
+ };
+ use metal2vulkan::error::{BindError, RuntimeDriverDefect};
+-use metal2vulkan::metal::{BarrierScope, DispatchType, RenderStages, ResourceUsage};
+-use metal2vulkan::pipeline::Stage;
++use metal2vulkan::metal::{BarrierScope, DispatchType, RenderStages, ResourceUsage, TextureType};
++use metal2vulkan::pipeline::{AffineImageWrite, Stage};
+ use std::borrow::Cow;
+ use std::cell::Cell;
+ use std::collections::BTreeMap;
+@@ -2719,6 +2719,61 @@ impl Instantiated {
+     }
+ }
+ 
++/// Clamp direct non-tile dispatches whose compiled kernel only writes direct 2D storage images
++/// at pure-affine coordinates in `gid` (`StageModule::affine_image_writes`).
++///
++/// Any invocation whose `gid` exceeds `max_valid` along X or Y would write strictly past the
++/// bound 2D texture extents on every `OpImageWrite`, which Vulkan discards. Leaving threadgroup
++/// counts at `ceil(max_valid / tg_size)` preserves whole-grid uniformity and never alters
++/// `threads_per_threadgroup` on surviving groups.
++fn clamp_affine_dispatch(
++    pipeline: &ComputePipelineState,
++    table: &ArgumentTable,
++    dispatch: Dispatch,
++) -> Dispatch {
++    let Some(writes) = pipeline.affine_image_writes() else {
++        return dispatch;
++    };
++    let extent_of = |slot| {
++        let tex = table.texture(slot)?;
++        if tex.texture_type() != TextureType::Type2D
++            || tex.sample_count() != 1
++            || tex.array_length() != 1
++            || tex.is_rotated()
++        {
++            return None;
++        }
++        Some((tex.width(), tex.height()))
++    };
++    match dispatch {
++        Dispatch::Threadgroups {
++            groups,
++            threads_per_group,
++        } => Dispatch::Threadgroups {
++            groups: AffineImageWrite::clamp_threadgroups(
++                writes,
++                groups,
++                threads_per_group,
++                extent_of,
++            ),
++            threads_per_group,
++        },
++        Dispatch::Threads {
++            threads,
++            threads_per_group,
++        } => Dispatch::Threads {
++            threads: AffineImageWrite::clamp_threads(
++                writes,
++                threads,
++                threads_per_group,
++                extent_of,
++            ),
++            threads_per_group,
++        },
++        other => other,
++    }
++}
++
+ /// Plan, bind, and record the dispatch of `counts` with `tables` into `core` (the module's steps
+ /// 2 to 4), for Metal's `call`: `Ok(false)`, recording nothing, where the GPU path does not take
+ /// an indirect dispatch (`indirect_dispatch.rs`); a direct one is always recorded or refused.
+@@ -2739,7 +2794,10 @@ fn record(
+ ) -> Result<bool, Error> {
+     let pipeline = tables.pipeline;
+     let (direct, gpu) = match counts {
+-        Counts::Direct(dispatch) => (Some(dispatch), None),
++        Counts::Direct(dispatch) => (
++            Some(clamp_affine_dispatch(pipeline, tables.table, dispatch)),
++            None,
++        ),
+         Counts::Flat(gpu) => (None, Some(gpu)),
+     };
+     // The live visible-function tables the pipeline state made: the encoder's, or an indirect
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/mod.rs b/crates/metal2vulkan-runtime/src/pipeline/mod.rs
+index 50969ad..88f5bf4 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline/mod.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/mod.rs
+@@ -1545,6 +1545,14 @@ impl ComputePipelineState {
+         !self.is_tile() && self.0.base.pipeline.stage.stats.inert
+     }
+ 
++    /// Pure-affine 2D `OpImageWrite` descriptors proven for a non-tile compute kernel, if any.
++    pub(super) fn affine_image_writes(&self) -> Option<&[metal2vulkan::pipeline::AffineImageWrite]> {
++        if self.is_tile() {
++            return None;
++        }
++        self.0.base.pipeline.stage.affine_image_writes.as_deref()
++    }
++
+     /// Whether the kernel reads texture handles from memory (its layout has a handle table): only
+     /// then does a dispatch reach a resident heap's textures.
+     pub(super) fn reads_texture_handles(&self) -> bool {
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 8897a7e..14a1145 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -7064,6 +7064,11 @@ impl Texture {
+         u64::from(self.0.record.samples)
+     }
+ 
++    /// Whether this texture presents a rotated backing (90/180/270 degrees).
++    pub(crate) fn is_rotated(&self) -> bool {
++        self.0.record.presented.rotation != 0
++    }
++
+     /// `usage`: a texture made with `Unknown` usage reports `ShaderRead | ShaderWrite |
+     /// RenderTarget | PixelFormatView`, as Metal does; a swizzled view keeps only `ShaderRead`
+     /// and `PixelFormatView` of its texture's.
+diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
+index 9735ad4..6d41531 100644
+--- a/crates/metal2vulkan/src/cache/codec.rs
++++ b/crates/metal2vulkan/src/cache/codec.rs
+@@ -33,9 +33,10 @@ use crate::metal;
+ use crate::metal::format::{ExtendedRange, WordAttachment, WordField};
+ use crate::metal::{CompareFunction, TextureWriteRoundingMode};
+ use crate::pipeline::artifact::{
+-    ComputePipeline, ComputePipelineMetalInfo, MeshPipelineMetalInfo, ModuleStats, PrecisionNote,
+-    Reconvergence, RenderPipeline, RuntimeDependency, SpecClause, SpecConstant, SpecTest,
+-    SpecializationLayout, SpecializedNote, StageModule, StrategyCensus, StrategyUse,
++    AffineImageWrite, ComputePipeline, ComputePipelineMetalInfo, MeshPipelineMetalInfo,
++    ModuleStats, PrecisionNote, Reconvergence, RenderPipeline, RuntimeDependency, SpecClause,
++    SpecConstant, SpecTest, SpecializationLayout, SpecializedNote, StageModule, StrategyCensus,
++    StrategyUse,
+ };
+ use crate::pipeline::descriptor::TessellationDescriptor;
+ use crate::pipeline::facts::{Mechanism, RuntimeFact, UniformViewChoice};
+@@ -1344,6 +1345,7 @@ codec_struct! {
+     FunctionArtifact {
+         key, module, interface, facts, subgroup, reconvergence, precision, strategies, blob,
+         requirements, variant_bits, profile, kernel, reflection, slot_writes, specialized, stats,
++        affine_image_writes,
+     }
+     StageReflection { bindings, attributes }
+     SlotWrite { name, parameter, binding_type, index, count, used, access, writes }
+@@ -1387,8 +1389,9 @@ codec_struct! {
+         stage, entry_point, spirv, specialization, required_subgroup_size, stage_flags,
+         reconvergence, precision_notes, strategies, constant_blob, rounded_colors,
+         specialized_notes, own_pixel_textures, snapshot_textures, snapshot_refusals, level_reads,
+-        private_bytes, stats,
++        private_bytes, stats, affine_image_writes,
+     }
++    AffineImageWrite { slot, kx, ky, cx_min, cy_min }
+     SpecializedNote { note, when }
+     SpecClause { all }
+     SpecTest { key, mask, bits, equal }
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 95b7303..c81ee17 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -71,7 +71,7 @@ pub const SEMANTICS_VERSION: u32 = 0x8000_0000 | 2142;
+ /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
+ /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
+ /// bumps it says what changed; this comment keeps no history.
+-pub const ARTIFACT_FORMAT_VERSION: u32 = 525;
++pub const ARTIFACT_FORMAT_VERSION: u32 = 526;
+ 
+ /// The version of what this crate's runtime does with a compiled pipeline: instantiating a binding
+ /// plan (`BindingPlan::instantiate_*`: descriptor ranges, push bytes, root, argument, and handle
+diff --git a/crates/metal2vulkan/src/library/compiled.rs b/crates/metal2vulkan/src/library/compiled.rs
+index 30aea87..e48a2c5 100644
+--- a/crates/metal2vulkan/src/library/compiled.rs
++++ b/crates/metal2vulkan/src/library/compiled.rs
+@@ -438,6 +438,9 @@ pub struct FunctionArtifact {
+     /// The notes of `precision` that hold only under some specializations, with their
+     /// conditions: what its linked stage states as `StageModule::specialized_notes`.
+     pub specialized: Vec<crate::pipeline::artifact::SpecializedNote>,
++    /// Pure-affine 2D storage-image writes proven by the finalize verifier
++    /// (`StageModule::affine_image_writes`).
++    pub affine_image_writes: Option<Vec<crate::pipeline::artifact::AffineImageWrite>>,
+ }
+ 
+ /// What a kernel's `ComputePipelineMetalInfo`, and an object or mesh function's
+diff --git a/crates/metal2vulkan/src/pipeline/api_tests.rs b/crates/metal2vulkan/src/pipeline/api_tests.rs
+index 9053423..db098b3 100644
+--- a/crates/metal2vulkan/src/pipeline/api_tests.rs
++++ b/crates/metal2vulkan/src/pipeline/api_tests.rs
+@@ -51,6 +51,7 @@ fn stage_module_bytes_are_little_endian_words() {
+         private_bytes: 0,
+         specialized_notes: Vec::new(),
+         stats: ModuleStats::default(),
++        affine_image_writes: None,
+     };
+     assert_eq!(
+         m.spirv_bytes(),
+@@ -121,6 +122,7 @@ fn a_stage_s_notes_under_a_specialization_are_its_held_clauses() {
+             },
+         ],
+         stats: ModuleStats::default(),
++        affine_image_writes: None,
+     };
+     let key = |values: &[(u32, u32)]| {
+         let mut k = SpecializationKey::new();
+diff --git a/crates/metal2vulkan/src/pipeline/artifact.rs b/crates/metal2vulkan/src/pipeline/artifact.rs
+index cde38c0..b503c4b 100644
+--- a/crates/metal2vulkan/src/pipeline/artifact.rs
++++ b/crates/metal2vulkan/src/pipeline/artifact.rs
+@@ -138,6 +138,10 @@ fn stage_footprint(stage: &StageModule) -> u64 {
+         + (stage.level_reads.iter())
+             .map(|reads| vector_bytes::<SampledLevels>(reads.sampled.capacity()))
+             .sum::<u64>()
++        + stage
++            .affine_image_writes
++            .as_ref()
++            .map_or(0, |writes| vector_bytes::<AffineImageWrite>(writes.capacity()))
+ }
+ 
+ /// A compiled compute pipeline.
+@@ -240,6 +244,174 @@ pub struct StageModule {
+     /// What [`spirv`](Self::spirv) contains: its functions, blocks, instructions, structured
+     /// constructs and loops.
+     pub stats: ModuleStats,
++    /// Pure-affine 2D storage-image writes proven by the finalize verifier
++    /// (`spirv::verify::effects::affine_image_writes`), when the stage is a loop-free, call-free
++    /// compute kernel whose only externally observable side effects are `OpImageWrite` calls to
++    /// direct 2D non-arrayed non-multisampled level-0 texture slots at affine coordinates
++    /// `(kx * gid.x + cx, ky * gid.y + cy)` and which does not observe grid dimensions.
++    /// `None` for any other stage or when analysis rejects the kernel.
++    pub affine_image_writes: Option<Vec<AffineImageWrite>>,
++}
++
++/// One proven pure-affine 2D storage-image write of a compute stage (`StageModule::affine_image_writes`).
++///
++/// Every write to Metal texture slot `slot` lands at `(kx * gid.x + cx, ky * gid.y + cy)` with
++/// `cx >= cx_min` and `cy >= cy_min`. A slope of 0 means that axis is not affine-bounded by this
++/// write.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
++#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
++pub struct AffineImageWrite {
++    pub slot: u32,
++    pub kx: u32,
++    pub ky: u32,
++    pub cx_min: i32,
++    pub cy_min: i32,
++}
++
++impl AffineImageWrite {
++    /// Maximum absolute constant offset `|c|` accepted by the affine verifier so that
++    /// `orig_threads * max_k + MAX_ABS_OFFSET <= i32::MAX` proves 32-bit non-wrapping for every
++    /// write offset, including offsets strictly larger than `c_min`.
++    pub const MAX_ABS_OFFSET: i32 = 1 << 24;
++
++    fn bounds<F>(
++        writes: &[AffineImageWrite],
++        mut extent_of: F,
++    ) -> Option<(Option<(u64, u64)>, Option<(u64, u64)>)>
++    where
++        F: FnMut(u32) -> Option<(u64, u64)>,
++    {
++        if writes.is_empty() {
++            return None;
++        }
++        let mut clamp_x = true;
++        let mut clamp_y = true;
++        let mut max_valid_x = 0u64;
++        let mut max_valid_y = 0u64;
++        let mut max_kx = 0u64;
++        let mut max_ky = 0u64;
++
++        for w in writes {
++            let (width, height) = extent_of(w.slot)?;
++            if w.kx == 0 {
++                clamp_x = false;
++            } else {
++                let rhs = i128::from(width) - i128::from(w.cx_min);
++                let valid = if rhs <= 0 {
++                    0u64
++                } else {
++                    let k = u128::from(w.kx);
++                    ((rhs as u128 + k - 1) / k).min(u128::from(u64::MAX)) as u64
++                };
++                max_valid_x = max_valid_x.max(valid);
++                max_kx = max_kx.max(u64::from(w.kx));
++            }
++            if w.ky == 0 {
++                clamp_y = false;
++            } else {
++                let rhs = i128::from(height) - i128::from(w.cy_min);
++                let valid = if rhs <= 0 {
++                    0u64
++                } else {
++                    let k = u128::from(w.ky);
++                    ((rhs as u128 + k - 1) / k).min(u128::from(u64::MAX)) as u64
++                };
++                max_valid_y = max_valid_y.max(valid);
++                max_ky = max_ky.max(u64::from(w.ky));
++            }
++        }
++
++        if !clamp_x && !clamp_y {
++            return None;
++        }
++        Some((
++            clamp_x.then_some((max_valid_x, max_kx)),
++            clamp_y.then_some((max_valid_y, max_ky)),
++        ))
++    }
++
++    fn safe_no_wrap(orig_threads: u64, max_k: u64) -> bool {
++        orig_threads
++            .saturating_mul(max_k)
++            .saturating_add(Self::MAX_ABS_OFFSET as u64)
++            <= i32::MAX as u64
++    }
++
++    /// Clamp a `Dispatch::Threadgroups` grid `[gx, gy, gz]` to the smallest threadgroup counts
++    /// covering every invocation whose affine `imageStore` coordinates can land in bounds.
++    pub fn clamp_threadgroups<F>(
++        writes: &[AffineImageWrite],
++        mut groups: [u32; 3],
++        threads_per_group: [u32; 3],
++        extent_of: F,
++    ) -> [u32; 3]
++    where
++        F: FnMut(u32) -> Option<(u64, u64)>,
++    {
++        let Some((bx, by)) = Self::bounds(writes, extent_of) else {
++            return groups;
++        };
++        if let Some((max_valid_x, max_kx)) = bx {
++            if groups[0] > 0 && threads_per_group[0] > 0 {
++                let tg = u64::from(threads_per_group[0]);
++                if Self::safe_no_wrap(u64::from(groups[0]) * tg, max_kx) {
++                    let need = max_valid_x.div_ceil(tg).min(u64::from(u32::MAX)) as u32;
++                    groups[0] = groups[0].min(need);
++                }
++            }
++        }
++        if let Some((max_valid_y, max_ky)) = by {
++            if groups[1] > 0 && threads_per_group[1] > 0 {
++                let tg = u64::from(threads_per_group[1]);
++                if Self::safe_no_wrap(u64::from(groups[1]) * tg, max_ky) {
++                    let need = max_valid_y.div_ceil(tg).min(u64::from(u32::MAX)) as u32;
++                    groups[1] = groups[1].min(need);
++                }
++            }
++        }
++        groups
++    }
++
++    /// Clamp a `Dispatch::Threads` grid `[tx, ty, tz]` to whole threadgroups covering every
++    /// invocation whose affine `imageStore` coordinates can land in bounds.
++    pub fn clamp_threads<F>(
++        writes: &[AffineImageWrite],
++        mut threads: [u32; 3],
++        threads_per_group: [u32; 3],
++        extent_of: F,
++    ) -> [u32; 3]
++    where
++        F: FnMut(u32) -> Option<(u64, u64)>,
++    {
++        let Some((bx, by)) = Self::bounds(writes, extent_of) else {
++            return threads;
++        };
++        if let Some((max_valid_x, max_kx)) = bx {
++            if threads[0] > 0 && threads_per_group[0] > 0 {
++                let tg = u64::from(threads_per_group[0]);
++                if Self::safe_no_wrap(u64::from(threads[0]), max_kx) {
++                    let need = max_valid_x
++                        .div_ceil(tg)
++                        .saturating_mul(tg)
++                        .min(u64::from(u32::MAX)) as u32;
++                    threads[0] = threads[0].min(need);
++                }
++            }
++        }
++        if let Some((max_valid_y, max_ky)) = by {
++            if threads[1] > 0 && threads_per_group[1] > 0 {
++                let tg = u64::from(threads_per_group[1]);
++                if Self::safe_no_wrap(u64::from(threads[1]), max_ky) {
++                    let need = max_valid_y
++                        .div_ceil(tg)
++                        .saturating_mul(tg)
++                        .min(u64::from(u32::MAX)) as u32;
++                    threads[1] = threads[1].min(need);
++                }
++            }
++        }
++        threads
++    }
+ }
+ 
+ impl StageModule {
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index 8a01dab..f0f2a2b 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -3119,7 +3119,7 @@ fn compile_bounded<K>(
+     }
+     // The fences are identities, which the analyses above would read as moves between lanes.
+     fences.apply(&mut module)?;
+-    let stats = crate::spirv::verify::verify(&module, p, m)?;
++    let (stats, affine_image_writes) = crate::spirv::verify::verify_stage(&module, p, m)?;
+     let kept = keep(&module);
+     let mut symbols =
+         crate::pipeline::link::contract::stage_symbols(&module, &plan.families.stage_io.interface)?;
+@@ -3333,6 +3333,7 @@ fn compile_bounded<K>(
+         reflection,
+         slot_writes,
+         specialized,
++        affine_image_writes,
+     });
+     Ok((artifact, plan, kept))
+ }
+diff --git a/crates/metal2vulkan/src/pipeline/compile/api.rs b/crates/metal2vulkan/src/pipeline/compile/api.rs
+index b38ff28..d985731 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/api.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/api.rs
+@@ -1850,6 +1850,7 @@ fn stage_module(c: &CompiledFunction, linked: &Linked, i: usize) -> Result<Stage
+         // Link resolves the module's symbols and adds no instruction, so the function's own
+         // counts are the stage's.
+         stats: a.stats,
++        affine_image_writes: a.affine_image_writes.clone(),
+     })
+ }
+ 
+diff --git a/crates/metal2vulkan/src/pipeline/link/band.rs b/crates/metal2vulkan/src/pipeline/link/band.rs
+index 9be11ab..63e841a 100644
+--- a/crates/metal2vulkan/src/pipeline/link/band.rs
++++ b/crates/metal2vulkan/src/pipeline/link/band.rs
+@@ -396,6 +396,7 @@ impl LineBand {
+                     level_reads: Vec::new(),
+                     private_bytes: 0,
+                     stats,
++                    affine_image_writes: None,
+                 },
+                 module.requirements,
+             ));
+diff --git a/crates/metal2vulkan/src/pipeline/link/geometry.rs b/crates/metal2vulkan/src/pipeline/link/geometry.rs
+index dbaed5f..e870121 100644
+--- a/crates/metal2vulkan/src/pipeline/link/geometry.rs
++++ b/crates/metal2vulkan/src/pipeline/link/geometry.rs
+@@ -537,6 +537,7 @@ impl GeometryStages {
+                     level_reads: Vec::new(),
+                     private_bytes: 0,
+                     stats,
++                    affine_image_writes: None,
+                 },
+                 requirements,
+             ));
+diff --git a/crates/metal2vulkan/src/pipeline/link/mesh.rs b/crates/metal2vulkan/src/pipeline/link/mesh.rs
+index 884914b..4519613 100644
+--- a/crates/metal2vulkan/src/pipeline/link/mesh.rs
++++ b/crates/metal2vulkan/src/pipeline/link/mesh.rs
+@@ -157,6 +157,7 @@ pub fn synthesized_stage(
+             level_reads: Vec::new(),
+             private_bytes: 0,
+             stats,
++            affine_image_writes: None,
+         },
+         module.requirements,
+     ))
+diff --git a/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs b/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs
+index 60db764..f124b00 100644
+--- a/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs
+@@ -397,6 +397,7 @@ pub fn synthesized_stages(
+                 level_reads: Vec::new(),
+                 private_bytes: 0,
+                 stats,
++                affine_image_writes: None,
+             },
+             module.requirements,
+         ));
+diff --git a/crates/metal2vulkan/src/pipeline/link/tests.rs b/crates/metal2vulkan/src/pipeline/link/tests.rs
+index b80522a..0d9e99e 100644
+--- a/crates/metal2vulkan/src/pipeline/link/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tests.rs
+@@ -175,6 +175,7 @@ pub(super) fn artifact(
+         reflection: None,
+         slot_writes: Vec::new(),
+         specialized: Vec::new(),
++        affine_image_writes: None,
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan/src/pipeline/mod.rs b/crates/metal2vulkan/src/pipeline/mod.rs
+index bcda305..f59f712 100644
+--- a/crates/metal2vulkan/src/pipeline/mod.rs
++++ b/crates/metal2vulkan/src/pipeline/mod.rs
+@@ -105,9 +105,10 @@ pub(crate) mod tile_map;
+ pub(crate) mod vertex;
+ 
+ pub use artifact::{
+-    ComputePipeline, ComputePipelineMetalInfo, EntryMath, MeshPipelineMetalInfo, ModuleStats,
+-    PrecisionNote, Reconvergence, RenderPipeline, RuntimeDependency, SpecClause, SpecConstant,
+-    SpecTest, SpecializationLayout, SpecializedNote, StageModule, StrategyCensus, StrategyUse,
++    AffineImageWrite, ComputePipeline, ComputePipelineMetalInfo, EntryMath, MeshPipelineMetalInfo,
++    ModuleStats, PrecisionNote, Reconvergence, RenderPipeline, RuntimeDependency, SpecClause,
++    SpecConstant, SpecTest, SpecializationLayout, SpecializedNote, StageModule, StrategyCensus,
++    StrategyUse,
+ };
+ pub use descriptor::{
+     ColorAttachmentDescriptor, ComputePipelineDescriptor, DynamicLibraries, FunctionDescriptor,
+diff --git a/crates/metal2vulkan/src/spirv/verify/effects.rs b/crates/metal2vulkan/src/spirv/verify/effects.rs
+index ae68a82..573b09a 100644
+--- a/crates/metal2vulkan/src/spirv/verify/effects.rs
++++ b/crates/metal2vulkan/src/spirv/verify/effects.rs
+@@ -1,28 +1,26 @@
+-//! Whether a finished module is inert
+-//! ([`ModuleStats::inert`](crate::pipeline::artifact::ModuleStats::inert)):
+-//! every invocation of it ends, and none leaves anything behind its workgroup.
++//! Side-effect classification of a finished [`TypedModule`]:
+ //!
+-//! An invocation ends where the module holds no loop: SPIR-V has no recursion (the verifier's
+-//! call-graph rule) and no backward edge but a loop's, so every path through every function is
+-//! finite. It leaves nothing behind where no instruction or terminator of the module, in any of its
+-//! functions, can:
++//! 1. Whether the module is inert
++//!    ([`ModuleStats::inert`](crate::pipeline::artifact::ModuleStats::inert)): every invocation ends
++//!    and leaves nothing behind its workgroup.
++//! 2. Pure-affine 2D `OpImageWrite` analysis
++//!    ([`StageModule::affine_image_writes`](crate::pipeline::artifact::StageModule::affine_image_writes)):
++//!    whether a loop-free, call-free compute kernel's only externally observable side effects are
++//!    `OpImageWrite` calls to direct non-arrayed, non-multisampled, level-0 2D storage texture
++//!    slots at coordinates affine in `GlobalInvocationId` (`kx * gid.x + cx`, `ky * gid.y + cy`),
++//!    without observing `NumWorkgroups` or grid size (`DispatchRegion[1]`).
+ //!
+-//! - store, write atomically or exchange through a pointer to memory other than `Function`,
+-//!   `Private` or `Workgroup` storage (an invocation's own and its workgroup's, which end with the
+-//!   workgroup), or through a pointer whose type is not one of those;
+-//! - write an image;
+-//! - emit an output of its stage, or change which of its outputs land: a mesh function's
+-//!   outputs, a geometry function's vertices and primitives, a task function's launch, a
+-//!   fragment's demotion, kill or termination;
+-//! - do anything the classification below does not name as reading or computing alone: an
+-//!   interlock and a ray query count as effects, so a module holding one is never inert.
+-//!
+-//! Every instruction and terminator form is named in an exhaustive `match`, so a form added to the
+-//! IR does not compile until it is classified here.
++//! Every instruction and terminator form is named in exhaustive `match`es so a form added to the IR
++//! does not compile until it is classified here.
+ 
+ use crate::budget::Meter;
+-use crate::spirv::ids::Value;
+-use crate::spirv::ir::{Inst, Merge, StorageClass, Terminator, Type, TypedModule};
++use crate::pipeline::artifact::AffineImageWrite;
++use crate::pipeline::sym::{Axis, PushField, ResourceKind, ResourceSlot, SpecKey, Stage};
++use crate::spirv::ids::{ConstId, GlobalId, TypeId, Value};
++use crate::spirv::ir::{
++    BinOp, ConstKind, Constant, ConvOp, Dim, ExecModel, GlobalKind, ImageType, ImageUsage, Inst,
++    Merge, StorageClass, Terminator, Type, TypedModule, UnOp, ValueOrigin,
++};
+ 
+ use super::VerifyError;
+ 
+@@ -131,3 +129,1147 @@ fn local(m: &TypedModule, ptr: Value) -> bool {
+         })
+     )
+ }
++
++/// Whether `ptr` points strictly into `Function`-storage (invocation-private stack) memory.
++fn function_local(m: &TypedModule, ptr: Value) -> bool {
++    let Ok(def) = m.value(ptr) else {
++        return false;
++    };
++    matches!(
++        m.types().get(def.ty),
++        Ok(Type::Pointer {
++            class: StorageClass::Function,
++            ..
++        })
++    )
++}
++
++/// Scalar abstract value tracked by [`affine_image_writes`].
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum ScalarAbs {
++    Const(i64),
++    /// `k * gid[axis] + c`, with `axis` in `0..3`, `k >= 1`, and `c` in `[c_min, c_max]`.
++    Affine {
++        axis: u8,
++        k: u32,
++        c_min: i64,
++        c_max: i64,
++    },
++    // Intermediates emitted by `lower::dispatch` when deriving `thread_position_in_grid`:
++    SpecMultiRegion,
++    LocalSizeSpec(u8),
++    RawRegionBase(u8),
++    RegionBase(u8),
++    PackedNominal,
++    PackedNominalShift(u8),
++    PackedNominalMask(u8),
++    NominalUnpacked(u8),
++    NominalSize(u8),
++    WorkgroupId(u8),
++    MetalGroup(u8),
++    GroupOrigin(u8),
++    SubgroupId,
++    SubgroupSize,
++    SubgroupLocalId,
++    SubgroupBase,
++    LinLocal,
++    LinDivSx,
++    LocalPos(u8),
++    Top,
++}
++
++impl ScalarAbs {
++    fn join(self, other: ScalarAbs) -> ScalarAbs {
++        if self == other {
++            return self;
++        }
++        match (self, other) {
++            (
++                ScalarAbs::Affine {
++                    axis: a1,
++                    k: k1,
++                    c_min: lo1,
++                    c_max: hi1,
++                },
++                ScalarAbs::Affine {
++                    axis: a2,
++                    k: k2,
++                    c_min: lo2,
++                    c_max: hi2,
++                },
++            ) if a1 == a2 && k1 == k2 => ScalarAbs::Affine {
++                axis: a1,
++                k: k1,
++                c_min: lo1.min(lo2),
++                c_max: hi1.max(hi2),
++            },
++            _ => ScalarAbs::Top,
++        }
++    }
++}
++
++/// Pointer abstract value (never escapes to image coordinates).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum PtrAbs {
++    GlobalInvocationId,
++    GlobalInvocationIdAxis(u8),
++    WorkgroupId,
++    WorkgroupIdAxis(u8),
++    LocalInvocationId,
++    LocalInvocationIdAxis(u8),
++    LocalInvocationIndex,
++    SubgroupId,
++    SubgroupSize,
++    SubgroupLocalId,
++    PushBlock,
++    DispatchRegion,
++    DispatchRegionWord0,
++    StorageImage2d(u32),
++    /// Reading through this pointer observes `NumWorkgroups` or `DispatchRegion[1]` (`threads_per_grid`).
++    ForbiddenGridSize,
++    Other,
++}
++
++/// Abstract value for every SSA value in the entry function.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum AbsVal {
++    Scalar(ScalarAbs),
++    Vec { len: u8, elems: [ScalarAbs; 4] },
++    DispatchRegion,
++    GlobalImage { slot: u32 },
++    Ptr(PtrAbs),
++    Top,
++}
++
++impl AbsVal {
++    fn vec3(a: ScalarAbs, b: ScalarAbs, c: ScalarAbs) -> AbsVal {
++        AbsVal::Vec {
++            len: 3,
++            elems: [a, b, c, ScalarAbs::Top],
++        }
++    }
++
++    fn vec4(a: ScalarAbs, b: ScalarAbs, c: ScalarAbs, d: ScalarAbs) -> AbsVal {
++        AbsVal::Vec {
++            len: 4,
++            elems: [a, b, c, d],
++        }
++    }
++
++    fn join(self, other: AbsVal) -> AbsVal {
++        if self == other {
++            return self;
++        }
++        match (self, other) {
++            (AbsVal::Scalar(a), AbsVal::Scalar(b)) => AbsVal::Scalar(a.join(b)),
++            (
++                AbsVal::Vec {
++                    len: l1,
++                    elems: e1,
++                },
++                AbsVal::Vec {
++                    len: l2,
++                    elems: e2,
++                },
++            ) if l1 == l2 => {
++                let mut elems = [ScalarAbs::Top; 4];
++                for i in 0..usize::from(l1) {
++                    elems[i] = e1[i].join(e2[i]);
++                }
++                AbsVal::Vec { len: l1, elems }
++            }
++            _ => AbsVal::Top,
++        }
++    }
++
++    fn lane(self, idx: usize) -> ScalarAbs {
++        match self {
++            AbsVal::Vec { len, elems } if idx < usize::from(len) => elems[idx],
++            _ => ScalarAbs::Top,
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug)]
++enum VarState {
++    Uninit,
++    Val(AbsVal),
++    Top,
++}
++
++fn axis_index(axis: Axis) -> u8 {
++    match axis {
++        Axis::X => 0,
++        Axis::Y => 1,
++        Axis::Z => 2,
++    }
++}
++
++fn eval_const(m: &TypedModule, id: ConstId) -> AbsVal {
++    let Ok(def) = m.consts().get(id) else {
++        return AbsVal::Top;
++    };
++    match &def.kind {
++        ConstKind::Spec {
++            key: SpecKey::MultiRegion,
++            ..
++        } => AbsVal::Scalar(ScalarAbs::SpecMultiRegion),
++        ConstKind::Spec {
++            key: SpecKey::LocalSize(axis),
++            ..
++        } => AbsVal::Scalar(ScalarAbs::LocalSizeSpec(axis_index(*axis))),
++        ConstKind::Plain(Constant::Scalar { ty, bits }) => match m.types().get(*ty) {
++            Ok(Type::Int { width: 32, .. }) => {
++                // LLVM/AIR lowers `x - c` as `add i32 x, -c`, emitted as `u32` two's complement.
++                AbsVal::Scalar(ScalarAbs::Const(i64::from(bits.0 as u32 as i32)))
++            }
++            Ok(Type::Int {
++                width: 64,
++                signed: true,
++            }) => AbsVal::Scalar(ScalarAbs::Const(bits.0 as i64)),
++            Ok(Type::Int {
++                width: 64,
++                signed: false,
++            }) => i64::try_from(bits.0).map_or(AbsVal::Top, |v| AbsVal::Scalar(ScalarAbs::Const(v))),
++            Ok(Type::Bool) => AbsVal::Scalar(ScalarAbs::Const(i64::from(bits.0 != 0))),
++            _ => AbsVal::Top,
++        },
++        ConstKind::Plain(Constant::Null { ty }) => match m.types().get(*ty) {
++            Ok(Type::Int {
++                width: 32 | 64, ..
++            })
++            | Ok(Type::Bool) => AbsVal::Scalar(ScalarAbs::Const(0)),
++            Ok(Type::Vector { elem, len }) if *len <= 4 => match m.types().get(*elem) {
++                Ok(Type::Int {
++                    width: 32 | 64, ..
++                })
++                | Ok(Type::Bool) => AbsVal::Vec {
++                    len: *len,
++                    elems: [ScalarAbs::Const(0); 4],
++                },
++                _ => AbsVal::Top,
++            },
++            _ => AbsVal::Top,
++        },
++        ConstKind::Plain(Constant::Composite { ty, parts }) => match m.types().get(*ty) {
++            Ok(Type::Vector { len, .. }) if *len <= 4 && parts.len() == usize::from(*len) => {
++                let mut elems = [ScalarAbs::Top; 4];
++                for (i, &part) in parts.iter().enumerate() {
++                    elems[i] = match eval_const(m, part) {
++                        AbsVal::Scalar(s) => s,
++                        _ => ScalarAbs::Top,
++                    };
++                }
++                AbsVal::Vec { len: *len, elems }
++            }
++            _ => AbsVal::Top,
++        },
++        _ => AbsVal::Top,
++    }
++}
++
++fn eval_global(m: &TypedModule, id: GlobalId) -> AbsVal {
++    let Some(g) = m.globals.get(id.index()) else {
++        return AbsVal::Top;
++    };
++    let ptr = match &g.kind {
++        GlobalKind::BuiltIn { builtin, .. } => match builtin {
++            crate::spv::BuiltIn::GlobalInvocationId => PtrAbs::GlobalInvocationId,
++            crate::spv::BuiltIn::WorkgroupId => PtrAbs::WorkgroupId,
++            crate::spv::BuiltIn::LocalInvocationId => PtrAbs::LocalInvocationId,
++            crate::spv::BuiltIn::LocalInvocationIndex => PtrAbs::LocalInvocationIndex,
++            crate::spv::BuiltIn::SubgroupId => PtrAbs::SubgroupId,
++            crate::spv::BuiltIn::SubgroupSize => PtrAbs::SubgroupSize,
++            crate::spv::BuiltIn::SubgroupLocalInvocationId => PtrAbs::SubgroupLocalId,
++            crate::spv::BuiltIn::NumWorkgroups => PtrAbs::ForbiddenGridSize,
++            _ => PtrAbs::Other,
++        },
++        GlobalKind::PushBlock => PtrAbs::PushBlock,
++        GlobalKind::Resource(ResourceSlot {
++            stage: Stage::Kernel,
++            kind: ResourceKind::Texture,
++            index,
++        }) => match m.types().get(g.pointee) {
++            // Only direct non-arrayed, non-multisampled, level-0 2D storage images.
++            // Level-view storage arrays have pointee `Type::Array { .. }` and are rejected here.
++            Ok(Type::Image(ImageType {
++                dim: Dim::D2,
++                arrayed: false,
++                multisampled: false,
++                usage: ImageUsage::Storage,
++                ..
++            })) => PtrAbs::StorageImage2d(*index),
++            _ => PtrAbs::Other,
++        },
++        _ => PtrAbs::Other,
++    };
++    AbsVal::Ptr(ptr)
++}
++
++fn checked_i32_bounds(lo: i64, hi: i64) -> Option<(i64, i64)> {
++    if lo < i64::from(i32::MIN) || hi > i64::from(i32::MAX) {
++        return None;
++    }
++    Some((lo, hi))
++}
++
++fn scale_affine(axis: u8, k: u32, c_min: i64, c_max: i64, factor: i64) -> ScalarAbs {
++    if factor == 0 {
++        return ScalarAbs::Const(0);
++    }
++    let Ok(m) = u32::try_from(factor) else {
++        return ScalarAbs::Top;
++    };
++    let Some(new_k) = k.checked_mul(m) else {
++        return ScalarAbs::Top;
++    };
++    let (Some(lo), Some(hi)) = (c_min.checked_mul(factor), c_max.checked_mul(factor)) else {
++        return ScalarAbs::Top;
++    };
++    match checked_i32_bounds(lo, hi) {
++        Some((lo, hi)) => ScalarAbs::Affine {
++            axis,
++            k: new_k,
++            c_min: lo,
++            c_max: hi,
++        },
++        None => ScalarAbs::Top,
++    }
++}
++
++fn eval_scalar_binary(op: BinOp, a: ScalarAbs, b: ScalarAbs) -> ScalarAbs {
++    use ScalarAbs as S;
++    match op {
++        BinOp::IAdd => match (a, b) {
++            (S::Const(x), S::Const(y)) => x
++                .checked_add(y)
++                .filter(|&v| v >= i64::from(i32::MIN) && v <= i64::from(i32::MAX))
++                .map_or(S::Top, S::Const),
++            (
++                S::Affine {
++                    axis,
++                    k,
++                    c_min,
++                    c_max,
++                },
++                S::Const(d),
++            )
++            | (
++                S::Const(d),
++                S::Affine {
++                    axis,
++                    k,
++                    c_min,
++                    c_max,
++                },
++            ) => match (c_min.checked_add(d), c_max.checked_add(d)) {
++                (Some(lo), Some(hi)) => checked_i32_bounds(lo, hi).map_or(S::Top, |(lo, hi)| {
++                    S::Affine {
++                        axis,
++                        k,
++                        c_min: lo,
++                        c_max: hi,
++                    }
++                }),
++                _ => S::Top,
++            },
++            (
++                S::Affine {
++                    axis: a1,
++                    k: k1,
++                    c_min: lo1,
++                    c_max: hi1,
++                },
++                S::Affine {
++                    axis: a2,
++                    k: k2,
++                    c_min: lo2,
++                    c_max: hi2,
++                },
++            ) if a1 == a2 => match (k1.checked_add(k2), lo1.checked_add(lo2), hi1.checked_add(hi2)) {
++                (Some(k), Some(lo), Some(hi)) => checked_i32_bounds(lo, hi).map_or(S::Top, |(lo, hi)| {
++                    S::Affine {
++                        axis: a1,
++                        k,
++                        c_min: lo,
++                        c_max: hi,
++                    }
++                }),
++                _ => S::Top,
++            },
++            (S::RegionBase(x), S::WorkgroupId(y)) | (S::WorkgroupId(x), S::RegionBase(y))
++                if x == y =>
++            {
++                S::MetalGroup(x)
++            }
++            (S::GroupOrigin(x), S::LocalPos(y)) | (S::LocalPos(x), S::GroupOrigin(y)) if x == y => {
++                S::Affine {
++                    axis: x,
++                    k: 1,
++                    c_min: 0,
++                    c_max: 0,
++                }
++            }
++            (S::SubgroupBase, S::SubgroupLocalId) | (S::SubgroupLocalId, S::SubgroupBase) => {
++                S::LinLocal
++            }
++            (S::PackedNominalMask(x), S::Const(1)) | (S::Const(1), S::PackedNominalMask(x)) => {
++                S::NominalUnpacked(x)
++            }
++            _ => S::Top,
++        },
++        BinOp::ISub => match (a, b) {
++            (S::Const(x), S::Const(y)) => x
++                .checked_sub(y)
++                .filter(|&v| v >= i64::from(i32::MIN) && v <= i64::from(i32::MAX))
++                .map_or(S::Top, S::Const),
++            (
++                S::Affine {
++                    axis,
++                    k,
++                    c_min,
++                    c_max,
++                },
++                S::Const(d),
++            ) => match (c_min.checked_sub(d), c_max.checked_sub(d)) {
++                (Some(lo), Some(hi)) => checked_i32_bounds(lo, hi).map_or(S::Top, |(lo, hi)| {
++                    S::Affine {
++                        axis,
++                        k,
++                        c_min: lo,
++                        c_max: hi,
++                    }
++                }),
++                _ => S::Top,
++            },
++            _ => S::Top,
++        },
++        BinOp::IMul => match (a, b) {
++            (S::Const(x), S::Const(y)) => x
++                .checked_mul(y)
++                .filter(|&v| v >= i64::from(i32::MIN) && v <= i64::from(i32::MAX))
++                .map_or(S::Top, S::Const),
++            (
++                S::Affine {
++                    axis,
++                    k,
++                    c_min,
++                    c_max,
++                },
++                S::Const(m),
++            )
++            | (
++                S::Const(m),
++                S::Affine {
++                    axis,
++                    k,
++                    c_min,
++                    c_max,
++                },
++            ) => scale_affine(axis, k, c_min, c_max, m),
++            (S::MetalGroup(x), S::NominalSize(y))
++            | (S::NominalSize(x), S::MetalGroup(y))
++            | (S::WorkgroupId(x), S::LocalSizeSpec(y))
++            | (S::LocalSizeSpec(x), S::WorkgroupId(y))
++                if x == y =>
++            {
++                S::GroupOrigin(x)
++            }
++            (S::SubgroupId, S::SubgroupSize) | (S::SubgroupSize, S::SubgroupId) => S::SubgroupBase,
++            _ => S::Top,
++        },
++        BinOp::ShiftLeftLogical => match (a, b) {
++            (S::Const(x), S::Const(s)) if (0..31).contains(&s) => x
++                .checked_shl(s as u32)
++                .filter(|&v| v >= i64::from(i32::MIN) && v <= i64::from(i32::MAX))
++                .map_or(S::Top, S::Const),
++            (
++                S::Affine {
++                    axis,
++                    k,
++                    c_min,
++                    c_max,
++                },
++                S::Const(s),
++            ) if (0..31).contains(&s) => scale_affine(axis, k, c_min, c_max, 1i64 << (s as u32)),
++            _ => S::Top,
++        },
++        BinOp::BitwiseOr => match (a, b) {
++            (S::Const(x), S::Const(y)) if x >= 0 && y >= 0 => S::Const(x | y),
++            (
++                S::Affine {
++                    axis,
++                    k,
++                    c_min,
++                    c_max,
++                },
++                S::Const(mask),
++            )
++            | (
++                S::Const(mask),
++                S::Affine {
++                    axis,
++                    k,
++                    c_min,
++                    c_max,
++                },
++            ) if mask >= 0 && c_min >= 0 => {
++                // In `k * gid`, the lowest `k.trailing_zeros()` bits are always 0.
++                let low_zero_mask = (1u64 << k.trailing_zeros()) - 1;
++                let mask_u = mask as u64;
++                if mask_u <= low_zero_mask {
++                    if c_min == c_max && ((c_min as u64) & mask_u) == 0 {
++                        // Exact bit-disjointness (e.g. `(gid << 1) | 1 == 2*gid + 1`).
++                        match c_min.checked_add(mask) {
++                            Some(c) if c <= i64::from(i32::MAX) => S::Affine {
++                                axis,
++                                k,
++                                c_min: c,
++                                c_max: c,
++                            },
++                            _ => S::Top,
++                        }
++                    } else {
++                        // Sound non-negative bound: `x <= (x | mask) <= x + mask`.
++                        match c_max.checked_add(mask) {
++                            Some(hi) if hi <= i64::from(i32::MAX) => S::Affine {
++                                axis,
++                                k,
++                                c_min,
++                                c_max: hi,
++                            },
++                            _ => S::Top,
++                        }
++                    }
++                } else {
++                    S::Top
++                }
++            }
++            _ => S::Top,
++        },
++        BinOp::ShiftRightLogical => match (a, b) {
++            (S::PackedNominal, S::Const(0)) => S::PackedNominalShift(0),
++            (S::PackedNominal, S::Const(10)) => S::PackedNominalShift(1),
++            (S::PackedNominal, S::Const(20)) => S::PackedNominalShift(2),
++            (S::Const(x), S::Const(s)) if x >= 0 && (0..32).contains(&s) => {
++                S::Const(((x as u32) >> (s as u32)) as i64)
++            }
++            _ => S::Top,
++        },
++        BinOp::BitwiseAnd => match (a, b) {
++            (S::PackedNominalShift(x), S::Const(0x3ff))
++            | (S::Const(0x3ff), S::PackedNominalShift(x)) => S::PackedNominalMask(x),
++            (S::Const(x), S::Const(y)) if x >= 0 && y >= 0 => S::Const(x & y),
++            _ => S::Top,
++        },
++        BinOp::UMod => match (a, b) {
++            (S::LinLocal, S::LocalSizeSpec(0)) => S::LocalPos(0),
++            (S::LinDivSx, S::LocalSizeSpec(1)) => S::LocalPos(1),
++            _ => S::Top,
++        },
++        BinOp::UDiv => match (a, b) {
++            (S::LinLocal, S::LocalSizeSpec(0)) => S::LinDivSx,
++            (S::LinDivSx, S::LocalSizeSpec(1)) => S::LocalPos(2),
++            _ => S::Top,
++        },
++        _ => S::Top,
++    }
++}
++
++fn eval_binary(op: BinOp, a: AbsVal, b: AbsVal) -> AbsVal {
++    match (a, b) {
++        (AbsVal::Scalar(x), AbsVal::Scalar(y)) => AbsVal::Scalar(eval_scalar_binary(op, x, y)),
++        (
++            AbsVal::Vec {
++                len: l1,
++                elems: e1,
++            },
++            AbsVal::Vec {
++                len: l2,
++                elems: e2,
++            },
++        ) if l1 == l2 => {
++            let mut elems = [ScalarAbs::Top; 4];
++            for i in 0..usize::from(l1) {
++                elems[i] = eval_scalar_binary(op, e1[i], e2[i]);
++            }
++            AbsVal::Vec { len: l1, elems }
++        }
++        _ => AbsVal::Top,
++    }
++}
++
++fn eval_select_scalar(cond: ScalarAbs, t: ScalarAbs, f: ScalarAbs) -> ScalarAbs {
++    if cond == ScalarAbs::SpecMultiRegion {
++        match (t, f) {
++            (ScalarAbs::RawRegionBase(a), ScalarAbs::Const(0)) => return ScalarAbs::RegionBase(a),
++            (ScalarAbs::NominalUnpacked(a), ScalarAbs::LocalSizeSpec(b)) if a == b => {
++                return ScalarAbs::NominalSize(a);
++            }
++            _ => {}
++        }
++    }
++    t.join(f)
++}
++
++fn eval_select(cond: AbsVal, t: AbsVal, f: AbsVal) -> AbsVal {
++    match (cond, t, f) {
++        (AbsVal::Scalar(c), AbsVal::Scalar(tv), AbsVal::Scalar(fv)) => {
++            AbsVal::Scalar(eval_select_scalar(c, tv, fv))
++        }
++        (
++            AbsVal::Scalar(c),
++            AbsVal::Vec {
++                len: l1,
++                elems: e1,
++            },
++            AbsVal::Vec {
++                len: l2,
++                elems: e2,
++            },
++        ) if l1 == l2 => {
++            let mut elems = [ScalarAbs::Top; 4];
++            for i in 0..usize::from(l1) {
++                elems[i] = eval_select_scalar(c, e1[i], e2[i]);
++            }
++            AbsVal::Vec { len: l1, elems }
++        }
++        (
++            AbsVal::Vec {
++                len: lc,
++                elems: ec,
++            },
++            AbsVal::Vec {
++                len: l1,
++                elems: e1,
++            },
++            AbsVal::Vec {
++                len: l2,
++                elems: e2,
++            },
++        ) if lc == l1 && l1 == l2 => {
++            let mut elems = [ScalarAbs::Top; 4];
++            for i in 0..usize::from(l1) {
++                elems[i] = eval_select_scalar(ec[i], e1[i], e2[i]);
++            }
++            AbsVal::Vec { len: l1, elems }
++        }
++        _ => t.join(f),
++    }
++}
++
++fn int_elem_width(m: &TypedModule, ty: TypeId) -> Option<u8> {
++    match m.types().get(ty).ok()? {
++        Type::Int { width, .. } => Some(*width),
++        Type::Vector { elem, .. } => match m.types().get(*elem).ok()? {
++            Type::Int { width, .. } => Some(*width),
++            _ => None,
++        },
++        _ => None,
++    }
++}
++
++fn push_member_field(m: &TypedModule, member_idx: i64) -> Option<PushField> {
++    let idx = u32::try_from(member_idx).ok()?;
++    m.push
++        .iter()
++        .find(|member| member.index == idx)
++        .map(|member| member.field)
++}
++
++/// Linear-time SSA affine abstract interpreter over a verified [`TypedModule`].
++///
++/// Returns `Ok(Some(writes))` (non-empty, deduplicated, sorted) when `m` is a loop-free, call-free
++/// compute kernel whose only externally observable writes are 2D level-0 `OpImageWrite` calls at
++/// affine coordinates in `gid`, with no grid-size (`NumWorkgroups`/`GridThreads`) observation,
++/// barriers, atomics, or non-`Function` memory stores. Returns `Ok(None)` otherwise.
++pub(super) fn affine_image_writes(
++    m: &TypedModule,
++    meter: &mut Meter,
++) -> Result<Option<Vec<AffineImageWrite>>, VerifyError> {
++    if m.entry.model != ExecModel::GLCompute || m.functions.len() != 1 || !m.loops.is_empty() {
++        return Ok(None);
++    }
++    let Some(func) = m.functions.get(m.entry.func.index()) else {
++        return Ok(None);
++    };
++
++    // Pass 1: find `Function` local variables whose address escapes via `AccessChain` (aliased).
++    let mut var_aliased = vec![false; m.vars.len()];
++    for &bid in &func.blocks {
++        let Some(block) = m.blocks.get(bid.index()) else {
++            return Ok(None);
++        };
++        meter.tick(
++            u32::try_from(block.insts.len())
++                .unwrap_or(u32::MAX)
++                .saturating_add(1),
++        )?;
++        if matches!(block.merge, Some(Merge::Loop { .. })) || !ends_inert(&block.term) {
++            return Ok(None);
++        }
++        for node in &block.insts {
++            if let Inst::AccessChain { base, .. } = &node.inst {
++                if let Ok(def) = m.value(*base) {
++                    if let ValueOrigin::Var(vid) = def.origin {
++                        if let Some(slot) = var_aliased.get_mut(vid.index()) {
++                            *slot = true;
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    // Initialize SSA value environment for constants, globals, and local var pointers.
++    let mut env = vec![AbsVal::Top; m.values.len()];
++    for (idx, def) in m.values.iter().enumerate() {
++        env[idx] = match def.origin {
++            ValueOrigin::Const(cid) => eval_const(m, cid),
++            ValueOrigin::Global(gid) => eval_global(m, gid),
++            _ => AbsVal::Top,
++        };
++    }
++    let mut var_state = vec![VarState::Uninit; m.vars.len()];
++    for (idx, var) in m.vars.iter().enumerate() {
++        if var_aliased[idx] {
++            var_state[idx] = VarState::Top;
++        } else if let Some(init) = var.init {
++            var_state[idx] = VarState::Val(eval_const(m, init));
++        }
++    }
++
++    let mut writes: Vec<AffineImageWrite> = Vec::new();
++
++    // Pass 2: abstract-interpret blocks in verified dominator-preorder layout (DAG, no loops).
++    for &bid in &func.blocks {
++        let Some(block) = m.blocks.get(bid.index()) else {
++            return Ok(None);
++        };
++        meter.tick(
++            u32::try_from(block.insts.len() + block.phis.len())
++                .unwrap_or(u32::MAX)
++                .saturating_add(1),
++        )?;
++
++        for phi in &block.phis {
++            let mut acc: Option<AbsVal> = None;
++            for &(inc, _) in &phi.incoming {
++                let v = env.get(inc.index()).copied().unwrap_or(AbsVal::Top);
++                acc = Some(match acc {
++                    Some(prev) => prev.join(v),
++                    None => v,
++                });
++            }
++            if let Some(slot) = env.get_mut(phi.result.index()) {
++                *slot = acc.unwrap_or(AbsVal::Top);
++            }
++        }
++
++        for node in &block.insts {
++            let result_val = match &node.inst {
++                // ---- Rejected side effects / synchronization / calls ----
++                Inst::Call { .. }
++                | Inst::ControlBarrier { .. }
++                | Inst::MemoryBarrier { .. }
++                | Inst::AtomicLoad { .. }
++                | Inst::AtomicStore { .. }
++                | Inst::Atomic { .. }
++                | Inst::AtomicCompareExchange { .. }
++                | Inst::BeginInterlock
++                | Inst::EndInterlock
++                | Inst::DemoteToHelperInvocation
++                | Inst::SetMeshOutputs { .. }
++                | Inst::EmitVertex
++                | Inst::EndPrimitive
++                | Inst::RayQuery(_)
++                | Inst::Group { .. } => return Ok(None),
++
++                Inst::Store { ptr, value, .. } => {
++                    if !function_local(m, *ptr) {
++                        return Ok(None);
++                    }
++                    if let Ok(def) = m.value(*ptr) {
++                        if let ValueOrigin::Var(vid) = def.origin {
++                            if let Some(st) = var_state.get_mut(vid.index()) {
++                                let v = env.get(value.index()).copied().unwrap_or(AbsVal::Top);
++                                *st = match *st {
++                                    VarState::Uninit => VarState::Val(v),
++                                    VarState::Val(prev) => VarState::Val(prev.join(v)),
++                                    VarState::Top => VarState::Top,
++                                };
++                            }
++                        }
++                    }
++                    AbsVal::Top
++                }
++
++                Inst::ImageWrite {
++                    image, coord, ops, ..
++                } => {
++                    if ops.lod.is_some() || ops.sample.is_some() {
++                        return Ok(None);
++                    }
++                    let AbsVal::GlobalImage { slot } =
++                        env.get(image.index()).copied().unwrap_or(AbsVal::Top)
++                    else {
++                        return Ok(None);
++                    };
++                    let AbsVal::Vec { len: 2, elems } =
++                        env.get(coord.index()).copied().unwrap_or(AbsVal::Top)
++                    else {
++                        return Ok(None);
++                    };
++                    let max_off = u64::from(AffineImageWrite::MAX_ABS_OFFSET as u32);
++                    let (kx, cx_min) = match elems[0] {
++                        ScalarAbs::Affine {
++                            axis: 0,
++                            k,
++                            c_min,
++                            c_max,
++                        } if k >= 1
++                            && c_min.unsigned_abs() <= max_off
++                            && c_max.unsigned_abs() <= max_off =>
++                        {
++                            (k, c_min as i32)
++                        }
++                        _ => (0, 0),
++                    };
++                    let (ky, cy_min) = match elems[1] {
++                        ScalarAbs::Affine {
++                            axis: 1,
++                            k,
++                            c_min,
++                            c_max,
++                        } if k >= 1
++                            && c_min.unsigned_abs() <= max_off
++                            && c_max.unsigned_abs() <= max_off =>
++                        {
++                            (k, c_min as i32)
++                        }
++                        _ => (0, 0),
++                    };
++                    if kx == 0 && ky == 0 {
++                        return Ok(None);
++                    }
++                    writes.push(AffineImageWrite {
++                        slot,
++                        kx,
++                        ky,
++                        cx_min,
++                        cy_min,
++                    });
++                    AbsVal::Top
++                }
++
++                Inst::AccessChain { base, indices, .. } => {
++                    let base_val = env.get(base.index()).copied().unwrap_or(AbsVal::Top);
++                    let idx0 = indices
++                        .first()
++                        .and_then(|v| match env.get(v.index()).copied() {
++                            Some(AbsVal::Scalar(ScalarAbs::Const(c))) => Some(c),
++                            _ => None,
++                        });
++                    let idx1 = indices
++                        .get(1)
++                        .and_then(|v| match env.get(v.index()).copied() {
++                            Some(AbsVal::Scalar(ScalarAbs::Const(c))) => Some(c),
++                            _ => None,
++                        });
++                    let ptr = match base_val {
++                        AbsVal::Ptr(PtrAbs::PushBlock) => match idx0.and_then(|i| push_member_field(m, i)) {
++                            Some(PushField::DispatchRegion) => match indices.len() {
++                                1 => PtrAbs::DispatchRegion,
++                                _ => match idx1 {
++                                    Some(0) => PtrAbs::DispatchRegionWord0,
++                                    _ => PtrAbs::ForbiddenGridSize,
++                                },
++                            },
++                            Some(PushField::ReplayRegionAddress) => PtrAbs::ForbiddenGridSize,
++                            _ => PtrAbs::Other,
++                        },
++                        AbsVal::Ptr(PtrAbs::DispatchRegion) => match idx0 {
++                            Some(0) => PtrAbs::DispatchRegionWord0,
++                            _ => PtrAbs::ForbiddenGridSize,
++                        },
++                        AbsVal::Ptr(PtrAbs::GlobalInvocationId) if indices.len() == 1 => match idx0 {
++                            Some(0..=2) => PtrAbs::GlobalInvocationIdAxis(idx0.unwrap() as u8),
++                            _ => PtrAbs::Other,
++                        },
++                        AbsVal::Ptr(PtrAbs::WorkgroupId) if indices.len() == 1 => match idx0 {
++                            Some(0..=2) => PtrAbs::WorkgroupIdAxis(idx0.unwrap() as u8),
++                            _ => PtrAbs::Other,
++                        },
++                        AbsVal::Ptr(PtrAbs::LocalInvocationId) if indices.len() == 1 => match idx0 {
++                            Some(0..=2) => PtrAbs::LocalInvocationIdAxis(idx0.unwrap() as u8),
++                            _ => PtrAbs::Other,
++                        },
++                        _ => PtrAbs::Other,
++                    };
++                    AbsVal::Ptr(ptr)
++                }
++
++                Inst::Load { ptr, .. } => {
++                    if let Ok(def) = m.value(*ptr) {
++                        if let ValueOrigin::Var(vid) = def.origin {
++                            match var_state.get(vid.index()).copied() {
++                                Some(VarState::Val(v)) => v,
++                                _ => AbsVal::Top,
++                            }
++                        } else {
++                            match env.get(ptr.index()).copied().unwrap_or(AbsVal::Top) {
++                                AbsVal::Ptr(PtrAbs::ForbiddenGridSize) => return Ok(None),
++                                AbsVal::Ptr(PtrAbs::GlobalInvocationId) => AbsVal::vec3(
++                                    ScalarAbs::Affine {
++                                        axis: 0,
++                                        k: 1,
++                                        c_min: 0,
++                                        c_max: 0,
++                                    },
++                                    ScalarAbs::Affine {
++                                        axis: 1,
++                                        k: 1,
++                                        c_min: 0,
++                                        c_max: 0,
++                                    },
++                                    ScalarAbs::Affine {
++                                        axis: 2,
++                                        k: 1,
++                                        c_min: 0,
++                                        c_max: 0,
++                                    },
++                                ),
++                                AbsVal::Ptr(PtrAbs::GlobalInvocationIdAxis(a)) => {
++                                    AbsVal::Scalar(ScalarAbs::Affine {
++                                        axis: a,
++                                        k: 1,
++                                        c_min: 0,
++                                        c_max: 0,
++                                    })
++                                }
++                                AbsVal::Ptr(PtrAbs::WorkgroupId) => AbsVal::vec3(
++                                    ScalarAbs::WorkgroupId(0),
++                                    ScalarAbs::WorkgroupId(1),
++                                    ScalarAbs::WorkgroupId(2),
++                                ),
++                                AbsVal::Ptr(PtrAbs::WorkgroupIdAxis(a)) => {
++                                    AbsVal::Scalar(ScalarAbs::WorkgroupId(a))
++                                }
++                                AbsVal::Ptr(PtrAbs::LocalInvocationId) => AbsVal::vec3(
++                                    ScalarAbs::LocalPos(0),
++                                    ScalarAbs::LocalPos(1),
++                                    ScalarAbs::LocalPos(2),
++                                ),
++                                AbsVal::Ptr(PtrAbs::LocalInvocationIdAxis(a)) => {
++                                    AbsVal::Scalar(ScalarAbs::LocalPos(a))
++                                }
++                                AbsVal::Ptr(PtrAbs::LocalInvocationIndex) => {
++                                    AbsVal::Scalar(ScalarAbs::LinLocal)
++                                }
++                                AbsVal::Ptr(PtrAbs::SubgroupId) => {
++                                    AbsVal::Scalar(ScalarAbs::SubgroupId)
++                                }
++                                AbsVal::Ptr(PtrAbs::SubgroupSize) => {
++                                    AbsVal::Scalar(ScalarAbs::SubgroupSize)
++                                }
++                                AbsVal::Ptr(PtrAbs::SubgroupLocalId) => {
++                                    AbsVal::Scalar(ScalarAbs::SubgroupLocalId)
++                                }
++                                AbsVal::Ptr(PtrAbs::DispatchRegion) => AbsVal::DispatchRegion,
++                                AbsVal::Ptr(PtrAbs::DispatchRegionWord0) => AbsVal::vec4(
++                                    ScalarAbs::RawRegionBase(0),
++                                    ScalarAbs::RawRegionBase(1),
++                                    ScalarAbs::RawRegionBase(2),
++                                    ScalarAbs::PackedNominal,
++                                ),
++                                AbsVal::Ptr(PtrAbs::StorageImage2d(slot)) => {
++                                    AbsVal::GlobalImage { slot }
++                                }
++                                _ => AbsVal::Top,
++                            }
++                        }
++                    } else {
++                        AbsVal::Top
++                    }
++                }
++
++                Inst::Unary {
++                    op: UnOp::CopyObject,
++                    a,
++                } => env.get(a.index()).copied().unwrap_or(AbsVal::Top),
++                Inst::Unary { .. } => AbsVal::Top,
++
++                Inst::Binary { op, a, b, .. } => eval_binary(
++                    *op,
++                    env.get(a.index()).copied().unwrap_or(AbsVal::Top),
++                    env.get(b.index()).copied().unwrap_or(AbsVal::Top),
++                ),
++
++                Inst::Select { cond, t, f } => eval_select(
++                    env.get(cond.index()).copied().unwrap_or(AbsVal::Top),
++                    env.get(t.index()).copied().unwrap_or(AbsVal::Top),
++                    env.get(f.index()).copied().unwrap_or(AbsVal::Top),
++                ),
++
++                Inst::Convert { op, a, .. } => match (op, node.result) {
++                    (ConvOp::Bitcast | ConvOp::UConvert | ConvOp::SConvert, Some(res)) => {
++                        let src_w = m.value(*a).ok().and_then(|d| int_elem_width(m, d.ty));
++                        let dst_w = m.value(res).ok().and_then(|d| int_elem_width(m, d.ty));
++                        // Preserve affine expressions only across non-narrowing (>= 32-bit) integer conversions.
++                        match (src_w, dst_w) {
++                            (Some(sw), Some(dw)) if sw >= 32 && dw >= 32 && (dw >= sw || *op == ConvOp::Bitcast && sw == dw) => {
++                                env.get(a.index()).copied().unwrap_or(AbsVal::Top)
++                            }
++                            _ => AbsVal::Top,
++                        }
++                    }
++                    _ => AbsVal::Top,
++                },
++
++                Inst::CompositeConstruct { parts } => {
++                    if parts.len() >= 2 && parts.len() <= 4 {
++                        let mut elems = [ScalarAbs::Top; 4];
++                        let mut all_scalar = true;
++                        for (i, &p) in parts.iter().enumerate() {
++                            match env.get(p.index()).copied().unwrap_or(AbsVal::Top) {
++                                AbsVal::Scalar(s) => elems[i] = s,
++                                _ => {
++                                    all_scalar = false;
++                                    break;
++                                }
++                            }
++                        }
++                        if all_scalar {
++                            AbsVal::Vec {
++                                len: parts.len() as u8,
++                                elems,
++                            }
++                        } else {
++                            AbsVal::Top
++                        }
++                    } else {
++                        AbsVal::Top
++                    }
++                }
++
++                Inst::CompositeExtract { composite, indices } => {
++                    let base = env.get(composite.index()).copied().unwrap_or(AbsVal::Top);
++                    match (base, indices.as_ref()) {
++                        (AbsVal::DispatchRegion, [0]) => AbsVal::vec4(
++                            ScalarAbs::RawRegionBase(0),
++                            ScalarAbs::RawRegionBase(1),
++                            ScalarAbs::RawRegionBase(2),
++                            ScalarAbs::PackedNominal,
++                        ),
++                        (AbsVal::DispatchRegion, [0, sub]) => match sub {
++                            0..=2 => AbsVal::Scalar(ScalarAbs::RawRegionBase(*sub as u8)),
++                            3 => AbsVal::Scalar(ScalarAbs::PackedNominal),
++                            _ => AbsVal::Top,
++                        },
++                        // Reading `DispatchRegion[1]` observes `threads_per_grid` or partial-group flags.
++                        (AbsVal::DispatchRegion, [1, ..]) => return Ok(None),
++                        (AbsVal::Vec { len, elems }, [idx])
++                            if usize::try_from(*idx).is_ok_and(|i| i < usize::from(len)) =>
++                        {
++                            AbsVal::Scalar(elems[*idx as usize])
++                        }
++                        _ => AbsVal::Top,
++                    }
++                }
++
++                Inst::CompositeInsert {
++                    object,
++                    composite,
++                    indices,
++                } => {
++                    let obj = env.get(object.index()).copied().unwrap_or(AbsVal::Top);
++                    let base = env.get(composite.index()).copied().unwrap_or(AbsVal::Top);
++                    match (base, obj, indices.as_ref()) {
++                        (AbsVal::Vec { len, mut elems }, AbsVal::Scalar(s), [idx])
++                            if usize::try_from(*idx).is_ok_and(|i| i < usize::from(len)) =>
++                        {
++                            elems[*idx as usize] = s;
++                            AbsVal::Vec { len, elems }
++                        }
++                        _ => AbsVal::Top,
++                    }
++                }
++
++                Inst::VectorShuffle { a, b, components } => {
++                    let va = env.get(a.index()).copied().unwrap_or(AbsVal::Top);
++                    let vb = env.get(b.index()).copied().unwrap_or(AbsVal::Top);
++                    let len_a = match m.value(*a).ok().and_then(|d| m.types().get(d.ty).ok()) {
++                        Some(Type::Vector { len, .. }) => usize::from(*len),
++                        _ => 0,
++                    };
++                    if len_a > 0 && components.len() >= 2 && components.len() <= 4 {
++                        let mut elems = [ScalarAbs::Top; 4];
++                        for (i, &c) in components.iter().enumerate() {
++                            let ci = c as usize;
++                            elems[i] = if ci < len_a {
++                                va.lane(ci)
++                            } else {
++                                vb.lane(ci - len_a)
++                            };
++                        }
++                        AbsVal::Vec {
++                            len: components.len() as u8,
++                            elems,
++                        }
++                    } else {
++                        AbsVal::Top
++                    }
++                }
++
++                // Pure / read-only instructions that leave externally visible state unchanged.
++                Inst::BitFieldInsert { .. }
++                | Inst::Fma { .. }
++                | Inst::BitFieldExtract { .. }
++                | Inst::VectorExtractDynamic { .. }
++                | Inst::VectorInsertDynamic { .. }
++                | Inst::Undef
++                | Inst::ArrayLength { .. }
++                | Inst::ImageTexelPointer { .. }
++                | Inst::SampledImage { .. }
++                | Inst::Image(_)
++                | Inst::ImageSample { .. }
++                | Inst::ImageFetch { .. }
++                | Inst::ImageGather { .. }
++                | Inst::ImageDrefGather { .. }
++                | Inst::ImageRead { .. }
++                | Inst::ImageSparseTexelsResident(_)
++                | Inst::ImageQuery { .. }
++                | Inst::ImageQueryLod { .. }
++                | Inst::Derivative { .. }
++                | Inst::Glsl { .. }
++                | Inst::IsHelperInvocation => AbsVal::Top,
++            };
++
++            if let Some(res) = node.result {
++                if let Some(slot) = env.get_mut(res.index()) {
++                    *slot = result_val;
++                }
++            }
++        }
++    }
++
++    if writes.is_empty() {
++        return Ok(None);
++    }
++
++    // Merge writes with identical `(slot, kx, ky)` by taking the minimum offset on each axis so
++    // `max_valid` covers all writes, then sort canonically.
++    writes.sort_unstable_by_key(|w| (w.slot, w.kx, w.ky, w.cx_min, w.cy_min));
++    let mut merged: Vec<AffineImageWrite> = Vec::with_capacity(writes.len());
++    for w in writes {
++        if let Some(last) = merged.last_mut() {
++            if last.slot == w.slot && last.kx == w.kx && last.ky == w.ky {
++                last.cx_min = last.cx_min.min(w.cx_min);
++                last.cy_min = last.cy_min.min(w.cy_min);
++                continue;
++            }
++        }
++        merged.push(w);
++    }
++    Ok(Some(merged))
++}
+diff --git a/crates/metal2vulkan/src/spirv/verify/mod.rs b/crates/metal2vulkan/src/spirv/verify/mod.rs
+index 093ae2a..b3f1d24 100644
+--- a/crates/metal2vulkan/src/spirv/verify/mod.rs
++++ b/crates/metal2vulkan/src/spirv/verify/mod.rs
+@@ -63,7 +63,7 @@ use std::fmt;
+ use crate::budget::Meter;
+ use crate::device::profile::DeviceProfile;
+ use crate::error::{Capability, Error, InternalError, InternalKind};
+-use crate::pipeline::artifact::ModuleStats;
++use crate::pipeline::artifact::{AffineImageWrite, ModuleStats};
+ use crate::spirv::error::{BuildError, Dangling};
+ use crate::spirv::ids::{BlockId, FuncId, GlobalId, Value};
+ use crate::spirv::ir::TypedModule;
+@@ -252,6 +252,28 @@ pub fn verify(
+     check(m, profile, meter).map_err(Error::from)
+ }
+ 
++/// [`verify`] plus the pure-affine 2D `OpImageWrite` analysis (`effects::affine_image_writes`)
++/// for compiled pipeline stages.
++pub fn verify_stage(
++    m: &TypedModule,
++    profile: &DeviceProfile,
++    meter: &mut Meter,
++) -> Result<(ModuleStats, Option<Vec<AffineImageWrite>>), Error> {
++    let stats = check(m, profile, meter).map_err(Error::from)?;
++    let affine = effects::affine_image_writes(m, meter).map_err(Error::from)?;
++    Ok((stats, affine))
++}
++
++/// Pure-affine 2D `OpImageWrite` analysis over an already-verified module (also exposed for unit tests).
++#[cfg(test)]
++pub fn check_affine_image_writes(
++    m: &TypedModule,
++    meter: &mut Meter,
++) -> Result<Option<Vec<AffineImageWrite>>, VerifyError> {
++    let _ = check_structure(m, meter)?;
++    effects::affine_image_writes(m, meter)
++}
++
+ /// [`verify`] with the typed failure.
+ pub fn check(
+     m: &TypedModule,
+diff --git a/crates/metal2vulkan/src/spirv/verify/tests.rs b/crates/metal2vulkan/src/spirv/verify/tests.rs
+index 497ac67..160551e 100644
+--- a/crates/metal2vulkan/src/spirv/verify/tests.rs
++++ b/crates/metal2vulkan/src/spirv/verify/tests.rs
+@@ -1090,3 +1090,558 @@ fn an_atomic_on_a_converted_address_is_not_a_place() {
+         Violation::AtomicNotPlace { ptr: bare, block }
+     );
+ }
++
++// ---- Pure-affine 2D `OpImageWrite` analysis ----
++
++fn storage_img_2d(
++    b: &mut ModuleBuilder,
++    f32_: TypeId,
++    slot: u32,
++    dim: crate::spirv::ir::Dim,
++    arrayed: bool,
++    multisampled: bool,
++) -> Value {
++    use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
++    use crate::spirv::ir::{ImageType, ImageUsage};
++    let img_ty = b
++        .ty(Type::Image(ImageType {
++            sampled_type: f32_,
++            dim,
++            depth: false,
++            arrayed,
++            multisampled,
++            usage: ImageUsage::Storage,
++            format: crate::spv::ImageFormat::Rgba32f,
++        }))
++        .expect("img_ty");
++    let g = b
++        .resource(
++            ResourceSlot {
++                stage: Stage::Kernel,
++                kind: ResourceKind::Texture,
++                index: slot,
++            },
++            StorageClass::UniformConstant,
++            img_ty,
++        )
++        .expect("img global");
++    b.global_value(g).expect("img val")
++}
++
++fn affine_kernel(
++    setup: impl FnOnce(&mut ModuleBuilder, Tys) -> Vec<Value>,
++    body: impl FnOnce(&mut FunctionBuilder<'_>, Tys, &[Value]),
++) -> TypedModule {
++    let mut b = ModuleBuilder::new();
++    let t = tys(&mut b);
++    let globals = setup(&mut b, t);
++    let mut f = b.function(t.void).expect("main");
++    body(&mut f, t, &globals);
++    f.ret(None).expect("ret");
++    let main = f.finish().expect("main");
++    b.entry(
++        ExecModel::GLCompute,
++        main,
++        vec![ExecMode::LocalSize { x: 8, y: 8, z: 1 }],
++    )
++    .expect("entry");
++    b.finalize().expect("finalize")
++}
++
++fn load_gid_xy(f: &mut FunctionBuilder<'_>, t: Tys) -> (Value, Value, TypeId) {
++    let uvec3 = f
++        .module()
++        .ty(Type::Vector {
++            elem: t.u32_,
++            len: 3,
++        })
++        .expect("uvec3");
++    let uvec2 = f
++        .module()
++        .ty(Type::Vector {
++            elem: t.u32_,
++            len: 2,
++        })
++        .expect("uvec2");
++    let g = f
++        .module()
++        .builtin(crate::spv::BuiltIn::GlobalInvocationId, IoDir::Input, uvec3)
++        .expect("gid");
++    let p = f.module().global_value(g).expect("gid ptr");
++    let gid = f.load(p, MemAccess::default()).expect("load gid");
++    let gx = f.composite_extract(gid, &[0]).expect("gx");
++    let gy = f.composite_extract(gid, &[1]).expect("gy");
++    (gx, gy, uvec2)
++}
++
++fn vec4_zero(f: &mut FunctionBuilder<'_>, t: Tys) -> Value {
++    let v4 = f
++        .module()
++        .ty(Type::Vector {
++            elem: t.f32_,
++            len: 4,
++        })
++        .expect("v4");
++    let c = f.module().constant(Constant::Null { ty: v4 }).expect("null");
++    f.module().const_value(c).expect("v4 zero")
++}
++
++#[test]
++fn affine_image_writes_handles_rgb_to_420f_and_bit_or() {
++    use crate::pipeline::artifact::AffineImageWrite;
++    use crate::spirv::ir::{Dim, ImageOperands, TexelMemory};
++
++    // Pattern 1: Y plane writes `(2*gid + {0,1})` via IMul/IAdd and `(gid << 1) | 1`,
++    // plus CbCr plane writes `(gid.x, gid.y)`.
++    let m = affine_kernel(
++        |b, t| {
++            vec![
++                storage_img_2d(b, t.f32_, 0, Dim::D2, false, false),
++                storage_img_2d(b, t.f32_, 1, Dim::D2, false, false),
++            ]
++        },
++        |f, t, imgs| {
++            let (gx, gy, uvec2) = load_gid_xy(f, t);
++            let texel = vec4_zero(f, t);
++            let img0 = f.load(imgs[0], MemAccess::default()).expect("img0");
++            let img1 = f.load(imgs[1], MemAccess::default()).expect("img1");
++            let one = konst(f, t.u32_, 1);
++            let two = konst(f, t.u32_, 2);
++            let x0 = f.binary(BinOp::IMul, gx, two).expect("2*x");
++            let y0 = f.binary(BinOp::ShiftLeftLogical, gy, one).expect("y<<1");
++            let x1 = f.binary(BinOp::BitwiseOr, x0, one).expect("(x<<1)|1");
++            let y1 = f.binary(BinOp::IAdd, y0, one).expect("2*y+1");
++            let c00 = f.composite_construct(uvec2, &[x0, y0]).expect("c00");
++            let c11 = f.composite_construct(uvec2, &[x1, y1]).expect("c11");
++            let c_uv = f.composite_construct(uvec2, &[gx, gy]).expect("c_uv");
++            f.write(img0, c00, texel, &ImageOperands::default(), TexelMemory::default())
++                .expect("w00");
++            f.write(img0, c11, texel, &ImageOperands::default(), TexelMemory::default())
++                .expect("w11");
++            f.write(img1, c_uv, texel, &ImageOperands::default(), TexelMemory::default())
++                .expect("wuv");
++        },
++    );
++    let writes = check_affine_image_writes(&m, &mut meter())
++        .expect("valid")
++        .expect("affine");
++    assert_eq!(
++        writes,
++        vec![
++            AffineImageWrite {
++                slot: 0,
++                kx: 2,
++                ky: 2,
++                cx_min: 0,
++                cy_min: 0,
++            },
++            AffineImageWrite {
++                slot: 1,
++                kx: 1,
++                ky: 1,
++                cx_min: 0,
++                cy_min: 0,
++            },
++        ]
++    );
++
++    // Pattern 2: `(gid << 1) | 1` alone gives exact `c_min = 1`.
++    let m_or = affine_kernel(
++        |b, t| vec![storage_img_2d(b, t.f32_, 3, Dim::D2, false, false)],
++        |f, t, imgs| {
++            let (gx, gy, uvec2) = load_gid_xy(f, t);
++            let texel = vec4_zero(f, t);
++            let img = f.load(imgs[0], MemAccess::default()).expect("img");
++            let one = konst(f, t.u32_, 1);
++            let sx = f.binary(BinOp::ShiftLeftLogical, gx, one).expect("sx");
++            let sy = f.binary(BinOp::ShiftLeftLogical, gy, one).expect("sy");
++            let ox = f.binary(BinOp::BitwiseOr, sx, one).expect("ox");
++            let oy = f.binary(BinOp::BitwiseOr, sy, one).expect("oy");
++            let c = f.composite_construct(uvec2, &[ox, oy]).expect("c");
++            f.write(img, c, texel, &ImageOperands::default(), TexelMemory::default())
++                .expect("w");
++        },
++    );
++    assert_eq!(
++        check_affine_image_writes(&m_or, &mut meter()).expect("valid"),
++        Some(vec![AffineImageWrite {
++            slot: 3,
++            kx: 2,
++            ky: 2,
++            cx_min: 1,
++            cy_min: 1,
++        }])
++    );
++}
++
++#[test]
++fn affine_image_writes_handles_signed_offsets_select_and_phi() {
++    use crate::pipeline::artifact::AffineImageWrite;
++    use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
++    use crate::spirv::ir::{Dim, ImageOperands, TexelMemory};
++
++    let m = affine_kernel(
++        |b, t| vec![storage_img_2d(b, t.f32_, 0, Dim::D2, false, false)],
++        |f, t, imgs| {
++            let (gx, gy, uvec2) = load_gid_xy(f, t);
++            let texel = vec4_zero(f, t);
++            let img = f.load(imgs[0], MemAccess::default()).expect("img");
++            let two = konst(f, t.u32_, 2);
++            let three = konst(f, t.u32_, 3);
++            let five = konst(f, t.u32_, 5);
++            let cond = f.binary(BinOp::ULessThan, gx, five).expect("cond");
++            // Select joining `gx - 2` and `gx + 3` -> `cx_min = -2`.
++            let xm = f.binary(BinOp::ISub, gx, two).expect("gx-2");
++            let xp = f.binary(BinOp::IAdd, gx, three).expect("gx+3");
++            let xsel = f.select(cond, xm, xp).expect("xsel");
++            // Phi joining `gy + 3` and `gy + 5` -> `cy_min = 3`.
++            let then_arm: ArmFn<'_, ()> = Box::new(move |fb, _| {
++                let v = fb.binary(BinOp::IAdd, gy, three)?;
++                Ok(ArmEnd::FallThrough(vec![v]))
++            });
++            let else_arm: ArmFn<'_, ()> = Box::new(move |fb, _| {
++                let v = fb.binary(BinOp::IAdd, gy, five)?;
++                Ok(ArmEnd::FallThrough(vec![v]))
++            });
++            let merged = f
++                .if_(&mut (), cond, then_arm, Some(else_arm))
++                .expect("if");
++            let c = f
++                .composite_construct(uvec2, &[xsel, merged.0[0]])
++                .expect("coord");
++            f.write(img, c, texel, &ImageOperands::default(), TexelMemory::default())
++                .expect("write");
++        },
++    );
++    assert_eq!(
++        check_affine_image_writes(&m, &mut meter()).expect("valid"),
++        Some(vec![AffineImageWrite {
++            slot: 0,
++            kx: 1,
++            ky: 1,
++            cx_min: -2,
++            cy_min: 3,
++        }])
++    );
++}
++
++#[test]
++fn affine_image_writes_handles_lowered_workgroup_local_pos() {
++    use crate::pipeline::artifact::AffineImageWrite;
++    use crate::pipeline::sym::{Axis, SpecKey};
++    use crate::spirv::ir::{ConstBits, Dim, ImageOperands, TexelMemory};
++
++    let m = affine_kernel(
++        |b, t| vec![storage_img_2d(b, t.f32_, 2, Dim::D2, false, false)],
++        |f, t, imgs| {
++            let uvec3 = f
++                .module()
++                .ty(Type::Vector {
++                    elem: t.u32_,
++                    len: 3,
++                })
++                .expect("uvec3");
++            let wg_g = f
++                .module()
++                .builtin(crate::spv::BuiltIn::WorkgroupId, IoDir::Input, uvec3)
++                .expect("wg");
++            let lid_g = f
++                .module()
++                .builtin(crate::spv::BuiltIn::LocalInvocationId, IoDir::Input, uvec3)
++                .expect("lid");
++            let wg_p = f.module().global_value(wg_g).expect("wg_p");
++            let lid_p = f.module().global_value(lid_g).expect("lid_p");
++            let wg = f.load(wg_p, MemAccess::default()).expect("wg");
++            let lid = f.load(lid_p, MemAccess::default()).expect("lid");
++            let sx = f
++                .module()
++                .spec(SpecKey::LocalSize(Axis::X), t.u32_, ConstBits(8))
++                .expect("sx");
++            let sy = f
++                .module()
++                .spec(SpecKey::LocalSize(Axis::Y), t.u32_, ConstBits(8))
++                .expect("sy");
++            let sz = f
++                .module()
++                .spec(SpecKey::LocalSize(Axis::Z), t.u32_, ConstBits(1))
++                .expect("sz");
++            let sxv = f.module().const_value(sx).expect("sxv");
++            let syv = f.module().const_value(sy).expect("syv");
++            let szv = f.module().const_value(sz).expect("szv");
++            let size3 = f
++                .composite_construct(uvec3, &[sxv, syv, szv])
++                .expect("size3");
++            let first = f.binary(BinOp::IMul, wg, size3).expect("wg*s");
++            let gid = f.binary(BinOp::IAdd, first, lid).expect("gid");
++            let xy = f.vector_shuffle(gid, gid, &[0, 1]).expect("xy");
++            let texel = vec4_zero(f, t);
++            let img = f.load(imgs[0], MemAccess::default()).expect("img");
++            f.write(img, xy, texel, &ImageOperands::default(), TexelMemory::default())
++                .expect("write");
++        },
++    );
++    assert_eq!(
++        check_affine_image_writes(&m, &mut meter()).expect("valid"),
++        Some(vec![AffineImageWrite {
++            slot: 2,
++            kx: 1,
++            ky: 1,
++            cx_min: 0,
++            cy_min: 0,
++        }])
++    );
++}
++
++#[test]
++fn affine_image_writes_rejects_unsafe_effects_and_non_2d_images() {
++    use crate::spirv::builder::constructs::{LoopFn, LoopSpec};
++    use crate::spirv::ir::{Dim, ImageOperands, MemoryOrder, Scope, Semantics, TexelMemory};
++
++    // 1. SSBO store rejected.
++    let m_ssbo = {
++        let mut b = ModuleBuilder::new();
++        let t = tys(&mut b);
++        let img_ptr = storage_img_2d(&mut b, t.f32_, 0, Dim::D2, false, false);
++        let buf = ssbo(&mut b, t.u32_);
++        let mut f = b.function(t.void).expect("main");
++        let (gx, gy, uvec2) = load_gid_xy(&mut f, t);
++        let texel = vec4_zero(&mut f, t);
++        let img = f.load(img_ptr, MemAccess::default()).expect("img");
++        let c = f.composite_construct(uvec2, &[gx, gy]).expect("c");
++        f.write(img, c, texel, &ImageOperands::default(), TexelMemory::default())
++            .expect("w");
++        let zero = konst(&mut f, t.u32_, 0);
++        store_at(&mut f, buf, t, zero, gx);
++        f.ret(None).expect("ret");
++        let main = f.finish().expect("main");
++        b.entry(
++            ExecModel::GLCompute,
++            main,
++            vec![ExecMode::LocalSize { x: 8, y: 8, z: 1 }],
++        )
++        .expect("entry");
++        b.finalize().expect("finalize")
++    };
++    assert_eq!(check_affine_image_writes(&m_ssbo, &mut meter()).expect("valid"), None);
++
++    // 2. NumWorkgroups read rejected.
++    let m_nwg = affine_kernel(
++        |b, t| vec![storage_img_2d(b, t.f32_, 0, Dim::D2, false, false)],
++        |f, t, g| {
++            let (gx, gy, uvec2) = load_gid_xy(f, t);
++            let uvec3 = f
++                .module()
++                .ty(Type::Vector {
++                    elem: t.u32_,
++                    len: 3,
++                })
++                .expect("uvec3");
++            let nwg = f
++                .module()
++                .builtin(crate::spv::BuiltIn::NumWorkgroups, IoDir::Input, uvec3)
++                .expect("nwg");
++            let p = f.module().global_value(nwg).expect("nwg p");
++            let _ = f.load(p, MemAccess::default()).expect("load nwg");
++            let texel = vec4_zero(f, t);
++            let img = f.load(g[0], MemAccess::default()).expect("img");
++            let c = f.composite_construct(uvec2, &[gx, gy]).expect("c");
++            f.write(img, c, texel, &ImageOperands::default(), TexelMemory::default())
++                .expect("w");
++        },
++    );
++    assert_eq!(check_affine_image_writes(&m_nwg, &mut meter()).expect("valid"), None);
++
++    // 3. ControlBarrier rejected.
++    let m_barrier = affine_kernel(
++        |b, t| vec![storage_img_2d(b, t.f32_, 0, Dim::D2, false, false)],
++        |f, t, g| {
++            let (gx, gy, uvec2) = load_gid_xy(f, t);
++            let sem = Semantics {
++                order: MemoryOrder::AcquireRelease,
++                workgroup_memory: true,
++                ..Semantics::RELAXED
++            };
++            f.control_barrier(Scope::Workgroup, Scope::Workgroup, sem)
++                .expect("barrier");
++            let texel = vec4_zero(f, t);
++            let img = f.load(g[0], MemAccess::default()).expect("img");
++            let c = f.composite_construct(uvec2, &[gx, gy]).expect("c");
++            f.write(img, c, texel, &ImageOperands::default(), TexelMemory::default())
++                .expect("w");
++        },
++    );
++    assert_eq!(check_affine_image_writes(&m_barrier, &mut meter()).expect("valid"), None);
++
++    // 4. Loop rejected.
++    let m_loop = affine_kernel(
++        |b, t| vec![storage_img_2d(b, t.f32_, 0, Dim::D2, false, false)],
++        |f, t, g| {
++            let (gx, gy, uvec2) = load_gid_xy(f, t);
++            let texel = vec4_zero(f, t);
++            let img = f.load(g[0], MemAccess::default()).expect("img");
++            let c = f.composite_construct(uvec2, &[gx, gy]).expect("c");
++            let body: LoopFn<'_, ()> = Box::new(move |fb, _, lc| {
++                fb.write(img, c, texel, &ImageOperands::default(), TexelMemory::default())?;
++                lc.break_(fb)
++            });
++            f.loop_(&mut (), LoopSpec::default(), body).expect("loop");
++        },
++    );
++    assert_eq!(check_affine_image_writes(&m_loop, &mut meter()).expect("valid"), None);
++
++    // 5. Arrayed 2D image rejected.
++    let m_arr = affine_kernel(
++        |b, t| vec![storage_img_2d(b, t.f32_, 0, Dim::D2, true, false)],
++        |f, t, g| {
++            let (gx, gy, _) = load_gid_xy(f, t);
++            let uvec3 = f
++                .module()
++                .ty(Type::Vector {
++                    elem: t.u32_,
++                    len: 3,
++                })
++                .expect("uvec3");
++            let zero = konst(f, t.u32_, 0);
++            let texel = vec4_zero(f, t);
++            let img = f.load(g[0], MemAccess::default()).expect("img");
++            let c = f.composite_construct(uvec3, &[gx, gy, zero]).expect("c");
++            f.write(img, c, texel, &ImageOperands::default(), TexelMemory::default())
++                .expect("w");
++        },
++    );
++    assert_eq!(check_affine_image_writes(&m_arr, &mut meter()).expect("valid"), None);
++
++    // 6. Workgroup store rejected.
++    let m_wg = affine_kernel(
++        |b, t| {
++            let img = storage_img_2d(b, t.f32_, 0, Dim::D2, false, false);
++            let wg = b.plain_global(StorageClass::Workgroup, t.u32_, None).expect("wg");
++            vec![img, b.global_value(wg).expect("wg_v")]
++        },
++        |f, t, g| {
++            let (gx, gy, uvec2) = load_gid_xy(f, t);
++            let texel = vec4_zero(f, t);
++            let img = f.load(g[0], MemAccess::default()).expect("img");
++            let c = f.composite_construct(uvec2, &[gx, gy]).expect("c");
++            f.write(img, c, texel, &ImageOperands::default(), TexelMemory::default())
++                .expect("w");
++            f.store(g[1], gx, MemAccess::default()).expect("wg store");
++        },
++    );
++    assert_eq!(check_affine_image_writes(&m_wg, &mut meter()).expect("valid"), None);
++
++    // 7. Huge offset exceeding MAX_ABS_OFFSET rejected.
++    let m_huge = affine_kernel(
++        |b, t| vec![storage_img_2d(b, t.f32_, 0, Dim::D2, false, false)],
++        |f, t, g| {
++            let (gx, gy, uvec2) = load_gid_xy(f, t);
++            let big = konst(f, t.u32_, (AffineImageWrite::MAX_ABS_OFFSET as u64) + 1);
++            let x_big = f.binary(BinOp::IAdd, gx, big).expect("x_big");
++            let y_big = f.binary(BinOp::IAdd, gy, big).expect("y_big");
++            let texel = vec4_zero(f, t);
++            let img = f.load(g[0], MemAccess::default()).expect("img");
++            let c = f.composite_construct(uvec2, &[x_big, y_big]).expect("c");
++            f.write(img, c, texel, &ImageOperands::default(), TexelMemory::default())
++                .expect("w");
++        },
++    );
++    assert_eq!(
++        check_affine_image_writes(&m_huge, &mut meter()).expect("valid"),
++        None
++    );
++}
++
++#[test]
++fn affine_image_write_clamps_dispatch_grids_and_preserves_whole_groups() {
++    // 2x2 luma + 1x1 chroma write pattern (e.g. planar 4:2:0 conversion).
++    let writes = [
++        AffineImageWrite {
++            slot: 0,
++            kx: 2,
++            ky: 2,
++            cx_min: 0,
++            cy_min: 0,
++        },
++        AffineImageWrite {
++            slot: 1,
++            kx: 1,
++            ky: 1,
++            cx_min: 0,
++            cy_min: 0,
++        },
++    ];
++    let extents = |slot| match slot {
++        0 => Some((1280u64, 720u64)),
++        1 => Some((640u64, 360u64)),
++        _ => None,
++    };
++    let tg = [16, 16, 1];
++    // Oversized threadgroups (80x45 covering full 1280x720) -> ceil(640/16)=40, ceil(360/16)=23.
++    assert_eq!(
++        AffineImageWrite::clamp_threadgroups(&writes, [80, 45, 1], tg, extents),
++        [40, 23, 1]
++    );
++    // Oversized dispatchThreads (1280x720) -> 40*16=640 x 23*16=368 (preserves uniform groups).
++    assert_eq!(
++        AffineImageWrite::clamp_threads(&writes, [1280, 720, 1], tg, extents),
++        [640, 368, 1]
++    );
++    // Odd extent: width 1005 with kx=2 -> ceil(1005/2)=503.
++    let w2 = [AffineImageWrite {
++        slot: 0,
++        kx: 2,
++        ky: 2,
++        cx_min: 0,
++        cy_min: 0,
++    }];
++    assert_eq!(
++        AffineImageWrite::clamp_threadgroups(&w2, [1000, 1000, 1], [1, 1, 1], |_| Some((1005, 11))),
++        [503, 6, 1]
++    );
++    // Negative offset widens required range; positive offset narrows it.
++    let signed = [AffineImageWrite {
++        slot: 0,
++        kx: 1,
++        ky: 2,
++        cx_min: -2,
++        cy_min: 2,
++    }];
++    assert_eq!(
++        AffineImageWrite::clamp_threadgroups(&signed, [500, 500, 1], [1, 1, 1], |_| Some((100, 10))),
++        [102, 4, 1]
++    );
++    // Writes strictly past extent clamp to 0 groups.
++    let past = [AffineImageWrite {
++        slot: 0,
++        kx: 2,
++        ky: 2,
++        cx_min: 10,
++        cy_min: 10,
++    }];
++    assert_eq!(
++        AffineImageWrite::clamp_threadgroups(&past, [16, 16, 1], [8, 8, 1], |_| Some((10, 10))),
++        [0, 0, 1]
++    );
++    // Missing or rotated texture (`None`) leaves dispatch unchanged.
++    assert_eq!(
++        AffineImageWrite::clamp_threadgroups(&w2, [80, 45, 1], tg, |_| None),
++        [80, 45, 1]
++    );
++    // Single-axis affine (ky == 0) clamps X only and leaves Y untouched.
++    let x_only = [AffineImageWrite {
++        slot: 0,
++        kx: 2,
++        ky: 0,
++        cx_min: 0,
++        cy_min: 0,
++    }];
++    assert_eq!(
++        AffineImageWrite::clamp_threadgroups(&x_only, [100, 77, 1], [8, 8, 1], |_| Some((64, 64))),
++        [4, 77, 1]
++    );
++    // Potential 32-bit wrap skips clamping on that axis.
++    assert_eq!(
++        AffineImageWrite::clamp_threadgroups(&w2, [u32::MAX / 2, 10, 1], [8, 8, 1], |_| Some((64, 64))),
++        [u32::MAX / 2, 4, 1]
++    );
++}
