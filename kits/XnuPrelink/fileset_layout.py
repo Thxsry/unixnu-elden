@@ -74,10 +74,17 @@ def encode_uleb(value):
 class Layout:
     """Fit native segments around retained kexts, preserving their relative addresses."""
     text_split, pieces = None, ()   # set only by split_text_const (opt-in)
-    def __init__(self, cache, native, closure, split_text_const=False):
+    vacated = ()
+    relocated_data = False
+    relocated_code = False
+
+    def __init__(self, cache, native, closure, split_text_const=False, expand_native_segments=False):
         from kc_image import Image
         self.cache, self.native = cache, native
         self.text_split, self.pieces = None, []
+        self.vacated = []
+        self.relocated_data = False
+        self.relocated_code = False
         self.roots = {s['name']: dict(s) for s in cache.segments}
         self.occupied = []
         self.retained_code = []
@@ -102,19 +109,63 @@ class Layout:
         # All native code follows selected kext code; XNU derives the kext-code
         # range from the start of native __TEXT_EXEC.
         code = self.roots['__TEXT_EXEC']
+        data = self.roots['__DATA']
         end_kept = max([code['va']] + [end for begin, end in self.occupied
                                       if code['va'] <= begin < code['va'] + code['size']])
-        self.reserve('__TEXT_EXEC', align(end_kept))
-        self.reserve('__KLD', align(self.end('__TEXT_EXEC')))
-        self.reserve('__LAST', self.end('__KLD'))
-        code_end = self.end('__KLD')
-        # The old kernel boot segment and prelink XML are replaceable, provided
-        # no retained kext uses them. Move XML into its own mapping below.
-        if code_end > self.roots['__DATA']['va']:
-            raise ValueError('Native code would collide with collection data')
-        self.roots.pop('__TEXT_BOOT_EXEC', None)
-        code['size'] = code['filesize'] = code_end - code['va']
-        self.place_data(code_end)
+        code_start = align(end_kept)
+        kept_data = [begin for begin, end in self.occupied
+                     if data['va'] <= begin < data['va'] + data['size']]
+        first_kext_data = (min(kept_data) if kept_data else data['va'] + data['size']) & -PAGE
+        te_size = self.segment('__TEXT_EXEC')['size']
+        kld_size = self.segment('__KLD')['size']
+        code_needed = align(te_size) + kld_size
+        data_size = self.segment('__DATA')['size']
+        needs_expand = (expand_native_segments and
+                        (code_start + code_needed > data['va']
+                         or data_size > first_kext_data - data['va']))
+        if needs_expand:
+            data_flags = struct.unpack_from('<III', cache.data, data['command_offset'] + 56)
+            if (data_flags != (3, 3, 0)
+                    or data['filesize'] != data['size']
+                    or data['fileoff'] != data['va'] - cache.base
+                    or code['filesize'] != code['size']
+                    or code['fileoff'] != code['va'] - cache.base
+                    or first_kext_data < data['va']
+                    or code_start > data['va']
+                    or any(begin < first_kext_data and code_start < end for begin, end in self.occupied)):
+                raise ValueError('Cannot expand native segments: collection __DATA layout invariants violated')
+            reclaimed = first_kext_data - data['va']
+            data.update(va=first_kext_data, fileoff=data['fileoff'] + reclaimed,
+                        size=data['size'] - reclaimed, filesize=data['filesize'] - reclaimed)
+            self.relocated_data = True
+            if code_start + code_needed <= first_kext_data:
+                # Tier 1: grow ROOT __TEXT_EXEC into vacated low __DATA up to first_kext_data.
+                self.reserve('__TEXT_EXEC', code_start)
+                self.reserve('__KLD', align(self.end('__TEXT_EXEC')))
+                self.reserve('__LAST', self.end('__KLD'))
+                code_end = self.end('__KLD')
+                code['size'] = code['filesize'] = code_end - code['va']
+                if code_end < first_kext_data:
+                    self.vacated.append((code_end, first_kext_data))
+            else:
+                # Tier 2: shrink ROOT __TEXT_EXEC to retained kexts and append ROOT __KRN_TEXT_EXEC.
+                code['size'] = code['filesize'] = code_start - code['va']
+                if code_start < first_kext_data:
+                    self.vacated.append((code_start, first_kext_data))
+                self.relocated_code = True
+            self.roots.pop('__TEXT_BOOT_EXEC', None)
+        else:
+            self.reserve('__TEXT_EXEC', code_start)
+            self.reserve('__KLD', align(self.end('__TEXT_EXEC')))
+            self.reserve('__LAST', self.end('__KLD'))
+            code_end = self.end('__KLD')
+            # The old kernel boot segment and prelink XML are replaceable, provided
+            # no retained kext uses them. Move XML into its own mapping below.
+            if code_end > data['va']:
+                raise ValueError('Native code would collide with collection data')
+            self.roots.pop('__TEXT_BOOT_EXEC', None)
+            code['size'] = code['filesize'] = code_end - code['va']
+            self.place_data(code_end)
         link = self.roots['__LINKEDIT']
         for name in ('__LINKINFO', '__LINKEDIT'):
             self.reserve(name, self.allocate(self.segment(name)['size']))
@@ -135,6 +186,27 @@ class Layout:
             self.reserve(name, address)
             self.roots[name] = dict(segment, va=address, fileoff=address-cache.base,
                                     filesize=segment['size'])
+        if self.relocated_data:
+            segment = self.segment('__DATA')
+            address = self.allocate(segment['size'])
+            self.reserve('__DATA', address)
+            self.roots['__KRN_DATA'] = dict(segment, name='__KRN_DATA', source_segment='__DATA',
+                                            va=address, fileoff=address - cache.base,
+                                            filesize=segment['size'])
+        if self.relocated_code:
+            seg_te = self.segment('__TEXT_EXEC')
+            seg_kld = self.segment('__KLD')
+            kld_offset = align(seg_te['size'])
+            total = align(kld_offset + seg_kld['size'])
+            address = self.allocate(total)
+            self.reserve('__TEXT_EXEC', address)
+            self.reserve('__KLD', address + kld_offset)
+            self.reserve('__LAST', address + kld_offset + seg_kld['size'])
+            self.roots['__KRN_TEXT_EXEC'] = dict(seg_te, name='__KRN_TEXT_EXEC',
+                                                 source_segment='__TEXT_EXEC',
+                                                 va=address, size=total,
+                                                 fileoff=address - cache.base,
+                                                 filesize=total)
         # Zero-sized markers have distinct semantics even when their old
         # addresses alias a real segment. Relocate them by section ordinal.
         for segment in native.segments:
@@ -142,7 +214,10 @@ class Layout:
                 continue
             if segment['size']:
                 raise ValueError(f'Unclassified native segment {segment["name"]}')
-            address = self.end('__DATA') if segment['name'] == '__PRELINK_DATA' else self.end('__KLD')
+            if segment['name'] == '__PRELINK_DATA':
+                address = self.roots['__DATA']['va'] if self.relocated_data else self.end('__DATA')
+            else:
+                address = self.end('__KLD')
             self.reserve(segment['name'], address)
         self.size = self.cursor
         self.validate()
@@ -354,6 +429,11 @@ class Layout:
         ordered = sorted((s['va'], s['va'] + s['size']) for s in self.roots.values() if s['size'])
         if any(a[1] > b[0] for a, b in zip(ordered, ordered[1:])):
             raise ValueError('Root mappings overlap')
+        for lo, hi in self.vacated:
+            if not (self.cache.base <= lo <= hi <= self.cache.base + self.size):
+                raise ValueError('Vacated range is outside collection image')
+            if any(lo < e and b < hi for b, e in self.occupied + placed + ordered):
+                raise ValueError('Vacated range overlaps a live mapping')
         if self.end('__LASTDATA_CONST') > min(b for b, e in self.occupied
                                             if self.roots['__DATA_CONST']['va'] <= b < self.roots['__DATA_CONST']['va'] + self.roots['__DATA_CONST']['size']):
             raise ValueError('Native constants follow retained kext constants')
@@ -365,6 +445,11 @@ class Layout:
             split = self.text_split
             result['__TEXT,__const'] = {'old': hex(split['va']), 'new': hex(split['address']), 'size': hex(split['size'])}
             result['__TEXT']['sections_moved_down'] = hex(split['shift'])
+        if self.relocated_data:
+            result['__DATA']['root'] = '__KRN_DATA'
+        if self.relocated_code:
+            result['__TEXT_EXEC']['root'] = '__KRN_TEXT_EXEC'
+            result['__KLD']['root'] = '__KRN_TEXT_EXEC'
         return result
 
     def text_pieces(self):

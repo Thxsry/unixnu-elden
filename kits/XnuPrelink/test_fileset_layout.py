@@ -291,5 +291,349 @@ class TextSplitTests(unittest.TestCase):
             self.layout([(0x1180000, 0x1184000), (0x1250000, 0x1800000)]).place_text(split_text_const=True)
 
 
+def _pack_segment(name, va, size, fileoff, filesize, maxprot, initprot, sections=()):
+    cmdsize = 72 + 80 * len(sections)
+    blob = bytearray(struct.pack('<II16sQQQQIIII', 0x19, cmdsize, name.encode().ljust(16, b'\0'),
+                                 va, size, fileoff, filesize, maxprot, initprot, len(sections), 0))
+    for sname, segname, sva, ssize, soff in sections:
+        blob.extend(struct.pack('<16s16sQQIIIIIIII',
+                                sname.encode().ljust(16, b'\0'), segname.encode().ljust(16, b'\0'),
+                                sva, ssize, soff, 0, 0, 0, 0, 0, 0, 0))
+    return bytes(blob)
+
+
+def _pack_unixthread(pc):
+    blob = bytearray(288)
+    struct.pack_into('<IIII', blob, 0, 0x5, 288, 6, 68)
+    struct.pack_into('<Q', blob, 272, pc)
+    return bytes(blob)
+
+
+def _pack_fileset_entry(name, va, fileoff):
+    raw_name = name.encode() + b'\0'
+    cmdsize = (32 + len(raw_name) + 7) & ~7
+    blob = bytearray(cmdsize)
+    struct.pack_into('<IIQQII', blob, 0, 0x80000035, cmdsize, va, fileoff, 32, 0)
+    blob[32:32 + len(raw_name)] = raw_name
+    return bytes(blob)
+
+
+def _build_macho(filetype, commands, size=None):
+    payload = b''.join(commands)
+    header = struct.pack('<8I', 0xfeedfacf, 0x100000c, 0xc0000002, filetype, len(commands), len(payload), 0, 0)
+    buf = bytearray(size if size is not None else max(0x4000, 32 + len(payload)))
+    buf[:32 + len(payload)] = header + payload
+    return buf
+
+
+class ExpandNativeSegmentsTests(unittest.TestCase):
+    """--expand-native-segments: Tier 1 (ROOT __KRN_DATA) and Tier 2 (+ ROOT __KRN_TEXT_EXEC)."""
+
+    def _make_images(self, te_size=0x8000, kld_size=0x4000, data_size=0x8000,
+                     data_prot=3, data_nsects=0, extra_kext_data=None, full_bytes=True):
+        """Construct a minimal valid MH_FILESET cache and MH_EXECUTE native kernel."""
+        from kc_image import Image
+        base = 0xfffffff007004000
+        # Compact root geometry (every segment fileoff == va - base):
+        # __TEXT:          0x00000..0x04000 (header)
+        # __PRELINK_TEXT:  0x04000..0x18000 (kext header at 0x04000..0x08000, free hole 0x08000..0x18000)
+        # __DATA_CONST:    0x18000..0x24000 (native gets 0x18000..0x20000, kext at 0x20000..0x24000)
+        # __TEXT_EXEC:     0x24000..0x34000 (kept kext 0x24000..0x28000 -> code_start = base + 0x28000)
+        # __TEXT_BOOT_EXEC:0x34000..0x38000 (popped)
+        # __PRELINK_INFO:  0x38000..0x3c000 (relocated)
+        # __DATA:          0x3c000..0x54000 (old kernel data 0x3c000..0x4c000 -> 0x10000 room; kept kext 0x4c000..0x54000)
+        # __LINKEDIT:      0x54000..0x58000
+        # => old code room (data.va - code_start) = 0x3c000 - 0x28000 = 0x14000 (max __TEXT_EXEC = 0x10000 with 0x4000 __KLD)
+        # => tier1 code room (first_kext_data - code_start) = 0x4c000 - 0x28000 = 0x24000 (max __TEXT_EXEC = 0x20000)
+        # => old data room (first_kext_data - data.va) = 0x4c000 - 0x3c000 = 0x10000
+        total_cache = 0x58000
+        data_sections = (('__dummy', '__DATA', base + 0x3c000, 0x10, 0x3c000),) if data_nsects else ()
+        root_cmds = [
+            _pack_segment('__TEXT', base, 0x4000, 0, 0x4000, 1, 1),
+            _pack_segment('__PRELINK_TEXT', base + 0x4000, 0x14000, 0x4000, 0x14000, 1, 1),
+            _pack_segment('__DATA_CONST', base + 0x18000, 0xc000, 0x18000, 0xc000, 1, 1),
+            _pack_segment('__TEXT_EXEC', base + 0x24000, 0x10000, 0x24000, 0x10000, 5, 5),
+            _pack_segment('__TEXT_BOOT_EXEC', base + 0x34000, 0x4000, 0x34000, 0x4000, 5, 5),
+            _pack_segment('__PRELINK_INFO', base + 0x38000, 0x4000, 0x38000, 0x4000, 3, 3),
+            _pack_segment('__DATA', base + 0x3c000, 0x18000, 0x3c000, 0x18000, data_prot, data_prot, data_sections),
+            _pack_segment('__LINKEDIT', base + 0x54000, 0x4000, 0x54000, 0x4000, 1, 1),
+            _pack_fileset_entry('com.apple.kernel', base + 0x8000, 0x8000),
+            _pack_fileset_entry('com.example.kept', base + 0x4000, 0x4000),
+            _pack_unixthread(base + 0x28000),
+        ]
+        cache_buf = _build_macho(12, root_cmds, size=total_cache)
+        # Fill donor vacated area (0x28000..0x4c000) with sentinel bytes to verify zeroing.
+        cache_buf[0x28000:0x4c000] = b'\xa5' * (0x4c000 - 0x28000)
+        # Fill retained kext code (0x24000..0x28000) and data (0x4c000..0x54000) with distinct sentinels.
+        cache_buf[0x24000:0x28000] = b'\x5a' * 0x4000
+        cache_buf[0x4c000:0x54000] = b'\x3c' * 0x8000
+        # Build retained kext Mach-O at offset 0x4000.
+        kext_data_va = base + 0x4c000 if extra_kext_data is None else base + extra_kext_data
+        kext_data_off = kext_data_va - base
+        kext_cmds = [
+            _pack_segment('__TEXT', base + 0x4000, 0x4000, 0x4000, 0x4000, 1, 1),
+            _pack_segment('__DATA_CONST', base + 0x20000, 0x4000, 0x20000, 0x4000, 1, 1),
+            _pack_segment('__TEXT_EXEC', base + 0x24000, 0x4000, 0x24000, 0x4000, 5, 5),
+            _pack_segment('__DATA', kext_data_va, 0x4000, kext_data_off, 0x4000, 3, 3),
+        ]
+        kext_hdr = _build_macho(11, kext_cmds, size=0x1000)
+        cache_buf[0x4000:0x5000] = kext_hdr
+        # Minimal donor kernel entry at 0x8000.
+        old_kern_hdr = _build_macho(2, [_pack_segment('__TEXT', base + 0x8000, 0x4000, 0x8000, 0x4000, 1, 1)], size=0x1000)
+        cache_buf[0x8000:0x9000] = old_kern_hdr
+
+        # Build native kernel Mach-O.
+        nbase = base
+        off = 0
+        def next_seg(name, sz, maxprot, initprot, file_backed=True, sections=()):
+            nonlocal off
+            foff = off if (sz and file_backed) else 0
+            fsz = sz if (sz and file_backed) else 0
+            va = nbase + off
+            if sz:
+                off += sz
+            return _pack_segment(name, va, sz, foff, fsz, maxprot, initprot, sections), va, foff, fsz
+
+        native_cmds = []
+        cmd, te_va_text, _, _ = next_seg('__TEXT', 0x4000, 1, 1, True, (('__const', '__TEXT', nbase + 0x1000, 0x100, 0x1000),))
+        native_cmds.append(cmd)
+        cmd, _, _, _ = next_seg('__DATA_CONST', 0x4000, 1, 1)
+        native_cmds.append(cmd)
+        cmd, _, _, _ = next_seg('__LASTDATA_CONST', 0x4000, 1, 1)
+        native_cmds.append(cmd)
+        cmd, te_va, te_off, _ = next_seg('__TEXT_EXEC', te_size, 5, 5)
+        native_cmds.append(cmd)
+        cmd, kld_va, kld_off, _ = next_seg('__KLD', kld_size, 5, 5)
+        native_cmds.append(cmd)
+        native_cmds.append(_pack_segment('__LAST', kld_va + kld_size, 0, 0, 0, 5, 5))
+        cmd, _, _, _ = next_seg('__KLDDATA', 0x4000, 3, 3)
+        native_cmds.append(cmd)
+        # Native __DATA has filesize < vmsize (zero-filled BSS tail), just like real XNU!
+        data_va, data_off = nbase + off, off
+        data_fsz = min(data_size, 0x4000)
+        off += data_size
+        native_cmds.append(_pack_segment('__DATA', data_va, data_size, data_off, data_fsz, 3, 3))
+        cmd, _, _, _ = next_seg('__BOOTDATA', 0x4000, 3, 3)
+        native_cmds.append(cmd)
+        native_cmds.append(_pack_segment('__PRELINK_DATA', nbase + off, 0, 0, 0, 3, 3))
+        native_cmds.append(_pack_segment('__PLK_TEXT_EXEC', nbase + off, 0, 0, 0, 3, 3))
+        cmd, _, _, _ = next_seg('__LINKINFO', 0x4000, 1, 1)
+        native_cmds.append(cmd)
+        cmd, _, _, _ = next_seg('__LINKEDIT', 0x4000, 1, 1)
+        native_cmds.append(cmd)
+        native_cmds.append(_pack_unixthread(te_va))
+
+        native_buf = _build_macho(2, native_cmds, size=off if full_bytes else 0x4000)
+        if full_bytes:
+            native_buf[te_off:te_off + 16] = b'NATIVE_TEXT_EXEC'
+            native_buf[kld_off:kld_off + 10] = b'NATIVE_KLD'
+            native_buf[data_off:data_off + 11] = b'NATIVE_DATA'
+
+        cache = Image(bytes(cache_buf))
+        native = Image(bytes(native_buf))
+        return cache, native, base
+
+    def test_default_flag_false_preserves_existing_behavior_and_rejects_overflow(self):
+        cache, native, base = self._make_images(te_size=0x8000, data_size=0x8000)
+        l_default = Layout(cache, native, {'com.example.kept'})
+        l_optin = Layout(cache, native, {'com.example.kept'}, expand_native_segments=True)
+        # When everything fits in-place, expand_native_segments=True produces the exact same layout.
+        self.assertFalse(l_default.relocated_data)
+        self.assertFalse(l_default.relocated_code)
+        self.assertEqual(l_default.vacated, [])
+        self.assertEqual(l_default.placements, l_optin.placements)
+        self.assertEqual(l_default.roots, l_optin.roots)
+        self.assertEqual(l_default.placements['__PRELINK_DATA'], l_default.end('__DATA'))
+        self.assertNotIn('__KRN_DATA', l_default.roots)
+        self.assertNotIn('__KRN_TEXT_EXEC', l_default.roots)
+
+        # Overflow without the flag is still refused with the original error.
+        cache_ov, native_ov, _ = self._make_images(te_size=0x14000, data_size=0x8000)
+        with self.assertRaisesRegex(ValueError, 'Native code would collide with collection data'):
+            Layout(cache_ov, native_ov, {'com.example.kept'}, expand_native_segments=False)
+
+    def test_tier1_expands_text_exec_and_appends_krn_data_and_zeros_vacated(self):
+        from fileset_segmented import SegmentedEmit
+        from kc_image import Image
+        # te_size=0x18000 + kld=0x4000 = 0x1c000 > old room 0x14000, <= tier1 room 0x24000;
+        # data_size=0x14000 > old data room 0x10000.
+        cache, native, base = self._make_images(te_size=0x18000, data_size=0x14000)
+        layout = Layout(cache, native, {'com.example.kept'}, expand_native_segments=True)
+        code_start = base + 0x28000
+        first_kext_data = base + 0x4c000
+        self.assertTrue(layout.relocated_data)
+        self.assertFalse(layout.relocated_code)
+        self.assertEqual(layout.placements['__TEXT_EXEC'], code_start)
+        self.assertEqual(layout.placements['__KLD'], code_start + 0x18000)
+        self.assertEqual(layout.placements['__LAST'], code_start + 0x1c000)
+        self.assertEqual(layout.roots['__TEXT_EXEC']['size'], (code_start + 0x1c000) - (base + 0x24000))
+        self.assertEqual(layout.roots['__DATA']['va'], first_kext_data)
+        self.assertEqual(layout.roots['__DATA']['fileoff'], first_kext_data - base)
+        self.assertEqual(layout.roots['__DATA']['size'], 0x8000)
+        self.assertEqual(layout.roots['__DATA']['filesize'], 0x8000)
+        self.assertEqual(layout.placements['__PRELINK_DATA'], first_kext_data)
+        self.assertIn('__KRN_DATA', layout.roots)
+        self.assertNotIn('__KRN_TEXT_EXEC', layout.roots)
+        self.assertEqual(layout.roots['__KRN_DATA']['va'], layout.placements['__DATA'])
+        self.assertEqual(layout.roots['__KRN_DATA']['size'], 0x14000)
+        self.assertEqual(layout.roots['__KRN_DATA']['filesize'], 0x14000)
+        self.assertGreaterEqual(layout.roots['__KRN_DATA']['va'],
+                                layout.roots['__BOOTDATA']['va'] + layout.roots['__BOOTDATA']['size'])
+        self.assertEqual(layout.vacated, [(code_start + 0x1c000, first_kext_data)])
+
+        # Verify SegmentedEmit zeros vacated bytes, preserves kext bytes, and writes prot=3/3 __KRN_DATA.
+        emit = SegmentedEmit(cache, native, {}, {'com.example.kept'})
+        emit.expand_native_segments = True
+        emit.place_kernel()
+        emit.fixups_at, emit.fixups_size = emit.layout.table_begin, 0
+        emit.patch_headers()
+        vac_lo, vac_hi = (code_start + 0x1c000) - base, first_kext_data - base
+        self.assertEqual(emit.data[vac_lo:vac_hi], bytes(vac_hi - vac_lo))
+        self.assertEqual(emit.data[0x24000:0x28000], b'\x5a' * 0x4000)   # retained kext code intact
+        self.assertEqual(emit.data[0x4c000:0x54000], b'\x3c' * 0x8000)   # retained kext data intact
+        krn_data_off = layout.roots['__KRN_DATA']['fileoff']
+        self.assertEqual(emit.data[krn_data_off:krn_data_off + 11], b'NATIVE_DATA')
+        self.assertEqual(emit.data[krn_data_off + 0x4000:krn_data_off + 0x14000], bytes(0x10000))
+        out_img = Image(bytes(emit.data))
+        krn_data_seg = next(s for s in out_img.segments if s['name'] == '__KRN_DATA')
+        maxprot, initprot, nsects, flags = struct.unpack_from('<IIII', out_img.data, krn_data_seg['command_offset'] + 56)
+        self.assertEqual((maxprot, initprot, nsects, flags), (3, 3, 0, 0))
+
+    def test_tier1_triggered_by_data_overflow_alone(self):
+        # Code fits before old data.va (0x8000+0x4000=0xc000 <= 0x14000), but __DATA overflows (0x14000 > 0x10000).
+        cache, native, base = self._make_images(te_size=0x8000, data_size=0x14000)
+        layout = Layout(cache, native, {'com.example.kept'}, expand_native_segments=True)
+        self.assertTrue(layout.relocated_data)
+        self.assertFalse(layout.relocated_code)
+        self.assertIn('__KRN_DATA', layout.roots)
+        self.assertNotIn('__KRN_TEXT_EXEC', layout.roots)
+        self.assertEqual(layout.vacated, [(base + 0x28000 + 0xc000, base + 0x4c000)])
+        self.assertEqual(layout.placements['__PRELINK_DATA'], base + 0x4c000)
+
+    def test_tier2_relocates_both_data_and_text_exec_with_prot_5_5_and_zeros_gap(self):
+        from fileset_segmented import SegmentedEmit
+        from kc_image import Image
+        # te_size=0x28000 + kld=0x4000 = 0x2c000 > tier1 room 0x24000 -> Tier 2!
+        cache, native, base = self._make_images(te_size=0x28000, data_size=0x14000)
+        layout = Layout(cache, native, {'com.example.kept'}, expand_native_segments=True)
+        code_start = base + 0x28000
+        first_kext_data = base + 0x4c000
+        self.assertTrue(layout.relocated_data)
+        self.assertTrue(layout.relocated_code)
+        self.assertEqual(layout.roots['__TEXT_EXEC']['size'], code_start - (base + 0x24000))
+        self.assertEqual(layout.roots['__TEXT_EXEC']['filesize'], 0x4000)
+        self.assertEqual(layout.roots['__DATA']['va'], first_kext_data)
+        self.assertEqual(layout.placements['__PRELINK_DATA'], first_kext_data)
+        self.assertIn('__KRN_DATA', layout.roots)
+        self.assertIn('__KRN_TEXT_EXEC', layout.roots)
+        krn_code = layout.roots['__KRN_TEXT_EXEC']
+        self.assertGreaterEqual(krn_code['va'],
+                                layout.roots['__KRN_DATA']['va'] + layout.roots['__KRN_DATA']['size'])
+        self.assertEqual(layout.placements['__TEXT_EXEC'], krn_code['va'])
+        self.assertEqual(layout.placements['__KLD'], krn_code['va'] + 0x28000)
+        self.assertEqual(layout.placements['__LAST'], krn_code['va'] + 0x2c000)
+        self.assertEqual((krn_code['size'], krn_code['filesize']), (0x2c000, 0x2c000))
+        self.assertEqual(layout.vacated, [(code_start, first_kext_data)])
+
+        emit = SegmentedEmit(cache, native, {}, {'com.example.kept'})
+        emit.expand_native_segments = True
+        emit.place_kernel()
+        emit.fixups_at, emit.fixups_size = emit.layout.table_begin, 0
+        emit.patch_headers()
+        self.assertEqual(emit.data[0x28000:0x4c000], bytes(0x4c000 - 0x28000))  # entire vacated gap zeroed
+        self.assertEqual(emit.data[0x24000:0x28000], b'\x5a' * 0x4000)          # retained kext code intact
+        self.assertEqual(emit.data[0x4c000:0x54000], b'\x3c' * 0x8000)          # retained kext data intact
+        krn_code_off = krn_code['fileoff']
+        self.assertEqual(emit.data[krn_code_off:krn_code_off + 16], b'NATIVE_TEXT_EXEC')
+        self.assertEqual(emit.data[krn_code_off + 0x28000:krn_code_off + 0x28000 + 10], b'NATIVE_KLD')
+        out_img = Image(bytes(emit.data))
+        krn_data_seg = next(s for s in out_img.segments if s['name'] == '__KRN_DATA')
+        krn_code_seg = next(s for s in out_img.segments if s['name'] == '__KRN_TEXT_EXEC')
+        self.assertEqual(struct.unpack_from('<IIII', out_img.data, krn_data_seg['command_offset'] + 56), (3, 3, 0, 0))
+        self.assertEqual(struct.unpack_from('<IIII', out_img.data, krn_code_seg['command_offset'] + 56), (5, 5, 0, 0))
+
+    def test_exact_24b156_ceiling_thresholds_tier1_and_tier2(self):
+        # Verify exact 24B156 ceiling math: old __TEXT_EXEC=0xb90000, Tier 1=0xd78000, Tier 2>0xd78000, __DATA=0x250000.
+        from kc_image import Image
+        base = 0xfffffff007004000
+        # Build header-only cache with exact 24B156 root offsets.
+        root_cmds = [
+            _pack_segment('__TEXT', base, 0x8000, 0, 0x8000, 1, 1),
+            _pack_segment('__PRELINK_TEXT', base + 0x8000, 0xdec000, 0x8000, 0xdec000, 1, 1),
+            _pack_segment('__DATA_CONST', base + 0xdf4000, 0x6d4000, 0xdf4000, 0x6d4000, 1, 1),
+            _pack_segment('__TEXT_EXEC', base + 0x1514000, 0x30f8000, 0x1514000, 0x30f8000, 5, 5),
+            _pack_segment('__TEXT_BOOT_EXEC', base + 0x460c000, 0x8000, 0x460c000, 0x8000, 5, 5),
+            _pack_segment('__PRELINK_INFO', base + 0x4614000, 0x274000, 0x4614000, 0x274000, 3, 3),
+            _pack_segment('__DATA', base + 0x4888000, 0x35c000, 0x4888000, 0x35c000, 3, 3),
+            _pack_segment('__LINKEDIT', base + 0x4be4000, 0xc8000, 0x4be4000, 0xc8000, 1, 1),
+            _pack_fileset_entry('com.apple.kernel', base + 0x8000, 0x8000),
+            _pack_fileset_entry('com.example.kept', base + 0x10000, 0x10000),
+        ]
+        cache_buf = _build_macho(12, root_cmds, size=0x14000)
+        # Kept kext ends at 0xfffffff00acf8000 in __TEXT_EXEC and starts at 0xfffffff00ba74000 in __DATA.
+        kext_cmds = [
+            _pack_segment('__TEXT', base + 0x10000, 0x4000, 0x10000, 0x4000, 1, 1),
+            _pack_segment('__DATA_CONST', base + 0x1200000, 0x4000, 0x1200000, 0x4000, 1, 1),
+            _pack_segment('__TEXT_EXEC', base + 0x1514000, 0x27e0000, 0x1514000, 0x27e0000, 5, 5),
+            _pack_segment('__DATA', 0xfffffff00ba74000, 0x4000, 0xfffffff00ba74000 - base, 0x4000, 3, 3),
+        ]
+        cache_buf[0x10000:0x11000] = _build_macho(11, kext_cmds, size=0x1000)
+        cache = Image(bytes(cache_buf))
+
+        def make_native(te_size, data_size):
+            cmds = [
+                _pack_segment('__TEXT', base, 0x4000, 0, 0x4000, 1, 1),
+                _pack_segment('__DATA_CONST', base + 0x4000, 0x4000, 0x4000, 0x4000, 1, 1),
+                _pack_segment('__LASTDATA_CONST', base + 0x8000, 0x4000, 0x8000, 0x4000, 1, 1),
+                _pack_segment('__TEXT_EXEC', base + 0xc000, te_size, 0xc000, te_size, 5, 5),
+                _pack_segment('__KLD', base + 0xc000 + te_size, 0x4000, 0xc000 + te_size, 0x4000, 5, 5),
+                _pack_segment('__LAST', base + 0x10000 + te_size, 0, 0, 0, 5, 5),
+                _pack_segment('__KLDDATA', base + 0x10000 + te_size, 0x4000, 0x10000 + te_size, 0x4000, 3, 3),
+                _pack_segment('__DATA', base + 0x14000 + te_size, data_size, 0x14000 + te_size, 0x4000, 3, 3),
+                _pack_segment('__BOOTDATA', base + 0x14000 + te_size + data_size, 0x4000, 0, 0x4000, 3, 3),
+                _pack_segment('__PRELINK_DATA', base + 0x18000 + te_size + data_size, 0, 0, 0, 3, 3),
+                _pack_segment('__LINKINFO', base + 0x18000 + te_size + data_size, 0x4000, 0, 0x4000, 1, 1),
+                _pack_segment('__LINKEDIT', base + 0x1c000 + te_size + data_size, 0x4000, 0, 0x4000, 1, 1),
+            ]
+            return Image(bytes(_build_macho(2, cmds, size=0x4000)))
+
+        # Tier 1: __TEXT_EXEC=0xb94000 and 0xd78000 (exact Tier 1 ceiling), __DATA=0x250000
+        for te_size in (0xb94000, 0xd00000, 0xd78000):
+            lay = Layout(cache, make_native(te_size, 0x250000), {'com.example.kept'}, expand_native_segments=True)
+            self.assertTrue(lay.relocated_data)
+            self.assertFalse(lay.relocated_code)
+            self.assertEqual(lay.placements['__TEXT_EXEC'], 0xfffffff00acf8000)
+            self.assertEqual(lay.roots['__DATA']['va'], 0xfffffff00ba74000)
+            self.assertEqual(lay.placements['__PRELINK_DATA'], 0xfffffff00ba74000)
+            self.assertIn('__KRN_DATA', lay.roots)
+            self.assertNotIn('__KRN_TEXT_EXEC', lay.roots)
+            if te_size == 0xd78000:
+                self.assertEqual(lay.vacated, [])
+            else:
+                self.assertEqual(lay.vacated, [(0xfffffff00acf8000 + te_size + 0x4000, 0xfffffff00ba74000)])
+
+        # Tier 2: __TEXT_EXEC=0xe00000 > 0xd78000
+        lay2 = Layout(cache, make_native(0xe00000, 0x250000), {'com.example.kept'}, expand_native_segments=True)
+        self.assertTrue(lay2.relocated_data)
+        self.assertTrue(lay2.relocated_code)
+        self.assertEqual(lay2.roots['__TEXT_EXEC']['va'] + lay2.roots['__TEXT_EXEC']['size'], 0xfffffff00acf8000)
+        self.assertEqual(lay2.roots['__DATA']['va'], 0xfffffff00ba74000)
+        self.assertEqual(lay2.placements['__PRELINK_DATA'], 0xfffffff00ba74000)
+        self.assertIn('__KRN_DATA', lay2.roots)
+        self.assertIn('__KRN_TEXT_EXEC', lay2.roots)
+        self.assertEqual(lay2.roots['__KRN_TEXT_EXEC']['size'], 0xe04000)
+        self.assertEqual(lay2.vacated, [(0xfffffff00acf8000, 0xfffffff00ba74000)])
+
+    def test_expand_rejects_violated_data_invariants(self):
+        for kwargs in (dict(data_prot=1), dict(data_nsects=1)):
+            cache, native, _ = self._make_images(te_size=0x18000, data_size=0x14000, **kwargs)
+            with self.assertRaisesRegex(ValueError, 'Cannot expand native segments'):
+                Layout(cache, native, {'com.example.kept'}, expand_native_segments=True)
+        # Occupied range overlapping [code_start, old data.va) (e.g. a kext using vacated __PRELINK_INFO).
+        cache, native, _ = self._make_images(te_size=0x18000, data_size=0x14000, extra_kext_data=0x38000)
+        with self.assertRaisesRegex(ValueError, 'Cannot expand native segments'):
+            Layout(cache, native, {'com.example.kept'}, expand_native_segments=True)
+
+
 if __name__ == '__main__':
     unittest.main()

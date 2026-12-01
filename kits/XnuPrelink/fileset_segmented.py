@@ -16,6 +16,7 @@ class SegmentedEmit(Emit):
     site_pairs = {}
     original_data = {}
     split_text_const = False
+    expand_native_segments = False
 
     def rebind(self, target, site):
         if not self.mapped(target):
@@ -34,10 +35,14 @@ class SegmentedEmit(Emit):
         return self.layout.translate(native)
 
     def place_kernel(self):
-        self.layout = Layout(self.cache, self.native, self.closure, self.split_text_const)
+        self.layout = Layout(self.cache, self.native, self.closure,
+                             self.split_text_const, self.expand_native_segments)
         self.report['segment_layout'] = self.layout.describe()
         self.fileoff = self.layout.placements['__TEXT'] - self.cache.base
         self.data.extend(bytes(self.layout.size - len(self.data)))
+        for lo, hi in self.layout.vacated:
+            at, size = lo - self.cache.base, hi - lo
+            self.data[at:at + size] = bytes(size)
         for segment in self.native.segments:
             if not segment['size']:
                 continue
@@ -382,7 +387,7 @@ class SegmentedEmit(Emit):
         for name, segment in self.layout.roots.items():
             if name in original_names:
                 continue
-            source = self.layout.segment(name)
+            source = self.layout.segment(segment.get('source_segment', name))
             maxprot, initprot = struct.unpack_from('<II', self.native.data, source['command_offset']+56)
             rebuilt.append(struct.pack('<II16sQQQQIIII', LC_SEGMENT_64, 72, name.encode().ljust(16,b'\0'),
                                        segment['va'], segment['size'], segment['fileoff'], segment['filesize'],

@@ -317,6 +317,8 @@ def main():
                         help='Explicit original void(void) policy initializer, called before lockdown; requires source ABI')
     parser.add_argument('--split-text-const', action='store_true',
                         help='fileset only: if native __TEXT fits no hole of __PRELINK_TEXT, place __TEXT,__const in a hole of its own')
+    parser.add_argument('--expand-native-segments', action='store_true',
+                        help='fileset only: shrink ROOT __DATA to retained kexts and append __KRN_DATA (and __KRN_TEXT_EXEC if needed) when native code/data overflows')
     parser.add_argument('--fileset-map', type=Path, help='existing exact-input pairing for an MH_FILESET cache')
     parser.add_argument('--fileset-reference', type=Path, help='symbol-bearing comparison kernel for fileset matching')
     parser.add_argument('--fileset-reference-debug', type=Path, help='matching DWARF Mach-O from the reference kernel dSYM')
@@ -380,15 +382,17 @@ def main():
         stub_symbol = '_unixnu_fileset_unmapped' if args.allow_missing else None
         image, report = emit_images(original_data, native_data, pairing, args.root,
                                     stub_symbol=stub_symbol, early_security_init=initializers or None,
-                                    split_text_const=args.split_text_const)
+                                    split_text_const=args.split_text_const,
+                                    expand_native_segments=args.expand_native_segments)
         report.update(kernelcache=str(args.prelinked.resolve()), native=str(args.kernel.resolve()),
                       map=str(map_path.resolve()))
         # Filesets use the native link address so early XNU can find their root.
         # The old static-prelink --slide option is not applied to this format.
         write_candidate(image, report, args.output, args.output.with_suffix('.json'), args.allow_missing)
         return
-    if args.fileset_map or args.fileset_reference or args.allow_missing or args.split_text_const:
-        parser.error('--fileset-map, --fileset-reference, --allow-missing and --split-text-const require an MH_FILESET input')
+    if (args.fileset_map or args.fileset_reference or args.allow_missing
+            or args.split_text_const or args.expand_native_segments):
+        parser.error('--fileset-map, --fileset-reference, --allow-missing, --split-text-const and --expand-native-segments require an MH_FILESET input')
     image, report = emit(native_data, original_data, args.root, args.slide, initializers)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(image)

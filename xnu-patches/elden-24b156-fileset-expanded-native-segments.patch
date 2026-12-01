@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Support XnuPrelink --expand-native-segments (Tier 1 ROOT __KRN_DATA and
+# Tier 2 ROOT __KRN_TEXT_EXEC):
+# - When native __TEXT_EXEC/__KLD/__LAST live in an appended root segment
+#   outside KC __TEXT_EXEC, KC __TEXT_EXEC contains only retained kexts.
+# - Extend vm_kernel_slid_top to cover relocated native __DATA and __TEXT_EXEC
+#   so VM_KERNEL_IS_SLID() covers both __KRN_DATA and __KRN_TEXT_EXEC.
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -2426,13 +2426,23 @@
+ 		assert(segLASTB);                                                      // kernel LAST can be empty, but it must have
+ 		                                                                       // a valid address for computations below.
+ 
+-		assert(segKCTEXTEXECB <= segLASTB);                                    // KC TEXT_EXEC must contain kernel LAST
+-		assert(segKCTEXTEXECB + segSizeKCTEXTEXEC >= segLASTB + segSizeLAST);
+-
+-		if (segTEXTEXECB == segKCTEXTEXECB) {
++		if (segTEXTEXECB < segKCTEXTEXECB ||
++		    segTEXTEXECB >= segKCTEXTEXECB + segSizeKCTEXTEXEC) {
++			/*
++			 * Native __TEXT_EXEC/__KLD/__LAST live in an appended root segment
++			 * (__KRN_TEXT_EXEC); KC __TEXT_EXEC contains only retained kexts.
++			 */
++			assert(segTEXTEXECB + segSizeTEXTEXEC <= segLASTB);
++			segPLKTEXTEXECB = segKCTEXTEXECB;
++			segSizePLKTEXTEXEC = segSizeKCTEXTEXEC;
++		} else if (segTEXTEXECB == segKCTEXTEXECB) {
++			assert(segKCTEXTEXECB <= segLASTB);                            // KC TEXT_EXEC must contain kernel LAST
++			assert(segKCTEXTEXECB + segSizeKCTEXTEXEC >= segLASTB + segSizeLAST);
+ 			segPLKTEXTEXECB = segLASTB + segSizeLAST;
+ 			segSizePLKTEXTEXEC = segSizeKCTEXTEXEC - (segPLKTEXTEXECB - segKCTEXTEXECB);
+ 		} else {
++			assert(segKCTEXTEXECB <= segLASTB);                            // KC TEXT_EXEC must contain kernel LAST
++			assert(segKCTEXTEXECB + segSizeKCTEXTEXEC >= segLASTB + segSizeLAST);
+ 			/**
+ 			 * In the KC's __TEXT_EXEC segment, the __TEXT_EXEC segments of the kexts are placed before the kernel's
+ 			 * __TEXT_EXEC segment. This is because the KC's __TEXT_BOOT_EXEC segment is placed after its __TEXT_EXEC
+@@ -2629,7 +2639,8 @@
+ 
+ 	if (kernel_mach_header_is_in_fileset(&_mh_execute_header)) {
+ 		vm_kernel_etext = segTEXTEXECB + segSizeTEXTEXEC;
+-		vm_kernel_slid_top = vm_slinkedit;
++		vm_kernel_slid_top = MAX(vm_slinkedit,
++		    MAX(segTEXTEXECB + segSizeTEXTEXEC, segDATAB + segSizeDATA));
+ 	} else {
+ 		assert(segDATACONSTB == segTEXTB + segSizeTEXT);
+ 		assert(segTEXTEXECB == segDATACONSTB + segSizeDATACONST);

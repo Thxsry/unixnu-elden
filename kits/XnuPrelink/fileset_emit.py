@@ -726,7 +726,8 @@ def validate_map(raw, native_data, payload):
     return expected
 
 
-def emit_images(raw, native_data, payload, roots, stub_symbol=None, early_security_init=None, split_text_const=False):
+def emit_images(raw, native_data, payload, roots, stub_symbol=None, early_security_init=None,
+                split_text_const=False, expand_native_segments=False):
     inputs = validate_map(raw, native_data, payload)
     from fileset_match import MATCHER_VERSION
     from fileset_names import expected_signature
@@ -749,6 +750,7 @@ def emit_images(raw, native_data, payload, roots, stub_symbol=None, early_securi
     from fileset_segmented import SegmentedEmit
     emit = SegmentedEmit(cache, native, pairs, closure)
     emit.split_text_const = split_text_const
+    emit.expand_native_segments = expand_native_segments
     fixtures = list(reviewed_fixtures(inputs))
     native_names = native.symbols()
     qualified = set()
@@ -861,6 +863,10 @@ def main():
                         help='native function that receives calls to unmapped original kernel functions')
     parser.add_argument('--early-security-init', action='append', default=[], metavar='BUNDLE=ORIGINAL_VA',
                         help='original registration routine OSKext runs after this component starts')
+    parser.add_argument('--split-text-const', action='store_true',
+                        help='if native __TEXT fits no hole of __PRELINK_TEXT, place __TEXT,__const in its own hole')
+    parser.add_argument('--expand-native-segments', action='store_true',
+                        help='relocate native __DATA (and __TEXT_EXEC if needed) into appended root segments when in-place space overflows')
     args = parser.parse_args()
     early = {}
     for item in args.early_security_init:
@@ -868,7 +874,9 @@ def main():
         early[identifier] = int(address, 0)
     payload = json.loads(Path(args.map).read_text())
     image, report = emit_images(Path(args.kernelcache).read_bytes(), Path(args.native).read_bytes(),
-                                payload, args.root, args.unmapped_stub, early)
+                                payload, args.root, args.unmapped_stub, early,
+                                split_text_const=args.split_text_const,
+                                expand_native_segments=args.expand_native_segments)
     report.update(kernelcache=str(Path(args.kernelcache).resolve()), native=str(Path(args.native).resolve()),
                   map=str(Path(args.map).resolve()))
     write_candidate(image, report, args.output, args.report or Path(args.output).with_suffix('.json'),
