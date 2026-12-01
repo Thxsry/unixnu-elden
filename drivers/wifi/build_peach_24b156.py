@@ -44,10 +44,173 @@ def git_archive(repo: Path, rev: str) -> bytes:
     return subprocess.check_output(['git', '-c', 'core.autocrlf=false', '-c', 'core.eol=lf', '-C', str(repo), 'archive', rev])
 
 
+def apply_awdl_hooks(module: Path) -> None:
+    """Idempotently sync awdl_probe sources and patch WMI roam + REO/WBM-err RX hooks."""
+    probe_dir = WIFI_ROOT / 'awdl_probe'
+    shutil.copyfile(probe_dir / 'nw_awdl_probe.h', module / 'src/nw_awdl_probe.h')
+    shutil.copyfile(probe_dir / 'nw_awdl_probe.h', module / 'include/nw_awdl_probe.h')
+    shutil.copyfile(probe_dir / 'nw_awdl_probe.c', module / 'src/nw_awdl_probe.c')
+
+    wmi_c = module / 'out/ath12k-src/wmi.c'
+    wmi_txt = wmi_c.read_text()
+    wmi_changed = False
+    if 'nw_awdl_probe_rx' not in wmi_txt:
+        wmi_txt = wmi_txt.replace(
+            '\tif (ieee80211_is_beacon(hdr->frame_control))\n\t\tath12k_mac_handle_beacon(ar, skb);',
+            '\tif (ieee80211_is_beacon(hdr->frame_control))\n\t\tath12k_mac_handle_beacon(ar, skb);\n'
+            '\t{ extern bool nw_awdl_probe_rx(u8, const u8 *, u32, u32, s32);\n'
+            '\t  (void)nw_awdl_probe_rx(0, skb->data, skb->len, status->freq, status->signal); }',
+            1,
+        )
+        wmi_txt = wmi_txt.replace(
+            '\tdma_unmap_single(ar->ab->dev, skb_cb->paddr, msdu->len, DMA_TO_DEVICE);\n\n'
+            '\tinfo = IEEE80211_SKB_CB(msdu);',
+            '\tdma_unmap_single(ar->ab->dev, skb_cb->paddr, msdu->len, DMA_TO_DEVICE);\n'
+            '\t{ extern bool nw_awdl_probe_mgmt_compl(u32, u32, u32);\n'
+            '\t  if (nw_awdl_probe_mgmt_compl(desc_id, status, ack_rssi)) {\n'
+            '\t\tdev_kfree_skb_any(msdu); goto probe_done;\n'
+            '\t  } }\n\n'
+            '\tinfo = IEEE80211_SKB_CB(msdu);',
+            1,
+        )
+        wmi_txt = wmi_txt.replace(
+            '\tieee80211_tx_status_irqsafe(ath12k_ar_to_hw(ar), msdu);\n\n'
+            '\tnum_mgmt = atomic_dec_if_positive(&ar->num_pending_mgmt_tx);',
+            '\tieee80211_tx_status_irqsafe(ath12k_ar_to_hw(ar), msdu);\n'
+            'probe_done:\n'
+            '\tnum_mgmt = atomic_dec_if_positive(&ar->num_pending_mgmt_tx);',
+            1,
+        )
+        wmi_changed = True
+    if 'nw_awdl_probe_owns_vdev' not in wmi_txt:
+        roam_target = (
+            '\tvdev_id = le32_to_cpu(roam_ev.vdev_id);\n'
+            '\troam_reason = u32_get_bits(le32_to_cpu(roam_ev.reason),\n'
+            '\t\t\t\t   WMI_ROAM_REASON_MASK);\n\n'
+            '\tath12k_dbg(ab, ATH12K_DBG_WMI,\n'
+            '\t\t   "wmi roam event vdev %u reason %d rssi %d\\n",\n'
+            '\t\t   vdev_id, roam_reason, roam_ev.rssi);\n\n'
+            '\tguard(rcu)();'
+        )
+        assert wmi_txt.count(roam_target) == 1, 'wmi roam_event target mismatch'
+        wmi_txt = wmi_txt.replace(
+            roam_target,
+            '\tvdev_id = le32_to_cpu(roam_ev.vdev_id);\n'
+            '\troam_reason = u32_get_bits(le32_to_cpu(roam_ev.reason),\n'
+            '\t\t\t\t   WMI_ROAM_REASON_MASK);\n\n'
+            '\t{ extern bool nw_awdl_probe_owns_vdev(u32);\n'
+            '\t  if (nw_awdl_probe_owns_vdev(vdev_id))\n'
+            '\t\treturn; }\n\n'
+            '\tath12k_dbg(ab, ATH12K_DBG_WMI,\n'
+            '\t\t   "wmi roam event vdev %u reason %d rssi %d\\n",\n'
+            '\t\t   vdev_id, roam_reason, roam_ev.rssi);\n\n'
+            '\tguard(rcu)();',
+            1,
+        )
+        wmi_changed = True
+    if wmi_changed:
+        wmi_c.write_text(wmi_txt)
+
+    dprx_c = module / 'out/ath12k-src/dp_rx.c'
+    if dprx_c.is_symlink():
+        dprx_data = dprx_c.read_text()
+        dprx_c.unlink()
+        dprx_c.write_text(dprx_data)
+    dprx_txt = dprx_c.read_text()
+    new_s2 = (
+        '\tif (!(rx_status->flag & RX_FLAG_8023)) {\n'
+        '\t\textern bool nw_awdl_probe_rx(u8, const u8 *, u32, u32, s32);\n'
+        '\t\tif (nw_awdl_probe_rx(2, msdu->data, msdu->len, status->freq, status->signal)) {\n'
+        '\t\t\tdev_kfree_skb_any(msdu);\n'
+        '\t\t\treturn;\n'
+        '\t\t}\n'
+        '\t}\n'
+        '\tieee80211_rx_napi(ath12k_pdev_dp_to_hw(dp_pdev), pubsta, msdu, napi);'
+    )
+    if new_s2 not in dprx_txt:
+        old_s2 = (
+            '\t{ extern bool nw_awdl_probe_rx(u8, const u8 *, u32, u32, s32);\n'
+            '\t  (void)nw_awdl_probe_rx(2, msdu->data, msdu->len, status->freq, status->signal); }\n'
+            '\tieee80211_rx_napi(ath12k_pdev_dp_to_hw(dp_pdev), pubsta, msdu, napi);'
+        )
+        base_s2 = '\tieee80211_rx_napi(ath12k_pdev_dp_to_hw(dp_pdev), pubsta, msdu, napi);'
+        if old_s2 in dprx_txt:
+            assert dprx_txt.count(old_s2) == 1, 'dp_rx old s2 hook count mismatch'
+            dprx_txt = dprx_txt.replace(old_s2, new_s2, 1)
+        else:
+            assert dprx_txt.count(base_s2) == 1, 'dp_rx base s2 hook count mismatch'
+            dprx_txt = dprx_txt.replace(base_s2, new_s2, 1)
+        dprx_c.write_text(dprx_txt)
+
+    w7rx_c = module / 'out/ath12k-src/wifi7/dp_rx.c'
+    if w7rx_c.is_symlink():
+        w7rx_data = w7rx_c.read_text()
+        w7rx_c.unlink()
+        w7rx_c.write_text(w7rx_data)
+    w7rx_txt = w7rx_c.read_text()
+    new_wbm = (
+        '\tif (drop) {\n'
+        '\t\tu32 off = dp->ab->hal.hal_desc_sz + rx_info.l3_pad_bytes;\n'
+        '\t\tconst u8 *awdl_d = NULL;\n'
+        '\t\tu32 awdl_l = 0;\n'
+        '\t\tif (msdu->data == (u8 *)rx_desc && rx_info.msdu_len >= 24 &&\n'
+        '\t\t    off + rx_info.msdu_len <= DP_RX_BUFFER_SIZE) {\n'
+        '\t\t\tawdl_d = msdu->data + off;\n'
+        '\t\t\tawdl_l = rx_info.msdu_len;\n'
+        '\t\t} else if (msdu->data != (u8 *)rx_desc && msdu->len >= 24) {\n'
+        '\t\t\tawdl_d = msdu->data;\n'
+        '\t\t\tawdl_l = msdu->len;\n'
+        '\t\t}\n'
+        '\t\tif (awdl_d) {\n'
+        '\t\t\textern bool nw_awdl_probe_rx(u8, const u8 *, u32, u32, s32);\n'
+        '\t\t\t(void)nw_awdl_probe_rx(3, awdl_d, awdl_l,\n'
+        '\t\t\t\t\t       rx_info.rx_status ? rx_info.rx_status->freq : 0, 0);\n'
+        '\t\t}\n'
+        '\t\tdev_kfree_skb_any(msdu);\n'
+        '\t\treturn;\n'
+        '\t}\n\n'
+        '\trx_info.rx_status->flag |= RX_FLAG_SKIP_MONITOR;'
+    )
+    if new_wbm not in w7rx_txt:
+        old_wbm = (
+            '\tif (drop) {\n'
+            '\t\tu32 off = dp->ab->hal.hal_desc_sz + rx_info.l3_pad_bytes;\n'
+            '\t\tif (msdu->data == (u8 *)rx_desc && rx_info.msdu_len >= 24 &&\n'
+            '\t\t    off + rx_info.msdu_len <= DP_RX_BUFFER_SIZE) {\n'
+            '\t\t\textern bool nw_awdl_probe_rx(u8, const u8 *, u32, u32, s32);\n'
+            '\t\t\t(void)nw_awdl_probe_rx(3, msdu->data + off, rx_info.msdu_len,\n'
+            '\t\t\t\t\t       rx_info.rx_status ? rx_info.rx_status->freq : 0, 0);\n'
+            '\t\t}\n'
+            '\t\tdev_kfree_skb_any(msdu);\n'
+            '\t\treturn;\n'
+            '\t}\n\n'
+            '\trx_info.rx_status->flag |= RX_FLAG_SKIP_MONITOR;'
+        )
+        wbm_target = (
+            '\tif (drop) {\n'
+            '\t\tdev_kfree_skb_any(msdu);\n'
+            '\t\treturn;\n'
+            '\t}\n\n'
+            '\trx_info.rx_status->flag |= RX_FLAG_SKIP_MONITOR;'
+        )
+        if old_wbm in w7rx_txt:
+            assert w7rx_txt.count(old_wbm) == 1, 'wifi7/dp_rx old wbm_err target mismatch'
+            w7rx_txt = w7rx_txt.replace(old_wbm, new_wbm, 1)
+        else:
+            assert w7rx_txt.count(wbm_target) == 1, 'wifi7/dp_rx wbm_err target mismatch'
+            w7rx_txt = w7rx_txt.replace(wbm_target, new_wbm, 1)
+        w7rx_c.write_text(w7rx_txt)
+
+
 def stage_component(out: Path) -> Path:
     module = out / 'component'
     if (module / 'out/elden-24b156-prepared.json').is_file():
         print('[stage] reusing already-prepared component tree:', module)
+        apply_awdl_hooks(module)
+        ctl_h = (module / 'include/nw_control.h').read_text()
+        assert 'NW_CONTROL_ATTR_WPA_VERSIONS' in ctl_h, (
+            'Stale pre-PR#14 nw_control.h detected (missing NW_CONTROL_ATTR_WPA_VERSIONS)!'
+        )
         return module
     if module.exists():
         shutil.rmtree(module)
@@ -1092,6 +1255,7 @@ def stage_component(out: Path) -> Path:
         '      wowlan.n_patterns = npat;\n'
         '    }\n'
         '  }\n'
+        '  nw_awdl_probe_suspend(g_hw);\n'
         '  int rc = ath12k_wow_op_suspend(g_hw, &wowlan);\n'
         '  wiphy_unlock(g_hw->wiphy);\n'
         '  if (rc == 0) __atomic_store_n(&g_wifi_pm_suspended, 1, __ATOMIC_RELEASE);\n'
@@ -1127,6 +1291,7 @@ def stage_component(out: Path) -> Path:
         '  }\n'
         '  wiphy_unlock(g_hw->wiphy);\n'
         '  __atomic_store_n(&g_wifi_pm_suspended, 0, __ATOMIC_RELEASE);\n'
+        '  nw_awdl_probe_resume();\n'
         '  struct mhi_controller *mc = (ar && ar->ab) ? ath12k_pci_priv(ar->ab)->mhi_ctrl : NULL;\n'
         '  lx_log(6, "wifi: pm resume rc=%d ps_sync=%d mhi_st=%d M0=%u M2=%u M3=%u wake=%d",\n'
         '         rc, ps_resync, mc ? (int)mc->dev_state : -1, mc ? mc->M0 : 0u, mc ? mc->M2 : 0u, mc ? mc->M3 : 0u,\n'
@@ -1137,6 +1302,119 @@ def stage_component(out: Path) -> Path:
         1,
     )
     nwwifi_c.write_text(nww_txt)
+
+    # 11b) R25/R38e runtime patch (6GHz/DFS channels, live phy_mode/bw_mhz, HW TX/RX csum)
+    r25_patch = WIFI_ROOT / 'r25-prep/patches/0001-runtime-6ghz-dfs-phymode-csum.patch'
+    subprocess.run(['patch', '-p1', '-d', str(module), '-i', str(r25_patch)], check=True)
+
+    # 12) Round 39 Phase 2: Monitor-Free DBS AWDL Engine (100% gated on awdl-probe=1)
+    apply_awdl_hooks(module)
+
+    abi_txt = abi_h.read_text()
+    if 'nw_wifi_awdl_probe_set' not in abi_txt:
+        abi_txt = abi_txt.replace(
+            'void nw_wifi_set_screen_off(int screen_off);              /* throttle idle link polling while display is off */',
+            'void nw_wifi_set_screen_off(int screen_off);              /* throttle idle link polling while display is off */\n'
+            'void nw_wifi_awdl_probe_set(int enabled);                 /* Phase 0 over-the-air AWDL RF probe (0 = off) */',
+            1,
+        )
+        abi_h.write_text(abi_txt)
+
+    src_txt = sources_txt.read_text()
+    if 'src/nw_awdl_probe.c' not in src_txt:
+        src_txt = src_txt.replace('src/nw_rfkill.c\n', 'src/nw_rfkill.c\nsrc/nw_awdl_probe.c\n', 1)
+        sources_txt.write_text(src_txt)
+
+    nww_txt = nwwifi_c.read_text()
+    if 'nw_awdl_probe.h' not in nww_txt:
+        nww_txt = nww_txt.replace('#include "nw_wifi.h"\n', '#include "nw_wifi.h"\n#include "nw_awdl_probe.h"\n', 1)
+        nww_txt = nww_txt.replace(
+            'unsigned nw_wifi_wait_ms(unsigned maximum) {\n',
+            'unsigned nw_wifi_wait_ms(unsigned maximum) {\n  if (nw_awdl_probe_busy && maximum > 20u) maximum = 20u;\n',
+            1,
+        )
+        nww_txt = nww_txt.replace(
+            'int nw_wifi_step(void) {\n  static unsigned last_frames; nw_wifi_control_poll(); nw_mainline_run(); lx_pump(); wmi_stuck();',
+            'int nw_wifi_step(void) {\n  static unsigned last_frames; nw_wifi_control_poll(); nw_mainline_run(); lx_pump(); wmi_stuck();\n  nw_awdl_probe_step(g_hw);',
+            1,
+        )
+        nwwifi_c.write_text(nww_txt)
+
+    dptx_c = module / 'out/ath12k-src/wifi7/dp_tx.c'
+    if dptx_c.is_symlink():
+        dptx_data = dptx_c.read_text()
+        dptx_c.unlink()
+        dptx_c.write_text(dptx_data)
+    dptx_txt = dptx_c.read_text()
+    if 'nw_awdl_probe_dp_compl' not in dptx_txt:
+        dptx_txt = dptx_txt.replace(
+            '\t\tath12k_dp_tx_release_txbuf(dp, tx_desc, tx_desc->pool_id);\n'
+            '\t\tif (ts.buf_rel_source == HAL_WBM_REL_SRC_MODULE_FW) {',
+            '\t\tath12k_dp_tx_release_txbuf(dp, tx_desc, tx_desc->pool_id);\n'
+            '\t\t{ extern bool nw_awdl_probe_dp_compl(struct sk_buff *, struct hal_wbm_completion_ring_tx *, struct hal_tx_status *);\n'
+            '\t\t  if (nw_awdl_probe_dp_compl(desc_params.skb, tx_status, &ts)) {\n'
+            '\t\t\tath12k_dp_tx_free_txbuf(dp, tx_ring, &desc_params); continue;\n'
+            '\t\t  } }\n'
+            '\t\tif (ts.buf_rel_source == HAL_WBM_REL_SRC_MODULE_FW) {',
+            1,
+        )
+        dptx_c.write_text(dptx_txt)
+
+    w7mon_c = module / 'out/ath12k-src/wifi7/dp_mon.c'
+    if w7mon_c.is_symlink():
+        w7mon_data = w7mon_c.read_text()
+        w7mon_c.unlink()
+        w7mon_c.write_text(w7mon_data)
+    w7mon_txt = w7mon_c.read_text()
+    if 'nw_awdl_probe_rx' not in w7mon_txt:
+        w7mon_txt = w7mon_txt.replace(
+            '\tmon_skb = ath12k_dp_mon_rx_merg_msdus(dp_pdev, mon_mpdu, ppduinfo, rxs);\n'
+            '\tif (!mon_skb)\n'
+            '\t\tgoto mon_deliver_fail;\n\n'
+            '\theader = mon_skb;',
+            '\tmon_skb = ath12k_dp_mon_rx_merg_msdus(dp_pdev, mon_mpdu, ppduinfo, rxs);\n'
+            '\tif (!mon_skb)\n'
+            '\t\tgoto mon_deliver_fail;\n'
+            '\t{ extern bool nw_awdl_probe_rx(u8, const u8 *, u32, u32, s32);\n'
+            '\t  if (nw_awdl_probe_rx(1, mon_skb->data, mon_skb->len, rxs->freq, rxs->signal)) {\n'
+            '\t\twhile (mon_skb) { skb_next = mon_skb->next; dev_kfree_skb_any(mon_skb); mon_skb = skb_next; }\n'
+            '\t\trxs->flag = 0; return 0;\n'
+            '\t  } }\n'
+            '\theader = mon_skb;',
+            1,
+        )
+        w7mon_txt = w7mon_txt.replace(
+            '\t\tdesc_bank = u32_get_bits(sw_cookie, DP_LINK_DESC_BANK_MASK);\n'
+            '\t\tmsdu_link_desc =\n'
+            '\t\t\tdp->link_desc_banks[desc_bank].vaddr +\n'
+            '\t\t\t(paddr - dp->link_desc_banks[desc_bank].paddr);\n\n'
+            '\t\tath12k_wifi7_hal_rx_msdu_list_get(ar, msdu_link_desc, &msdu_list,\n'
+            '\t\t\t\t\t\t  &num_msdus);\n'
+            '\t\tdesc_info = ath12k_dp_get_rx_desc(ar->ab->dp,\n'
+            '\t\t\t\t\t\t  msdu_list.sw_cookie[num_msdus - 1]);\n'
+            '\t\ttail_rx_desc = (struct hal_rx_desc *)(desc_info->skb)->data;',
+            '\t\tdesc_bank = u32_get_bits(sw_cookie, DP_LINK_DESC_BANK_MASK);\n'
+            '\t\tif (desc_bank >= DP_LINK_DESC_BANKS_MAX || !dp->link_desc_banks[desc_bank].vaddr) { spin_unlock_bh(&pmon->mon_lock); return rx_bufs_used; }\n'
+            '\t\tmsdu_link_desc =\n'
+            '\t\t\tdp->link_desc_banks[desc_bank].vaddr +\n'
+            '\t\t\t(paddr - dp->link_desc_banks[desc_bank].paddr);\n\n'
+            '\t\tath12k_wifi7_hal_rx_msdu_list_get(ar, msdu_link_desc, &msdu_list,\n'
+            '\t\t\t\t\t\t  &num_msdus);\n'
+            '\t\tif (!num_msdus) { spin_unlock_bh(&pmon->mon_lock); return rx_bufs_used; }\n'
+            '\t\tdesc_info = ath12k_dp_get_rx_desc(ar->ab->dp,\n'
+            '\t\t\t\t\t\t  msdu_list.sw_cookie[num_msdus - 1]);\n'
+            '\t\tif (!desc_info || !desc_info->skb) { spin_unlock_bh(&pmon->mon_lock); return rx_bufs_used; }\n'
+            '\t\ttail_rx_desc = (struct hal_rx_desc *)(desc_info->skb)->data;',
+            1,
+        )
+        w7mon_txt = w7mon_txt.replace(
+            '\tring_id = dp->rxdma_err_dst_ring[mac_id].ring_id;',
+            '\t{ int dst_id = mac_id < dp->hw_params->num_rxdma_dst_ring ? mac_id : 0;\n'
+            '\t  if (!dp->rxdma_err_dst_ring[dst_id].vaddr) return;\n'
+            '\t  ring_id = dp->rxdma_err_dst_ring[dst_id].ring_id; }',
+            1,
+        )
+        w7mon_c.write_text(w7mon_txt)
 
     (module / 'out/elden-24b156-prepared.json').write_text(json.dumps(identity, indent=2) + '\n')
     print('[stage] prepared Peach HW2.0 component tree cleanly')
@@ -1231,6 +1509,7 @@ def build_kernel_runtime(module: Path, out: Path) -> Path:
         '_nw_wifi_supported_channels',
         '_nw_wifi_connect', '_nw_wifi_disconnect', '_nw_wifi_tx', '_nw_wifi_status_get', '_nw_wifi_where',
         '_nw_wifi_power', '_nw_wifi_set_power_save', '_nw_wifi_set_screen_off', '_nw_wifi_pm_stats',
+        '_nw_wifi_awdl_probe_set', '_nw_wifi_awdl_set_ops', '_nw_wifi_awdl_tx_eth', '_nw_wifi_awdl_service_req',
         '_nw_wifi_set_ipv4', '_nw_wifi_pm_config', '_nw_wifi_pm_suspend', '_nw_wifi_pm_resume',
         '_nw_wifi_tx_packet', '_nw_wifi_tx_packet_csum', '_nw_wifi_link_state', '_nw_wifi_tx_reasons',
         '_nw_wifi_buffer_stats_get', '_nw_wifi_buffer_pool_configure', '_nw_wifi_buffer_pool_trim',

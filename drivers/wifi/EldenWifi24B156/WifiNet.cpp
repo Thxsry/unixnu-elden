@@ -66,8 +66,14 @@ extern "C" int in6_domifattach(ifnet_t ifp);
 extern "C" int in6_ifattach_aliasreq(ifnet_t ifp, ifnet_t altifp, void *ifra0);
 extern "C" int in6_setscope(struct in6_addr *in6, ifnet_t ifp, uint32_t *ret_id);
 extern "C" void nd6_cache_lladdr(ifnet_t ifp, struct in6_addr *from, char *lladdr, int lladdrlen, int type, int code, int *did_update);
+#ifndef IFEF_LOCALNET_PRIVATE
+#define IFEF_LOCALNET_PRIVATE 0x00020000u
+#endif
 #ifndef IFEF_AWDL
 #define IFEF_AWDL 0x00100000u
+#endif
+#ifndef IFEF_NOACKPRI
+#define IFEF_NOACKPRI 0x00200000u
 #endif
 
 #define SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
@@ -1615,15 +1621,20 @@ static errno_t awdl_ioctl(ifnet_t, unsigned long cmd, void *data) {
 static void awdl_on_start(const uint8_t mac[6]) {
   if (gAwdlIf) return;
   memcpy(gAwdlMac, mac, 6);
-  ifnet_t ifp = attach_wifi_ifnet("awdl", 1400, 150000000ULL, static_cast<ifnet_offload_t>(0), IFEF_AWDL, awdl_start, awdl_ioctl, mac);
+  /* Publish IO80211Interface ("awdl0", IO80211VirtualInterfaceRole="AirLink") in IORegistry
+   * BEFORE attaching the BSD ifnet so mDNSResponder's PF_ROUTE UpdateInterfaceList lookup
+   * immediately resolves AWDLInterfaceID without racing, and set IFEF_LOCALNET_PRIVATE (bit 17)
+   * + IFEF_NOACKPRI alongside IFEF_AWDL so AddInterfaceToList marks awdl0 as D2DInterface=1. */
+  publish_iface(gController, "awdl0", "awdl", "AirLink", "EldenAWDL", false, mac);
+  const uint32_t awdlEflags = IFEF_AWDL | IFEF_LOCALNET_PRIVATE | IFEF_NOACKPRI;
+  ifnet_t ifp = attach_wifi_ifnet("awdl", 1400, 150000000ULL, static_cast<ifnet_offload_t>(0), awdlEflags, awdl_start, awdl_ioctl, mac);
   if (!ifp) return;
   ifnet_set_flags(ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
   const int e1 = in6_domifattach(ifp);
   const int e2 = in6_ifattach_aliasreq(ifp, nullptr, nullptr);
   gAwdlIf = ifp;
-  publish_iface(gController, "awdl0", "awdl", "AirLink", "EldenAWDL", false, mac);
-  log(6, "ELDEN-AWDL-PROBE: awdl0 READY e1=%d e2=%d fe80::%02x%02x:%02xff:fe%02x:%02x%02x",
-      e1, e2, mac[0] ^ 0x02u, mac[1], mac[2], mac[3], mac[4], mac[5]);
+  log(6, "ELDEN-AWDL-PROBE: awdl0 READY e1=%d e2=%d eflags=0x%x fe80::%02x%02x:%02xff:fe%02x:%02x%02x",
+      e1, e2, awdlEflags, mac[0] ^ 0x02u, mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
 static void awdl_on_peer(const uint8_t mac[6]) {

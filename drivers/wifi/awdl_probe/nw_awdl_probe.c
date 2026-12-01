@@ -99,8 +99,8 @@ static const u8 k_mif_tpl[218] = {
 	0, 0, 0,
 	/* [184..194] TLV 0x07 HT Capabilities (len=8 -> have HTorVHT:1) */
 	0x07, 8, 0, 0x00, 0x00, 0xce, 0x11, 0x1b, 0xff, 0x00, 0x00,
-	/* [195..212] TLV 0x0c DataPathState (len=15 -> country CN, social 6+149) */
-	0x0c, 15, 0, 0x24, 0x8f, 'C', 'N', 0, 0x05, 0x00,
+	/* [195..212] TLV 0x0c DataPathState (len=15 -> country CN, social Ch 6 only) */
+	0x0c, 15, 0, 0x24, 0x8f, 'C', 'N', 0, 0x01, 0x00,
 	0, 0, 0, 0, 0, 0, 0x00, 0x00,
 	/* [213..217] TLV 0x15 Version (len=2) */
 	0x15, 2, 0, 0x42, 0x01,
@@ -109,7 +109,7 @@ static const u8 k_mif_tpl[218] = {
 u8 nw_awdl_probe_busy;
 
 struct awdl_ctx {
-	u8 st, vfl, mgmt_cnt, peer_cnt, peer_dirty, peer_ast_pending, peer_ast_added, dedup_idx, mcast_rem;
+	u8 st, vfl, vdev_type, mgmt_cnt, peer_cnt, peer_dirty, peer_ast_pending, peer_ast_added, dedup_idx, mcast_rem;
 	u16 seq, mcast_len, svc_update_ind;
 	int vdev_id;
 	u64 deadline, next_mif, mcast_next, next_stat, last_act_fwd;
@@ -352,7 +352,9 @@ bool nw_awdl_probe_dp_compl(struct sk_buff *msdu,
 	return false;
 }
 
-static noinline int vdev_up_one(struct ath12k *ar)
+static noinline void vdev_down_all(struct awdl_ctx *p);
+
+static noinline int vdev_up_try(struct ath12k *ar, u32 vtype)
 {
 	struct awdl_ctx *p = &g_a;
 	struct ath12k_base *ab = ar->ab;
@@ -368,9 +370,10 @@ static noinline int vdev_up_one(struct ath12k *ar)
 	arvif = &ahvif->deflink;
 	memset(&p->v, 0, sizeof(p->v));
 	p->vdev_id = vid;
-	p->v.vif.type = NL80211_IFTYPE_STATION;
+	p->vdev_type = (u8)vtype;
+	p->v.vif.type = (vtype == WMI_VDEV_TYPE_IBSS) ? NL80211_IFTYPE_ADHOC : NL80211_IFTYPE_STATION;
 	memcpy(p->v.vif.addr, p->mac, 6);
-	ahvif->ah = ar->ah; ahvif->vif = &p->v.vif; ahvif->vdev_type = WMI_VDEV_TYPE_STA;
+	ahvif->ah = ar->ah; ahvif->vif = &p->v.vif; ahvif->vdev_type = vtype;
 	arvif->ahvif = ahvif; arvif->ar = ar; arvif->vdev_id = vid;
 	memcpy(arvif->bssid, k_bssid, 6);
 	INIT_LIST_HEAD(&arvif->list);
@@ -378,7 +381,7 @@ static noinline int vdev_up_one(struct ath12k *ar)
 
 	p->u.carg = k_carg;
 	p->u.carg.if_id = vid;
-	p->u.carg.type = WMI_VDEV_TYPE_STA;
+	p->u.carg.type = vtype;
 	p->u.carg.pdev_id = ar->pdev->pdev_id;
 	if ((rc = ath12k_wmi_vdev_create(ar, p->mac, &p->u.carg))) goto out;
 	p->vfl = 1;
@@ -390,6 +393,9 @@ static noinline int vdev_up_one(struct ath12k *ar)
 	ahvif->dp_vif.tx_encap_type = HAL_TCL_ENCAP_TYPE_NATIVE_WIFI;
 	(void)ath12k_wmi_vdev_set_param_cmd(ar, vid, WMI_VDEV_PARAM_TX_ENCAP_TYPE, ATH12K_HW_TXRX_NATIVE_WIFI);
 	(void)ath12k_wmi_vdev_set_param_cmd(ar, vid, WMI_VDEV_PARAM_RX_DECAP_TYPE, ATH12K_HW_TXRX_NATIVE_WIFI);
+	(void)ath12k_wmi_vdev_set_param_cmd(ar, vid, WMI_VDEV_PARAM_DROP_UNENCRY, 0);
+	(void)ath12k_wmi_vdev_set_param_cmd(ar, vid, WMI_VDEV_PARAM_MCAST_INDICATE, 1);
+	(void)ath12k_wmi_vdev_set_param_cmd(ar, vid, WMI_VDEV_PARAM_RX_FILTER, 0);
 	(void)ath12k_wmi_vdev_set_param_cmd(ar, vid, WMI_VDEV_PARAM_ROAM_FW_OFFLOAD, 0);
 	(void)ath12k_wmi_vdev_set_param_cmd(ar, vid, WMI_VDEV_PARAM_BMISS_COUNT_MAX, 0xffffffffu);
 	(void)ath12k_wmi_vdev_set_param_cmd(ar, vid, WMI_VDEV_PARAM_BMISS_FIRST_BCNT, 0xffffffffu);
@@ -415,11 +421,17 @@ static noinline int vdev_up_one(struct ath12k *ar)
 	(void)ath12k_wmi_set_peer_param(ar, k_bssid, vid, WMI_PEER_AUTHORIZE, 1);
 
 	memset(&p->u, 0, sizeof(p->u.up));
-	p->u.up.vdev_id = vid; p->u.up.bssid = k_bssid; p->u.up.aid = 1;
+	p->u.up.vdev_id = vid; p->u.up.bssid = k_bssid; p->u.up.aid = (vtype == WMI_VDEV_TYPE_IBSS) ? 0 : 1;
 	if ((rc = ath12k_wmi_vdev_up(ar, &p->u.up))) goto out;
 out:
-	lx_log(6, "ELDEN-AWDL-PROBE: OPEN id=%d rc=%d", vid, rc);
+	lx_log(6, "ELDEN-AWDL-PROBE: OPEN id=%d type=%u rc=%d", vid, vtype, rc);
 	return rc;
+}
+
+static noinline int vdev_up_one(struct ath12k *ar)
+{
+	/* WCN7861 Peach HW2.0 asserts FW on WMI_VDEV_TYPE_IBSS peer_assoc; use STA vdev1 (2-LMAC DBS). */
+	return vdev_up_try(ar, WMI_VDEV_TYPE_STA);
 }
 
 static noinline void reap_slot(struct awdl_ctx *p, int slot)
@@ -547,6 +559,70 @@ static int wmi_tx_frame(struct awdl_ctx *p, u8 kind, struct sk_buff *skb)
 	return rc;
 }
 
+/* RFC 6762 Section 5.4: set the QU (unicast-response) bit on outbound IPv6 mDNS
+ * queries sent over awdl0 so peers reply unicast directly to our link-local MAC
+ * (received at 100% reliability via WCN7861 STA+TDLS REO unicast path). */
+static void awdl_patch_mdns_qu(u8 *ip, u32 ip_len)
+{
+	static const u8 k_mdns_dst[16] = {
+		0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfb
+	};
+	u8 *udp, *dns;
+	u32 udp_len, dns_len, pos, sum, i;
+	u16 dport, qd, csum;
+	int changed = 0;
+
+	if (ip_len < 60u || (ip[0] >> 4) != 6u || ip[6] != 17u)
+		return;
+	if (memcmp(ip + 24, k_mdns_dst, 16) != 0)
+		return;
+	udp = ip + 40;
+	dport = (u16)(((u16)udp[2] << 8) | udp[3]);
+	udp_len = (u32)(((u32)udp[4] << 8) | udp[5]);
+	if (dport != 5353u || udp_len < 20u || 40u + udp_len > ip_len)
+		return;
+	dns = udp + 8;
+	dns_len = udp_len - 8u;
+	if (dns[2] & 0x80u)
+		return;
+	qd = (u16)(((u16)dns[4] << 8) | dns[5]);
+	if (!qd || qd > 16u)
+		return;
+	pos = 12u;
+	for (i = 0; i < qd; i++) {
+		while (pos < dns_len) {
+			u8 l = dns[pos];
+			if (l == 0u) { pos++; break; }
+			if ((l & 0xc0u) == 0xc0u) { pos += 2u; break; }
+			if (l & 0xc0u) return;
+			pos += 1u + (u32)l;
+		}
+		if (pos + 4u > dns_len)
+			return;
+		if (!(dns[pos + 2] & 0x80u)) {
+			dns[pos + 2] |= 0x80u;
+			changed = 1;
+		}
+		pos += 4u;
+	}
+	if (changed) {
+		udp[6] = 0; udp[7] = 0;
+		sum = udp_len + 17u;
+		for (i = 8u; i < 40u; i += 2u)
+			sum += ((u32)ip[i] << 8) | ip[i + 1];
+		for (i = 0; i + 1u < udp_len; i += 2u)
+			sum += ((u32)udp[i] << 8) | udp[i + 1];
+		if (udp_len & 1u)
+			sum += (u32)udp[udp_len - 1u] << 8;
+		while (sum >> 16)
+			sum = (sum & 0xffffu) + (sum >> 16);
+		csum = (u16)(~sum);
+		if (!csum) csum = 0xffffu;
+		udp[6] = (u8)(csum >> 8);
+		udp[7] = (u8)(csum & 0xffu);
+	}
+}
+
 static int tx_eth_once(struct awdl_ctx *p, const u8 *eth, u32 eth_len)
 {
 	struct sk_buff *skb;
@@ -570,6 +646,7 @@ static int tx_eth_once(struct awdl_ctx *p, const u8 *eth, u32 eth_len)
 		wr32(b + 34, 0x00000403u | ((u32)sn << 16));
 		b[40] = 0x86; b[41] = 0xdd;
 		memcpy(b + 42, eth + 14, eth_len - 14u);
+		awdl_patch_mdns_qu(b + 42, eth_len - 14u);
 	} else {
 		u32 ts = (u32)(lx_now_ms() * 1000u);
 		memcpy(b, k_mif_tpl, sizeof(k_mif_tpl));
@@ -664,7 +741,7 @@ void nw_awdl_probe_step(struct ieee80211_hw *hw)
 					memset(&p->u, 0, sizeof(p->u.pc));
 					p->u.pc.vdev_id = p->vdev_id;
 					p->u.pc.peer_addr = pmac;
-					p->u.pc.peer_type = WMI_PEER_TYPE_TDLS;
+					p->u.pc.peer_type = (p->vdev_type == WMI_VDEV_TYPE_IBSS) ? WMI_PEER_TYPE_DEFAULT : WMI_PEER_TYPE_TDLS;
 					rc = ath12k_peer_create(ar, &ahvif->deflink, NULL, &p->u.pc);
 					if (!rc) {
 						p->u.pa = k_pa;
