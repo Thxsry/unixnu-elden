@@ -618,6 +618,7 @@ int elden_cam_ife_read_diag(const EldenCamIfeRdi *ife, EldenCamIfeDiag *out)
 }
 
 /* ==================== Pure Integer MIPI RAW10 Pack / Unpack ==================== */
+#ifndef KERNEL
 
 int elden_cam_raw10_pack_line(const uint16_t *in_px, uint8_t *out_mipi, uint32_t width)
 {
@@ -670,6 +671,8 @@ static inline uint16_t raw10_fetch_px(const uint8_t *row, uint32_t x)
     return (uint16_t)(((uint16_t)row[off + lane] << 2) | ((row[off + 4u] >> (lane * 2u)) & 3u));
 }
 
+#endif /* !KERNEL */
+
 int elden_cam_raw10_bayer_stats(const uint8_t *raw10, uint32_t width, uint32_t height,
                                 uint32_t raw_stride, EldenCamBayerStats *out)
 {
@@ -715,7 +718,8 @@ int elden_cam_raw10_bayer_stats(const uint8_t *raw10, uint32_t width, uint32_t h
     return 0;
 }
 
-/* ==================== Pure Integer 2x2 Bilinear Bayer -> NV12 ==================== */
+/* ==================== Pure Integer 2x2 Bilinear Bayer -> NV12 (Host Only) ==================== */
+#ifndef KERNEL
 
 /* Channel encoding for 2x2 Bayer phase table: 0=R, 1=Gr(on R row), 2=Gb(on B row), 3=B. */
 static const uint8_t kBayerPhase[4][4] = {
@@ -881,6 +885,227 @@ int elden_cam_raw10_to_nv12(const uint8_t *raw10, uint32_t width, uint32_t heigh
     }
 
     return 0;
+}
+
+#endif /* !KERNEL */
+
+/* ==================== Pure Integer 2x2 Full-FOV RAW10 -> R10G10B10 + Metering ==================== */
+
+static inline uint32_t raw10_pack_rgb10_and_meter(uint32_t r, uint32_t g, uint32_t b,
+                                                  bool in_center,
+                                                  uint32_t *min_g, uint32_t *max_g,
+                                                  uint64_t *sum_all_g, uint64_t *sum_ctr_g,
+                                                  uint64_t *clipped)
+{
+    if (g < *min_g) *min_g = g;
+    if (g > *max_g) *max_g = g;
+    *sum_all_g += g;
+    if (in_center) *sum_ctr_g += g;
+    if (r > 960u || g > 960u || b > 960u) (*clipped)++;
+    return (r << 20) | (g << 10) | b;
+}
+
+int elden_cam_raw10_to_rgb10_2x2(const uint8_t *raw10, uint32_t src_w, uint32_t src_h,
+                                 uint32_t raw_stride, enum EldenCamBayerOrder bayer,
+                                 uint32_t *dst_rgb10, EldenCamRaw2x2Stats *stats_out)
+{
+    if (!raw10 || !dst_rgb10 || src_w < 4u || src_h < 2u ||
+        (src_w & 3u) != 0u || (src_h & 1u) != 0u) {
+        return -22;
+    }
+    if ((unsigned)bayer > (unsigned)EldenBayerBGGR) return -22;
+    if (raw_stride < (src_w * 5u) / 4u) return -22;
+
+    const uint32_t out_w = src_w >> 1;
+    const uint32_t out_h = src_h >> 1;
+    const uint32_t groups = src_w >> 2; /* 4 source pixels (5 bytes) -> 2 output pixels */
+
+    /* Center 50% ROI bounds (weighted 3x relative to outer pixels). */
+    const uint32_t cy0 = out_h >> 2;
+    const uint32_t cy1 = out_h - cy0;
+    const uint32_t cx0_g = groups >> 2;
+    const uint32_t cx1_g = groups - cx0_g;
+
+    /* Row swap maps GBRG -> RGGB and BGGR -> GRBG so all 4 phases share 2 fast loops. */
+    const bool swap_rows = (bayer == EldenBayerGBRG || bayer == EldenBayerBGGR);
+    const bool is_grbg   = (bayer == EldenBayerGRBG || bayer == EldenBayerBGGR);
+
+    uint32_t min_g = 1023u;
+    uint32_t max_g = 0u;
+    uint64_t sum_all_g = 0ULL;
+    uint64_t sum_ctr_g = 0ULL;
+    uint64_t ctr_pixels = 0ULL;
+    uint64_t clipped = 0ULL;
+
+    for (uint32_t oy = 0u; oy < out_h; ++oy) {
+        const size_t base_row = (size_t)(oy << 1) * (size_t)raw_stride;
+        const uint8_t *r0 = raw10 + base_row + (swap_rows ? (size_t)raw_stride : 0u);
+        const uint8_t *r1 = raw10 + base_row + (swap_rows ? 0u : (size_t)raw_stride);
+        uint32_t *out_row = dst_rgb10 + (size_t)oy * (size_t)out_w;
+        const bool in_cy = (oy >= cy0 && oy < cy1);
+        if (in_cy && cx1_g > cx0_g) {
+            ctr_pixels += (uint64_t)(cx1_g - cx0_g) * 2ULL;
+        }
+
+        if (is_grbg) {
+            for (uint32_t g = 0u; g < groups; ++g) {
+                const uint8_t *p0 = r0 + (size_t)g * 5u;
+                const uint8_t *p1 = r1 + (size_t)g * 5u;
+                const uint32_t l0 = p0[4];
+                const uint32_t l1 = p1[4];
+                const uint32_t a0 = ((uint32_t)p0[0] << 2) | (l0 & 3u);
+                const uint32_t a1 = ((uint32_t)p0[1] << 2) | ((l0 >> 2) & 3u);
+                const uint32_t a2 = ((uint32_t)p0[2] << 2) | ((l0 >> 4) & 3u);
+                const uint32_t a3 = ((uint32_t)p0[3] << 2) | ((l0 >> 6) & 3u);
+                const uint32_t b0 = ((uint32_t)p1[0] << 2) | (l1 & 3u);
+                const uint32_t b1 = ((uint32_t)p1[1] << 2) | ((l1 >> 2) & 3u);
+                const uint32_t b2 = ((uint32_t)p1[2] << 2) | ((l1 >> 4) & 3u);
+                const uint32_t b3 = ((uint32_t)p1[3] << 2) | ((l1 >> 6) & 3u);
+                const bool in_ctr = in_cy && (g >= cx0_g && g < cx1_g);
+
+                /* GRBG: row0=(Gr, R), row1=(B, Gb) */
+                out_row[g * 2u + 0u] = raw10_pack_rgb10_and_meter(
+                    a1, (a0 + b1 + 1u) >> 1, b0, in_ctr,
+                    &min_g, &max_g, &sum_all_g, &sum_ctr_g, &clipped);
+                out_row[g * 2u + 1u] = raw10_pack_rgb10_and_meter(
+                    a3, (a2 + b3 + 1u) >> 1, b2, in_ctr,
+                    &min_g, &max_g, &sum_all_g, &sum_ctr_g, &clipped);
+            }
+        } else {
+            for (uint32_t g = 0u; g < groups; ++g) {
+                const uint8_t *p0 = r0 + (size_t)g * 5u;
+                const uint8_t *p1 = r1 + (size_t)g * 5u;
+                const uint32_t l0 = p0[4];
+                const uint32_t l1 = p1[4];
+                const uint32_t a0 = ((uint32_t)p0[0] << 2) | (l0 & 3u);
+                const uint32_t a1 = ((uint32_t)p0[1] << 2) | ((l0 >> 2) & 3u);
+                const uint32_t a2 = ((uint32_t)p0[2] << 2) | ((l0 >> 4) & 3u);
+                const uint32_t a3 = ((uint32_t)p0[3] << 2) | ((l0 >> 6) & 3u);
+                const uint32_t b0 = ((uint32_t)p1[0] << 2) | (l1 & 3u);
+                const uint32_t b1 = ((uint32_t)p1[1] << 2) | ((l1 >> 2) & 3u);
+                const uint32_t b2 = ((uint32_t)p1[2] << 2) | ((l1 >> 4) & 3u);
+                const uint32_t b3 = ((uint32_t)p1[3] << 2) | ((l1 >> 6) & 3u);
+                const bool in_ctr = in_cy && (g >= cx0_g && g < cx1_g);
+
+                /* RGGB: row0=(R, Gr), row1=(Gb, B) */
+                out_row[g * 2u + 0u] = raw10_pack_rgb10_and_meter(
+                    a0, (a1 + b0 + 1u) >> 1, b1, in_ctr,
+                    &min_g, &max_g, &sum_all_g, &sum_ctr_g, &clipped);
+                out_row[g * 2u + 1u] = raw10_pack_rgb10_and_meter(
+                    a2, (a3 + b2 + 1u) >> 1, b3, in_ctr,
+                    &min_g, &max_g, &sum_all_g, &sum_ctr_g, &clipped);
+            }
+        }
+    }
+
+    if (stats_out) {
+        const uint64_t total = (uint64_t)out_w * (uint64_t)out_h;
+        const uint64_t w_sum = sum_all_g + 2ULL * sum_ctr_g;
+        const uint64_t w_den = total + 2ULL * ctr_pixels;
+        stats_out->bayer_min = min_g;
+        stats_out->bayer_max = max_g;
+        stats_out->mean_g = total ? (uint32_t)(sum_all_g / total) : 0u;
+        stats_out->weighted_mean_g = w_den ? (uint32_t)(w_sum / w_den) : 0u;
+        stats_out->clip_permille = total ? (uint32_t)((clipped * 1000ULL) / total) : 0u;
+    }
+    return 0;
+}
+
+/* ==================== Pure Integer Anti-Flicker & Highlight-Clip-Guard AE ==================== */
+
+EldenCamAeResult elden_cam_ae_compute_next(const EldenCamModeDesc *mode,
+                                           uint32_t weighted_mean10,
+                                           uint32_t clip_permille,
+                                           uint32_t flicker_hz,
+                                           uint32_t cur_exp,
+                                           uint32_t cur_gain)
+{
+    EldenCamAeResult res;
+    res.next_exp = cur_exp;
+    res.next_gain = cur_gain;
+    res.changed = false;
+    if (!mode || cur_exp == 0u || cur_gain == 0u) return res;
+
+    const uint32_t max_exp = (mode->vts > mode->exposure_margin)
+                                 ? (mode->vts - mode->exposure_margin)
+                                 : mode->exposure_min;
+    const uint32_t ped = mode->black_level_10b;
+
+    /* Half-period in lines for 50 Hz (10.0 ms = 100 Hz) or 60 Hz (8.333 ms = 120 Hz). */
+    uint32_t band_lines = 0u;
+    if ((flicker_hz == 50u || flicker_hz == 60u) && mode->hts > 0u && mode->pixel_rate_hz > 0u) {
+        const uint64_t denom = (uint64_t)(flicker_hz * 2u) * (uint64_t)mode->hts;
+        band_lines = (uint32_t)(((uint64_t)mode->pixel_rate_hz + (denom >> 1)) / denom);
+    }
+
+    const bool clip_pull = (clip_permille > 20u) && (weighted_mean10 > ped + 32u);
+    const bool in_deadband = (weighted_mean10 >= 215u && weighted_mean10 <= 315u);
+    const bool need_flicker_snap = (band_lines > 0u && cur_exp > band_lines &&
+                                    (cur_exp % band_lines) != 0u);
+
+    /* Prevent upward AE oscillation right across the 2% highlight clip boundary. */
+    if (!clip_pull && weighted_mean10 > ped + 32u && weighted_mean10 < 215u &&
+        clip_permille > 15u && !need_flicker_snap) {
+        return res;
+    }
+    if (!clip_pull && in_deadband && !need_flicker_snap) {
+        return res;
+    }
+
+    uint32_t step_q8 = 256u;
+    if (!in_deadband) {
+        const uint32_t sig = (weighted_mean10 > ped + 2u) ? (weighted_mean10 - ped) : 2u;
+        uint32_t ratio_q8 = (196u << 8) / sig;
+        if (ratio_q8 < 128u) ratio_q8 = 128u; /* 0.5x min per step */
+        if (ratio_q8 > 512u) ratio_q8 = 512u; /* 2.0x max per step */
+        step_q8 = (256u + 3u * ratio_q8) >> 2;
+    }
+    if (clip_pull) {
+        uint32_t clip_step = 224u; /* 0.875x for 2%..4% clipped */
+        if (clip_permille > 100u) clip_step = 160u;      /* 0.625x for >10% clipped */
+        else if (clip_permille > 40u) clip_step = 192u;  /* 0.750x for 4%..10% clipped */
+        if (clip_step < step_q8) step_q8 = clip_step;
+    }
+
+    const uint64_t cur_prod = (uint64_t)cur_exp * (uint64_t)cur_gain;
+    uint64_t new_prod = (cur_prod * (uint64_t)step_q8 + 128ULL) >> 8;
+    const uint64_t min_prod = (uint64_t)mode->exposure_min * (uint64_t)mode->gain_min;
+    const uint64_t max_prod = (uint64_t)max_exp * (uint64_t)mode->gain_max;
+    if (new_prod < min_prod) new_prod = min_prod;
+    if (new_prod > max_prod) new_prod = max_prod;
+
+    /* Exposure-first split: maximize integration up to max_exp before raising analog gain. */
+    uint32_t next_exp = (uint32_t)(new_prod / (uint64_t)mode->gain_min);
+    uint32_t next_gain = mode->gain_min;
+    if (next_exp > max_exp) {
+        next_exp = max_exp;
+        next_gain = (uint32_t)((new_prod + (max_exp >> 1)) / (uint64_t)max_exp);
+    }
+
+    /* 50/60 Hz anti-flicker snapping for exposure > 1 half-period, compensating residual via gain. */
+    if (band_lines > 0u && next_exp > band_lines) {
+        const uint32_t k = next_exp / band_lines;
+        const uint32_t lo_exp = k * band_lines;
+        const uint32_t hi_exp = (k + 1u) * band_lines;
+        if (hi_exp <= max_exp &&
+            (next_exp - lo_exp) > (band_lines >> 1) &&
+            new_prod >= (uint64_t)hi_exp * (uint64_t)mode->gain_min) {
+            next_exp = hi_exp;
+        } else {
+            next_exp = lo_exp;
+        }
+        next_gain = (uint32_t)((new_prod + (next_exp >> 1)) / (uint64_t)next_exp);
+    }
+
+    if (next_exp < mode->exposure_min) next_exp = mode->exposure_min;
+    if (next_exp > max_exp) next_exp = max_exp;
+    if (next_gain < mode->gain_min) next_gain = mode->gain_min;
+    if (next_gain > mode->gain_max) next_gain = mode->gain_max;
+
+    res.next_exp = next_exp;
+    res.next_gain = next_gain;
+    res.changed = (next_exp != cur_exp || next_gain != cur_gain);
+    return res;
 }
 
 /* ==================== Persistent RDI0 Ping-Pong DMA Pool ==================== */

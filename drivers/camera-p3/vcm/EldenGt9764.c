@@ -108,7 +108,9 @@ static void vcm_disable_rails_and_cooldown(EldenGt9764 *vcm)
     (void)vcm_rail_vdd(vcm, false);
     (void)vcm_rail_vddio(vcm, false);
     vcm->powered = false;
-    vcm_delay(vcm, vcm->cfg.off_cooldown_us);
+    if (!vcm->defer_off_cooldown) {
+        vcm_delay(vcm, vcm->cfg.off_cooldown_us);
+    }
 }
 
 /* ==================== Public API ==================== */
@@ -381,6 +383,14 @@ int elden_gt9764_power_off(EldenGt9764 *vcm)
     if (vddio_rc != 0 && first_err == 0) first_err = vddio_rc;
 
     vcm->powered = false;
-    vcm_delay(vcm, vcm->cfg.off_cooldown_us);
+    if (!vcm->defer_off_cooldown) {
+        vcm_delay(vcm, vcm->cfg.off_cooldown_us);
+    }
     return first_err;
+}
+
+void elden_gt9764_set_deferred_cooldown(EldenGt9764 *vcm, bool defer)
+{
+    if (!vcm) return;
+    vcm->defer_off_cooldown = defer;
 }

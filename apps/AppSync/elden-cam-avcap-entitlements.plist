@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>application-identifier</key>
+	<string>com.apple.avcapture</string>
+	<key>platform-application</key>
+	<true/>
+	<key>com.apple.private.avfoundation.capture.nonstandard-client.allow</key>
+	<true/>
+	<key>com.apple.private.avfoundation.capture.allow</key>
+	<true/>
+	<key>com.apple.private.tcc.allow</key>
+	<array>
+		<string>kTCCServiceCamera</string>
+	</array>
+	<key>com.apple.security.device.camera</key>
+	<true/>
+	<key>com.apple.security.exception.iokit-user-client-class</key>
+	<array>
+		<string>IOSurfaceRootUserClient</string>
+	</array>
+	<key>com.apple.security.exception.mach-lookup.global-name</key>
+	<array>
+		<string>com.apple.tccd</string>
+		<string>com.apple.tccd.system</string>
+		<string>com.apple.coremedia.capturesource</string>
+		<string>com.apple.coremedia.capturesession</string>
+		<string>com.apple.coremedia.cameraviewfinder</string>
+		<string>com.apple.cmio.eldencamassistant</string>
+	</array>
+</dict>
+</plist>

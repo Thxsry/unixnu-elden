@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Pure freestanding C11 verified streaming mode tables & CCI programming helpers
  * for TB322FC Rear Samsung S5KJNS and Front GalaxyCore GC08A8.
  *

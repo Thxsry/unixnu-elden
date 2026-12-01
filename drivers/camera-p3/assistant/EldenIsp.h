@@ -125,6 +125,121 @@ bool elden_isp_ae_step(EldenIspAeState *ae, const EldenIspStats *stats,
 /* Utility: pack 10-bit pixel line to MIPI RAW10 (used by synthetic test generators). */
 int elden_isp_pack_raw10_line(const uint16_t *in_px, uint8_t *out_mipi, uint32_t width);
 
+/* ==================== Phase C2: Packed R10G10B10 NEON ISP + CDAF ==================== */
+
+#define ELDEN_ISP_SENSOR_REAR       1u /* Samsung S5KJNS */
+#define ELDEN_ISP_SENSOR_FRONT      2u /* GalaxyCore GC08A8 */
+
+#define ELDEN_CDAF_MIN_DAC          64u
+#define ELDEN_CDAF_MAX_DAC          960u
+#define ELDEN_CDAF_INIT_DAC         512u
+#define ELDEN_CDAF_CHANGE_PCT       18u
+#define ELDEN_CDAF_CHANGE_STREAK    6u
+
+typedef struct {
+    int32_t  ccm_q10[3][3]; /* Per-sensor D65 3x3 CCM in Q10 (each row sums to 1024) */
+    uint16_t lsc_k1_q10;    /* Radial LSC linear r^2 coefficient (Q10) */
+    uint16_t lsc_k2_q10;    /* Radial LSC quartic r^4 coefficient (Q10) */
+    bool     default_flip180;
+} EldenRgb10SensorProfile;
+
+typedef struct {
+    uint32_t sensor_id;
+    EldenRgb10SensorProfile profile;
+    double   awb_r;          /* Temporal IIR R gain (alpha = 0.15) */
+    double   awb_b;          /* Temporal IIR B gain (alpha = 0.15) */
+    bool     awb_initialized;
+    double   digital_trim;   /* Gentle [0.90..1.15] trim (1.0 inside AE deadband) */
+
+    /* Cached horizontal bilinear & LSC tables for zero-overhead per-frame reuse. */
+    uint32_t cached_src_w;
+    uint32_t cached_src_h;
+    uint32_t cached_dst_w;
+    uint32_t cached_dst_h;
+    bool     cached_flip180;
+    uint32_t crop_x;
+    uint32_t crop_y;
+    uint32_t crop_w;
+    uint32_t crop_h;
+    uint16_t *x0_tab;
+    uint16_t *x1_tab;
+    uint16_t *wx_q8_tab;
+    uint16_t *rx2_q12_tab;
+} EldenRgb10IspState;
+
+typedef struct {
+    uint64_t cdaf_sharpness; /* Tenengrad/Sobel focus energy over center 36%x44% ROI */
+    uint8_t  cdaf_roi_luma;  /* Mean 8-bit Y inside center 36%x44% ROI */
+    uint32_t awb_samples;
+    double   awb_gain_r;
+    double   awb_gain_b;
+    double   digital_trim;
+} EldenRgb10FrameMetrics;
+
+enum EldenCdafPhase {
+    EldenCdafIdle = 0,
+    EldenCdafProbeInit,
+    EldenCdafProbeDir,
+    EldenCdafClimb,
+    EldenCdafLocked,
+};
+
+typedef struct {
+    enum EldenCdafPhase phase;
+    uint16_t cur_dac;
+    uint16_t best_dac;
+    uint16_t step;
+    int8_t   dir;
+    uint64_t best_score;
+    uint64_t prev_score;
+    bool     has_prev;
+    uint64_t locked_sharpness;
+    uint8_t  locked_luma;
+    uint8_t  change_streak;
+    uint32_t steps_taken;
+    uint32_t sweeps_completed;
+} EldenCdafState;
+
+/* Return canonical per-sensor CCM + radial quadratic LSC + orientation profile. */
+EldenRgb10SensorProfile elden_rgb10_sensor_profile(uint32_t sensor_id);
+
+/* Initialize / reset / destroy packed R10G10B10 ISP state (frees cached resize tables). */
+void elden_rgb10_isp_init(EldenRgb10IspState *st, uint32_t sensor_id);
+void elden_rgb10_isp_reset(EldenRgb10IspState *st);
+void elden_rgb10_isp_destroy(EldenRgb10IspState *st);
+
+/* Aspect-preserving center crop + bilinear resize + 0/180 flip + radial LSC + temporal IIR AWB
+ * + 3x3 CCM + exact IEC 61966-2-1 sRGB 1/2.4 LUT -> BT.709 full-range NV12 (420f)
+ * + optional Tenengrad/Sobel sharpness metric over center 36%x44% ROI. */
+int elden_rgb10_isp_to_nv12_neon(EldenRgb10IspState *st,
+                                 const uint32_t *src_rgb10, uint32_t src_w, uint32_t src_h,
+                                 uint16_t black_level, bool flip180,
+                                 uint8_t *nv12_y, size_t y_stride,
+                                 uint8_t *nv12_uv, size_t uv_stride,
+                                 uint32_t dst_w, uint32_t dst_h,
+                                 bool compute_cdaf, EldenRgb10FrameMetrics *metrics_out);
+
+int elden_rgb10_isp_to_nv12_scalar(EldenRgb10IspState *st,
+                                   const uint32_t *src_rgb10, uint32_t src_w, uint32_t src_h,
+                                   uint16_t black_level, bool flip180,
+                                   uint8_t *nv12_y, size_t y_stride,
+                                   uint8_t *nv12_uv, size_t uv_stride,
+                                   uint32_t dst_w, uint32_t dst_h,
+                                   bool compute_cdaf, EldenRgb10FrameMetrics *metrics_out);
+
+/* Compute Tenengrad/Sobel focus sharpness & mean luma over center 36%x44% ROI of an NV12 Y plane. */
+uint64_t elden_isp_cdaf_roi_sharpness(const uint8_t *nv12_y, size_t y_stride,
+                                      uint32_t width, uint32_t height,
+                                      uint8_t *roi_luma_out);
+
+/* CDAF coarse-to-fine hill-climb controller (step 64 -> 16 -> 4, bounds [64..960],
+ * auto-retrigger on >18% sharpness or luma delta persisting for 6 consecutive frames).
+ * Returns true and writes *next_dac_out when the lens actuator should move. */
+void elden_cdaf_init(EldenCdafState *af, uint16_t init_dac);
+void elden_cdaf_trigger(EldenCdafState *af);
+bool elden_cdaf_step(EldenCdafState *af, uint64_t sharpness, uint8_t roi_luma,
+                     uint16_t *next_dac_out);
+
 #ifdef __cplusplus
 }
 #endif

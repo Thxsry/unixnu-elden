@@ -1115,6 +1115,228 @@ static void test_dma_pool_boot_reserve_reuse_and_fallback(void)
     assert(part_ctx.live_allocs == 0u);
 }
 
+/* ==================== Test 6: 2x2 Full-FOV RAW10 -> R10G10B10 & Metering ==================== */
+
+static void fill_bayer_2x2_pixel(uint16_t *r0, uint16_t *r1, uint32_t bx,
+                                 enum EldenCamBayerOrder bayer,
+                                 uint16_t r, uint16_t gr, uint16_t gb, uint16_t b)
+{
+    switch (bayer) {
+    case EldenBayerGRBG:
+        r0[bx] = gr; r0[bx + 1u] = r;
+        r1[bx] = b;  r1[bx + 1u] = gb;
+        break;
+    case EldenBayerRGGB:
+        r0[bx] = r;  r0[bx + 1u] = gr;
+        r1[bx] = gb; r1[bx + 1u] = b;
+        break;
+    case EldenBayerGBRG:
+        r0[bx] = gb; r0[bx + 1u] = b;
+        r1[bx] = r;  r1[bx + 1u] = gr;
+        break;
+    case EldenBayerBGGR:
+        r0[bx] = b;  r0[bx + 1u] = gb;
+        r1[bx] = gr; r1[bx + 1u] = r;
+        break;
+    }
+}
+
+static void test_raw10_to_rgb10_2x2_all_bayer_and_metering(void)
+{
+    const uint32_t sw = 64u, sh = 48u;
+    const uint32_t ow = sw >> 1, oh = sh >> 1;
+    const uint32_t stride = elden_cam_raw10_stride(sw);
+    uint8_t *raw = (uint8_t *)calloc((size_t)sh * stride, 1u);
+    uint16_t *line0 = (uint16_t *)calloc(sw, sizeof(uint16_t));
+    uint16_t *line1 = (uint16_t *)calloc(sw, sizeof(uint16_t));
+    uint32_t *rgb10 = (uint32_t *)calloc((size_t)ow * oh, sizeof(uint32_t));
+    assert(raw && line0 && line1 && rgb10);
+
+    /* 1. Color-bar verification for ALL 4 Bayer phases (GRBG rear S5KJNS, RGGB front GC08A8, GBRG, BGGR).
+     * Verifies zero R/B swap and exact (Gr + Gb + 1) >> 1 green rounding. */
+    const uint16_t bar_r[4]  = { 820u, 110u,  95u, 420u };
+    const uint16_t bar_gr[4] = { 121u, 781u, 141u, 421u };
+    const uint16_t bar_gb[4] = { 120u, 780u, 140u, 420u };
+    const uint16_t bar_b[4]  = {  90u, 130u, 860u, 420u };
+
+    const enum EldenCamBayerOrder orders[4] = {
+        EldenBayerGRBG, EldenBayerRGGB, EldenBayerGBRG, EldenBayerBGGR,
+    };
+    for (unsigned oi = 0u; oi < 4u; ++oi) {
+        for (uint32_t oy = 0u; oy < oh; ++oy) {
+            for (uint32_t ox = 0u; ox < ow; ++ox) {
+                const uint32_t bar = ox / (ow / 4u);
+                fill_bayer_2x2_pixel(line0, line1, ox * 2u, orders[oi],
+                                     bar_r[bar], bar_gr[bar], bar_gb[bar], bar_b[bar]);
+            }
+            assert(elden_cam_raw10_pack_line(line0, raw + (size_t)(oy * 2u) * stride, sw) == 0);
+            assert(elden_cam_raw10_pack_line(line1, raw + (size_t)(oy * 2u + 1u) * stride, sw) == 0);
+        }
+
+        EldenCamRaw2x2Stats st;
+        memset(&st, 0, sizeof(st));
+        assert(elden_cam_raw10_to_rgb10_2x2(raw, sw, sh, stride, orders[oi], rgb10, &st) == 0);
+
+        for (uint32_t oy = 0u; oy < oh; ++oy) {
+            for (uint32_t ox = 0u; ox < ow; ++ox) {
+                const uint32_t bar = ox / (ow / 4u);
+                const uint32_t p = rgb10[(size_t)oy * ow + ox];
+                const uint32_t r = (p >> 20) & 0x3ffu;
+                const uint32_t g = (p >> 10) & 0x3ffu;
+                const uint32_t b = p & 0x3ffu;
+                const uint32_t exp_g = ((uint32_t)bar_gr[bar] + (uint32_t)bar_gb[bar] + 1u) >> 1;
+                assert(r == bar_r[bar]);
+                assert(g == exp_g);
+                assert(b == bar_b[bar]);
+            }
+        }
+        assert(st.bayer_min == 121u);
+        assert(st.bayer_max == 781u);
+        assert(st.clip_permille == 0u);
+    }
+
+    /* 2. Center-50% 3x weighted metering & >960 DN highlight-clip permille verification. */
+    for (uint32_t oy = 0u; oy < oh; ++oy) {
+        const bool in_cy = (oy >= (oh >> 2) && oy < (oh - (oh >> 2)));
+        for (uint32_t ox = 0u; ox < ow; ++ox) {
+            const bool in_cx = (ox >= (ow >> 2) && ox < (ow - (ow >> 2)));
+            const uint16_t v = (in_cy && in_cx) ? 500u : 100u;
+            fill_bayer_2x2_pixel(line0, line1, ox * 2u, EldenBayerGRBG, v, v, v, v);
+        }
+        assert(elden_cam_raw10_pack_line(line0, raw + (size_t)(oy * 2u) * stride, sw) == 0);
+        assert(elden_cam_raw10_pack_line(line1, raw + (size_t)(oy * 2u + 1u) * stride, sw) == 0);
+    }
+    EldenCamRaw2x2Stats wstats;
+    assert(elden_cam_raw10_to_rgb10_2x2(raw, sw, sh, stride, EldenBayerGRBG, rgb10, &wstats) == 0);
+    /* Outer = 576 px @ 100, center = 192 px @ 500:
+     * unweighted mean = (576*100 + 192*500) / 768 = 200
+     * 3x center weighted mean = (576*100 + 192*3*500) / (576 + 192*3) = 300. */
+    assert(wstats.bayer_min == 100u && wstats.bayer_max == 500u);
+    assert(wstats.mean_g == 200u);
+    assert(wstats.weighted_mean_g == 300u);
+    assert(wstats.clip_permille == 0u);
+
+    /* Inject 32 pixels with R=961 (>960 -> clipped) and 16 pixels at exact 960 (not clipped). */
+    for (uint32_t oy = 0u; oy < 2u; ++oy) {
+        for (uint32_t ox = 0u; ox < ow; ++ox) {
+            if (oy == 0u) {
+                fill_bayer_2x2_pixel(line0, line1, ox * 2u, EldenBayerGRBG, 961u, 200u, 200u, 200u);
+            } else if (ox < 16u) {
+                fill_bayer_2x2_pixel(line0, line1, ox * 2u, EldenBayerGRBG, 960u, 960u, 960u, 960u);
+            } else {
+                fill_bayer_2x2_pixel(line0, line1, ox * 2u, EldenBayerGRBG, 100u, 100u, 100u, 100u);
+            }
+        }
+        assert(elden_cam_raw10_pack_line(line0, raw + (size_t)(oy * 2u) * stride, sw) == 0);
+        assert(elden_cam_raw10_pack_line(line1, raw + (size_t)(oy * 2u + 1u) * stride, sw) == 0);
+    }
+    assert(elden_cam_raw10_to_rgb10_2x2(raw, sw, sh, stride, EldenBayerGRBG, rgb10, &wstats) == 0);
+    /* 32 / 768 * 1000 = 41 permille (4.1%). */
+    assert(wstats.clip_permille == 41u);
+
+    /* 3. Invalid argument guards. */
+    assert(elden_cam_raw10_to_rgb10_2x2(NULL, sw, sh, stride, EldenBayerGRBG, rgb10, &wstats) == -22);
+    assert(elden_cam_raw10_to_rgb10_2x2(raw, sw, sh, stride, EldenBayerGRBG, NULL, &wstats) == -22);
+    assert(elden_cam_raw10_to_rgb10_2x2(raw, 62u, sh, stride, EldenBayerGRBG, rgb10, &wstats) == -22);
+    assert(elden_cam_raw10_to_rgb10_2x2(raw, sw, 47u, stride, EldenBayerGRBG, rgb10, &wstats) == -22);
+    assert(elden_cam_raw10_to_rgb10_2x2(raw, sw, sh, stride - 16u, EldenBayerGRBG, rgb10, &wstats) == -22);
+    assert(elden_cam_raw10_to_rgb10_2x2(raw, sw, sh, stride, (enum EldenCamBayerOrder)99, rgb10, &wstats) == -22);
+
+    free(rgb10);
+    free(line1);
+    free(line0);
+    free(raw);
+}
+
+/* ==================== Test 7: 50/60 Hz Anti-Flicker & Highlight-Clip-Guard AE ==================== */
+
+static void test_antiflicker_ae_and_highlight_clip_guard(void)
+{
+    const EldenCamModeDesc *modes[2] = {
+        elden_cam_mode_get(EldenCamModeS5kjns4080x3072),
+        elden_cam_mode_get(EldenCamModeGc08a8_3264x2448),
+    };
+    assert(modes[0] && modes[1]);
+
+    for (unsigned mi = 0u; mi < 2u; ++mi) {
+        const EldenCamModeDesc *m = modes[mi];
+        const uint32_t max_exp = m->vts - m->exposure_margin;
+        const uint32_t band50 = (uint32_t)(((uint64_t)m->pixel_rate_hz + (50ULL * m->hts)) / (100ULL * (uint64_t)m->hts));
+        const uint32_t band60 = (uint32_t)(((uint64_t)m->pixel_rate_hz + (60ULL * m->hts)) / (120ULL * (uint64_t)m->hts));
+        assert(band50 > 100u && band50 < max_exp);
+        assert(band60 > 100u && band60 < band50);
+
+        /* 1. 50 Hz snapping when exp > 1 half-period (even inside luma deadband!) with gain EV comp. */
+        const uint32_t unsnapped = band50 + band50 / 3u;
+        const uint32_t base_gain = m->gain_min * 4u;
+        const uint64_t orig_prod = (uint64_t)unsnapped * (uint64_t)base_gain;
+        EldenCamAeResult r50 = elden_cam_ae_compute_next(m, 260u, 0u, 50u, unsnapped, base_gain);
+        assert(r50.changed);
+        assert((r50.next_exp % band50) == 0u);
+        assert(r50.next_exp >= band50 && r50.next_exp <= max_exp);
+        const uint64_t prod50 = (uint64_t)r50.next_exp * (uint64_t)r50.next_gain;
+        const uint64_t err50 = (prod50 > orig_prod) ? (prod50 - orig_prod) : (orig_prod - prod50);
+        assert(err50 * 100ULL <= orig_prod * 2ULL); /* <= 2% EV error after snapping */
+
+        /* Once snapped and inside deadband, next step is stable (changed == false). */
+        EldenCamAeResult r50_hold = elden_cam_ae_compute_next(m, 260u, 0u, 50u, r50.next_exp, r50.next_gain);
+        assert(!r50_hold.changed);
+
+        /* 2. 60 Hz snapping when exp > 8.333 ms with gain EV compensation. */
+        const uint32_t unsnapped60 = band60 * 2u + band60 / 4u;
+        const uint64_t orig60 = (uint64_t)unsnapped60 * (uint64_t)base_gain;
+        EldenCamAeResult r60 = elden_cam_ae_compute_next(m, 260u, 0u, 60u, unsnapped60, base_gain);
+        assert(r60.changed);
+        assert((r60.next_exp % band60) == 0u);
+        const uint64_t prod60 = (uint64_t)r60.next_exp * (uint64_t)r60.next_gain;
+        const uint64_t err60 = (prod60 > orig60) ? (prod60 - orig60) : (orig60 - prod60);
+        assert(err60 * 100ULL <= orig60 * 2ULL);
+
+        /* 3. flicker_hz == 0 disables snapping: holds steady inside deadband and steps freely outside. */
+        EldenCamAeResult r0_hold = elden_cam_ae_compute_next(m, 260u, 0u, 0u, unsnapped, base_gain);
+        assert(!r0_hold.changed);
+        EldenCamAeResult r0_step = elden_cam_ae_compute_next(m, 420u, 0u, 0u, unsnapped, m->gain_min);
+        assert(r0_step.changed && r0_step.next_exp < unsnapped);
+
+        /* 4. Bright daylight scene (< 1 half-period) is NOT snapped to band_lines. */
+        const uint32_t short_exp = band50 / 3u;
+        EldenCamAeResult r_bright = elden_cam_ae_compute_next(m, 400u, 0u, 50u, short_exp, m->gain_min);
+        assert(r_bright.changed && r_bright.next_exp < short_exp && r_bright.next_exp >= m->exposure_min);
+
+        /* 5. Highlight-clip guard pulls exposure down when >2% pixels exceed 960 DN:
+         *    (a) inside normal luma deadband (mean=260, clip=30 permille)
+         *    (b) dark room + bright QR screen (mean=130 would lift, clip=50 MUST override downward!) */
+        const uint32_t snapped_exp = band50 * 2u;
+        const uint64_t snap_prod = (uint64_t)snapped_exp * (uint64_t)base_gain;
+        EldenCamAeResult r_clip_db = elden_cam_ae_compute_next(m, 260u, 30u, 50u, snapped_exp, base_gain);
+        assert(r_clip_db.changed);
+        assert((uint64_t)r_clip_db.next_exp * r_clip_db.next_gain < snap_prod);
+
+        EldenCamAeResult r_clip_qr = elden_cam_ae_compute_next(m, 130u, 50u, 50u, snapped_exp, base_gain);
+        assert(r_clip_qr.changed);
+        assert((uint64_t)r_clip_qr.next_exp * r_clip_qr.next_gain < snap_prod);
+
+        EldenCamAeResult r_clip_hi = elden_cam_ae_compute_next(m, 260u, 150u, 50u, snapped_exp, base_gain);
+        assert(r_clip_hi.changed);
+        assert((uint64_t)r_clip_hi.next_exp * r_clip_hi.next_gain <
+               (uint64_t)r_clip_db.next_exp * r_clip_db.next_gain);
+
+        /* 6. Anti-oscillation hysteresis: mean < 215 with clip in (15..20] holds steady instead of pumping. */
+        EldenCamAeResult r_hyst = elden_cam_ae_compute_next(m, 180u, 18u, 50u, snapped_exp, base_gain);
+        assert(!r_hyst.changed);
+
+        /* 7. Pitch-black scene (mean <= ped + 32) is NOT crushed by stray hot-pixel clipping. */
+        EldenCamAeResult r_dark = elden_cam_ae_compute_next(m, m->black_level_10b + 10u, 25u, 50u,
+                                                            band50, m->gain_min);
+        assert(r_dark.changed);
+        assert((uint64_t)r_dark.next_exp * r_dark.next_gain > (uint64_t)band50 * m->gain_min);
+    }
+
+    /* Invalid inputs return safe no-op. */
+    EldenCamAeResult r_bad = elden_cam_ae_compute_next(NULL, 200u, 0u, 50u, 1000u, 64u);
+    assert(!r_bad.changed);
+}
+
 int main(void)
 {
     RUN_TEST(test_sensor_modes_s5kjns_and_gc08a8);
@@ -1122,6 +1344,8 @@ int main(void)
     RUN_TEST(test_ife_rdi_pingpong_and_overflow_recovery);
     RUN_TEST(test_raw10_pack_unpack_and_nv12_colorbars);
     RUN_TEST(test_dma_pool_boot_reserve_reuse_and_fallback);
+    RUN_TEST(test_raw10_to_rgb10_2x2_all_bayer_and_metering);
+    RUN_TEST(test_antiflicker_ae_and_highlight_clip_guard);
     printf("ALL %d PHASE 2 HOST TESTS PASSED (ASan + UBSan clean)\n", g_passed);
     return 0;
 }

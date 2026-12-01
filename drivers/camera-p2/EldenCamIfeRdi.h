@@ -401,6 +401,38 @@ int elden_cam_raw10_to_nv12(const uint8_t *raw10, uint32_t width, uint32_t heigh
                             uint8_t *nv12_y, uint32_t y_stride,
                             uint8_t *nv12_uv, uint32_t uv_stride);
 
+typedef struct {
+    uint32_t bayer_min;
+    uint32_t bayer_max;
+    uint32_t mean_g;          /* Unweighted frame mean G (10-bit 0..1023) */
+    uint32_t weighted_mean_g; /* Center-50% 3x weighted mean G (10-bit 0..1023) */
+    uint32_t clip_permille;   /* Pixels with max(R,G,B) > 960 DN, in 1/1000ths (20 = 2.0%) */
+} EldenCamRaw2x2Stats;
+
+typedef struct {
+    uint32_t next_exp;
+    uint32_t next_gain;
+    bool     changed;
+} EldenCamAeResult;
+
+/* Pure-integer 2x2 full-FOV MIPI RAW10 -> packed R10G10B10 downsampler
+ * (4080x3072 -> 2040x1536 rear SGRBG10; 3264x2448 -> 1632x1224 front SRGGB10).
+ * Computes min/max/mean G, center-50% 3x weighted mean, and >960 DN clip permille in one pass.
+ * Zero FP/SIMD, zero heap allocation; requires (src_w & 3) == 0, (src_h & 1) == 0. */
+int elden_cam_raw10_to_rgb10_2x2(const uint8_t *raw10, uint32_t src_w, uint32_t src_h,
+                                 uint32_t raw_stride, enum EldenCamBayerOrder bayer,
+                                 uint32_t *dst_rgb10, EldenCamRaw2x2Stats *stats_out);
+
+/* Pure-integer anti-flicker (50/60/0 Hz) + center-weighted + highlight-clip-guard AE step.
+ * Snaps exp_lines > 1 half-period (10.0 ms @ 50 Hz; 8.333 ms @ 60 Hz) to integer multiples
+ * while compensating residual exposure via sensor analog gain. */
+EldenCamAeResult elden_cam_ae_compute_next(const EldenCamModeDesc *mode,
+                                           uint32_t weighted_mean10,
+                                           uint32_t clip_permille,
+                                           uint32_t flicker_hz,
+                                           uint32_t cur_exp,
+                                           uint32_t cur_gain);
+
 #ifdef __cplusplus
 }
 #endif

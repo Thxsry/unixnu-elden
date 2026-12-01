@@ -116,6 +116,7 @@ typedef struct {
     bool              powered;
     bool              vddio_on;
     bool              vdd_on;
+    bool              defer_off_cooldown;
 } EldenGt9764;
 
 /* Return canonical verified TB322FC (elden) rear GT9764 configuration. */
@@ -151,8 +152,13 @@ int elden_gt9764_ramp_position(EldenGt9764 *vcm, uint32_t target, uint16_t max_s
 uint16_t elden_gt9764_get_position(const EldenGt9764 *vcm);
 
 /* Safe power-down: soft-landing ramp smoothly to 0 -> CONTROL=PD (0x01) -> VDD off -> VDDIO off
- * -> AN971 100 ms cooldown. Safe to call if already powered off (no-op returning 0). */
+ * -> AN971 100 ms cooldown (unless deferred via elden_gt9764_set_deferred_cooldown).
+ * Safe to call if already powered off (no-op returning 0). */
 int elden_gt9764_power_off(EldenGt9764 *vcm);
+
+/* When defer=true, power_off() skips the blocking AN971 off_cooldown_us sleep so the caller
+ * can record last_off_ns and sleep only max(0, 100ms - elapsed) on the next rear power_on(). */
+void elden_gt9764_set_deferred_cooldown(EldenGt9764 *vcm, bool defer);
 
 #ifdef __cplusplus
 }
