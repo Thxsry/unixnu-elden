@@ -167,6 +167,17 @@ static void dcacheInvalRange(void *addr, size_t len)
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+static void flushPhysicalDcache(uint64_t pa, uint64_t bytes)
+{
+    constexpr uint64_t maxChunk = 1ULL << 20;
+    while (bytes) {
+        const uint64_t chunk = bytes > maxChunk ? maxChunk : bytes;
+        flush_dcache64(pa, static_cast<unsigned>(chunk), 1);
+        pa += chunk;
+        bytes -= chunk;
+    }
+}
+
 static void flushMemDescDcache(IOMemoryDescriptor *desc, uint64_t bytes)
 {
     if (!desc || !bytes) return;
@@ -179,13 +190,7 @@ static void flushMemDescDcache(IOMemoryDescriptor *desc, uint64_t bytes)
         if (!pa || !segLen) break;
         uint64_t take = (uint64_t)segLen;
         if (take > bytes - off) take = bytes - off;
-        uint64_t done = 0u;
-        while (done < take) {
-            uint64_t chunk = take - done;
-            if (chunk > (1ULL << 20)) chunk = (1ULL << 20);
-            flush_dcache64(pa + done, static_cast<unsigned>(chunk), 1);
-            done += chunk;
-        }
+        flushPhysicalDcache(pa, take);
         off += take;
     }
     __asm__ volatile("dsb sy" ::: "memory");
@@ -411,8 +416,34 @@ static void irisSyncTlbLocked(IrisCtx *c)
     (void)EldenWifiSmmu4KSyncContextTlb(&rio, c->smmuCbOff, c->smmuAsid, 0u, 1000u, &pres);
 }
 
+// The RAW input descriptor is prepared by the caller until hardware completes.
+static bool irisPrepareRawPages(IOMemoryDescriptor *desc, uint64_t bytes, uint64_t *ptes)
+{
+    if (!desc || !ptes || !bytes || bytes > desc->getLength() ||
+        bytes > ELDEN_IRIS_OUT_SLOT_SIZE)
+        return false;
+
+    const uint32_t numPages = static_cast<uint32_t>((bytes + 4095ULL) >> 12);
+    uint32_t mapped = 0u;
+    while (mapped < numPages) {
+        const uint64_t offset = static_cast<uint64_t>(mapped) << 12;
+        IOByteCount length = 0u;
+        const addr64_t pa = desc->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
+        if (!pa || (pa & 4095ULL) || length < 4096u || (length < bytes - offset && (length & 4095ULL)))
+            break;
+
+        const uint64_t segPages = static_cast<uint64_t>(length) >> 12;
+        const uint64_t take = length < bytes - offset ? length : bytes - offset;
+        flushPhysicalDcache(pa, take);
+        for (uint64_t page = 0u; page < segPages && mapped < numPages; ++page, ++mapped)
+            ptes[mapped] = (pa + (page << 12)) | ELDEN_IRIS_LEAF_PTE_NC;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    return mapped == numPages;
+}
+
 static bool irisMapPagesLocked(IrisCtx *c, uint64_t iova, IOMemoryDescriptor *desc,
-                               uint32_t numPages)
+                               uint32_t numPages, const uint64_t *preparedPtes = nullptr)
 {
     if (!c || !c->ptVa || !desc || !numPages) return false;
     if (iova < ELDEN_IRIS_DYN_IOVA_BASE) return false;
@@ -421,6 +452,12 @@ static bool irisMapPagesLocked(IrisCtx *c, uint64_t iova, IOMemoryDescriptor *de
     if (relPage + numPages > maxRel) return false;
 
     uint64_t *pte = &c->ptVa[5u * 512u + relPage];
+    if (preparedPtes) {
+        memcpy(pte, preparedPtes, static_cast<size_t>(numPages) * sizeof(*pte));
+        dcacheCleanRange(pte, static_cast<size_t>(numPages) * sizeof(*pte));
+        irisSyncTlbLocked(c);
+        return true;
+    }
     uint32_t mapped = 0u;
     uint64_t off = 0u;
     while (mapped < numPages) {
@@ -488,12 +525,12 @@ static int irisAllocIntBuf(IrisCtx *c, uint32_t bytes, IrisDmaBuf *out)
         return -12;
     }
     uint8_t *va = static_cast<uint8_t *>(desc->getBytesNoCopy());
-    if (va) {
-        memset(va, 0, allocBytes);
+    // The wired, page-aligned IOBufferMemoryDescriptor allocator already
+    // zeroes these pages. Publish those zeros to the non-coherent VPU.
+    if (va)
         dcacheCleanRange(va, allocBytes);
-    } else {
+    else
         flushMemDescDcache(desc, allocBytes);
-    }
 
     IOLockLock(c->smmuLock);
     uint32_t run = 0u, first = 0u;
@@ -548,7 +585,8 @@ static void irisFreeIntBuf(IrisCtx *c, IrisDmaBuf *b)
 }
 
 static int irisMapOutSlot(IrisCtx *c, IOMemoryDescriptor *desc, uint64_t bytes,
-                          uint32_t *outSlot, uint64_t *outIova, uint32_t *outPages)
+                          uint32_t *outSlot, uint64_t *outIova, uint32_t *outPages,
+                          const uint64_t *preparedPtes = nullptr)
 {
     if (!c || !desc || !bytes || bytes > ELDEN_IRIS_OUT_SLOT_SIZE) return -22;
     const uint32_t numPages = (uint32_t)((bytes + 4095ULL) >> 12);
@@ -562,7 +600,7 @@ static int irisMapOutSlot(IrisCtx *c, IOMemoryDescriptor *desc, uint64_t bytes,
         return -28;
     }
     const uint64_t iova = ELDEN_IRIS_OUT_IOVA_BASE + (uint64_t)slot * ELDEN_IRIS_OUT_SLOT_SIZE;
-    if (!irisMapPagesLocked(c, iova, desc, numPages)) {
+    if (!irisMapPagesLocked(c, iova, desc, numPages, preparedPtes)) {
         IOLockUnlock(c->smmuLock);
         return -5;
     }
@@ -1452,12 +1490,15 @@ struct IrisEncBsSlot {
     uint32_t pictureType = 0u;
 };
 
+static constexpr size_t kIrisRawPageCapacity = ELDEN_IRIS_OUT_SLOT_SIZE >> 12;
+
 struct IrisEncState {
     EldenIrisEncConfig cfg = {};
     EldenIrisEncBufSizes sz = {};
     IrisDmaBuf bufArp = {};
     IrisDmaBuf bufDpb = {};
     IrisDmaBuf rawStaging = {};
+    uint64_t *rawPtes = nullptr;
     IrisEncBsSlot bsPool[kEncBsPoolCount];
     uint64_t inRawIova = 0u;
     bool inRawBusy = false;
@@ -4042,6 +4083,10 @@ static int encUpdateStrideScan(EldenIrisDecSession *s, uint32_t stride, uint32_t
     return rc;
 }
 
+// IOSurfaceLockOptions read-only bit. The RAW input is read by the encoder
+// or copied to staging, so its IOSurface seed should not advance here.
+static constexpr uint32_t kIrisRawInputSurfaceLockOptions = 1u;
+
 static int encCopyNv12ToStaging(IrisEncState *es, const EldenIrisEncFrameIn *in)
 {
     const uint32_t w = es->cfg.width;
@@ -4056,17 +4101,17 @@ static int encCopyNv12ToStaging(IrisEncState *es, const EldenIrisEncFrameIn *in)
     if (in->memDesc) {
         auto *mem = static_cast<IOMemoryDescriptor *>(in->memDesc);
         if (in->surface)
-            (void)native_legacy_surface_lock(static_cast<OSObject *>(in->surface), 0u);
+            (void)native_legacy_surface_lock(static_cast<OSObject *>(in->surface), kIrisRawInputSurfaceLockOptions);
         if (mem->prepare(kIODirectionInOut) != kIOReturnSuccess) {
             if (in->surface)
-                (void)native_legacy_surface_unlock(static_cast<OSObject *>(in->surface), 0u);
+                (void)native_legacy_surface_unlock(static_cast<OSObject *>(in->surface), kIrisRawInputSurfaceLockOptions);
             return -12;
         }
         IOMemoryMap *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
         if (!map) {
             mem->complete(kIODirectionInOut);
             if (in->surface)
-                (void)native_legacy_surface_unlock(static_cast<OSObject *>(in->surface), 0u);
+                (void)native_legacy_surface_unlock(static_cast<OSObject *>(in->surface), kIrisRawInputSurfaceLockOptions);
             return -12;
         }
         const uint8_t *src = reinterpret_cast<const uint8_t *>(map->getVirtualAddress());
@@ -4075,7 +4120,7 @@ static int encCopyNv12ToStaging(IrisEncState *es, const EldenIrisEncFrameIn *in)
             map->release();
             mem->complete(kIODirectionInOut);
             if (in->surface)
-                (void)native_legacy_surface_unlock(static_cast<OSObject *>(in->surface), 0u);
+                (void)native_legacy_surface_unlock(static_cast<OSObject *>(in->surface), kIrisRawInputSurfaceLockOptions);
             return -22;
         }
         for (uint32_t y = 0u; y < h; ++y) {
@@ -4091,7 +4136,7 @@ static int encCopyNv12ToStaging(IrisEncState *es, const EldenIrisEncFrameIn *in)
         map->release();
         mem->complete(kIODirectionInOut);
         if (in->surface)
-            (void)native_legacy_surface_unlock(static_cast<OSObject *>(in->surface), 0u);
+            (void)native_legacy_surface_unlock(static_cast<OSObject *>(in->surface), kIrisRawInputSurfaceLockOptions);
     } else if (in->yBuf && in->uvBuf) {
         if (in->strideY < w || in->strideUV < w) return -22;
         for (uint32_t y = 0u; y < h; ++y)
@@ -4451,21 +4496,28 @@ extern "C" int elden_iris_encode_frame(EldenIrisEncSession *sess,
             zStr == es->curStride && zScan == es->curScanY) {
             zcMem = static_cast<IOMemoryDescriptor *>(in->memDesc);
             zcSurf = static_cast<OSObject *>(in->surface);
-            if (zcSurf) (void)native_legacy_surface_lock(zcSurf, 0u);
+            if (zcSurf) (void)native_legacy_surface_lock(zcSurf, kIrisRawInputSurfaceLockOptions);
             if (zcMem->prepare(kIODirectionInOut) == kIOReturnSuccess) {
-                flushMemDescDcache(zcMem, sf.total_bytes);
-                if (irisMapOutSlot(c, zcMem, sf.total_bytes, &cbSlot, &rawIova, &cbPages) == 0) {
+                if (!es->rawPtes)
+                    es->rawPtes = IONewData(uint64_t, kIrisRawPageCapacity);
+                bool ready = true;
+                if (es->rawPtes)
+                    ready = irisPrepareRawPages(zcMem, sf.total_bytes, es->rawPtes);
+                else
+                    flushMemDescDcache(zcMem, sf.total_bytes);
+                if (ready && irisMapOutSlot(c, zcMem, sf.total_bytes, &cbSlot, &rawIova,
+                                           &cbPages, es->rawPtes) == 0) {
                     rawIova += in->p0Offset;
                     rawBufSize = zSz;
                     zeroCopy = true;
                 } else {
                     zcMem->complete(kIODirectionInOut);
-                    if (zcSurf) (void)native_legacy_surface_unlock(zcSurf, 0u);
+                    if (zcSurf) (void)native_legacy_surface_unlock(zcSurf, kIrisRawInputSurfaceLockOptions);
                     zcMem = nullptr;
                     zcSurf = nullptr;
                 }
             } else {
-                if (zcSurf) (void)native_legacy_surface_unlock(zcSurf, 0u);
+                if (zcSurf) (void)native_legacy_surface_unlock(zcSurf, kIrisRawInputSurfaceLockOptions);
                 zcMem = nullptr;
                 zcSurf = nullptr;
             }
@@ -4546,13 +4598,12 @@ extern "C" int elden_iris_encode_frame(EldenIrisEncSession *sess,
     if (zeroCopy) {
         irisUnmapOutSlot(c, cbSlot, cbPages);
         if (zcMem) zcMem->complete(kIODirectionInOut);
-        if (zcSurf) (void)native_legacy_surface_unlock(zcSurf, 0u);
+        if (zcSurf) (void)native_legacy_surface_unlock(zcSurf, kIrisRawInputSurfaceLockOptions);
     }
 
     /* Convert returned Annex-B bitstream to AVCC/HVCC + avcC/hvcC config box */
     if (rc == 0 && bsIdx >= 0) {
         IrisEncBsSlot &slot = es->bsPool[bsIdx];
-        dcacheInvalRange(slot.dma.va, slot.dma.allocBytes);
         const uint32_t dOff = slot.dataOffset;
         const uint32_t dSz  = slot.dataSize;
         out->ptsNs = slot.timestamp;
@@ -4562,6 +4613,8 @@ extern "C" int elden_iris_encode_frame(EldenIrisEncSession *sess,
         if (!slot.dma.va || dSz == 0u || dOff > slot.dma.allocBytes || dSz > slot.dma.allocBytes - dOff) {
             rc = -5;
         } else {
+            // HFI has returned ownership of the bitstream payload; only this range is read.
+            dcacheInvalRange(slot.dma.va + dOff, dSz);
             const uint8_t *annex = slot.dma.va + dOff;
             EldenIrisEncNaluInfo ninfo;
             if (out->outAnnexB) {
@@ -4710,6 +4763,8 @@ extern "C" void elden_iris_encode_close(EldenIrisEncSession *sess)
     printf("ELDEN-IRIS: enc_close sid=%u encoded=%llu\n",
            s->sessionId, (unsigned long long)s->framesEmitted);
 
+    if (es->rawPtes)
+        IODeleteData(es->rawPtes, uint64_t, kIrisRawPageCapacity);
     if (es->opLock) IOLockFree(es->opLock);
     IOFreeData(es, sizeof(*es));
     s->enc = nullptr;
