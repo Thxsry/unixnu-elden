@@ -139,6 +139,21 @@ static void eldenSbSwitchSendActions(id self, SEL _cmd, NSUInteger events)
     if (gOrigSwitchSend) gOrigSwitchSend(self, _cmd, events);
 }
 
+static void eldenClearLegacyNoAutoLockOnce(void)
+{
+    CFStringRef dom = CFSTR("com.apple.springboard");
+    Boolean exists = false;
+    (void)CFPreferencesGetAppBooleanValue(CFSTR("EldenAutoLockMigrated"), dom, &exists);
+    if (exists) {
+        return;
+    }
+    CFPreferencesSetAppValue(CFSTR("SBDisableAutoDim"), NULL, dom);
+    CFPreferencesSetAppValue(CFSTR("SBDisableIdleSleep"), NULL, dom);
+    CFPreferencesSetAppValue(CFSTR("SBDontDimOrLockOnAC"), NULL, dom);
+    CFPreferencesSetAppValue(CFSTR("EldenAutoLockMigrated"), kCFBooleanTrue, dom);
+    CFPreferencesAppSynchronize(dom);
+}
+
 __attribute__((constructor))
 static void eldenInstallSpringBoardHaptics(void)
 {
@@ -147,6 +162,7 @@ static void eldenInstallSpringBoardHaptics(void)
         if (![bid isEqualToString:@"com.apple.springboard"]) {
             return;
         }
+        eldenClearLegacyNoAutoLockOnce();
         Class impCls = objc_lookUpClass("UIImpactFeedbackGenerator");
         if (impCls) {
             Method mLoc = class_getInstanceMethod(impCls, @selector(_impactOccurredWithIntensity:atLocation:));

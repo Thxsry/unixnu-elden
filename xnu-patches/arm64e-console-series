@@ -200,3 +200,7 @@ elden-24b156-r26-perfcontrol-cleanlog.patch
 elden-24b156-r31-fluidity-power.patch
 # Round 38c: Fix serialized 120 Hz scroll CPU underclocking & Prime act1_until priority inversion.
 elden-24b156-r38c-scroll-cpugov.patch
+# Permanent kernel space expansion: support appended ROOT __KRN_DATA and __KRN_TEXT_EXEC in fileset arm_vm_init.
+elden-24b156-fileset-expanded-native-segments.patch
+# Round 39 Track 3A: Lenovo TB322FC Stage 1 CPU thermal alignment (4090MHz cool 1T cap, 10ms warm TSENS, TSENS3 DDR, 66/72/78/82C Prime + 115C emerg, battery thermal coupling).
+elden-24b156-r39-cpugov-thermal-align.patch

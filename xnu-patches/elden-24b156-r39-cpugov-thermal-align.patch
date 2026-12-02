@@ -1,0 +1,396 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Round 39 Track 3A: Lenovo TB322FC Stage 1 CPU thermal alignment for cpugov=3:
+# - Cap Prime boost1 at 13 (4090 MHz sustained-khz, dropping 4320 MHz 640K-power bin);
+# - Gate 4090 MHz strictly to cool 1T interactive burst (input_boost && cpu1<62C && b1_heavy<=1),
+#   else 3802 MHz (idx 12); arm load1_until for 160 ms only when cpu1<64C && b0_heavy<=2;
+#   gate 3802 MHz high1/input/flip bins on cpu1<66C (else 3283 MHz idx 10);
+# - Poll TSENS at 10 ms when turbo_mode && (ui_active || cpu0>=64C || cpu1>=64C), else 20 ms;
+# - Fix TSENS1 range 0..6 -> 1..6 (exclude aoss-1); map & monitor TSENS3 (0x0c22b000) sensor 8 DDR
+#   (>=100 C enforces tier >= 2 with 95 C hysteresis);
+# - Shift Prime tier1 thresholds to 66/72/78/82 C (hyst 62/68/74/78 C) -> cap1 10/7/4/1,
+#   plus 115 C emergency guard (park Prime rec_mask=0x3F & lowest OPP until <105 C);
+# - Couple dual-cell battery temp (weak_import elden_battery_stats[4], 0.01 C): 42/45/48 C
+#   (hyst 40/43/46 C) -> batt_tier 1/2/3 floor on tier0 & tier1; log ddr= and bt= on tick.
+# - Align DEVELOPMENT DEFAULT_INTERRUPT_MASKED_TIMEOUT in arm_init.c to 48000 ticks
+#   (2.50 ms @ 19.2 MHz, matching arm_init_sptm.c & v28b interrupt-masked-scale=4).
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -121,7 +121,7 @@
+ #if SCHED_HYGIENE_DEBUG
+ 
+ #if XNU_PLATFORM_iPhoneOS
+-#define DEFAULT_INTERRUPT_MASKED_TIMEOUT 12000   /* 500us */
++#define DEFAULT_INTERRUPT_MASKED_TIMEOUT 48000   /* 2.5ms @ 19.2MHz (aligned with arm_init_sptm.c) */
+ #elif XNU_PLATFORM_XROS
+ #define DEFAULT_INTERRUPT_MASKED_TIMEOUT 12000   /* 500us */
+ #else
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -783,30 +783,32 @@
+ 	}
+ }
+ 
+-/* Dynamic SM8750 CPU SCMI + TSENS0/1/2 thermal governor.
++/* Dynamic SM8750 CPU SCMI + TSENS0/1/2/3 thermal governor (Lenovo TB322FC Stage 1 aligned).
+  * Opt-in boot-arg cpugov=<mode>:
+  *   1: balanced (2746/2842 MHz touch, 75/83/90 C tiers, 40 ms tick)
+  *   2: high     (2918/3283 MHz touch, 75/83/90 C tiers, 40 ms tick)
+- *   3: turbo    (full SM8750P 3533/4320 MHz short-burst turbo + load-aware + 10 ms tick + 85/90/95/100 C tiers)
+- *   4: sustain  (full SM8750P 3533/4090 MHz sustained ceiling + load-aware + 10 ms tick + 85/90/95/100 C tiers) */
++ *   3: turbo    (SM8750P 3533/4090 MHz cool 1T burst, 3802 MHz active UI, 10 ms warm/UI TSENS, 66/72/78/82 C Prime + DDR/batt tiers)
++ *   4: sustain  (SM8750P 3533/4090 MHz sustained ceiling + load-aware + 10 ms warm/UI TSENS + Prime/DDR/batt tiers) */
+ #define ELDEN_TSENS0_TM_PA 0x0c228000ull
+ #define ELDEN_TSENS1_TM_PA 0x0c229000ull
+ #define ELDEN_TSENS2_TM_PA 0x0c22a000ull
++#define ELDEN_TSENS3_TM_PA 0x0c22b000ull
+ extern volatile uint32_t pagani_input_touch_events;
+ volatile uint32_t pagani_input_orient_events;
+ extern volatile uint32_t native_legacy_direct[14];
++extern volatile int32_t elden_battery_stats[10] __attribute__((weak_import));
+ extern uint32_t adreno830_cpu_hint(void);
+ extern uint32_t adreno830_screen_off(void);
+ 
+ static volatile uint32_t elden_scmi_lock;
+-static volatile uint32_t *elden_tsens0, *elden_tsens1, *elden_tsens2;
++static volatile uint32_t *elden_tsens0, *elden_tsens1, *elden_tsens2, *elden_tsens3;
+ static struct {
+ 	uint32_t mode, started, tier, cur[2], peak_mhz[2], sets, busy_retries, errs;
+-	uint32_t tier0, tier1;
++	uint32_t tier0, tier1, batt_tier, emerg;
+ 	uint32_t t1_trips, t2_trips, t3_trips;
+ 	uint32_t wi_notifies, rec_mask, rec_parks;
+-	int32_t cpu0_deci, cpu1_deci, gpu_deci;
+-	int32_t max_cpu0_deci, max_cpu1_deci, max_gpu_deci;
++	int32_t cpu0_deci, cpu1_deci, gpu_deci, ddr_deci, batt_c100;
++	int32_t max_cpu0_deci, max_cpu1_deci, max_gpu_deci, ddr_max_deci;
+ } elden_cpugov;
+ 
+ /* Bind a kernel polling/housekeeping thread onto NCC0 (cpu0..5) so it never wakes Prime cores (cpu6..7). */
+@@ -894,7 +896,13 @@
+ 	const uint32_t c0 = elden_cpugov.cur[0], c1 = elden_cpugov.cur[1];
+ 	const uint32_t m0 = (c0 < elden_scmi.count[0]) ? elden_scmi.khz[0][c0] / 1000u : 0;
+ 	const uint32_t m1 = (c1 < elden_scmi.count[1]) ? elden_scmi.khz[1][c1] / 1000u : 0;
+-	printf("ELDEN-CPUGOV: %s mode=%u cpu0=%d.%dC(max=%d.%d) cpu1=%d.%dC(max=%d.%d) gpu=%d.%dC(max=%d.%d) tier=%u(t1=%u,t2=%u,t3=%u) ncc0=%u(%uMHz/pk%u) ncc1=%u(%uMHz/pk%u) rec=0x%x(p=%u) wi=%u sets=%u busy=%u err=%u\n",
++	char bt_buf[24];
++	bt_buf[0] = '\0';
++	const int32_t bc = elden_cpugov.batt_c100;
++	if (bc >= 100 && bc <= 9000) {
++		snprintf(bt_buf, sizeof(bt_buf), " bt=%d.%dC(t%u)", bc / 100, (bc / 10) % 10, elden_cpugov.batt_tier);
++	}
++	printf("ELDEN-CPUGOV: %s mode=%u cpu0=%d.%dC(max=%d.%d) cpu1=%d.%dC(max=%d.%d) gpu=%d.%dC(max=%d.%d) ddr=%d.%dC(max=%d.%d)%s tier=%u(t1=%u,t2=%u,t3=%u) ncc0=%u(%uMHz/pk%u) ncc1=%u(%uMHz/pk%u) rec=0x%x(p=%u) wi=%u sets=%u busy=%u err=%u\n",
+ 	    tag, elden_cpugov.mode,
+ 	    elden_cpugov.cpu0_deci / 10, (elden_cpugov.cpu0_deci < 0 ? -elden_cpugov.cpu0_deci : elden_cpugov.cpu0_deci) % 10,
+ 	    elden_cpugov.max_cpu0_deci / 10, (elden_cpugov.max_cpu0_deci < 0 ? -elden_cpugov.max_cpu0_deci : elden_cpugov.max_cpu0_deci) % 10,
+@@ -902,6 +910,9 @@
+ 	    elden_cpugov.max_cpu1_deci / 10, (elden_cpugov.max_cpu1_deci < 0 ? -elden_cpugov.max_cpu1_deci : elden_cpugov.max_cpu1_deci) % 10,
+ 	    elden_cpugov.gpu_deci / 10, (elden_cpugov.gpu_deci < 0 ? -elden_cpugov.gpu_deci : elden_cpugov.gpu_deci) % 10,
+ 	    elden_cpugov.max_gpu_deci / 10, (elden_cpugov.max_gpu_deci < 0 ? -elden_cpugov.max_gpu_deci : elden_cpugov.max_gpu_deci) % 10,
++	    elden_cpugov.ddr_deci / 10, (elden_cpugov.ddr_deci < 0 ? -elden_cpugov.ddr_deci : elden_cpugov.ddr_deci) % 10,
++	    elden_cpugov.ddr_max_deci / 10, (elden_cpugov.ddr_max_deci < 0 ? -elden_cpugov.ddr_max_deci : elden_cpugov.ddr_max_deci) % 10,
++	    bt_buf,
+ 	    elden_cpugov.tier, elden_cpugov.t1_trips, elden_cpugov.t2_trips, elden_cpugov.t3_trips,
+ 	    c0, m0, elden_cpugov.peak_mhz[0], c1, m1, elden_cpugov.peak_mhz[1],
+ 	    elden_cpugov.rec_mask, elden_cpugov.rec_parks,
+@@ -1043,6 +1054,7 @@
+ 	elden_tsens0 = (volatile uint32_t *)ml_io_map(ELDEN_TSENS0_TM_PA, 0x200);
+ 	elden_tsens1 = (volatile uint32_t *)ml_io_map(ELDEN_TSENS1_TM_PA, 0x200);
+ 	elden_tsens2 = (volatile uint32_t *)ml_io_map(ELDEN_TSENS2_TM_PA, 0x200);
++	elden_tsens3 = (volatile uint32_t *)ml_io_map(ELDEN_TSENS3_TM_PA, 0x200);
+ 	bool ready = (elden_scmi_shm && elden_scmi_tx && (elden_scmi.domains || elden_scmi_describe()) && elden_scmi.domains >= 2);
+ 	if (ready) {
+ 		elden_cpugov.cur[0] = 8 < elden_scmi.count[0] ? 8 : elden_scmi.count[0] - 1;
+@@ -1070,7 +1082,7 @@
+ 	const uint32_t orig0 = elden_cpugov.cur[0], orig1 = elden_cpugov.cur[1];
+ 	const bool turbo_mode = (mode >= 3);
+ 	const uint32_t boost0  = (mode >= 3) ? 15u : ((mode == 2) ? 12u : 11u);  /* 3533 / 2918 / 2746 MHz */
+-	const uint32_t boost1  = (mode == 3) ? 15u : ((mode >= 4) ? 13u : ((mode == 2) ? 10u : 8u)); /* 4320 / 4090 / 3283 / 2842 MHz */
++	const uint32_t boost1  = (mode >= 3) ? 13u : ((mode == 2) ? 10u : 8u);   /* 4090 / 3283 / 2842 MHz (Lenovo TB322FC sustained-khz) */
+ 	const uint32_t boot0   = (mode >= 3) ? 10u : ((mode == 2) ? 11u : 10u);  /* 2400 MHz moderate boot (load bursts higher) */
+ 	const uint32_t boot1   = (mode >= 3) ? 8u  : ((mode == 2) ? 8u  : 7u);   /* 2842 MHz moderate boot */
+ 	const uint32_t active0 = (mode >= 3) ? 11u : ((mode == 2) ? 11u : 10u);  /* 2746 MHz */
+@@ -1096,6 +1108,8 @@
+ 	bool prev_scr_off = false;
+ 	bool verified_turbo = false;
+ 	bool have_tsens = false;
++	bool ddr_hot = false;
++	uint32_t sil_tier0 = 0u, sil_tier1 = 0u, sil_tier = 0u;
+ 	uint32_t cur_rec = 0xFFu;
+ 	uint64_t prime_idle_since = 0ull;
+ 	elden_cpugov.rec_mask = cur_rec;
+@@ -1226,8 +1240,8 @@
+ 			}
+ 			if (b1 >= 1u) {
+ 				busy1_streak++;
+-				/* Round 38c: serialized 120 Hz encode+GPU frames sit at 45-55% CPU duty cycle (below 70% b1_heavy);
+-				 * boost Prime to 3.80-4.32 GHz during active cool UI scrolling without affecting passive video/idle. */
++				/* Round 39 Stage 1: cool interactive Prime burst to 4090 MHz (1T) / 3802 MHz (active UI)
++				 * without triggering thermal overshoots during multi-core NCC0 load. */
+ 				if (busy1_streak >= (ui_active ? 1u : 2u)) {
+ 					act1_until = (act1_until > now + 160ull) ? act1_until : (now + 160ull);
+ 				}
+@@ -1235,8 +1249,8 @@
+ 					high1_until = (high1_until > now + 220ull) ? high1_until : (now + 220ull);
+ 				}
+ 				if (!scr_off && ((ui_active && (b1_heavy >= 1u || max_pct1 >= 45u) && busy1_streak >= 2u) ||
+-				    (b1_heavy >= 2u && busy1_streak >= 8u)) && elden_cpugov.cpu1_deci < 680) {
+-					load1_until = now + 240ull;
++				    (b1_heavy >= 2u && busy1_streak >= 8u)) && elden_cpugov.cpu1_deci < 640 && b0_heavy <= 2u) {
++					load1_until = now + 160ull;
+ 				}
+ 			} else {
+ 				busy1_streak = 0;
+@@ -1244,10 +1258,11 @@
+ 		}
+ 
+ 		if (now >= next_tsens) {
+-			int32_t d0 = 0, d1 = 0, dg = 0;
++			int32_t d0 = 0, d1 = 0, dg = 0, dd = 0;
+ 			const bool ok0 = elden_tsens_max(elden_tsens0, 1, 14, &d0);
+-			const bool ok1 = elden_tsens_max(elden_tsens1, 0, 6, &d1);
++			const bool ok1 = elden_tsens_max(elden_tsens1, 1, 6, &d1);
+ 			const bool okg = elden_tsens_max(elden_tsens2, 1, 8, &dg);
++			const bool okd = elden_tsens_max(elden_tsens3, 8, 8, &dd);
+ 			if (ok0) {
+ 				elden_cpugov.cpu0_deci = d0;
+ 				if (d0 > elden_cpugov.max_cpu0_deci) { elden_cpugov.max_cpu0_deci = d0; }
+@@ -1260,38 +1275,92 @@
+ 				elden_cpugov.gpu_deci = dg;
+ 				if (dg > elden_cpugov.max_gpu_deci) { elden_cpugov.max_gpu_deci = dg; }
+ 			}
++			if (okd) {
++				elden_cpugov.ddr_deci = dd;
++				if (dd > elden_cpugov.ddr_max_deci) { elden_cpugov.ddr_max_deci = dd; }
++				if (dd >= 1000) { ddr_hot = true; }
++				else if (dd < 950) { ddr_hot = false; }
++			}
++			/* Dual-cell battery thermal floor (elden_battery_stats[4] in 0.01 C; 42/45/48 C hyst 40/43/46 C). */
++			int32_t batt_c100 = 0;
++			const volatile int32_t *batt_stats = elden_battery_stats;
++			if (batt_stats != NULL) {
++				const int32_t bt = __atomic_load_n(&batt_stats[4], __ATOMIC_RELAXED);
++				if (bt >= 100 && bt <= 9000) {
++					batt_c100 = bt;
++				}
++			}
++			elden_cpugov.batt_c100 = batt_c100;
++			uint32_t bt_tier = elden_cpugov.batt_tier;
++			if (batt_c100 >= 100 && batt_c100 <= 9000) {
++				if (batt_c100 >= 4800) { bt_tier = 3u; }
++				else if (batt_c100 >= 4500 && bt_tier < 2u) { bt_tier = 2u; }
++				else if (batt_c100 >= 4200 && bt_tier < 1u) { bt_tier = 1u; }
++				else if (bt_tier == 3u && batt_c100 < 4600) { bt_tier = 2u; }
++				else if (bt_tier == 2u && batt_c100 < 4300) { bt_tier = 1u; }
++				else if (bt_tier == 1u && batt_c100 < 4000) { bt_tier = 0u; }
++			} else {
++				bt_tier = 0u;
++			}
++			elden_cpugov.batt_tier = bt_tier;
++
+ 			have_tsens = ok0 || ok1 || okg;
+ 			if (have_tsens) {
++				/* Lenovo DTB emergency thermal guard: >=115 C parks Prime (0x3F) & lowest OPP until <105 C. */
++				if ((ok0 && d0 >= 1150) || (ok1 && d1 >= 1150)) {
++					if (!elden_cpugov.emerg) {
++						printf("ELDEN-CPUGOV: EMERGENCY thermal park cpu0=%d.%dC cpu1=%d.%dC\n",
++						    elden_cpugov.cpu0_deci / 10, (elden_cpugov.cpu0_deci < 0 ? -elden_cpugov.cpu0_deci : elden_cpugov.cpu0_deci) % 10,
++						    elden_cpugov.cpu1_deci / 10, (elden_cpugov.cpu1_deci < 0 ? -elden_cpugov.cpu1_deci : elden_cpugov.cpu1_deci) % 10);
++					}
++					elden_cpugov.emerg = 1u;
++				} else if (elden_cpugov.emerg &&
++				    (!ok0 || d0 < 1050) && (!ok1 || d1 < 1050) &&
++				    elden_cpugov.cpu0_deci < 1050 && elden_cpugov.cpu1_deci < 1050) {
++					elden_cpugov.emerg = 0u;
++					printf("ELDEN-CPUGOV: emergency thermal cleared cpu0=%d.%dC cpu1=%d.%dC\n",
++					    elden_cpugov.cpu0_deci / 10, (elden_cpugov.cpu0_deci < 0 ? -elden_cpugov.cpu0_deci : elden_cpugov.cpu0_deci) % 10,
++					    elden_cpugov.cpu1_deci / 10, (elden_cpugov.cpu1_deci < 0 ? -elden_cpugov.cpu1_deci : elden_cpugov.cpu1_deci) % 10);
++				}
+ 				int32_t hot = -1000;
+ 				if (ok0 && d0 > hot) { hot = d0; }
+ 				if (ok1 && d1 > hot) { hot = d1; }
+ 				if (okg && dg > hot) { hot = dg; }
+ 				if (turbo_mode) {
+-					/* Independent per-cluster thermal loops sampled at 20 ms to stop 99 C overshoots. */
++					/* Independent per-cluster thermal loops (10 ms warm/UI, 20 ms cool idle). */
+ 					int32_t h0 = ok0 ? d0 : hot;
+ 					if (okg && dg > h0) { h0 = dg; }
+-					uint32_t t0 = elden_cpugov.tier0;
+-					if (h0 >= 900) { t0 = 4; }
+-					else if (h0 >= 840 && t0 < 3) { t0 = 3; }
+-					else if (h0 >= 780 && t0 < 2) { t0 = 2; }
+-					else if (h0 >= 720 && t0 < 1) { t0 = 1; }
+-					else if (t0 == 4 && h0 < 860) { t0 = 3; }
+-					else if (t0 == 3 && h0 < 800) { t0 = 2; }
+-					else if (t0 == 2 && h0 < 740) { t0 = 1; }
+-					else if (t0 == 1 && h0 < 680) { t0 = 0; }
+-					elden_cpugov.tier0 = t0;
++					uint32_t t0 = sil_tier0;
++					if (h0 >= 900) { t0 = 4u; }
++					else if (h0 >= 840 && t0 < 3u) { t0 = 3u; }
++					else if (h0 >= 780 && t0 < 2u) { t0 = 2u; }
++					else if (h0 >= 720 && t0 < 1u) { t0 = 1u; }
++					else if (t0 == 4u && h0 < 860) { t0 = 3u; }
++					else if (t0 == 3u && h0 < 800) { t0 = 2u; }
++					else if (t0 == 2u && h0 < 740) { t0 = 1u; }
++					else if (t0 == 1u && h0 < 680) { t0 = 0u; }
++					sil_tier0 = t0;
+ 
+ 					int32_t h1 = ok1 ? d1 : hot;
+ 					if (okg && dg > h1) { h1 = dg; }
+-					uint32_t t1 = elden_cpugov.tier1;
+-					if (h1 >= 880) { t1 = 4; }
+-					else if (h1 >= 820 && t1 < 3) { t1 = 3; }
+-					else if (h1 >= 760 && t1 < 2) { t1 = 2; }
+-					else if (h1 >= 700 && t1 < 1) { t1 = 1; }
+-					else if (t1 == 4 && h1 < 840) { t1 = 3; }
+-					else if (t1 == 3 && h1 < 780) { t1 = 2; }
+-					else if (t1 == 2 && h1 < 720) { t1 = 1; }
+-					else if (t1 == 1 && h1 < 660) { t1 = 0; }
++					uint32_t t1 = sil_tier1;
++					if (h1 >= 820) { t1 = 4u; }
++					else if (h1 >= 780 && t1 < 3u) { t1 = 3u; }
++					else if (h1 >= 720 && t1 < 2u) { t1 = 2u; }
++					else if (h1 >= 660 && t1 < 1u) { t1 = 1u; }
++					else if (t1 == 4u && h1 < 780) { t1 = 3u; }
++					else if (t1 == 3u && h1 < 740) { t1 = 2u; }
++					else if (t1 == 2u && h1 < 680) { t1 = 1u; }
++					else if (t1 == 1u && h1 < 620) { t1 = 0u; }
++					sil_tier1 = t1;
++
++					if (ddr_hot) {
++						if (t0 < 2u) { t0 = 2u; }
++						if (t1 < 2u) { t1 = 2u; }
++					}
++					if (t0 < bt_tier) { t0 = bt_tier; }
++					if (t1 < bt_tier) { t1 = bt_tier; }
++					elden_cpugov.tier0 = t0;
+ 					elden_cpugov.tier1 = t1;
+ 					const uint32_t prev_t = elden_cpugov.tier;
+ 					const uint32_t new_t = (t0 > t1) ? t0 : t1;
+@@ -1302,33 +1371,39 @@
+ 						else if (new_t >= 3u) { elden_cpugov.t3_trips++; }
+ 					}
+ 				} else {
+-					uint32_t t = elden_cpugov.tier;
+-					if (hot >= 900) { t = 3; }
+-					else if (hot >= 830 && t < 2) { t = 2; }
+-					else if (hot >= 750 && t < 1) { t = 1; }
+-					else if (t == 3 && hot < 870) { t = 2; }
+-					else if (t == 2 && hot < 800) { t = 1; }
+-					else if (t == 1 && hot < 720) { t = 0; }
++					uint32_t t = sil_tier;
++					if (hot >= 900) { t = 3u; }
++					else if (hot >= 830 && t < 2u) { t = 2u; }
++					else if (hot >= 750 && t < 1u) { t = 1u; }
++					else if (t == 3u && hot < 870) { t = 2u; }
++					else if (t == 2u && hot < 800) { t = 1u; }
++					else if (t == 1u && hot < 720) { t = 0u; }
++					sil_tier = t;
++					if (ddr_hot && t < 2u) { t = 2u; }
++					if (t < bt_tier) { t = bt_tier; }
+ 					elden_cpugov.tier = t;
+ 				}
+ 			}
+-			next_tsens = now + 20ull;
++			const bool fast_tsens = turbo_mode && (ui_active || elden_cpugov.cpu0_deci >= 640 || elden_cpugov.cpu1_deci >= 640);
++			next_tsens = now + (fast_tsens ? 10ull : 20ull);
+ 		}
+ 
+ 		uint32_t cap0 = boost0, cap1 = boost1;
+ 		if (!have_tsens) {
+ 			cap0 = 8u; cap1 = 4u;
++		} else if (elden_cpugov.emerg) {
++			cap0 = 0u; cap1 = 0u;
+ 		} else if (turbo_mode) {
+ 			const uint32_t t0 = elden_cpugov.tier0;
+-			if (t0 == 1) { cap0 = 11u; }                  /* 2746 MHz >=74 C */
++			if (t0 == 1) { cap0 = 11u; }                  /* 2746 MHz >=72 C */
+ 			else if (t0 == 2) { cap0 = 9u; }              /* 2227 MHz >=78 C (keeps cpu0 <78 C without 1997 MHz cliff) */
+-			else if (t0 == 3) { cap0 = 5u; }              /* 1382 MHz >=85 C */
++			else if (t0 == 3) { cap0 = 5u; }              /* 1382 MHz >=84 C */
+ 			else if (t0 >= 4) { cap0 = 3u; }              /*  960 MHz >=90 C */
+ 			const uint32_t t1 = elden_cpugov.tier1;
+-			if (t1 == 1) { cap1 = 10u; }                  /* 3283 MHz >=72 C */
+-			else if (t1 == 2) { cap1 = 6u; }              /* 2438 MHz >=78 C */
+-			else if (t1 == 3) { cap1 = 4u; }              /* 1958 MHz >=83 C */
+-			else if (t1 >= 4) { cap1 = 1u; }              /* 1209 MHz >=88 C */
++			if (t1 == 1) { cap1 = 10u; }                  /* 3283 MHz >=66 C */
++			else if (t1 == 2) { cap1 = 7u; }              /* 2650 MHz >=72 C */
++			else if (t1 == 3) { cap1 = 4u; }              /* 1958 MHz >=78 C */
++			else if (t1 >= 4) { cap1 = 1u; }              /* 1209 MHz >=82 C */
+ 		} else {
+ 			const uint32_t t = elden_cpugov.tier;
+ 			if (t == 1) { cap0 = 9u; cap1 = 6u; }
+@@ -1338,13 +1413,15 @@
+ 
+ 		const uint64_t wi_until = cur_scr_off ? 0ull : __atomic_load_n(&elden_cpugov_wi_until_ms, __ATOMIC_ACQUIRE);
+ 		if (turbo_mode) {
+-			const bool need_prime = (now < boot_until) ||
++			const bool need_prime = !elden_cpugov.emerg && ((now < boot_until) ||
+ 			    (!cur_scr_off && (input_boost || now < flip_until || now < wi_until || now < high0_until ||
+ 			        now < load0_until || now < act1_until || now < high1_until || now < load1_until ||
+ 			        max_pct0 >= 40u || b0 >= 2u || b1 >= 1u)) ||
+-			    (cur_scr_off && (b0_heavy >= 2u || b1 >= 1u));
++			    (cur_scr_off && (b0_heavy >= 2u || b1 >= 1u)));
+ 			uint32_t want_rec = cur_rec;
+-			if (need_prime) {
++			if (elden_cpugov.emerg) {
++				want_rec = 0x3Fu;
++			} else if (need_prime) {
+ 				prime_idle_since = 0ull;
+ 				want_rec = 0xFFu;
+ 			} else {
+@@ -1365,7 +1442,18 @@
+ 						if (elden_cpugov_set_one(1, pre1, &b)) { last_set1_ms = now; }
+ 						elden_scmi_lock_drop();
+ 					}
++				}
++				sched_perfcontrol_update_recommended_cores(want_rec);
++				cur_rec = want_rec;
++				elden_cpugov.rec_mask = cur_rec;
++				__atomic_store_n(&elden_cpugov_rec_mask, cur_rec, __ATOMIC_RELEASE);
++				if (want_rec == 0x3Fu) {
++					elden_cpugov.rec_parks++;
+ 				}
++			}
++		} else {
++			const uint32_t want_rec = elden_cpugov.emerg ? 0x3Fu : 0xFFu;
++			if (want_rec != cur_rec) {
+ 				sched_perfcontrol_update_recommended_cores(want_rec);
+ 				cur_rec = want_rec;
+ 				elden_cpugov.rec_mask = cur_rec;
+@@ -1377,7 +1465,7 @@
+ 		}
+ 		uint32_t want0 = idle0, want1 = idle1;
+ 		if (turbo_mode) {
+-			if (cur_scr_off) {
++			if (cur_scr_off || elden_cpugov.emerg) {
+ 				__atomic_store_n(&elden_cpugov_interactive_until_abs, 0ULL, __ATOMIC_RELEASE);
+ 			} else if (input_boost || ui_csw_active || now < high0_until || now < load0_until ||
+ 			    now < high1_until || now < load1_until || (now < flip_until && (max_pct0 >= 45u || b0 >= 2u || b1 >= 1u))) {
+@@ -1405,10 +1493,10 @@
+ 			}
+ 			if (!cur_scr_off && want0 < 2u) { want0 = 2u; }   /* >=768 MHz screen-on floor prevents 384 MHz thread_lock spikes */
+ 
+-			if (now < load1_until) { want1 = (input_boost && elden_cpugov.cpu1_deci < 680) ? boost1 : 13u; } /* 4090-4320 MHz single/multi Prime burst */
+-			else if (now < high1_until) { want1 = (ui_active && elden_cpugov.cpu1_deci < 680) ? 12u : 10u; } /* 3283-3802 MHz sustained/UI Prime */
+-			else if ((input_boost || ui_csw_active) && (b1 > 0u || cur_rec == 0xFFu)) { want1 = (b1_heavy > 0u || max_pct1 >= 35u) ? 12u : ((b1 > 0u) ? 10u : 8u); } /* 2842-3802 MHz ready/UI Prime */
+-			else if (now < flip_until && !cur_scr_off) { want1 = (b1_heavy > 0u || max_pct1 >= 40u) ? 12u : ((b1 > 0u || max_pct1 >= 15u) ? 10u : 6u); } /* 2438-3802 MHz active 120 Hz Prime floor (precedes act1_until!) */
++			if (now < load1_until) { want1 = (input_boost && elden_cpugov.cpu1_deci < 620 && b1_heavy <= 1u) ? boost1 : 12u; } /* 4090 MHz cool 1T burst, else 3802 MHz */
++			else if (now < high1_until) { want1 = (ui_active && elden_cpugov.cpu1_deci < 660) ? 12u : 10u; } /* 3283-3802 MHz sustained/UI Prime */
++			else if ((input_boost || ui_csw_active) && (b1 > 0u || cur_rec == 0xFFu)) { want1 = (b1_heavy > 0u || max_pct1 >= 35u) ? ((elden_cpugov.cpu1_deci < 660) ? 12u : 10u) : ((b1 > 0u) ? 10u : 8u); } /* 2842-3802 MHz ready/UI Prime */
++			else if (now < flip_until && !cur_scr_off) { want1 = (b1_heavy > 0u || max_pct1 >= 40u) ? ((elden_cpugov.cpu1_deci < 660) ? 12u : 10u) : ((b1 > 0u || max_pct1 >= 15u) ? 10u : 6u); } /* 2438-3802 MHz active 120 Hz Prime floor (precedes act1_until!) */
+ 			else if (now < act1_until) { want1 = 4u; }        /* 1958 MHz efficient Prime step (background only) */
+ 			else if (now < boot_until && b1 > 0u) { want1 = 5u; } /* 2246 MHz early boot only when Prime busy */
+ 		} else {
+@@ -1491,8 +1579,9 @@
+ 			printf("ELDEN-CPUGOV: too many SCMI errors, stopping\n");
+ 			break;
+ 		}
+-		uint32_t gov_sleep = (turbo_mode && ui_active) ? 10u : tick_ms;
+-		if (turbo_mode && !cur_scr_off && !ui_active && now >= flip_until + 1000ull && want0 <= 3u && want1 == idle1) {
++		uint32_t gov_sleep = (turbo_mode && (ui_active || elden_cpugov.cpu0_deci >= 640 || elden_cpugov.cpu1_deci >= 640)) ? 10u : tick_ms;
++		if (turbo_mode && !cur_scr_off && !ui_active && now >= flip_until + 1000ull && want0 <= 3u && want1 == idle1 &&
++		    elden_cpugov.cpu0_deci < 640 && elden_cpugov.cpu1_deci < 640) {
+ 			gov_sleep = 50u;
+ 		}
+ 		if (turbo_mode && adreno830_screen_off() != 0u &&
