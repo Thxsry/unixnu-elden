@@ -49,16 +49,19 @@ extern "C" {
 #define ELDEN_IRIS_SFR_BYTES        0x00001000u
 #define ELDEN_IRIS_UC_ALLOC_BYTES   (ELDEN_IRIS_QTBL_BYTES + ELDEN_IRIS_SFR_BYTES) /* 0x302000 */
 
-/* Dynamic CB8 Stage-1 IOVA arenas under L1[1] (0x40000000..0x7fffffff) */
+/* Dynamic CB8 Stage-1 IOVA arenas under L1[1] (1 GiB int) + L1[2] (1 GiB out):
+ *   L1[1] 0x40000000..0x7fffffff: 1 GiB internal/bitstream/DPB (fits 3+ concurrent 4K10 AV1 sessions)
+ *   L1[2] 0x80000000..0xbfffffff: 32 x 32 MiB zero-copy output slots (fits 4K P010 = 23.9..27.0 MiB)
+ * Entire range [0x40000000, 0xc0000000) stays strictly within SM8750 Iris IOVA [0x25800000, 0xe0000000). */
 #define ELDEN_IRIS_DYN_IOVA_BASE    0x40000000ULL
 #define ELDEN_IRIS_INT_IOVA_BASE    0x40000000ULL
-#define ELDEN_IRIS_INT_IOVA_SIZE    0x20000000ULL /* 512 MiB internal/bitstream/DPB */
+#define ELDEN_IRIS_INT_IOVA_SIZE    0x40000000ULL /* 1 GiB internal/bitstream/DPB */
 #define ELDEN_IRIS_INT_GRANULE      0x00010000ULL /* 64 KiB allocation granularity */
-#define ELDEN_IRIS_INT_CHUNKS       (ELDEN_IRIS_INT_IOVA_SIZE / ELDEN_IRIS_INT_GRANULE) /* 8192 */
-#define ELDEN_IRIS_OUT_IOVA_BASE    0x60000000ULL
-#define ELDEN_IRIS_OUT_SLOT_SIZE    0x01000000ULL /* 16 MiB per dynamic IOSurface slot */
-#define ELDEN_IRIS_OUT_SLOTS_MAX    32u           /* 512 MiB -> 0x60000000..0x7fffffff */
-#define ELDEN_IRIS_OUT_SLOTS_FALLBACK 16u         /* 256 MiB fallback if 520 contig pages OOM */
+#define ELDEN_IRIS_INT_CHUNKS       (ELDEN_IRIS_INT_IOVA_SIZE / ELDEN_IRIS_INT_GRANULE) /* 16384 */
+#define ELDEN_IRIS_OUT_IOVA_BASE    0x80000000ULL
+#define ELDEN_IRIS_OUT_SLOT_SIZE    0x02000000ULL /* 32 MiB per dynamic IOSurface slot (4K P010 = 23.9 MiB) */
+#define ELDEN_IRIS_OUT_SLOTS_MAX    32u           /* 1 GiB -> 0x80000000..0xbfffffff */
+#define ELDEN_IRIS_OUT_SLOTS_FALLBACK 16u         /* 512 MiB fallback if 4 MiB dyn PT pool OOM */
 /* 4K L3 leaf PTE: UXN|PXN (54:53) | nG (11) | AF (10) | SH=3 ISH (9:8) | AP[1]=1 RW (6) | NC Attr0 | Page(3) */
 #define ELDEN_IRIS_LEAF_PTE_NC      0x0060000000000f43ULL
 
@@ -227,12 +230,21 @@ extern "C" {
 #define IRIS_HFI_PROP_DEC_DEFAULT_HEADER  0x03000168u
 #define IRIS_HFI_PROP_DEC_START_RAP       0x03000169u
 #define IRIS_HFI_PROP_NO_OUTPUT           0x0300016au
+#define IRIS_HFI_PROP_WORST_COMP_RATIO    0x03000174u
+#define IRIS_HFI_PROP_WORST_COMPLEXITY    0x03000175u
 #define IRIS_HFI_PROP_VBV_DELAY           0x03000176u
 #define IRIS_HFI_PROP_RAW_RESOLUTION      0x03000178u
 #define IRIS_HFI_PROP_TOTAL_PEAK_BITRATE  0x0300017cu
 #define IRIS_HFI_PROP_MAINTAIN_MIN_QUALITY 0x0300017du
+#define IRIS_HFI_PROP_AV1_FILM_GRAIN      0x03000180u
+#define IRIS_HFI_PROP_AV1_SUPER_BLOCK     0x03000181u
+#define IRIS_HFI_PROP_AV1_OP_POINT        0x03000182u
 #define IRIS_HFI_PROP_OPB_ENABLE          0x03000184u
+#define IRIS_HFI_PROP_AV1_TILE_ROWS_COLS  0x03000187u
+#define IRIS_HFI_PROP_AV1_DRAP_CONFIG     0x03000189u
+#define IRIS_HFI_PROP_UBWC_STRIDE_SCAN    0x03000190u
 #define IRIS_HFI_PROP_COMV_BUFFER_COUNT   0x03000193u
+#define IRIS_HFI_PROP_AV1_UNIFORM_TILES   0x03000197u
 #define IRIS_HFI_PROP_END                 0x03ffffffu
 
 #define IRIS_HFI_SESS_ERR_BEGIN     0x04000000u
@@ -256,8 +268,12 @@ extern "C" {
 #define IRIS_HFI_CODEC_ENC_AVC      2u
 #define IRIS_HFI_CODEC_DEC_HEVC     3u
 #define IRIS_HFI_CODEC_ENC_HEVC     4u
+#define IRIS_HFI_CODEC_DEC_VP9      5u
+#define IRIS_HFI_CODEC_DEC_AV1      7u
 #define IRIS_HFI_COLOR_FMT_NV12     1u
 #define IRIS_HFI_COLOR_FMT_NV12_UBWC 2u
+#define IRIS_HFI_COLOR_FMT_P010     3u
+#define IRIS_HFI_COLOR_FMT_TP10_UBWC 4u
 #define IRIS_HFI_BIT_DEPTH_8        0x00080008u
 #define IRIS_HFI_BIT_DEPTH_10       0x000a000au
 #define IRIS_HFI_CODED_PROGRESSIVE  0x00000001u
@@ -265,6 +281,7 @@ extern "C" {
 /* HFI buffer types */
 #define IRIS_HFI_BUF_BITSTREAM      0x01u
 #define IRIS_HFI_BUF_RAW            0x02u
+#define IRIS_HFI_BUF_PARTIAL        0x05u
 #define IRIS_HFI_BUF_DPB            0x06u
 #define IRIS_HFI_BUF_BIN            0x07u
 #define IRIS_HFI_BUF_LINE           0x08u
@@ -384,6 +401,11 @@ static_assert(sizeof(IrisHfiHeader) == 32u, "IrisHfiHeader must be 32 bytes");
 static_assert(sizeof(IrisHfiPacket) == 32u, "IrisHfiPacket must be 32 bytes");
 static_assert(sizeof(IrisHfiDebugHeader) == 16u, "IrisHfiDebugHeader must be 16 bytes");
 static_assert(sizeof(IrisHfiBuffer) == 64u, "IrisHfiBuffer must be 64 bytes");
+static_assert(ELDEN_IRIS_OUT_SLOT_SIZE >= (24ULL << 20), "OUT_SLOT_SIZE must fit 4K P010 (23.9 MiB)");
+static_assert(ELDEN_IRIS_INT_IOVA_BASE + ELDEN_IRIS_INT_IOVA_SIZE == ELDEN_IRIS_OUT_IOVA_BASE,
+              "Dynamic INT and OUT IOVA arenas must be contiguous");
+static_assert(ELDEN_IRIS_OUT_IOVA_BASE + (uint64_t)ELDEN_IRIS_OUT_SLOTS_MAX * ELDEN_IRIS_OUT_SLOT_SIZE <= ELDEN_IRIS_IOVA_MAX,
+              "Dynamic OUT IOVA arena must stay within ELDEN_IRIS_IOVA_MAX");
 #else
 _Static_assert(sizeof(IrisHfiQueueHeader) == 56u, "IrisHfiQueueHeader must be 56 bytes");
 _Static_assert(sizeof(IrisHfiQueueTableHeader) == 456u, "IrisHfiQueueTableHeader must be 456 bytes");
@@ -391,6 +413,11 @@ _Static_assert(sizeof(IrisHfiHeader) == 32u, "IrisHfiHeader must be 32 bytes");
 _Static_assert(sizeof(IrisHfiPacket) == 32u, "IrisHfiPacket must be 32 bytes");
 _Static_assert(sizeof(IrisHfiDebugHeader) == 16u, "IrisHfiDebugHeader must be 16 bytes");
 _Static_assert(sizeof(IrisHfiBuffer) == 64u, "IrisHfiBuffer must be 64 bytes");
+_Static_assert(ELDEN_IRIS_OUT_SLOT_SIZE >= (24ULL << 20), "OUT_SLOT_SIZE must fit 4K P010 (23.9 MiB)");
+_Static_assert(ELDEN_IRIS_INT_IOVA_BASE + ELDEN_IRIS_INT_IOVA_SIZE == ELDEN_IRIS_OUT_IOVA_BASE,
+               "Dynamic INT and OUT IOVA arenas must be contiguous");
+_Static_assert(ELDEN_IRIS_OUT_IOVA_BASE + (uint64_t)ELDEN_IRIS_OUT_SLOTS_MAX * ELDEN_IRIS_OUT_SLOT_SIZE <= ELDEN_IRIS_IOVA_MAX,
+               "Dynamic OUT IOVA arena must stay within ELDEN_IRIS_IOVA_MAX");
 #endif
 
 #ifdef __cplusplus

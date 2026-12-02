@@ -27,6 +27,11 @@ extern "C" {
 /* ---------------- SM8750 RPMh Power Rail Constants ---------------- */
 #define ELDEN_DP_RPMH_OWNER_TAG         0x44503050u /* 'DP0P' for sm8750_rpmh_drv2_owner */
 #define ELDEN_DP_RPMH_CMD_DB_MAGIC      0x0c0330dbu
+#define ELDEN_DP_RPMH_RSC_DRV2_PA       0x16520000ULL /* SM8750 APPS RSC DRV2 (verified EldenIrisRegs.h) */
+#define ELDEN_DP_RPMH_RSC_DRV2_BYTES    0x00010000u
+#define ELDEN_DP_RPMH_CMD_DB_PA         0x81c60000ULL /* SM8750 RPMh cmd-db physical base */
+#define ELDEN_DP_RPMH_CMD_DB_BYTES      0x00020000u
+#define ELDEN_DP_MMCX_CLIENT_BIT        0x08u       /* Shared elden_mmcx_set_vote client bit (Disp=1,Iris=2,Cam=4,DP=8) */
 
 /* VRM sub-register offsets from cmd-db resource base address */
 #define ELDEN_DP_VRM_OFF_VOLTAGE_MV     0x00u
@@ -99,6 +104,10 @@ typedef struct EldenDpP2AOps {
     void     (*barrier)(void *ctx);
     /* Shared sm8750_rpmh_drv2_owner serializer (tag ELDEN_DP_RPMH_OWNER_TAG). */
     int      (*rpmh_lock)(void *ctx, bool acquire);
+    /* Optional shared MMCX ARC max-vote arbiter (EldenIris24B156 elden_mmcx_set_vote).
+     * Return 0 when arbiter applied vote (skips direct TCS mmcx_addr write),
+     * -11 (-EAGAIN) if arbiter unavailable (falls back to direct TCS mmcx_addr). */
+    int      (*mmcx_vote)(void *ctx, uint32_t vlvl);
 } EldenDpP2AOps;
 
 typedef struct EldenDpRpmhAddrs {
@@ -134,6 +143,7 @@ typedef struct EldenDpPhase2AState {
     EldenDpRpmhAddrs rpmh;
     bool            has_rpmh;
     bool            rails_on;
+    bool            mmcx_via_arbiter;
     bool            aux_clocks_on;
     bool            link_clocks_on;
     bool            pixel_clock_on;

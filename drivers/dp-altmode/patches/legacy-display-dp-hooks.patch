@@ -1,0 +1,42 @@
+--- a/LegacyDisplayProbe.cpp
++++ b/LegacyDisplayProbe.cpp
+@@ -2217,10 +2217,27 @@
+                                       uint32_t *readback, uint64_t *router);
+ extern "C" IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
+ 
++extern "C" __attribute__((weak, noinline)) int elden_dp_vsync_isr(void) { return 0; }
++namespace {
++void (*gPanelVsyncHandler)(void *);
++void *gPanelVsyncCtx;
++void mdssSharedIrqDispatch(void *)
++{
++    /* Fan out INTF_0 (bits 24/25) to external DP first; skip panel handler when ONLY DP fired
++     * so NativeLegacyDisplay::mdssVsyncIrq never counts a false spurious IRQ storm. */
++    if (elden_dp_vsync_isr() != 0)
++        return;
++    if (gPanelVsyncHandler)
++        gPanelVsyncHandler(gPanelVsyncCtx);
++}
++} // namespace
++
+ extern "C" int elden_dpu_vsync_irq_attach(void (*handler)(void *), void *ctx, uint32_t *readback, uint64_t *router)
+ {
+     // SM8750 MDSS GIC_SPI 83 (IRQ_TYPE_LEVEL_HIGH) -> GICv3 INTID 115.
+-    return int(armcpu_spi_attach(115u, false, handler, ctx, readback, router));
++    gPanelVsyncHandler = handler;
++    gPanelVsyncCtx = ctx;
++    return int(armcpu_spi_attach(115u, false, mdssSharedIrqDispatch, nullptr, readback, router));
+ }
+ 
+ extern "C" int elden_dpu_vsync_irq_mask(bool masked)
+@@ -2591,8 +2608,8 @@
+ // ---------------------------------------------------------------------------
+ namespace {
+ constexpr IOPhysicalAddress64 kDpuSmmu = 0x15000000;
+-constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = 4, kDpuSlotBytes = 64U << 20,
+-                   kDpuSlotTables = kDpuSlotBytes >> 21;
++constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = 8, kDpuSlotBytes = 64U << 20,
++                   kDpuSlotTables = kDpuSlotBytes >> 21; // slots 0..3 panel, 4..7 external DP
+ constexpr uint32_t kDpuFaults = 0xc00001feU;
+ IOMemoryMap *gDpuSmmuMap;
+ volatile uint32_t *gDpuCbRegs;

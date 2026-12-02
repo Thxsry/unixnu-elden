@@ -9,6 +9,7 @@
 #include "nw_qrtr.h"
 #include "nw_mainline.h"
 #include "nw_wifi.h"
+#include "nw_awdl_probe.h"
 #include "nw_board.h"
 #include "nw_events.h"
 #include "nw_control_endpoint.h"
@@ -48,7 +49,9 @@ static volatile uint32_t g_wifi_ipv4_be;
 static volatile int g_wifi_pm_suspended;
 volatile uint32_t elden_wow_enable_flags = 0x2u; /* WMI_WOW_FLAG_SEND_PM_PME */
 volatile uint32_t elden_wow_extra_events = 0u;
-static volatile uint32_t g_wifi_wow_pat_mask = 0x7u; /* bit0=dst_mac(6B), bit1=ipv4_dst(nonQoS+QoS), bit2=magic_pkt */
+static volatile uint32_t g_wifi_wow_pat_mask = 0x6u; /* bit0=dst_mac(6B), bit1=et0800+ipv4_dst(nonQoS+QoS), bit2=magic_pkt */
+volatile uint32_t elden_wow_last_reason = 0u;
+uint32_t nw_wifi_last_wow_reason(void) { return __atomic_load_n(&elden_wow_last_reason, __ATOMIC_ACQUIRE); }
 void cfg80211_report_wowlan_wakeup(struct wireless_dev *wdev, struct cfg80211_wowlan_wakeup *wakeup, gfp_t gfp) {
   (void)wdev; (void)wakeup; (void)gfp;
 }
@@ -73,8 +76,9 @@ int nw_wifi_pm_suspend(int enable_wow_wake) {
   wowlan.disconnect = true;
   uint8_t pat_mac[6] = {};
   uint8_t pat_mac_mask[1] = { 0x3fu };
-  uint8_t pat_ip4[4] = {};
-  uint8_t pat_ip4_mask[1] = { 0x0fu };
+  uint8_t pat_ip4[22] = {};
+  /* Match EtherType 0x0800 (bytes 0..1) + IPv4 dst addr (bytes 18..21), wildcard bytes 2..17. */
+  uint8_t pat_ip4_mask[3] = { 0x03u, 0x00u, 0x3cu };
   struct cfg80211_pkt_pattern pats[3];
   memset(pats, 0, sizeof(pats));
   uint32_t ip4 = __atomic_load_n(&g_wifi_ipv4_be, __ATOMIC_ACQUIRE);
@@ -107,18 +111,24 @@ int nw_wifi_pm_suspend(int enable_wow_wake) {
       npat++;
     }
     if ((pmask & 2u) && ip4) {
-      memcpy(pat_ip4, &ip4, 4);
-      /* IPv4 dst IP in 802.3 = offset 30 -> non-QoS 802.11 offset 48, QoS 802.11 offset 50 */
+      pat_ip4[0] = 0x08u;
+      pat_ip4[1] = 0x00u;
+      memcpy(pat_ip4 + 18, &ip4, 4);
+      /* 802.3 offset 12 (EtherType 0x0800 .. IPv4 dst@+18..+21):
+       * NATIVE_WIFI decap -> 802.11 non-QoS offset 30 (dst@48) & QoS offset 32 (dst@50);
+       * ETHERNET decap -> 802.3 offset 12 directly. */
       pats[npat].pattern = pat_ip4;
       pats[npat].mask = pat_ip4_mask;
-      pats[npat].pattern_len = 4;
-      pats[npat].pkt_offset = 30;
+      pats[npat].pattern_len = 22;
+      pats[npat].pkt_offset = 12;
       npat++;
-      pats[npat].pattern = pat_ip4;
-      pats[npat].mask = pat_ip4_mask;
-      pats[npat].pattern_len = 4;
-      pats[npat].pkt_offset = 32;
-      npat++;
+      if (ar->ab->wow.wmi_conf_rx_decap_mode == ATH12K_HW_TXRX_NATIVE_WIFI) {
+        pats[npat].pattern = pat_ip4;
+        pats[npat].mask = pat_ip4_mask;
+        pats[npat].pattern_len = 22;
+        pats[npat].pkt_offset = 14;
+        npat++;
+      }
     }
     if (pmask & 4u) {
       wowlan.magic_pkt = true;
@@ -128,6 +138,8 @@ int nw_wifi_pm_suspend(int enable_wow_wake) {
       wowlan.n_patterns = npat;
     }
   }
+  __atomic_store_n(&elden_wow_last_reason, 0u, __ATOMIC_RELEASE);
+  nw_awdl_probe_suspend(g_hw);
   int rc = ath12k_wow_op_suspend(g_hw, &wowlan);
   wiphy_unlock(g_hw->wiphy);
   if (rc == 0) __atomic_store_n(&g_wifi_pm_suspended, 1, __ATOMIC_RELEASE);
@@ -163,9 +175,11 @@ int nw_wifi_pm_resume(void) {
   }
   wiphy_unlock(g_hw->wiphy);
   __atomic_store_n(&g_wifi_pm_suspended, 0, __ATOMIC_RELEASE);
+  nw_awdl_probe_resume();
   struct mhi_controller *mc = (ar && ar->ab) ? ath12k_pci_priv(ar->ab)->mhi_ctrl : NULL;
-  lx_log(6, "wifi: pm resume rc=%d ps_sync=%d mhi_st=%d M0=%u M2=%u M3=%u wake=%d",
-         rc, ps_resync, mc ? (int)mc->dev_state : -1, mc ? mc->M0 : 0u, mc ? mc->M2 : 0u, mc ? mc->M3 : 0u,
+  lx_log(6, "wifi: pm resume rc=%d wow_reason=%u ps_sync=%d mhi_st=%d M0=%u M2=%u M3=%u wake=%d",
+         rc, __atomic_load_n(&elden_wow_last_reason, __ATOMIC_ACQUIRE),
+         ps_resync, mc ? (int)mc->dev_state : -1, mc ? mc->M0 : 0u, mc ? mc->M2 : 0u, mc ? mc->M3 : 0u,
          mc ? atomic_read(&mc->dev_wake) : -1);
   lx_pump();
   return rc;
@@ -389,6 +403,7 @@ void nw_wifi_irq_pending(uint32_t vectors) {
   }
 }
 unsigned nw_wifi_wait_ms(unsigned maximum) {
+  if (nw_awdl_probe_busy && maximum > 5u) maximum = 5u;
   return nw_mainline_pending() || nw_wifi_control_pending() ? 0 : lx_next_wait_ms(maximum);
 }
 void nw_wifi_set_platform(const struct lx_platform *p) { lx_plat = p; }
@@ -443,6 +458,7 @@ static void receive_report(void) {
  * lx_pump's own result is no guide, every handler is offered a look on each call. */
 int nw_wifi_step(void) {
   static unsigned last_frames; nw_wifi_control_poll(); nw_mainline_run(); lx_pump(); wmi_stuck();
+  nw_awdl_probe_step(g_hw);
   static u64 next_signal;
   if (g_hw && lx_now_ms() >= next_signal) {
     next_signal = lx_now_ms() + (__atomic_load_n(&g_wifi_screen_off, __ATOMIC_ACQUIRE) ? 10000u : 1000u);

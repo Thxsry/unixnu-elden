@@ -59,10 +59,13 @@ enum {
     PbBridgeWaitStepMs     = 50,
     PbBridgeActiveMs       = 64,
     PbBridgeBusyPollMs     = 1,
+    PbBridgeAclPollMs      = 4,
     PbBridgeIdlePollMs     = 16,
     PbBridgeScreenOffPollMs = 120,
     PbBridgeNoClientPollMs = 100,
     PbBridgeDarkEventPollMs = 2000,
+    PbBridgeMaxAclHandles  = 16,
+    PbBridgeTxBurstMax     = 4,
     PbBridgeVscMax         = 64,
     PbBridgeRecent         = 16,
     PbBridgeNotes          = 32,
@@ -167,6 +170,8 @@ typedef struct {
     uint32_t rx_paused;
     uint32_t up_full;
     uint32_t le_adv_xlat;
+    uint16_t acl_handles[PbBridgeMaxAclHandles];
+    uint32_t acl_count;
 } PbBridge;
 
 void pb_bridge_init(PbBridge *b, const PbBridgeIo *io, const uint8_t address[6]);
@@ -179,6 +184,7 @@ void pb_bridge_down(PbBridge *b);
 void pb_bridge_fail(PbBridge *b);
 void pb_bridge_mark_ready(PbBridge *b);
 int  pb_bridge_quiesce_ibs(PbBridge *b);
+uint32_t pb_bridge_acl_active(const PbBridge *b);
 int  pb_bridge_step(PbBridge *b);
 
 static inline int pb_bridge_effective_sleep_ms(int step_ms, int screen_off)
@@ -196,6 +202,20 @@ static inline int pb_bridge_dark_sleep_ms(int step_ms, int screen_off, int ibs_a
         return PbBridgeDarkEventPollMs;
     }
     return pb_bridge_effective_sleep_ms(step_ms, (screen_off || ibs_asleep) ? 1 : 0);
+}
+
+static inline int pb_bridge_sleep_ms(int step_ms, int screen_off, int ibs_asleep,
+                                     int irq_ready, int acl_active)
+{
+    if (acl_active > 0) {
+        /* Active BR/EDR ACL/SCO link (e.g. A2DP audio): never drop into 120ms/2000ms
+         * dark poll that starves HCI 0x13 Number Of Completed Packets credits. */
+        if (step_ms == PbBridgeIdlePollMs) {
+            return PbBridgeAclPollMs;
+        }
+        return step_ms;
+    }
+    return pb_bridge_dark_sleep_ms(step_ms, screen_off, ibs_asleep, irq_ready);
 }
 
 #ifdef __cplusplus

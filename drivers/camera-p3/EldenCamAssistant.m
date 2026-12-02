@@ -44,10 +44,17 @@ typedef NS_ENUM(NSInteger, CMIOExtensionStreamClockType) {
     CMIOExtensionStreamClockTypeHostTime = 0,
 };
 typedef NS_OPTIONS(uint32_t, CMIOExtensionStreamDiscontinuityFlags) {
-    CMIOExtensionStreamDiscontinuityFlagNone    = 0,
-    CMIOExtensionStreamDiscontinuityFlagUnknown = (1u << 0),
-    CMIOExtensionStreamDiscontinuityFlagTime    = (1u << 1),
+    CMIOExtensionStreamDiscontinuityFlagNone          = 0,
+    CMIOExtensionStreamDiscontinuityFlagUnknown       = (1u << 0),
+    CMIOExtensionStreamDiscontinuityFlagTime          = (1u << 1),
+    CMIOExtensionStreamDiscontinuityFlagSampleDropped = (1u << 6),
 };
+
+// Tap-to-Focus Point of Interest stream property keys (string-backed: 24B156 CoreMediaIO.tbd
+// does not export a FocusPointOfInterest extern symbol).
+static CMIOExtensionProperty const kCMIOStreamPropertyFocusPointOfInterest = @"4cc_fpoi_glob_0000";
+static CMIOExtensionProperty const kEldenStreamPropertyFocusPointOfInterest = @"CMIOExtensionPropertyStreamFocusPointOfInterest";
+static CMIOExtensionProperty const kEldenStreamPropertyFocusRoi = @"4cc_eldr_glob_0000";
 
 extern CMIOExtensionProperty const CMIOExtensionPropertyProviderName;
 extern CMIOExtensionProperty const CMIOExtensionPropertyProviderManufacturer;
@@ -219,6 +226,117 @@ static uint64_t camNowNs(void)
     return (t * tb.numer) / tb.denom;
 }
 
+static uint64_t camTimeToNs(CMTime t)
+{
+    if (!CMTIME_IS_VALID(t) || t.value <= 0 || t.timescale <= 0) {
+        return 33333333ULL;
+    }
+    return ((uint64_t)t.value * 1000000000ULL) / (uint64_t)t.timescale;
+}
+
+static BOOL camIsFocusPoiKey(CMIOExtensionProperty key)
+{
+    if (!key) return NO;
+    if ([key isEqualToString:kCMIOStreamPropertyFocusPointOfInterest] ||
+        [key isEqualToString:kEldenStreamPropertyFocusPointOfInterest] ||
+        [key isEqualToString:kEldenStreamPropertyFocusRoi]) {
+        return YES;
+    }
+    NSString *lc = key.lowercaseString;
+    if ([lc containsString:@"fpoi"]) return YES;
+    if ([lc containsString:@"focus"] &&
+        ([lc containsString:@"point"] || [lc containsString:@"roi"] || [lc containsString:@"poi"])) {
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL camParseFocusPoiValue(id val, BOOL *isResetOut, float *xOut, float *yOut)
+{
+    if (isResetOut) *isResetOut = NO;
+    if (xOut) *xOut = 0.5f;
+    if (yOut) *yOut = 0.5f;
+
+    if (val == nil || val == [NSNull null]) {
+        if (isResetOut) *isResetOut = YES;
+        return YES;
+    }
+    double x = -1.0, y = -1.0;
+    BOOL parsed = NO;
+
+    if ([val isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *d = (NSDictionary *)val;
+        id vx = d[@"X"] ?: d[@"x"];
+        id vy = d[@"Y"] ?: d[@"y"];
+        if ([vx isKindOfClass:[NSNumber class]] && [vy isKindOfClass:[NSNumber class]]) {
+            x = [(NSNumber *)vx doubleValue];
+            y = [(NSNumber *)vy doubleValue];
+            parsed = YES;
+        } else if (d.count == 0) {
+            if (isResetOut) *isResetOut = YES;
+            return YES;
+        }
+    } else if ([val isKindOfClass:[NSArray class]]) {
+        NSArray *arr = (NSArray *)val;
+        if (arr.count >= 2 && [arr[0] isKindOfClass:[NSNumber class]] && [arr[1] isKindOfClass:[NSNumber class]]) {
+            x = [(NSNumber *)arr[0] doubleValue];
+            y = [(NSNumber *)arr[1] doubleValue];
+            parsed = YES;
+        } else if (arr.count == 0) {
+            if (isResetOut) *isResetOut = YES;
+            return YES;
+        }
+    } else if ([val isKindOfClass:[NSValue class]]) {
+        NSValue *nv = (NSValue *)val;
+        if (strcmp(nv.objCType, @encode(CGPoint)) == 0) {
+            CGPoint pt = CGPointZero;
+            [nv getValue:&pt];
+            x = (double)pt.x;
+            y = (double)pt.y;
+            parsed = YES;
+        }
+    } else if ([val isKindOfClass:[NSData class]]) {
+        NSData *data = (NSData *)val;
+        if (data.length == sizeof(CGPoint)) {
+            CGPoint pt = CGPointZero;
+            [data getBytes:&pt length:sizeof(pt)];
+            x = (double)pt.x;
+            y = (double)pt.y;
+            parsed = YES;
+        } else if (data.length == 2u * sizeof(float)) {
+            float xy[2] = {0.5f, 0.5f};
+            [data getBytes:xy length:sizeof(xy)];
+            x = (double)xy[0];
+            y = (double)xy[1];
+            parsed = YES;
+        }
+    } else if ([val isKindOfClass:[NSString class]]) {
+        NSString *s = [[(NSString *)val stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+        if (s.length == 0 || [s isEqualToString:@"reset"] || [s isEqualToString:@"center"] || [s isEqualToString:@"default"]) {
+            if (isResetOut) *isResetOut = YES;
+            return YES;
+        }
+        double sx = 0.0, sy = 0.0;
+        if (sscanf(s.UTF8String, "%lf,%lf", &sx, &sy) == 2 ||
+            sscanf(s.UTF8String, "%lf %lf", &sx, &sy) == 2) {
+            x = sx;
+            y = sy;
+            parsed = YES;
+        }
+    }
+
+    if (!parsed) return NO;
+    if (isnan(x) || isnan(y) || x < 0.0 || y < 0.0) {
+        if (isResetOut) *isResetOut = YES;
+        return YES;
+    }
+    if (x > 1.0) x = 1.0;
+    if (y > 1.0) y = 1.0;
+    if (xOut) *xOut = (float)x;
+    if (yOut) *yOut = (float)y;
+    return YES;
+}
+
 // Single shared HW control queue & generation counter serializing open:/close and Rear<->Front
 // switches cleanly without blocking cameracaptured XPC callbacks on startStream/stopStream.
 @class EldenCamStreamSource;
@@ -329,6 +447,7 @@ static const EldenCamPresetDim kFrontPresets[] = {
 @interface EldenCamStreamSource : NSObject <CMIOExtensionStreamSource> {
     EldenRgb10IspState _ispState;
     EldenCdafV2State _cdaf;
+    EldenCamFramePacer _framePacer;
     _Atomic uint64_t _streamGen;
     _Atomic int32_t _pendingFocusDac;
     _Atomic uint32_t _focusDispatched;
@@ -337,6 +456,10 @@ static const EldenCamPresetDim kFrontPresets[] = {
     _Atomic uint32_t _latestFrameSeq;
     _Atomic uint32_t _zoomMilli;
     _Atomic uint32_t _pendingStillCount;
+    _Atomic uint32_t _focusRoiGen;
+    BOOL _focusRoiCustom;
+    float _focusRoiX;
+    float _focusRoiY;
     CMFormatDescriptionRef _formatDescs[4];
     uint32_t _presetWidths[4];
     uint32_t _presetHeights[4];
@@ -350,6 +473,7 @@ static const EldenCamPresetDim kFrontPresets[] = {
 @property (atomic, strong) NSArray<CMIOExtensionStreamFormat *> *formats;
 @property (nonatomic, strong) NSDictionary *pixelBufferAttachments;
 @property (nonatomic, strong) NSLock *formatLock;
+@property (nonatomic, strong) NSLock *focusRoiLock;
 @property (nonatomic, strong) NSLock *stillLock;
 @property (nonatomic, strong) NSMutableArray<EldenCamStillRequest *> *pendingStillRequests;
 @property (atomic, assign) BOOL asyncStillEnabled;
@@ -394,8 +518,11 @@ static const EldenCamPresetDim kFrontPresets[] = {
 
 - (CVPixelBufferPoolRef)createPoolForWidth:(uint32_t)w height:(uint32_t)h
 {
+    // 10-buffer pool absorbs simultaneous Camera preview + AVCaptureMovieFileOutput /
+    // Iris H.264/HEVC encoder in-flight retention without CVPixelBuffer allocation stalls.
     NSDictionary *poolAttrs = @{
-        (id)kCVPixelBufferPoolMinimumBufferCountKey: @4,
+        (id)kCVPixelBufferPoolMinimumBufferCountKey: @10,
+        (id)kCVPixelBufferPoolMaximumBufferAgeKey: @(1.0),
     };
     NSDictionary *pbAttrs = @{
         (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
@@ -422,6 +549,7 @@ static const EldenCamPresetDim kFrontPresets[] = {
     _isRear = ![sensorKey isEqualToString:@"front"];
     _sensorId = _isRear ? ELDEN_CAM_SENSOR_REAR : ELDEN_CAM_SENSOR_FRONT;
     _formatLock = [[NSLock alloc] init];
+    _focusRoiLock = [[NSLock alloc] init];
     _stillLock = [[NSLock alloc] init];
     _pendingStillRequests = [NSMutableArray array];
     _asyncStillEnabled = YES;
@@ -438,9 +566,14 @@ static const EldenCamPresetDim kFrontPresets[] = {
     atomic_store(&_latestFrameSeq, 0u);
     atomic_store(&_zoomMilli, 1000u);
     atomic_store(&_pendingStillCount, 0u);
+    atomic_store(&_focusRoiGen, 0u);
+    _focusRoiCustom = NO;
+    _focusRoiX = 0.5f;
+    _focusRoiY = 0.5f;
 
     elden_rgb10_isp_init(&_ispState, _sensorId);
     elden_cdaf_v2_init(&_cdaf, ELDEN_CDAF_INIT_DAC);
+    elden_cam_pacer_init(&_framePacer, camTimeToNs(_activeFrameDuration));
 
     // DTS mounting orientation: Rear rotation=90 (0 deg landscape), Front rotation=270 (180 deg flip).
     _flip180 = _ispState.profile.default_flip180 ? YES : NO;
@@ -511,22 +644,7 @@ static const EldenCamPresetDim kFrontPresets[] = {
     // Match stock 24B156 UVCAssistant by default: omit AsyncStillCaptureEnabled so CMCapture
     // captures stills directly from our live Metal GPU ISP NV12 IOSurface stream (avoiding
     // cmioefcs_handleCapturedStillImage -16802 and double JPEG compression). Opt-in via ELDEN_CAM_ASYNC_STILL=1.
-    const char *asEnv = getenv("ELDEN_CAM_ASYNC_STILL");
-    if (asEnv && asEnv[0] == '1') {
-        return [NSSet setWithObjects:
-            CMIOExtensionPropertyStreamActiveFormatIndex,
-            CMIOExtensionPropertyStreamFrameDuration,
-            CMIOExtensionPropertyStreamMaxFrameDuration,
-            CMIOExtensionPropertyStreamLatency,
-            CMIOExtensionPropertyStreamPosition,
-            CMIOExtensionPropertyStreamDeviceHasWideCamera,
-            CMIOExtensionPropertyStreamFlashSupported,
-            CMIOExtensionPropertyStreamZoom,
-            CMIOExtensionPropertyStreamAsyncStillCaptureEnabled,
-            CMIOExtensionPropertyStreamAsyncStillCaptureConfigurations,
-            nil];
-    }
-    return [NSSet setWithObjects:
+    NSMutableSet<CMIOExtensionProperty> *props = [NSMutableSet setWithObjects:
         CMIOExtensionPropertyStreamActiveFormatIndex,
         CMIOExtensionPropertyStreamFrameDuration,
         CMIOExtensionPropertyStreamMaxFrameDuration,
@@ -536,6 +654,17 @@ static const EldenCamPresetDim kFrontPresets[] = {
         CMIOExtensionPropertyStreamFlashSupported,
         CMIOExtensionPropertyStreamZoom,
         nil];
+    if (self.isRear) {
+        [props addObject:kCMIOStreamPropertyFocusPointOfInterest];
+        [props addObject:kEldenStreamPropertyFocusPointOfInterest];
+        [props addObject:kEldenStreamPropertyFocusRoi];
+    }
+    const char *asEnv = getenv("ELDEN_CAM_ASYNC_STILL");
+    if (asEnv && asEnv[0] == '1') {
+        [props addObject:CMIOExtensionPropertyStreamAsyncStillCaptureEnabled];
+        [props addObject:CMIOExtensionPropertyStreamAsyncStillCaptureConfigurations];
+    }
+    return [props copy];
 }
 
 - (nullable CMIOExtensionStreamProperties *)streamPropertiesForProperties:(NSSet<CMIOExtensionProperty> *)properties error:(NSError * _Nullable *)outError
@@ -605,6 +734,28 @@ static const EldenCamPresetDim kFrontPresets[] = {
                                                                         attributes:rwAttrs]
                     forProperty:CMIOExtensionPropertyStreamAsyncStillCaptureConfigurations];
     }
+    if (self.isRear) {
+        BOOL wantFpoi = [properties containsObject:kCMIOStreamPropertyFocusPointOfInterest];
+        BOOL wantNamed = [properties containsObject:kEldenStreamPropertyFocusPointOfInterest];
+        BOOL wantRoi = [properties containsObject:kEldenStreamPropertyFocusRoi];
+        if (wantFpoi || wantNamed || wantRoi) {
+            [self.focusRoiLock lock];
+            float rx = _focusRoiCustom ? _focusRoiX : 0.5f;
+            float ry = _focusRoiCustom ? _focusRoiY : 0.5f;
+            [self.focusRoiLock unlock];
+            NSDictionary *poiVal = @{ @"X": @(rx), @"Y": @(ry) };
+            CMIOExtensionPropertyAttributes *rwAttrs =
+                [CMIOExtensionPropertyAttributes propertyAttributesWithMinValue:nil
+                                                                       maxValue:nil
+                                                                    validValues:nil
+                                                                       readOnly:NO];
+            CMIOExtensionPropertyState *poiState =
+                [CMIOExtensionPropertyState propertyStateWithValue:poiVal attributes:rwAttrs];
+            if (wantFpoi)  [props setPropertyState:poiState forProperty:kCMIOStreamPropertyFocusPointOfInterest];
+            if (wantNamed) [props setPropertyState:poiState forProperty:kEldenStreamPropertyFocusPointOfInterest];
+            if (wantRoi)   [props setPropertyState:poiState forProperty:kEldenStreamPropertyFocusRoi];
+        }
+    }
     return props;
 }
 
@@ -673,7 +824,7 @@ static const EldenCamPresetDim kFrontPresets[] = {
         camLog("ELDEN-CAM-EXT: [%s] asyncStillCaptureConfigurations -> %s",
                self.sensorKey.UTF8String, self.asyncStillConfigurations.description.UTF8String ?: "{}");
     }
-    // Log any unrecognized/focus/POI stream properties sent by CMCapture / Camera.app.
+    // Handle Tap-to-Focus Point of Interest properties and log any other unrecognized properties.
     for (CMIOExtensionProperty key in propDict) {
         if ([key isEqualToString:CMIOExtensionPropertyStreamActiveFormatIndex] ||
             [key isEqualToString:CMIOExtensionPropertyStreamFrameDuration] ||
@@ -684,6 +835,28 @@ static const EldenCamPresetDim kFrontPresets[] = {
             continue;
         }
         CMIOExtensionPropertyState *st = propDict[key];
+        if (self.isRear && camIsFocusPoiKey(key)) {
+            BOOL isReset = NO;
+            float rx = 0.5f, ry = 0.5f;
+            if (camParseFocusPoiValue(st.value, &isReset, &rx, &ry)) {
+                [self.focusRoiLock lock];
+                if (isReset) {
+                    _focusRoiCustom = NO;
+                    _focusRoiX = 0.5f;
+                    _focusRoiY = 0.5f;
+                } else {
+                    _focusRoiCustom = YES;
+                    _focusRoiX = rx;
+                    _focusRoiY = ry;
+                }
+                uint32_t newGen = atomic_fetch_add(&_focusRoiGen, 1u) + 1u;
+                [self.focusRoiLock unlock];
+                camLog("ELDEN-CAM-EXT: [rear] focus POI (%s) -> %s (%.3f, %.3f) gen=%u",
+                       key.UTF8String ?: "?", isReset ? "center-reset" : "roi",
+                       isReset ? 0.5 : (double)rx, isReset ? 0.5 : (double)ry, newGen);
+                continue;
+            }
+        }
         camLog("ELDEN-CAM-EXT: [%s] extra stream property %s = %s",
                self.sensorKey.UTF8String, key.UTF8String ?: "?",
                [st.value description].UTF8String ?: "(nil)");
@@ -1181,8 +1354,16 @@ static EldenRgb10MetalIsp *camAcquireMetalIsp(void)
     atomic_store(&_focusAckSeq, 0u);
     atomic_store(&_latestFrameSeq, 0u);
     elden_rgb10_isp_reset(&_ispState);
+    elden_cam_pacer_init(&_framePacer, camTimeToNs(self.activeFrameDuration));
+    uint32_t appliedFocusRoiGen = 0u;
     if (self.isRear) {
         elden_cdaf_v2_init(&_cdaf, ELDEN_CDAF_INIT_DAC);
+        [self.focusRoiLock lock];
+        _focusRoiCustom = NO;
+        _focusRoiX = 0.5f;
+        _focusRoiY = 0.5f;
+        appliedFocusRoiGen = atomic_load(&_focusRoiGen);
+        [self.focusRoiLock unlock];
     }
 
     EldenRgb10MetalIsp *metalIsp = camAcquireMetalIsp();
@@ -1336,16 +1517,32 @@ static EldenRgb10MetalIsp *camAcquireMetalIsp(void)
                 CVPixelBufferUnlockBaseAddress(pb, 0);
             }
 
-            // Rear CDAF V2: brightness-normalized central 40% ROI sharpness + AE-settle gate +
-            // 3-frame post-ack pipeline lag + bounded global coarse sweep + parabolic fine lock.
+            // Rear CDAF V2: brightness-normalized configurable Tap-to-Focus ROI (default center 40%)
+            // + AE-settle gate + 3-frame post-ack pipeline lag + bounded global coarse sweep + parabolic fine lock.
             if (self.isRear) {
+                uint32_t curRoiGen = atomic_load(&_focusRoiGen);
+                if (curRoiGen != appliedFocusRoiGen) {
+                    [self.focusRoiLock lock];
+                    BOOL roiCustom = _focusRoiCustom;
+                    float rx = _focusRoiX;
+                    float ry = _focusRoiY;
+                    appliedFocusRoiGen = atomic_load(&_focusRoiGen);
+                    [self.focusRoiLock unlock];
+                    if (roiCustom) {
+                        elden_cdaf_v2_set_focus_poi(&_cdaf, rx, ry);
+                    } else {
+                        elden_cdaf_v2_reset_focus_poi(&_cdaf);
+                    }
+                }
+
                 EldenCdafRoiMetrics roiMetrics;
                 memset(&roiMetrics, 0, sizeof(roiMetrics));
                 CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
                 const uint8_t *yRead = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
                 size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
                 if (yRead) {
-                    elden_isp_cdaf_roi_metrics(yRead, yStride, dstW, dstH, hdr->gain_code, &roiMetrics);
+                    elden_isp_cdaf_roi_metrics_ex(yRead, yStride, dstW, dstH,
+                                                  hdr->gain_code, &_cdaf.focus_roi, &roiMetrics);
                 }
                 CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
 
@@ -1361,8 +1558,10 @@ static EldenRgb10MetalIsp *camAcquireMetalIsp(void)
                 const char *afEvent = NULL;
                 bool shouldMove = elden_cdaf_v2_step(&_cdaf, &roiMetrics, &fctx, &nextDac, &afEvent);
                 if (afEvent) {
-                    camLog("ELDEN-CAM-EXT: [rear] af event=%s phase=%s dac=%u score=%llu (coarsePeak=%llu min=%llu) luma=%u mean=%u exp=%u gain=%u",
+                    camLog("ELDEN-CAM-EXT: [rear] af event=%s phase=%s dac=%u roi=%s(%.2f,%.2f) score=%llu (coarsePeak=%llu min=%llu) luma=%u mean=%u exp=%u gain=%u",
                            afEvent, camCdafPhaseName(_cdaf.phase), (unsigned)_cdaf.cur_dac,
+                           _cdaf.focus_roi.custom ? "tap" : "ctr",
+                           (double)_cdaf.focus_roi.norm_x, (double)_cdaf.focus_roi.norm_y,
                            (unsigned long long)roiMetrics.norm_score,
                            (unsigned long long)_cdaf.coarse_peak_score,
                            (unsigned long long)_cdaf.coarse_min_score,
@@ -1375,16 +1574,12 @@ static EldenRgb10MetalIsp *camAcquireMetalIsp(void)
             }
 
             // Strictly monotonic CMClockGetHostTimeClock() (CLOCK_UPTIME_RAW) presentation timestamps
-            // derived directly from kernel hdr->timestamp_ns.
-            uint64_t nowNs = camNowNs();
-            uint64_t ptsNs = hdr->timestamp_ns;
-            if (ptsNs == 0ULL || ptsNs > nowNs + 50000000ULL ||
-                (nowNs > ptsNs && (nowNs - ptsNs) > 500000000ULL)) {
-                ptsNs = nowNs;
-            }
-            if (self.lastPtsNs > 0ULL && ptsNs <= self.lastPtsNs) {
-                ptsNs = self.lastPtsNs + 1000000ULL;
-            }
+            // paced via EldenCamFramePacer for zero-drop continuous 720p30/1080p30 video recording.
+            CMTime curFrameDur = self.activeFrameDuration;
+            elden_cam_pacer_set_nominal_dur(&_framePacer, camTimeToNs(curFrameDur));
+            EldenCamPacedTiming paced;
+            elden_cam_pacer_step(&_framePacer, hdr->seq, hdr->timestamp_ns, camNowNs(), false, &paced);
+            uint64_t ptsNs = paced.pts_ns;
             self.lastPtsNs = ptsNs;
 
             // Zero-idle-RAM async still capture: snapshot raw RGB10 frame ONLY when shutter pending.
@@ -1427,7 +1622,7 @@ static EldenRgb10MetalIsp *camAcquireMetalIsp(void)
             }
 
             CMSampleTimingInfo timing;
-            timing.duration = self.activeFrameDuration;
+            timing.duration = curFrameDur;
             timing.presentationTimeStamp = CMTimeMake((int64_t)ptsNs, 1000000000);
             timing.decodeTimeStamp = kCMTimeInvalid;
 
@@ -1437,9 +1632,13 @@ static EldenRgb10MetalIsp *camAcquireMetalIsp(void)
             CVPixelBufferRelease(pb);
             CFRelease(fmtDesc);
             if (st == noErr && sbuf) {
-                CMIOExtensionStreamDiscontinuityFlags flags = (self.sentFrames == 0ULL)
-                    ? CMIOExtensionStreamDiscontinuityFlagTime
-                    : CMIOExtensionStreamDiscontinuityFlagNone;
+                CMIOExtensionStreamDiscontinuityFlags flags = CMIOExtensionStreamDiscontinuityFlagNone;
+                if (paced.discontinuity_time) {
+                    flags |= CMIOExtensionStreamDiscontinuityFlagTime;
+                }
+                if (paced.discontinuity_drop) {
+                    flags |= CMIOExtensionStreamDiscontinuityFlagSampleDropped;
+                }
                 [self.stream sendSampleBuffer:sbuf
                                 discontinuity:flags
                         hostTimeInNanoseconds:ptsNs];
@@ -1447,9 +1646,16 @@ static EldenRgb10MetalIsp *camAcquireMetalIsp(void)
                 self.lastSeq = hdr->seq;
                 self.sentFrames++;
                 if (self.sentFrames == 1ULL || (self.sentFrames % 60ULL) == 0ULL) {
-                    camLog("ELDEN-CAM-EXT: [%s] sent frame #%llu (%ux%u seq=%u iosurf=%d backend=%s mean=%u exp=%u gain=%u awb=%.2f/%.2f af=%u/%s)",
+                    EldenRgb10MetalStats mStats;
+                    elden_rgb10_metal_isp_get_stats(metalIsp, &mStats);
+                    camLog("ELDEN-CAM-EXT: [%s] sent frame #%llu (%ux%u seq=%u iosurf=%d backend=%s texHit=%llu/%llu gpuUs=%llu gaps=%llu/%llu mean=%u exp=%u gain=%u awb=%.2f/%.2f af=%u/%s)",
                            self.sensorKey.UTF8String, self.sentFrames, dstW, dstH, hdr->seq,
                            hasIOSurface ? 1 : 0, usedMetal ? "metal" : "neon",
+                           (unsigned long long)mStats.tex_cache_hits,
+                           (unsigned long long)(mStats.tex_cache_hits + mStats.tex_cache_misses),
+                           (unsigned long long)mStats.last_gpu_us,
+                           (unsigned long long)_framePacer.seq_gaps,
+                           (unsigned long long)_framePacer.pts_clamps,
                            hdr->bayer_mean, hdr->exp_lines, hdr->gain_code,
                            metrics.awb_gain_r, metrics.awb_gain_b,
                            self.isRear ? (unsigned)_cdaf.cur_dac : 0u,
@@ -1459,6 +1665,8 @@ static EldenRgb10MetalIsp *camAcquireMetalIsp(void)
         }
     }
 
+    // Release cached IOSurface MTLTextures on stop so zero IOSurface RAM remains pinned idle.
+    elden_rgb10_metal_isp_flush_cache(metalIsp);
     free(rawBuf);
     [self failPendingStillRequests:-12782];
     if (gActiveStream == self) {

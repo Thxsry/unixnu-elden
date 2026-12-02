@@ -1,0 +1,13 @@
+--- a/drivers/net/wireless/ath/ath12k/wow.c
++++ b/drivers/net/wireless/ath/ath12k/wow.c
+@@ -843,6 +843,10 @@
+ 		goto cleanup;
+ 	}
+ 
++	/* R40 Track 2: Allow WCN7861 cold WoW firmware pages to demand-page over active M0
++	 * for 50 ms before quiescing HIF/MHI to M3, suppressing immediate WOW_REASON_PAGE_FAULT (58) wakes. */
++	msleep(50);
++
+ 	ath12k_hif_irq_disable(ar->ab);
+ 	ath12k_hif_ce_irq_disable(ar->ab);
+ 

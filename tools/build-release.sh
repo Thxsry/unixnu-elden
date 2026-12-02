@@ -223,7 +223,7 @@ A830_PWR="${A830_PWR:-11}"
 METAL_TABLE="${METAL_TABLE:-0}"
 NO_WALLPAPER_PNG="${NO_WALLPAPER_PNG:-1}"
 NO_ABOUT_OVERLAY="${NO_ABOUT_OVERLAY:-1}"
-VMM_HIDE_LIST="${VMM_HIDE_LIST:-SpringBoard,bluetoothd,com.apple.WebKit.GPU,adid,fairplayd.A2,fairplayd,fairplaydeviceidentityd,akd}"
+VMM_HIDE_LIST="${VMM_HIDE_LIST:-all-except:watchdogd,trustd,mobileactivationd,cameracaptured,MobileGestaltHelper,backboardd,EldenCamAssistant,replayd,videocodecd,mediaplaybackd,mediaserverd,audiomxd,coreaudiod,avconferenced,VTEncoderXPCService,VTDecoderXPCService,mediaremoted,assetsd,photolibraryd,mediaanalysisd,aned,Camera,Photos}"
 
 BT_FIXUP_ARGS=()
 while IFS= read -r line; do
@@ -231,11 +231,11 @@ while IFS= read -r line; do
 done < <(python3 -c 'import json,sys; [print(f["dt_entry"]) for f in json.load(open(sys.argv[1]))["fixups"]]' \
   "${REPO_ROOT}/drivers/bluetooth-p2/bluetoothd-fixups-24b156.json")
 
-# Round 37+: 35/64 text-fixups (6 base + 20 bluetoothd + 7 UX + 2 Camera P1 DSC), native stock HEIC
-# wallpapers (--no-wallpaper-png), native ADT product-description, 55-kext prelink (+FairPlayIOKit),
-# SoftwareAES 0x899/0x89c/0x8a4 + native_aes_format_diag (elden-software-aes=1), ADT /chosen/vmm-hide,
+# Round 40: 40/64 text-fixups (6 base + 20 bluetoothd + 7 UX + 1 AONSense idle-spin fix + 6 Camera DSC),
+# native stock HEIC wallpapers (--no-wallpaper-png), native ADT product-description, 55-kext prelink (+FairPlayIOKit),
+# SoftwareAES 0x899/0x89c/0x8a4 + native_aes_format_diag (elden-software-aes=1), ADT /chosen/vmm-hide (all-except media/VT/capture),
 # multi-SKU RAM memory-class (12 GB -> 7, 16 GB -> 8), per-unit /chosen/unique-chip-id,
-# authenticated GET /fairplay (v37 AppSync), and USE_GPU_V2=0 production v35b-bundle default.
+# authenticated GET /fairplay (AppSync), and USE_GPU_V2=0 production v35b-bundle default.
 PACK_ARGS=(
   --wallpaper-class-d --wide-gpu --display-profile gpu-120 --reserve-dpu-buffer --reserve-audio-dma --gpu-opp 7
   --bt-adt --product-p3
@@ -295,9 +295,15 @@ PACK_ARGS=(
   --text-fixup dyld_shared_cache_arm64e.44,6613ca4,67b55794,1f2003d5
   --text-fixup dyld_shared_cache_arm64e.11,2c72c,3f000094,c0038052
   --text-fixup dyld_shared_cache_arm64e.38,463fd54,082141f9,081541f9
-  # Camera P1 (24B156 DSC 4-byte verified text-fixups for AVFoundation/CMIO camera metadata & routing):
+  # R40: AONSense.framework ALXPCClient.send(_:) early ret (kills 70% idle CPU & 38k IPI/s XPC spin):
+  --text-fixup dyld_shared_cache_arm64e.42,48026cc,7f2303d5,c0035fd6
+  # Camera P1 + built-in Camera.app (24B156 DSC 4-byte verified text-fixups for AVFoundation/CMIO):
   --text-fixup dyld_shared_cache_arm64e.13,1e8fe4,00014739,00008052
   --text-fixup dyld_shared_cache_arm64e.13,57facc,73e21c91,73421d91
+  --text-fixup dyld_shared_cache_arm64e.13,791950,080541f9,080941f9
+  --text-fixup dyld_shared_cache_arm64e.13,79195c,081d41f9,081941f9
+  --text-fixup dyld_shared_cache_arm64e.13,5ba300,401400b5,1f2003d5
+  --text-fixup dyld_shared_cache_arm64e.13,24b850,80000054,04000014
 )
 
 [ -n "${ELDEN_BASE_PAYLOAD:-}" ] && PACK_ARGS+=(--base-payload "$ELDEN_BASE_PAYLOAD")

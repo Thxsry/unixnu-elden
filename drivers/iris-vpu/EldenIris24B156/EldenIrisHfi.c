@@ -210,7 +210,7 @@ uint32_t elden_iris_hfi_build_subscribe_psc(EldenIrisHfi *hfi, uint32_t session_
                                             uint32_t hfi_codec, uint32_t port,
                                             void *buf, uint32_t cap)
 {
-    uint32_t payload[12];
+    uint32_t payload[14];
     uint32_t n = 0u;
     payload[n++] = IRIS_HFI_MODE_PSC;
     payload[n++] = IRIS_HFI_PROP_BITSTREAM_RES;
@@ -223,9 +223,14 @@ uint32_t elden_iris_hfi_build_subscribe_psc(EldenIrisHfi *hfi, uint32_t session_
         payload[n++] = IRIS_HFI_PROP_PIC_ORDER_CNT_TYPE;
     payload[n++] = IRIS_HFI_PROP_PROFILE;
     payload[n++] = IRIS_HFI_PROP_LEVEL;
-    if (hfi_codec == IRIS_HFI_CODEC_DEC_HEVC)
+    if (hfi_codec == IRIS_HFI_CODEC_DEC_HEVC || hfi_codec == IRIS_HFI_CODEC_DEC_AV1)
         payload[n++] = IRIS_HFI_PROP_TIER;
-    payload[n++] = IRIS_HFI_PROP_SIGNAL_COLOR_INFO;
+    if (hfi_codec == IRIS_HFI_CODEC_DEC_AV1) {
+        payload[n++] = IRIS_HFI_PROP_AV1_FILM_GRAIN;
+        payload[n++] = IRIS_HFI_PROP_AV1_SUPER_BLOCK;
+    }
+    if (hfi_codec != IRIS_HFI_CODEC_DEC_VP9)
+        payload[n++] = IRIS_HFI_PROP_SIGNAL_COLOR_INFO;
     return elden_iris_hfi_build_sess_cmd(
         hfi, session_id, IRIS_HFI_CMD_SUBSCRIBE_MODE,
         IRIS_HFI_HOST_INTR_REQ | IRIS_HFI_HOST_RESP_REQ, port,
@@ -237,15 +242,19 @@ uint32_t elden_iris_hfi_build_subscribe_prop(EldenIrisHfi *hfi, uint32_t session
                                              uint32_t hfi_codec, uint32_t port,
                                              void *buf, uint32_t cap)
 {
-    uint32_t payload[4];
+    uint32_t payload[6];
     uint32_t n = 0u;
     payload[n++] = IRIS_HFI_MODE_PROPERTY;
     if (port == IRIS_HFI_PORT_BITSTREAM) {
         payload[n++] = IRIS_HFI_PROP_NO_OUTPUT;
     } else {
         payload[n++] = IRIS_HFI_PROP_PICTURE_TYPE;
-        if (hfi_codec == IRIS_HFI_CODEC_DEC_AVC)
+        if (hfi_codec == IRIS_HFI_CODEC_DEC_AVC) {
             payload[n++] = IRIS_HFI_PROP_CABAC_SESSION;
+        } else if (hfi_codec == IRIS_HFI_CODEC_DEC_AV1) {
+            payload[n++] = IRIS_HFI_PROP_WORST_COMP_RATIO;
+            payload[n++] = IRIS_HFI_PROP_WORST_COMPLEXITY;
+        }
     }
     return elden_iris_hfi_build_sess_cmd(
         hfi, session_id, IRIS_HFI_CMD_SUBSCRIBE_MODE,
@@ -485,6 +494,12 @@ void elden_iris_hfi_parse_sess_msg(const void *msg_buf, uint32_t msg_bytes,
                         case IRIS_HFI_PROP_TIER:
                             subcr->tier = u0;
                             break;
+                        case IRIS_HFI_PROP_AV1_FILM_GRAIN:
+                            subcr->film_grain = u0;
+                            break;
+                        case IRIS_HFI_PROP_AV1_SUPER_BLOCK:
+                            subcr->super_block = u0;
+                            break;
                         default:
                             break;
                         }
@@ -540,8 +555,143 @@ static uint32_t iris_div_up(uint32_t v, uint32_t d)   { return (v + d - 1u) / d;
 static uint32_t iris_min_u32(uint32_t a, uint32_t b)  { return a < b ? a : b; }
 static uint32_t iris_max_u32(uint32_t a, uint32_t b)  { return a > b ? a : b; }
 
-void elden_iris_vpu35_buf_sizes(uint32_t hfi_codec, uint32_t width, uint32_t height,
-                                uint32_t fw_min_count, EldenIrisVpuBufSizes *out)
+static uint32_t iris_num_lcu(uint32_t w, uint32_t h, uint32_t lcu)
+{
+    return iris_div_up(w, lcu) * iris_div_up(h, lcu);
+}
+
+static uint32_t iris_comv_av1d(uint32_t w, uint32_t h, uint32_t comv_count)
+{
+    const uint32_t a = iris_num_lcu(w, h, 64u) * 512u;
+    const uint32_t b = iris_num_lcu(w, h, 128u) * 2816u;
+    return 2u * iris_align_up(iris_max_u32(a, b), 256u) * comv_count;
+}
+
+static uint32_t iris_persist_vp9d(void)
+{
+    const uint32_t vp9_comv = ((8192u + 63u) >> 6) * ((4320u + 63u) >> 6) * 8u * 8u * 2u * 8u;
+    return iris_align_up(36u * 3840u, 256u) +
+           iris_align_up(vp9_comv, 256u) +
+           iris_align_up(34u, 256u) +
+           iris_align_up(3u * 128u, 256u) +
+           iris_align_up(32u * iris_align_up(32u * 4u * 4u, 32u), 256u) +
+           iris_align_up(32u * 6144u, 256u) +
+           4096u;
+}
+
+static uint32_t iris_persist_av1d(uint32_t max_w, uint32_t max_h, uint32_t ref_count)
+{
+    const uint32_t comv = iris_comv_av1d(max_w, max_h, ref_count);
+    const uint32_t sz =
+        768u * 2u + 512u +
+        16u * (65536u + 3328u) +
+        16u * (1280u + 2u * 22784u) +
+        comv + 4096u + 512u * 16u;
+    return iris_align_up(sz, 256u);
+}
+
+static uint32_t iris_ibc_av1d(uint32_t w, uint32_t h)
+{
+    /* NV12 UBWC IBC */
+    const uint32_t hw = (w + 1u) >> 1;
+    const uint32_t hh = (h + 1u) >> 1;
+    const uint32_t nv12_y = iris_align_up(iris_align_up(w, 128u) * iris_align_up(h, 32u), 4096u);
+    const uint32_t nv12_uv = iris_align_up(iris_align_up(w, 128u) * iris_align_up(hh, 32u), 4096u);
+    const uint32_t nv12_ym = iris_align_up(
+        iris_align_up(iris_div_up(w, 32u), 64u) * iris_align_up(iris_div_up(h, 8u), 16u), 4096u);
+    const uint32_t nv12_uvm = iris_align_up(
+        iris_align_up(iris_div_up(hw, 16u), 64u) * iris_align_up(iris_div_up(hh, 8u), 16u), 4096u);
+    const uint32_t ibc8 = nv12_y + nv12_uv + nv12_ym + nv12_uvm;
+
+    /* TP10 UBWC IBC */
+    const uint32_t tp10_str = iris_align_up((iris_align_up(w, 192u) * 4u) / 3u, 256u);
+    const uint32_t tp10_y = iris_align_up(tp10_str * iris_align_up(h, 16u), 4096u);
+    const uint32_t tp10_uv = iris_align_up(tp10_str * iris_align_up(hh, 16u), 4096u);
+    const uint32_t tp10_ym = iris_align_up(
+        iris_align_up(iris_div_up(w, 48u), 64u) * iris_align_up(iris_div_up(h, 4u), 16u), 4096u);
+    const uint32_t tp10_uvm = iris_align_up(
+        iris_align_up(iris_div_up(hw, 24u), 64u) * iris_align_up(iris_div_up(hh, 4u), 16u), 4096u);
+    const uint32_t ibc10 = tp10_y + tp10_uv + tp10_ym + tp10_uvm;
+
+    return iris_align_up(iris_max_u32(ibc8, ibc10), 256u);
+}
+
+static uint32_t iris_line_vp9d(uint32_t w, uint32_t h, uint32_t vpss_lb)
+{
+    const uint32_t fe_left = iris_max_u32(((h + 15u) >> 4) * 64u,
+                             iris_max_u32(((h + 31u) >> 5) * 64u, ((h + 63u) >> 6) * 64u));
+    const uint32_t se_left = iris_max_u32(((h + 15u) >> 4) * 16u,
+                             iris_max_u32(((h + 31u) >> 5) * 16u, ((h + 63u) >> 6) * 16u));
+    const uint32_t aw64 = iris_align_up(iris_align_up(w, 8u), 64u);
+    const uint32_t vsp_top = ((aw64 >> 6) * 64u * 8u) + 256u;
+    const uint32_t fe_top_ctrl = (iris_align_up(w, 64u) + 8u) * 20u;
+    const uint32_t recon_meta = iris_align_up((iris_align_up(h, 8u) / 2u) * 64u, 32u);
+    const uint32_t se_top_ctrl = ((w + 15u) >> 4) * 64u;
+    const uint32_t pe_top_data = (aw64 >> 6) * 176u;
+    const uint32_t fe_top_data = (aw64 + 8u) * 20u;
+    const uint32_t qp = iris_div_up(w, 64u) * iris_div_up(h, 64u) * 128u;
+
+    const uint32_t lb =
+        iris_align_up(fe_left, 256u) * 4u +
+        iris_align_up(se_left, 256u) * 4u +
+        iris_align_up(vsp_top, 256u) +
+        iris_align_up(fe_top_ctrl, 256u) +
+        2u * iris_align_up(recon_meta, 256u) +
+        iris_align_up(se_top_ctrl, 256u) +
+        iris_align_up(pe_top_data, 256u) +
+        iris_align_up(fe_top_data, 256u) +
+        iris_align_up(qp, 256u);
+    return lb + vpss_lb + 4096u;
+}
+
+static uint32_t iris_line_av1d(uint32_t w, uint32_t h, uint32_t vpss_lb)
+{
+    const uint32_t aw128 = iris_align_up(w, 128u);
+    const uint32_t ah128 = iris_align_up(h, 128u);
+    const uint32_t lcu64_h = ah128 / 64u;
+
+    const uint32_t fe_top_data = aw128 * 20u + (aw128 / 2u) * 12u * 2u;
+    const uint32_t fe_top_ctrl = 10u * iris_div_up(w, 64u) * 16u;
+    const uint32_t fe_left_data =
+        32u * (ah128 + lcu64_h * 16u) +
+        16u * (ah128 / 2u + lcu64_h * 8u) * 2u +
+        24u * (ah128 + lcu64_h * 16u) +
+        24u * (ah128 / 2u + lcu64_h * 12u) * 2u +
+        24u * (ah128 + lcu64_h * 16u) +
+        16u * (ah128 + lcu64_h * 16u) +
+        16u * (ah128 / 2u + lcu64_h * 12u) * 2u;
+    const uint32_t fe_left_ctrl = 16u * (ah128 / 16u + lcu64_h) + 3u * 16u * lcu64_h;
+    const uint32_t se_top_ctrl = iris_div_up(w, 8u) * 16u;
+    const uint32_t se_left_ctrl = iris_max_u32(iris_div_up(h, 16u) * 16u,
+                                  iris_max_u32(iris_div_up(h, 32u) * 16u, iris_div_up(h, 64u) * 16u));
+    const uint32_t pe_top_data = iris_max_u32(iris_div_up(w, 16u) * 96u,
+                                 iris_max_u32(iris_div_up(w, 32u) * 192u, iris_div_up(w, 64u) * 384u));
+    const uint32_t vsp_top = iris_max_u32(iris_div_up(w, 64u) * 1280u, iris_div_up(w, 128u) * 2304u);
+    const uint32_t recon_meta = (iris_align_up(h, 8u) / 2u) * 64u;
+    const uint32_t qp = iris_div_up(w, 64u) * iris_div_up(h, 64u) * 128u;
+
+    const uint32_t opbwr8 = (iris_div_up(iris_align_up(w, 128u), 32u) + 63u) * 256u;
+    const uint32_t opbwr10 = (iris_div_up(iris_align_up(w, 256u), 48u) + 63u) * 256u;
+    const uint32_t opbwr = iris_max_u32(opbwr8, opbwr10);
+
+    uint32_t sz =
+        iris_align_up(fe_top_data, 256u) +
+        iris_align_up(fe_top_ctrl, 256u) +
+        iris_align_up(fe_left_data, 256u) * 4u +
+        iris_align_up(fe_left_ctrl, 256u) * 4u +
+        iris_align_up(se_left_ctrl, 256u) * 4u +
+        iris_align_up(se_top_ctrl, 256u) +
+        iris_align_up(pe_top_data, 256u) +
+        iris_align_up(vsp_top, 256u) +
+        iris_align_up(recon_meta, 256u) * 2u +
+        iris_align_up(qp, 256u);
+    sz = iris_align_up(sz + opbwr, 256u);
+    return iris_align_up((sz + vpss_lb) * 2u, 256u);
+}
+
+void elden_iris_vpu35_buf_sizes_ex(uint32_t hfi_codec, uint32_t width, uint32_t height,
+                                   uint32_t fw_min_count, int is_10bit, int drap_enabled,
+                                   EldenIrisVpuBufSizes *out)
 {
     if (!out) return;
     memset(out, 0, sizeof(*out));
@@ -555,9 +705,16 @@ void elden_iris_vpu35_buf_sizes(uint32_t hfi_codec, uint32_t width, uint32_t hei
     const uint32_t yuv = ((uint64_t)aw16 * ah16 <= 1280ULL * 736ULL)
         ? ((1280u * 736u * 3u) >> 1)
         : ((aw16 * ah16 * 3u) >> 1);
-    if (hfi_codec == IRIS_HFI_CODEC_DEC_HEVC) {
+    if (hfi_codec == IRIS_HFI_CODEC_DEC_HEVC || hfi_codec == IRIS_HFI_CODEC_DEC_AV1) {
         out->bin = iris_align_up((yuv * 2u) / 4u, 256u) * 4u
                  + iris_align_up((yuv * 2u) / 4u, 256u) * 4u;
+    } else if (hfi_codec == IRIS_HFI_CODEC_DEC_VP9) {
+        const uint32_t vp9_yuv = (aw16 * ah16 * 3u) / 2u;
+        const uint32_t thresh = (1280u * 736u * 3u) >> 1;
+        const uint32_t myuv = iris_max_u32(vp9_yuv, thresh);
+        const uint32_t hdr = iris_align_up(((myuv * 1u / 2u) * 2u) / 4u, 256u);
+        const uint32_t res = iris_align_up(((myuv * 3u / 2u) * 2u) / 4u, 256u);
+        out->bin = (hdr + res) * 4u;
     } else {
         out->bin = iris_align_up((yuv * 1u) / 4u, 256u) * 4u
                  + iris_align_up((yuv * 3u) / 4u, 256u) * 4u;
@@ -568,6 +725,10 @@ void elden_iris_vpu35_buf_sizes(uint32_t hfi_codec, uint32_t width, uint32_t hei
         const uint32_t mbw = (width + 15u) >> 4;
         const uint32_t mbh = (height + 15u) >> 4;
         out->comv = iris_align_up((mbw * mbh) << 8, 512u) * fw_min_count + 512u;
+    } else if (hfi_codec == IRIS_HFI_CODEC_DEC_VP9) {
+        out->comv = 0u; /* VP9 stores COMV inside PERSIST on VPU35 */
+    } else if (hfi_codec == IRIS_HFI_CODEC_DEC_AV1) {
+        out->comv = drap_enabled ? 0u : iris_comv_av1d(width, height, fw_min_count);
     } else {
         const uint32_t mbw = iris_div_up(width, 16u);
         const uint32_t mbh = iris_div_up(height, 16u);
@@ -590,6 +751,8 @@ void elden_iris_vpu35_buf_sizes(uint32_t hfi_codec, uint32_t width, uint32_t hei
             iris_align_up(32u * 20u * 22u * 4u, 256u) +
             iris_align_up(4u * w64 * h64, 256u) +
             32u * 2048u + 4096u, 256u);
+    } else if (hfi_codec == IRIS_HFI_CODEC_DEC_VP9 || hfi_codec == IRIS_HFI_CODEC_DEC_AV1) {
+        out->non_comv = 0u;
     } else {
         const uint32_t ah32 = iris_align_up(height, 32u);
         const uint32_t m = iris_min_u32(iris_div_up(ah32, 16u) * 48u, 1800u);
@@ -599,7 +762,7 @@ void elden_iris_vpu35_buf_sizes(uint32_t hfi_codec, uint32_t width, uint32_t hei
             iris_align_up(bse, 256u) + iris_align_up(vpp, 256u) + 32u * 2048u, 256u);
     }
 
-    /* LINE (with OPB split-mode vpss_lb enabled for linear NV12) */
+    /* LINE (with OPB split-mode vpss_lb enabled for linear NV12/P010) */
     const uint32_t topY = iris_max_u32(
         iris_align_up((iris_align_up(width, 32u) / 32u) * 256u, 256u) + 31u * 256u,
         32u * iris_align_up(height, 8u));
@@ -623,6 +786,10 @@ void elden_iris_vpu35_buf_sizes(uint32_t hfi_codec, uint32_t width, uint32_t hei
             iris_align_up(ah16 * 32u, 256u) * 4u +
             iris_align_up(iris_div_up(width, 64u) * iris_div_up(height, 64u) * 128u, 256u) +
             vpss_lb, 256u);
+    } else if (hfi_codec == IRIS_HFI_CODEC_DEC_VP9) {
+        out->line = iris_line_vp9d(width, height, vpss_lb);
+    } else if (hfi_codec == IRIS_HFI_CODEC_DEC_AV1) {
+        out->line = iris_line_av1d(width, height, vpss_lb);
     } else {
         const uint32_t mbw = iris_div_up(width, 16u);
         const uint32_t mbh = iris_div_up(height, 16u);
@@ -640,9 +807,20 @@ void elden_iris_vpu35_buf_sizes(uint32_t hfi_codec, uint32_t width, uint32_t hei
     }
 
     /* PERSIST */
-    out->persist = (hfi_codec == IRIS_HFI_CODEC_DEC_HEVC) ? 397568u : 498176u;
+    if (hfi_codec == IRIS_HFI_CODEC_DEC_HEVC)
+        out->persist = 397568u;
+    else if (hfi_codec == IRIS_HFI_CODEC_DEC_VP9)
+        out->persist = iris_persist_vp9d();
+    else if (hfi_codec == IRIS_HFI_CODEC_DEC_AV1)
+        out->persist = drap_enabled ? iris_persist_av1d(4096u, 2304u, 16u)
+                                    : iris_persist_av1d(0u, 0u, 0u);
+    else
+        out->persist = 498176u;
 
-    /* DPB (QC08C UBWC per buffer) */
+    /* PARTIAL (AV1 IBC buffer) */
+    out->partial = (hfi_codec == IRIS_HFI_CODEC_DEC_AV1) ? iris_ibc_av1d(width, height) : 0u;
+
+    /* DPB: 8-bit QC08C UBWC and 10-bit QC10C (TP10_UBWC) per buffer */
     const uint32_t hw = (width + 1u) >> 1;
     const uint32_t hh = (height + 1u) >> 1;
     const uint32_t ym  = iris_align_up(iris_align_up(iris_div_up(width, 32u), 64u) *
@@ -651,13 +829,143 @@ void elden_iris_vpu35_buf_sizes(uint32_t hfi_codec, uint32_t width, uint32_t hei
     const uint32_t uvm = iris_align_up(iris_align_up(iris_div_up(hw, 16u), 64u) *
                                        iris_align_up(iris_div_up(hh, 8u), 16u), 4096u);
     const uint32_t uvp = iris_align_up(iris_align_up(width, 128u) * iris_align_up(hh, 32u), 4096u);
-    out->dpb = ym + yp + uvm + uvp;
+    const uint32_t dpb8 = ym + yp + uvm + uvp;
 
-    /* Linear NV12 output layout */
+    const uint32_t w192 = ((width + 191u) / 192u) * 192u;
+    const uint32_t hw192 = (w192 + 1u) >> 1;
+    const uint32_t ym10 = iris_align_up(iris_align_up(iris_div_up(w192, 48u), 64u) *
+                                        iris_align_up(iris_div_up(height, 4u), 16u), 4096u);
+    const uint32_t ystr10 = iris_align_up((w192 * 4u) / 3u, 256u);
+    const uint32_t yp10 = iris_align_up(ystr10 * iris_align_up(height, 16u), 4096u);
+    const uint32_t uvm10 = iris_align_up(iris_align_up(iris_div_up(hw192, 24u), 64u) *
+                                         iris_align_up(iris_div_up(hh, 4u), 16u), 4096u);
+    const uint32_t uvp10 = iris_align_up(ystr10 * iris_align_up(hh, 16u), 4096u);
+    out->dpb_10bit = iris_align_up(ym10 + yp10 + uvm10 + uvp10, 4096u);
+    out->dpb = is_10bit ? out->dpb_10bit : dpb8;
+
+    /* Linear NV12 (8-bit) output layout */
     out->nv12_stride  = iris_align_up(width, 128u);
     out->nv12_scan_y  = iris_align_up(height, 32u);
     out->nv12_scan_uv = out->nv12_scan_y / 2u;
     out->nv12_size    = iris_align_up(out->nv12_stride * (out->nv12_scan_y + out->nv12_scan_uv), 4096u);
+
+    /* Linear P010 (10-bit, Apple 'x420'/'xf20') output layout */
+    out->p010_pixel_stride = iris_align_up(width, 128u);
+    out->p010_stride       = iris_align_up(width * 2u, 256u);
+    out->p010_scan_y       = iris_align_up(height, 32u);
+    out->p010_scan_uv      = out->p010_scan_y / 2u;
+    out->p010_size         = iris_align_up(out->p010_stride * (out->p010_scan_y + out->p010_scan_uv), 4096u);
+}
+
+void elden_iris_vpu35_buf_sizes(uint32_t hfi_codec, uint32_t width, uint32_t height,
+                                uint32_t fw_min_count, EldenIrisVpuBufSizes *out)
+{
+    elden_iris_vpu35_buf_sizes_ex(hfi_codec, width, height, fw_min_count, 0, 0, out);
+}
+
+int elden_iris_dims_valid(uint32_t width, uint32_t height)
+{
+    return (width >= 64u && height >= 64u && width <= 4096u && height <= 4096u &&
+            (uint64_t)width * (uint64_t)height <= 4096ULL * 2304ULL) ? 1 : 0;
+}
+
+int elden_iris_surface_matches_zc(uint32_t planes, uint64_t p0_offset, uint64_t p0_stride,
+                                  uint64_t p1_offset, uint64_t p1_stride, uint64_t total_bytes,
+                                  uint32_t width, uint32_t height, int is_10bit,
+                                  uint32_t *out_stride, uint32_t *out_pixel_stride,
+                                  uint32_t *out_scan_y, uint32_t *out_size)
+{
+    if (planes != 2u || (p0_offset & 4095u) != 0u || p0_stride == 0u) return 0;
+    const uint32_t min_stride = is_10bit ? ((width * 2u + 255u) & ~255u) : ((width + 127u) & ~127u);
+    const uint32_t align_mask = is_10bit ? 255u : 127u;
+    const uint32_t min_scan_y = (height + 31u) & ~31u;
+    if (p0_stride < min_stride || (p0_stride & align_mask) != 0u) return 0;
+    if (p1_stride != p0_stride) return 0;
+    if (p1_offset <= p0_offset) return 0;
+    const uint64_t uv_rel = p1_offset - p0_offset;
+    if ((uv_rel % p0_stride) != 0u) return 0;
+    const uint64_t scan_y = uv_rel / p0_stride;
+    if (scan_y < min_scan_y || (scan_y & 31u) != 0u || scan_y > 8192u) return 0;
+    const uint64_t scan_uv = scan_y / 2u;
+    const uint64_t need = p1_offset + p1_stride * scan_uv;
+    if (need > total_bytes || total_bytes > ELDEN_IRIS_OUT_SLOT_SIZE) return 0;
+    if (out_stride) *out_stride = (uint32_t)p0_stride;
+    if (out_pixel_stride) *out_pixel_stride = is_10bit ? (uint32_t)(p0_stride / 2u) : (uint32_t)p0_stride;
+    if (out_scan_y) *out_scan_y = (uint32_t)scan_y;
+    if (out_size) *out_size = (uint32_t)((need - p0_offset + 4095ULL) & ~4095ULL);
+    return 1;
+}
+
+int elden_iris_psc_plan(uint32_t hfi_codec, const EldenIrisSubcrParams *sp,
+                        uint32_t init_w, uint32_t init_h,
+                        uint32_t cur_coded_w, uint32_t cur_coded_h,
+                        uint32_t cur_disp_w, uint32_t cur_disp_h,
+                        int cur_is_10bit, uint32_t cur_fw_min, uint32_t cur_dpb_count,
+                        int output_started, uint32_t max_dpb_slots,
+                        EldenIrisPscPlan *plan)
+{
+    if (!sp || !plan) return (int)ELDEN_IRIS_PSC_REJECT_DIMS;
+    memset(plan, 0, sizeof(*plan));
+
+    const uint32_t raw_w  = (sp->bitstream_resolution >> 16) & 0xffffu;
+    const uint32_t raw_h  = sp->bitstream_resolution & 0xffffu;
+    const uint32_t crop_l = (sp->crop_offsets[0] >> 16) & 0xffffu;
+    const uint32_t crop_t = sp->crop_offsets[0] & 0xffffu;
+    const uint32_t crop_r = (sp->crop_offsets[1] >> 16) & 0xffffu;
+    const uint32_t crop_b = sp->crop_offsets[1] & 0xffffu;
+
+    const uint32_t coded_w = raw_w ? raw_w : init_w;
+    const uint32_t coded_h = raw_h ? raw_h : init_h;
+    uint32_t disp_w = (coded_w > crop_l + crop_r) ? (coded_w - crop_l - crop_r) : coded_w;
+    uint32_t disp_h = (coded_h > crop_t + crop_b) ? (coded_h - crop_t - crop_b) : coded_h;
+    if (!disp_w || !disp_h) { disp_w = init_w; disp_h = init_h; }
+
+    if (!elden_iris_dims_valid(coded_w, coded_h)) {
+        plan->action = ELDEN_IRIS_PSC_REJECT_DIMS;
+        return (int)plan->action;
+    }
+    if (sp->bit_depth != 0u &&
+        sp->bit_depth != IRIS_HFI_BIT_DEPTH_8 &&
+        sp->bit_depth != IRIS_HFI_BIT_DEPTH_10) {
+        plan->action = ELDEN_IRIS_PSC_REJECT_BITDEPTH;
+        return (int)plan->action;
+    }
+
+    uint32_t fw_min = sp->fw_min_count ? sp->fw_min_count : 4u;
+    if (max_dpb_slots > 0u && fw_min > max_dpb_slots) fw_min = max_dpb_slots;
+    uint32_t dpb_count = (hfi_codec == IRIS_HFI_CODEC_DEC_AV1) ? 11u : fw_min;
+    if (max_dpb_slots > 0u && dpb_count > max_dpb_slots) dpb_count = max_dpb_slots;
+
+    const uint8_t is_10bit = (sp->bit_depth == IRIS_HFI_BIT_DEPTH_10) ? 1u : 0u;
+    plan->coded_w   = coded_w;
+    plan->coded_h   = coded_h;
+    plan->disp_w    = disp_w;
+    plan->disp_h    = disp_h;
+    plan->fw_min    = fw_min;
+    plan->dpb_count = dpb_count;
+    plan->is_10bit  = is_10bit;
+
+    if (!output_started) {
+        plan->action = ELDEN_IRIS_PSC_FIRST_START;
+        plan->notify_dpba = 0u;
+        return (int)plan->action;
+    }
+
+    const int geom_changed =
+        (coded_w != cur_coded_w) || (coded_h != cur_coded_h) ||
+        (disp_w != cur_disp_w) || (disp_h != cur_disp_h) ||
+        ((int)is_10bit != (cur_is_10bit ? 1 : 0));
+    const int dpb_grew = (fw_min > cur_fw_min) || (dpb_count > cur_dpb_count);
+
+    if (geom_changed || dpb_grew) {
+        plan->action = ELDEN_IRIS_PSC_RECONFIG;
+        plan->notify_dpba = ((disp_w != cur_disp_w) || (disp_h != cur_disp_h) ||
+                             ((int)is_10bit != (cur_is_10bit ? 1 : 0))) ? 1u : 0u;
+    } else {
+        plan->action = ELDEN_IRIS_PSC_RESUME_ONLY;
+        plan->notify_dpba = 0u;
+    }
+    return (int)plan->action;
 }
 
 static uint32_t read_be16(const uint8_t *p)
@@ -741,6 +1049,74 @@ uint32_t elden_iris_parse_hvcc(const uint8_t *hvcc, uint32_t len,
     return pos;
 }
 
+uint8_t elden_iris_hvcc_bit_depth(const uint8_t *hvcc, uint32_t len)
+{
+    if (!hvcc || len < 23u) return 8u;
+    const uint8_t profile_idc = hvcc[1] & 0x1fu;
+    const uint8_t luma_bits = (uint8_t)((hvcc[17] & 0x07u) + 8u);
+    const uint8_t chroma_bits = (uint8_t)((hvcc[18] & 0x07u) + 8u);
+    if (luma_bits > 10u || chroma_bits > 10u) return (luma_bits > chroma_bits) ? luma_bits : chroma_bits;
+    if (luma_bits >= 10u || chroma_bits >= 10u || profile_idc == 2u) return 10u;
+    return 8u;
+}
+
+int elden_iris_hvcc_is_supported(const uint8_t *hvcc, uint32_t len, uint8_t *out_bit_depth)
+{
+    if (out_bit_depth) *out_bit_depth = 8u;
+    if (!hvcc || len < 23u) return 1; /* defer to hardware SPS check if header minimal */
+    const uint8_t chroma_fmt = hvcc[16] & 0x03u; /* 1=4:2:0; 2=4:2:2, 3=4:4:4 unsupported */
+    const uint8_t bd = elden_iris_hvcc_bit_depth(hvcc, len);
+    if (out_bit_depth) *out_bit_depth = bd;
+    if (chroma_fmt >= 2u || bd > 10u) return 0;
+    return 1;
+}
+
+int elden_iris_parse_vpcc(const uint8_t *vpcc, uint32_t len,
+                          uint8_t *out_profile, uint8_t *out_bit_depth)
+{
+    if (!vpcc || len < 8u) return 0;
+    /* ISO BMFF 'vpcC' is a FullBox (4-byte version/flags header + 8+ bytes config).
+     * Also accept raw 8-byte VPCodecConfigurationRecord if version header was stripped. */
+    uint32_t off = 0u;
+    if (len >= 12u && vpcc[0] == 1u && vpcc[1] == 0u && vpcc[2] == 0u && vpcc[3] == 0u) {
+        off = 4u;
+    } else if (len >= 12u && vpcc[0] == 0u && vpcc[1] == 0u && vpcc[2] == 0u && vpcc[3] == 0u &&
+               ((vpcc[6] >> 4) == 8u || (vpcc[6] >> 4) == 10u || (vpcc[6] >> 4) == 12u)) {
+        off = 4u;
+    }
+    if (off + 8u > len) return 0;
+    const uint8_t profile = vpcc[off];
+    const uint8_t bit_depth = (uint8_t)(vpcc[off + 2u] >> 4);
+    if (profile > 3u || (bit_depth != 8u && bit_depth != 10u && bit_depth != 12u)) return 0;
+    if (out_profile) *out_profile = profile;
+    if (out_bit_depth) *out_bit_depth = bit_depth;
+    return 1;
+}
+
+int elden_iris_parse_av1c(const uint8_t *av1c, uint32_t len,
+                          uint8_t *out_profile, uint8_t *out_bit_depth,
+                          uint8_t *out_config_obus, uint32_t cap, uint32_t *out_obu_len)
+{
+    if (out_obu_len) *out_obu_len = 0u;
+    if (!av1c || len < 4u) return 0;
+    /* AV1CodecConfigurationRecord: marker(1)=1, version(7)=1 -> byte0 == 0x81 */
+    if (av1c[0] != 0x81u) return 0;
+    const uint8_t profile = (uint8_t)(av1c[1] >> 5);
+    const uint8_t high_bd = (uint8_t)((av1c[2] >> 6) & 1u);
+    const uint8_t twelve_bit = (uint8_t)((av1c[2] >> 5) & 1u);
+    const uint8_t bit_depth = high_bd ? (twelve_bit ? 12u : 10u) : 8u;
+    if (profile > 2u) return 0;
+    if (out_profile) *out_profile = profile;
+    if (out_bit_depth) *out_bit_depth = bit_depth;
+    const uint32_t obu_len = len - 4u;
+    if (obu_len > 0u && out_config_obus) {
+        if (obu_len > cap) return 0;
+        memcpy(out_config_obus, av1c + 4u, obu_len);
+    }
+    if (out_obu_len) *out_obu_len = obu_len;
+    return 1;
+}
+
 uint32_t elden_iris_nalu_to_annexb(uint32_t hfi_codec, uint8_t nal_len_size,
                                    const uint8_t *src, uint32_t src_len,
                                    const uint8_t *extradata, uint32_t extradata_len,
@@ -748,7 +1124,42 @@ uint32_t elden_iris_nalu_to_annexb(uint32_t hfi_codec, uint8_t nal_len_size,
                                    uint8_t *dst, uint32_t dst_cap, int *out_is_idr)
 {
     if (out_is_idr) *out_is_idr = 0;
-    if (!src || !dst || src_len == 0u || nal_len_size == 0u || nal_len_size > 4u) return 0u;
+    if (!src || !dst || src_len == 0u) return 0u;
+
+    /* VP9 and AV1 are raw frame/OBU bitstreams (no Annex-B start codes or NAL length prefixes). */
+    if (hfi_codec == IRIS_HFI_CODEC_DEC_VP9) {
+        if (src_len > dst_cap) return 0u;
+        /* VP9 uncompressed header: frame_marker (bits 7:6) == 2; for profile 0/1/2 bit 2 is frame_type (0 = keyframe). */
+        if (((src[0] >> 6) & 3u) == 2u) {
+            const uint8_t prof_lo = (uint8_t)((src[0] >> 5) & 1u);
+            const uint8_t prof_hi = (uint8_t)((src[0] >> 4) & 1u);
+            const uint8_t show_existing = (uint8_t)((src[0] >> 3) & 1u);
+            const uint8_t frame_type = (prof_lo == 1u && prof_hi == 1u)
+                ? (uint8_t)((src[0] >> 1) & 1u)
+                : (uint8_t)((src[0] >> 2) & 1u);
+            if (!show_existing && frame_type == 0u && out_is_idr) *out_is_idr = 1;
+        }
+        memcpy(dst, src, src_len);
+        return src_len;
+    }
+
+    if (hfi_codec == IRIS_HFI_CODEC_DEC_AV1) {
+        /* Inspect leading OBU header: forbidden(1)=0, obu_type(4)=bits[6:3]. Type 1 = OBU_SEQUENCE_HEADER. */
+        const uint8_t first_obu_type = (uint8_t)((src[0] >> 3) & 0x0fu);
+        const int has_seq_hdr = ((src[0] & 0x80u) == 0u && first_obu_type == 1u) ? 1 : 0;
+        if (has_seq_hdr && out_is_idr) *out_is_idr = 1;
+        uint32_t pos = 0u;
+        if (extradata && extradata_len && force_extradata && !has_seq_hdr) {
+            if (extradata_len > dst_cap) return 0u;
+            memcpy(dst, extradata, extradata_len);
+            pos += extradata_len;
+        }
+        if (pos + src_len > dst_cap) return 0u;
+        memcpy(dst + pos, src, src_len);
+        return pos + src_len;
+    }
+
+    if (nal_len_size == 0u || nal_len_size > 4u) return 0u;
 
     /* Pass 1: inspect NAL types to detect IDR/IRAP and parameter sets. */
     int has_idr = 0;

@@ -210,6 +210,10 @@ elden-24b156-r39-s2idle-phase1.patch
 elden-24b156-r39-smoothness-wave1.patch
 # Round 39 Track 4B: SM8750P/WCN7861 WoWLAN Dark-Wake (PDC 131/132 + PARF PME), Unbrickable USB-165 Wake, and 4-Layer USB Safety Guard.
 elden-24b156-r39-wowlan-usbwake.patch
+# Round 40 Track 2: Guarded Auto-S2Idle (s2idle-auto=0 default), IOPMrootDomain Idle-Sleep (105) misfire guard, cam/iris/bt_acl blockers, depth-aware wakeflags (PDC 751), Layer-5 bounded watchdog, and haptics sleep hook.
+elden-24b156-r40-auto-s2idle.patch
+# Round 40 Hotfix: Fix 6 Wave 1 CONFIG_SCHED_EDGE IPI/thermal bugs (restore deferred IPIs, guard derecommended sched_edge_balance, keep FIXPRI on E-cluster, fix wi_notify rate-limit, VERSION_6 perfcontrol, cool fast_tsens/screen-off Prime) + raise ELDEN-TOP cap to 1024.
+elden-24b156-r40-sched-edge-thermal-fix.patch
 
 # On-device sapd / AMSMescal + PAT fast-fail dylib injection (13 allowlisted Weather/AppStore/Stocks procs)
 elden-24b156-mescal-inject.patch

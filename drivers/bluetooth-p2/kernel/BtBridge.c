@@ -38,6 +38,11 @@ enum {
     kOpLeSetExtScanRspData = 0x2038u,
     kOpLeSetExtAdvEnable   = 0x2039u,
     kLeSubEvtAdvSetTerm    = 0x12u,
+    kEvtConnComplete       = 0x03u,
+    kEvtDisconnComplete    = 0x05u,
+    kEvtSyncConnComplete   = 0x2cu,
+    kAclHandleMax          = 0x0effu,
+    kDebugHandleMasked     = PbDebugHandle & 0x0fffu,
 };
 
 /* Standard BLE 4.1-5.1 LE meta-event mask matching UniXNU/QcaBluetooth#6 (279e1ca):
@@ -113,6 +118,54 @@ static void clear_le_adv_state(PbBridge *b)
     b->xlat_orig_op = 0u;
 }
 
+static void acl_clear(PbBridge *b)
+{
+    pb_zero(b->acl_handles, sizeof(b->acl_handles));
+    __atomic_store_n(&b->acl_count, 0u, __ATOMIC_RELEASE);
+}
+
+static void acl_add(PbBridge *b, uint16_t handle)
+{
+    if (handle > kAclHandleMax || handle == kDebugHandleMasked) return;
+    for (uint32_t i = 0; i < b->acl_count; ++i) {
+        if (b->acl_handles[i] == handle) return;
+    }
+    if (b->acl_count < PbBridgeMaxAclHandles) {
+        b->acl_handles[b->acl_count] = handle;
+        __atomic_store_n(&b->acl_count, b->acl_count + 1u, __ATOMIC_RELEASE);
+    }
+}
+
+static void acl_remove(PbBridge *b, uint16_t handle)
+{
+    for (uint32_t i = 0; i < b->acl_count; ++i) {
+        if (b->acl_handles[i] == handle) {
+            const uint32_t last = b->acl_count - 1u;
+            b->acl_handles[i] = b->acl_handles[last];
+            b->acl_handles[last] = 0u;
+            __atomic_store_n(&b->acl_count, last, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+
+static void snoop_acl_event(PbBridge *b, const uint8_t *f, uint32_t bytes)
+{
+    if (f[0] != PbH4Evt || bytes < 6u) return;
+    const uint8_t evt = f[1];
+    if (evt == kEvtConnComplete || evt == kEvtSyncConnComplete) {
+        if (f[3] == 0u) {
+            const uint16_t handle = (uint16_t)((f[4] | ((uint16_t)f[5] << 8)) & 0x0fffu);
+            acl_add(b, handle);
+        }
+    } else if (evt == kEvtDisconnComplete) {
+        if (f[3] == 0u) {
+            const uint16_t handle = (uint16_t)((f[4] | ((uint16_t)f[5] << 8)) & 0x0fffu);
+            acl_remove(b, handle);
+        }
+    }
+}
+
 static uint16_t xlat_legacy_op(uint16_t wire_op)
 {
     switch (wire_op) {
@@ -185,6 +238,7 @@ static void trip(PbBridge *b, unsigned why)
     b->guard = (uint8_t)why;
     b->link = PbLinkDead;
     b->kill_pid = (why != PbGuardDown && b->client) ? b->pid : 0;
+    acl_clear(b);
     ring_clear(&b->to_uart);
     note(b, NoteGuard, why, b->pending);
     if (b->io->wake_room) b->io->wake_room(b->io->ctx);
@@ -621,6 +675,7 @@ static int command_answered(PbBridge *b, uint8_t *f, uint32_t *bytes_io, uint64_
     if (opcode == PbOpReset) {
         b->pending = 0;
         clear_le_adv_state(b);
+        acl_clear(b);
         if (b->own_reset) {
             b->own_reset = 0;
             return 1;
@@ -654,6 +709,7 @@ static void on_frame(PbBridge *b, uint8_t *f, uint32_t bytes, uint64_t now)
         b->frames_dropped++;
         return;
     }
+    snoop_acl_event(b, f, bytes);
     const int own = command_answered(b, f, &bytes, now);
     const int verdict = pb_h4_filter_rx(f, bytes);
     if (verdict == PbFilterDrop) {
@@ -730,6 +786,7 @@ int pb_bridge_connect(PbBridge *b, uint32_t unit, int pid)
         b->pid = pid;
         b->ready = b->ready_noted = b->init_slow_noted = b->saw_reset = b->le_mask_noted = b->le_adv_noted = 0u;
         clear_le_adv_state(b);
+        acl_clear(b);
         b->connected_at = now_ms(b);
         b->connections++;
         pb_h4_tx_reset(&b->from_client);
@@ -755,6 +812,7 @@ void pb_bridge_disconnect(PbBridge *b, uint32_t unit)
     b->client = 0u;
     b->le_adv_noted = 0u;
     clear_le_adv_state(b);
+    acl_clear(b);
     ring_clear(&b->to_client);
     ring_clear(&b->to_uart);
     if (b->link == PbLinkUp) {
@@ -848,47 +906,62 @@ int pb_bridge_quiesce_ibs(PbBridge *b)
     return 0;
 }
 
+uint32_t pb_bridge_acl_active(const PbBridge *b)
+{
+    return b ? __atomic_load_n(&b->acl_count, __ATOMIC_ACQUIRE) : 0u;
+}
+
 int pb_bridge_step(PbBridge *b)
 {
     const PbBridgeIo *io = b->io;
     int moved = 0;
-    uint8_t wake_ibs = 0;
-    lock(b);
-    if (b->link != PbLinkUp) {
-        const int stop = (b->link == PbLinkDead);
-        unlock(b);
-        return stop ? PbBridgeStop : PbBridgeIdlePollMs;
-    }
-    uint16_t out_flags = 0u;
-    uint32_t bytes = ring_peek_flags(&b->to_uart, b->out, &out_flags);
-    if (bytes && b->out[0] == PbH4Cmd && b->pending &&
-        (uint16_t)(b->out[1] | ((uint16_t)b->out[2] << 8)) != PbOpHostCompleted) {
-        bytes = 0;
-    }
-    if (bytes && b->ibs.sleep_enabled) {
-        const unsigned act = pb_ibs_want_tx(&b->ibs, now_ms(b));
-        if (act & PbIbsSendWake) {
-            wake_ibs = PbIbsWake;
-            bytes = 0;
-        } else if (!(act & PbIbsTxReady)) {
-            bytes = 0;
-        }
-    }
-    if (bytes) {
-        ring_drop(&b->to_uart, bytes);
-        io->wake_room(io->ctx);
-    }
-    unlock(b);
-
-    if (wake_ibs) {
-        const int rc = io->uart_write(io->ctx, &wake_ibs, 1u, PbBridgeWriteMs);
-        if (rc) {
-            lock(b);
-            trip(b, PbGuardWrite);
+    for (unsigned tx_round = 0; tx_round < PbBridgeTxBurstMax; ++tx_round) {
+        uint8_t wake_ibs = 0;
+        uint16_t out_flags = 0u;
+        uint32_t bytes = 0u;
+        int can_burst = 0;
+        lock(b);
+        if (b->link != PbLinkUp) {
+            const int stop = (b->link == PbLinkDead);
             unlock(b);
+            if (tx_round == 0u) return stop ? PbBridgeStop : PbBridgeIdlePollMs;
+            break;
         }
-        moved = 1;
-    } else if (bytes) {
+        bytes = ring_peek_flags(&b->to_uart, b->out, &out_flags);
+        if (tx_round > 0u && (!bytes || b->out[0] != PbH4Acl || !b->acl_count)) {
+            bytes = 0u;
+        }
+        if (bytes && b->out[0] == PbH4Cmd && b->pending &&
+            (uint16_t)(b->out[1] | ((uint16_t)b->out[2] << 8)) != PbOpHostCompleted) {
+            bytes = 0u;
+        }
+        if (bytes && b->ibs.sleep_enabled) {
+            const unsigned act = pb_ibs_want_tx(&b->ibs, now_ms(b));
+            if (act & PbIbsSendWake) {
+                wake_ibs = PbIbsWake;
+                bytes = 0u;
+            } else if (!(act & PbIbsTxReady)) {
+                bytes = 0u;
+            }
+        }
+        if (bytes) {
+            can_burst = (b->out[0] == PbH4Acl && b->acl_count > 0u);
+            ring_drop(&b->to_uart, bytes);
+            io->wake_room(io->ctx);
+        }
+        unlock(b);
+
+        if (wake_ibs) {
+            const int rc = io->uart_write(io->ctx, &wake_ibs, 1u, PbBridgeWriteMs);
+            if (rc) {
+                lock(b);
+                trip(b, PbGuardWrite);
+                unlock(b);
+            }
+            moved = 1;
+            break;
+        }
+        if (!bytes) break;
         const int rc = io->uart_write(io->ctx, b->out, bytes, PbBridgeWriteMs);
         const uint64_t now = now_ms(b);
         lock(b);
@@ -899,6 +972,7 @@ int pb_bridge_step(PbBridge *b)
         }
         unlock(b);
         moved = 1;
+        if (rc || !can_burst) break;
     }
 
     for (unsigned round = 0; round < PbBridgeReadRounds; ++round) {

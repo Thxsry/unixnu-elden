@@ -37,10 +37,10 @@ Verified directly against `sm8750.dtsi`, `sm8750-lenovo-elden.dts`, `stock-elden
 ## 2. Binary-Verified iPadOS `24B156` External Display Software Stack
 
 Audited directly from:
-- Donor kernelcache: `<LOCAL_INPUTS>/ipados-27.2.1-24B156/decompressed/kernelcache.im4p.decompressed` (SHA-256 `26766ede824116440f25d3f21392e6a2882a02927643b9abdd7bf92215de2da4`, 308 fileset entries).
-- Active build profile: `<ELDEN_REPO>/drivers/prelink-upstream/profiles/os/ipados-27.2.1-24B156/profile.toml`.
+- Donor kernelcache: `$ELDEN_IPSW_DIR/decompressed/kernelcache.im4p.decompressed` (SHA-256 `26766ede824116440f25d3f21392e6a2882a02927643b9abdd7bf92215de2da4`, 308 fileset entries).
+- Active build profile: `kits/XnuPrelink/profiles/os/ipados-27.2.1-24B156/profile.toml`.
 - Live legacy framebuffer ABI & driver: `legacy-display-24B156.json`, `build-legacy-display-24b156.py`, `NativeLegacyDisplay.cpp`.
-- Mounted iPadOS `24B156` rootfs: `<OS_ROOT_MOUNT>/` (`backboardd`, `SpringBoard`, `IOMobileFramebuffer.framework`, `QuartzCore.framework`, `FrontBoard.framework`).
+- Mounted iPadOS `24B156` rootfs: `/private/tmp/elden-os.yPRm/` (`backboardd`, `SpringBoard`, `IOMobileFramebuffer.framework`, `QuartzCore.framework`, `FrontBoard.framework`).
 
 ### 2.1 Kernel Kext Inventory: Prelinked vs Donor-Only
 
@@ -77,7 +77,7 @@ From `legacy-display-24B156.json` (`__TEXT_EXEC` `0xfffffe000a2ca8d0..0xfffffe00
 
 ### 2.3 iPadOS `24B156` Userland Path (BackBoard → QuartzCore → FrontBoard / SpringBoard Stage Manager)
 
-Verified against `<OS_ROOT_MOUNT>/` and `display/re-quartzcore/FINDINGS.md`:
+Verified against `/private/tmp/elden-os.yPRm/` and `display/re-quartzcore/FINDINGS.md`:
 
 ```
 SM8750P MDSS DP0 (0x0af54000) + QMP PHY (0x088e8000) + DPU INTF_0 (0x0ae35000)

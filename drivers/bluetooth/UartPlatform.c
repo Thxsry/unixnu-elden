@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Register facts and 1x8 packing from exact TB322FC Linux6f97250e,
+/* Register facts and 4x8 packing from exact TB322FC Linux6f97250e,
  * qcom-geni-se / qcom_geni_serial / gcc-sm8750. Canonical BtGeni is retained
  * for read-only discovery, basic setup and receiver commands.
  */
@@ -12,7 +12,6 @@
 #define PIN_MASK (3u|(15u<<2)|(7u<<6)|(1u<<9))
 #define GLOBAL_IRQ 0xe1cu
 #define GENI_IRQ_S (1u<<3)
-#define PACK_1X8 0x0fu
 #define OTHER_SE_VOTES ((0xffu<<4)&~(1u<<10))
 static const uint32_t halts[]={ELDEN_BT_HALT_M_AHB,ELDEN_BT_HALT_S_AHB,
     ELDEN_BT_HALT_CORE,ELDEN_BT_HALT_CORE_2X,ELDEN_BT_HALT_SE6};
@@ -146,12 +145,16 @@ int elden_wcn_uart_acquire(EldenWcnUart *u){
     }
     u->engine_changed=true;wr(u,EldenWcnUartSe,GLOBAL_IRQ,0);
     if(pb_geni_config(&u->engine,rates[0].div,u->level))return fail(u,EldenWcnUartProtocol,true);
-    /* Stop bit terminates the packing vector after one byte. No FIFO tail
-     * padding enters H4 even if the reader asks for a single byte. */
-    wr(u,EldenWcnUartSe,PB_SE_TX_PACK0,PACK_1X8);wr(u,EldenWcnUartSe,PB_SE_TX_PACK1,0);
-    wr(u,EldenWcnUartSe,PB_SE_RX_PACK0,PACK_1X8);wr(u,EldenWcnUartSe,PB_SE_RX_PACK1,0);
-    if(rd(u,EldenWcnUartSe,PB_SE_TX_PACK0)!=PACK_1X8||
-       rd(u,EldenWcnUartSe,PB_SE_RX_PACK0)!=PACK_1X8)return fail(u,EldenWcnUartProtocol,true);
+    /* 4x8 packing (4 bytes per 32-bit GENI FIFO word) slashes 8 Mbps A2DP MMIO
+     * traffic and FIFO refill overhead by 4x; partial RX tails are decoded via
+     * PB_RX_FIFO_LAST and stashed cleanly for sub-word caller capacities. */
+    wr(u,EldenWcnUartSe,PB_SE_TX_PACK0,PB_PACK0_4X8);wr(u,EldenWcnUartSe,PB_SE_TX_PACK1,PB_PACK1_4X8);
+    wr(u,EldenWcnUartSe,PB_SE_RX_PACK0,PB_PACK0_4X8);wr(u,EldenWcnUartSe,PB_SE_RX_PACK1,PB_PACK1_4X8);
+    if(rd(u,EldenWcnUartSe,PB_SE_TX_PACK0)!=PB_PACK0_4X8||
+       rd(u,EldenWcnUartSe,PB_SE_TX_PACK1)!=PB_PACK1_4X8||
+       rd(u,EldenWcnUartSe,PB_SE_RX_PACK0)!=PB_PACK0_4X8||
+       rd(u,EldenWcnUartSe,PB_SE_RX_PACK1)!=PB_PACK1_4X8)return fail(u,EldenWcnUartProtocol,true);
+    u->rx_stash_pos=0;u->rx_stash_len=0;
     if(pb_geni_rx_start(&u->engine))return fail(u,EldenWcnUartProtocol,true);
     pb_geni_flow(&u->engine,1,1);u->rfr_ready=true;u->baud=115200;
     u->stage=3;u->acquired=true;return 0;
@@ -164,7 +167,8 @@ int elden_wcn_uart_baud(EldenWcnUart *u,uint32_t baud){
     int rc=live(u);if(rc)return rc;
     const Rate *rate=NULL;for(unsigned i=0;i<2;i++)if(rates[i].baud==baud)rate=&rates[i];
     if(!rate)return EldenWcnUartArgument;
-    if(u->rfr_ready||(rd(u,EldenWcnUartSe,PB_SE_STATUS)&PB_STATUS_M_ACTIVE)||
+    if(u->rfr_ready||u->rx_stash_pos<u->rx_stash_len||
+       (rd(u,EldenWcnUartSe,PB_SE_STATUS)&PB_STATUS_M_ACTIVE)||
        (rd(u,EldenWcnUartSe,PB_SE_RX_FIFO_STATUS)&PB_RX_FIFO_WC))return fail(u,EldenWcnUartBusy,true);
     if(stop_rx(u))return u->error;
     if((rc=apply_rate(u,rate))||pb_geni_set_clock(&u->engine,rate->div,u->level))
@@ -199,7 +203,13 @@ int elden_wcn_uart_write(EldenWcnUart *u,const uint8_t *data,size_t size,unsigne
         uint32_t irq=rd(u,EldenWcnUartSe,PB_SE_M_IRQ_STATUS);
         uint32_t used=rd(u,EldenWcnUartSe,PB_SE_TX_FIFO_STATUS)&PB_TX_FIFO_WC;
         if((irq&PB_M_IRQ_ERRORS)||used>u->engine.tx_depth){rc=EldenWcnUartProtocol;break;}
-        while(used<u->engine.tx_depth&&sent<size){wr(u,EldenWcnUartSe,PB_SE_TX_FIFO,data[sent++]);used++;}
+        while(used<u->engine.tx_depth&&sent<size){
+            uint32_t word=0;
+            for(unsigned i=0;i<PB_BYTES_PER_WORD&&sent<size;i++)
+                word|=(uint32_t)data[sent++]<<(8u*i);
+            wr(u,EldenWcnUartSe,PB_SE_TX_FIFO,word);
+            used++;
+        }
         if(sent==size&&(irq&PB_IRQ_DONE)){
             if(used||(rd(u,EldenWcnUartSe,PB_SE_STATUS)&PB_STATUS_M_ACTIVE)){rc=EldenWcnUartProtocol;break;}
             wr(u,EldenWcnUartSe,PB_SE_M_IRQ_CLEAR,PB_IRQ_DONE);u->tx_bytes+=(unsigned)size;return 0;
@@ -214,15 +224,40 @@ int elden_wcn_uart_write(EldenWcnUart *u,const uint8_t *data,size_t size,unsigne
 int elden_wcn_uart_read(EldenWcnUart *u,uint8_t *out,size_t capacity,size_t *bytes){
     int rc=live(u);if(rc)return rc;
     if(!out||!bytes||!capacity||capacity>65535)return EldenWcnUartArgument;
-    *bytes=0;
+    size_t got=0;
+    while(got<capacity&&u->rx_stash_pos<u->rx_stash_len)
+        out[got++]=u->rx_stash[u->rx_stash_pos++];
+    if(u->rx_stash_pos==u->rx_stash_len){u->rx_stash_pos=0;u->rx_stash_len=0;}
+    if(got==capacity){*bytes=got;u->rx_bytes+=(unsigned)got;return 0;}
     uint32_t irq=rd(u,EldenWcnUartSe,PB_SE_S_IRQ_STATUS);
-    if(irq&(PB_S_IRQ_ERRORS|PB_S_IRQ_GP))return fail(u,EldenWcnUartProtocol,true);
-    uint32_t words=rd(u,EldenWcnUartSe,PB_SE_RX_FIFO_STATUS)&PB_RX_FIFO_WC;
-    if(words>u->engine.rx_depth)return fail(u,EldenWcnUartProtocol,true);
-    if(words>capacity)words=(uint32_t)capacity;
-    for(unsigned i=0;i<words;i++)out[i]=(uint8_t)rd(u,EldenWcnUartSe,PB_SE_RX_FIFO);
-    wr(u,EldenWcnUartSe,PB_SE_S_IRQ_CLEAR,irq);
-    *bytes=words;u->rx_bytes+=words;return 0;
+    if(irq&(PB_S_IRQ_ERRORS|PB_S_IRQ_GP)){
+        *bytes=got;u->rx_bytes+=(unsigned)got;
+        return fail(u,EldenWcnUartProtocol,true);
+    }
+    uint32_t fifo=rd(u,EldenWcnUartSe,PB_SE_RX_FIFO_STATUS);
+    uint32_t words=fifo&PB_RX_FIFO_WC;
+    if(words>u->engine.rx_depth){
+        *bytes=got;u->rx_bytes+=(unsigned)got;
+        return fail(u,EldenWcnUartProtocol,true);
+    }
+    uint32_t last=(fifo>>PB_RX_FIFO_LAST_SHIFT)&7u;
+    uint32_t tail=((fifo&PB_RX_FIFO_LAST)&&last&&last<PB_BYTES_PER_WORD)?last:PB_BYTES_PER_WORD;
+    if(!(fifo&PB_RX_FIFO_LAST)&&(last&3u))u->engine.rx_odd_tails++;
+    uint32_t w=0;
+    for(;w<words&&got<capacity;w++){
+        uint32_t word=rd(u,EldenWcnUartSe,PB_SE_RX_FIFO);
+        uint32_t take=(w+1u==words)?tail:PB_BYTES_PER_WORD;
+        uint32_t i=0;
+        for(;i<take&&got<capacity;i++)out[got++]=(uint8_t)(word>>(8u*i));
+        if(i<take){
+            u->rx_stash_pos=0;
+            u->rx_stash_len=(uint8_t)(take-i);
+            for(uint32_t s=0;i<take;i++,s++)u->rx_stash[s]=(uint8_t)(word>>(8u*i));
+        }
+    }
+    uint32_t clr=(w==words)?irq:(irq&~(PB_IRQ_RX_WATERMARK|PB_IRQ_RX_LAST));
+    if(clr)wr(u,EldenWcnUartSe,PB_SE_S_IRQ_CLEAR,clr);
+    *bytes=got;u->rx_bytes+=(unsigned)got;return 0;
 }
 static int gate_clocks(EldenWcnUart *u,bool gate){
     if(gate){
@@ -251,6 +286,7 @@ static int gate_clocks(EldenWcnUart *u,bool gate){
 }
 int elden_wcn_uart_rx_pending(EldenWcnUart *u){
     int rc=live(u);if(rc)return rc;
+    if(u->rx_stash_pos<u->rx_stash_len)return 1;
     if(!u->engine.rx_running)return 0;
     uint32_t words=rd(u,EldenWcnUartSe,PB_SE_RX_FIFO_STATUS)&PB_RX_FIFO_WC;
     if(words)return 1;
@@ -263,6 +299,7 @@ int elden_wcn_uart_rx_irq_enable(EldenWcnUart *u,bool enable){
         wr(u,EldenWcnUartSe,GLOBAL_IRQ,0);
         return 0;
     }
+    if(u->rx_stash_pos<u->rx_stash_len)return 1;
     if(!u->engine.rx_running)return EldenWcnUartBusy;
     uint32_t irq=rd(u,EldenWcnUartSe,PB_SE_S_IRQ_STATUS);
     if(irq&(PB_IRQ_CANCEL|PB_IRQ_ABORT))
@@ -278,6 +315,7 @@ int elden_wcn_uart_suspend(EldenWcnUart *u){
     if(u->suspended)return 0;
     int rc=u->io.admit(u->io.context,EldenWcnUartLive);
     if(rc)return fail(u,rc,true);
+    if(u->rx_stash_pos<u->rx_stash_len)return EldenWcnUartBusy;
     wr(u,EldenWcnUartSe,GLOBAL_IRQ,0);
     pb_geni_flow(&u->engine,1,0);u->rfr_ready=false;
     for(unsigned n=0;n<200u&&(rd(u,EldenWcnUartSe,PB_SE_STATUS)&PB_STATUS_M_ACTIVE);++n)
@@ -331,12 +369,22 @@ int elden_wcn_uart_release(EldenWcnUart *u){
         if((rd(u,EldenWcnUartSe,PB_SE_STATUS)&(PB_STATUS_M_ACTIVE|PB_STATUS_S_ACTIVE))||
            (rd(u,EldenWcnUartSe,PB_SE_TX_FIFO_STATUS)&PB_TX_FIFO_WC))
             return fail(u,EldenWcnUartBusy,true);
-        uint32_t words=rd(u,EldenWcnUartSe,PB_SE_RX_FIFO_STATUS)&PB_RX_FIFO_WC;
+        while(u->rx_stash_pos<u->rx_stash_len){
+            uint8_t b=u->rx_stash[u->rx_stash_pos++];
+            if(!u->discarded_rx)u->first_discarded_rx=b;
+            u->discarded_rx++;
+        }
+        u->rx_stash_pos=0;u->rx_stash_len=0;
+        uint32_t fifo=rd(u,EldenWcnUartSe,PB_SE_RX_FIFO_STATUS);
+        uint32_t words=fifo&PB_RX_FIFO_WC;
         if(words>u->engine.rx_depth)return fail(u,EldenWcnUartProtocol,true);
+        uint32_t last=(fifo>>PB_RX_FIFO_LAST_SHIFT)&7u;
+        uint32_t tail=((fifo&PB_RX_FIFO_LAST)&&last&&last<PB_BYTES_PER_WORD)?last:PB_BYTES_PER_WORD;
         for(unsigned i=0;i<words;i++){
             uint32_t word=rd(u,EldenWcnUartSe,PB_SE_RX_FIFO);
-            if(!u->discarded_rx)u->first_discarded_rx=(uint8_t)word;
-            u->discarded_rx++;
+            uint32_t take=(i+1u==words)?tail:PB_BYTES_PER_WORD;
+            if(!u->discarded_rx&&take)u->first_discarded_rx=(uint8_t)word;
+            u->discarded_rx+=take;
         }
         wr(u,EldenWcnUartSe,GLOBAL_IRQ,0);
         wr(u,EldenWcnUartSe,PB_SE_M_IRQ_CLEAR,0xffffffffu);wr(u,EldenWcnUartSe,PB_SE_S_IRQ_CLEAR,0xffffffffu);

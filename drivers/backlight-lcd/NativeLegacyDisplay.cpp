@@ -1508,6 +1508,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         bool valid,retired,ordered,half;
     };
     static constexpr unsigned kDflipReserved=3;
+    static constexpr unsigned kDflipMaxSuperseded=8;
+    static constexpr uint32_t kDflipFastGpuUs=4000u;
+    static constexpr uint32_t kDflipQlockWaitUs=4000u;
+    static constexpr uint32_t kDflipQlockDrainUs=3500u;
+    static constexpr uint8_t  kDflipQlockStreakThreshold=2u;
     unsigned dflipMode,dflipReservedCount;
     bool dflipOn,dflipArmed,dflipFp16Off,dflipFp16Noted,dfAwait;
     uint64_t dflipReservedPa[kDflipReserved],dflipReservedUsed[kDflipReserved];
@@ -1515,6 +1520,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     uint32_t dflipCopyW,dflipCopyH,dflipCopyStride,dflipCopyFmt;
     DflipFrame dfPending,dfReady;
     DflipCopy dfCopy;
+    // Wave 3 qlock elimination: superseded unflipped direct requests are held here and retired in strict
+    // FIFO order ONLY once the superseding frame latches on DPU (after prior shownSlot has left the pipes).
+    const OriginalLegacySwapRequest *dfPendingSuperseded[kDflipMaxSuperseded];
+    const OriginalLegacySwapRequest *dfReadySuperseded[kDflipMaxSuperseded];
+    uint8_t dfPendingSupersededCount,dfReadySupersededCount,dfQlockStreak;
+    uint64_t dfDrainDeadlineUs,dfSupersededTotal,dfQlockDrains;
     int dflipHeld;   // directSlots index + 1 of the surface the family holds (the last retired swap was a direct frame), 0: none
     uint64_t dflipTicket,dflipClock,dflipStallSince;
     uint32_t dflipFp16Base,dflipStallFrame,dflipOverdueLogged;
@@ -1621,31 +1632,61 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         return pick;
     }
+    static bool dflipQlockDrainEnabled() {
+        unsigned v=1u;
+        if(PE_parse_boot_argn("dflip-qlock-drain",&v,sizeof(v)))return v!=0u;
+        return true;
+    }
+    void dflipResetSuperseded() {
+        for(unsigned i=0;i<kDflipMaxSuperseded;++i){dfPendingSuperseded[i]=nullptr;dfReadySuperseded[i]=nullptr;}
+        dfPendingSupersededCount=0;dfReadySupersededCount=0;dfQlockStreak=0;dfDrainDeadlineUs=0;
+    }
+    bool dflipIsSuperseded(const OriginalLegacySwapRequest *req) const {
+        if(!req)return false;
+        for(unsigned i=0;i<dfPendingSupersededCount;++i)if(dfPendingSuperseded[i]==req)return true;
+        for(unsigned i=0;i<dfReadySupersededCount;++i)if(dfReadySuperseded[i]==req)return true;
+        return false;
+    }
+    bool dflipCanSupersedeReady() const {
+        return dflipQlockDrainEnabled() &&
+               dfReady.valid && !dfReady.retired && dfReady.direct &&
+               !dfCopy.valid && !__atomic_load_n(&displaySleeping,__ATOMIC_ACQUIRE) &&
+               (dfPending.valid || dfDrainDeadlineUs!=0ull) &&
+               dfReadySupersededCount<kDflipMaxSuperseded;
+    }
     // Select the next swap eligible for DirectFlip preparation while preserving strict FIFO order:
-    // if head is already awaiting VSync in dfPending (and dfReady/dfCopy are free), pre-wait on the
-    // next validated swap's GPU fence and stage it into dfReady so it flips on the same VSync latch.
+    // - When dfPending awaits VSync (or dfReady is in a bounded qlock-drain window), pre-wait on the
+    //   next validated swap's GPU fence so a fresher direct frame can supersede an unflipped dfReady
+    //   without touching CTL_FLUSH or releasing shownSlot before latch.
     const OriginalLegacySwapRequest *dflipNextRequest() const {
         const OriginalLegacySwapRequest *head=pendingSwapRequest();
         if(!head || !isValidated(head))return nullptr;
-        const bool headInPending=dfPending.valid && !dfPending.retired && dfPending.request==head;
-        const bool headInReady=dfReady.valid && dfReady.request==head;
-        const bool headInCopy=dfCopy.valid && dfCopy.request==head;
-        if(!headInPending && !headInReady && !headInCopy)return head;
-        if(!headInPending || dfReady.valid || dfCopy.valid)return nullptr;
-        const uint64_t headSeq=validatedSeqFor(head);
+        const OriginalLegacySwapRequest *anchor=nullptr;
+        if(dfReady.valid && !dfReady.retired) {
+            if(!dflipCanSupersedeReady())return nullptr;
+            anchor=dfReady.request;
+        } else if(dfCopy.valid) {
+            return nullptr;
+        } else if(dfPending.valid && !dfPending.retired) {
+            anchor=dfPending.request;
+        } else {
+            return dflipIsSuperseded(head)?nullptr:head;
+        }
+        const uint64_t anchorSeq=anchor?validatedSeqFor(anchor):0ull;
+        if(!anchorSeq)return nullptr;
         const OriginalLegacySwapRequest *best=nullptr;
         uint64_t bestSeq=UINT64_MAX;
         for(unsigned i=0;i<8;++i) {
             const OriginalLegacySwapRequest *cand=validated[i];
-            if(!cand || cand==head)continue;
+            if(!cand || cand==anchor || dflipIsSuperseded(cand))continue;
             const uint64_t seq=validatedSeq[i];
-            if(seq<=headSeq || seq>=bestSeq)continue;
+            if(seq<=anchorSeq || seq>=bestSeq)continue;
             best=cand;bestSeq=seq;
         }
         return best;
     }
     void dflipUpdateTransferred() {
-        transferred=dfCopy.valid || dfReady.valid || (fenceFor!=nullptr);
+        transferred=dfCopy.valid || (fenceFor!=nullptr) || (dfReady.valid && !dflipCanSupersedeReady());
     }
     bool dflipRetire(const OriginalLegacySwapRequest *request,int held,FrameInfoLatch timing={}) {
         if(!request || !isValidated(request) || !retireSwap(request,true,timing))return false;
@@ -1655,9 +1696,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void dflipFlipNow(DflipFrame f) {
         if((mdp[kCtlFlush/4]&0x3) || (mdp[0x15030/4]&1)) {
             // A flush is still pending, or the controller resets after an underrun (Linux waits for both): hold the frame, the latch
-            // poll retries.
+            // poll retries. Keep dfReadySuperseded intact for the retry.
             dfCount(18);
             dfReady=f;
+            dfDrainDeadlineUs=0;
             __atomic_store_n(&dfAwait,true,__ATOMIC_RELEASE);
             latchTimer->setTimeoutUS(latchPollIntervalUs(true));
             return;
@@ -1682,6 +1724,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(f.gpuFenceWaitUs>native_legacy_dflip_pipe[3])native_legacy_dflip_pipe[3]=f.gpuFenceWaitUs;
         native_legacy_dflip_pipe[4]=native_legacy_dflip_pipe[4]+f.queueWaitUs;
         if(f.queueWaitUs>native_legacy_dflip_pipe[5])native_legacy_dflip_pipe[5]=f.queueWaitUs;
+        // Transfer any superseded unflipped requests staged ahead of f into dfPendingSuperseded so they
+        // retire in strict FIFO order only after f latches on DPU and prior shownSlot leaves the pipes.
+        dfPendingSupersededCount=dfReadySupersededCount;
+        for(unsigned i=0;i<kDflipMaxSuperseded;++i) {
+            dfPendingSuperseded[i]=(i<dfPendingSupersededCount)?dfReadySuperseded[i]:nullptr;
+            dfReadySuperseded[i]=nullptr;
+        }
+        dfReadySupersededCount=0;
+        dfDrainDeadlineUs=0;
         dfPending=f;pendingSlot=f.slot;
         if(f.slot>=int(kDirectSlots))dflipReservedUsed[unsigned(f.slot)-kDirectSlots]=++dflipClock;
         if(f.direct){dfCount(1);native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);}
@@ -1694,7 +1745,31 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     void dflipSubmit(DflipFrame f) {
         f.stagedAt=nowUs();
-        if(dfPending.valid || dfReady.valid || __atomic_load_n(&displaySleeping,__ATOMIC_ACQUIRE)) {
+        const bool sleeping=__atomic_load_n(&displaySleeping,__ATOMIC_ACQUIRE);
+        if(!sleeping && !dfPending.valid && dfReady.valid && dfDrainDeadlineUs!=0ull &&
+           dfReady.direct && !dfReady.retired && f.direct && dfReadySupersededCount<kDflipMaxSuperseded) {
+            // Fast frame completed inside the bounded qlock-drain window: supersede stale dfReady
+            // and flip the latest frame immediately for the upcoming VSync (-8.33 ms latency!).
+            if(dfReady.request)dfReadySuperseded[dfReadySupersededCount++]=dfReady.request;
+            ++dfSupersededTotal;
+            dfReady={};
+            dfDrainDeadlineUs=0;
+            dfQlockStreak=0;
+            if(latchTimer)latchTimer->cancelTimeout();
+            dflipFlipNow(f);
+            return;
+        }
+        if(!sleeping && dfPending.valid && dfReady.valid &&
+           dfReady.direct && !dfReady.retired && f.direct && dfReadySupersededCount<kDflipMaxSuperseded) {
+            // Rapid burst while dfPending awaits VSync: coalesce stale unflipped dfReady into the
+            // latest GPU-ready frame; dfReady.request stays queued and retires FIFO upon f's latch.
+            if(dfReady.request)dfReadySuperseded[dfReadySupersededCount++]=dfReady.request;
+            ++dfSupersededTotal;
+            dfReady=f;
+            native_legacy_dflip_pipe[0]=native_legacy_dflip_pipe[0]+1;
+            return;
+        }
+        if(dfPending.valid || dfReady.valid || sleeping) {
             dfReady=f;   // flipped immediately when the pending flush has latched or display wakes
             native_legacy_dflip_pipe[0]=native_legacy_dflip_pipe[0]+1;
         } else {
@@ -1705,19 +1780,31 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void dflipLatchTick() {
         if(__atomic_load_n(&dispHwCollapsed,__ATOMIC_ACQUIRE)) {
             __atomic_store_n(&dfAwait,false,__ATOMIC_RELEASE);
+            dfDrainDeadlineUs=0;
             if(latchTimer)latchTimer->cancelTimeout();
             return;
         }
         if(!dfPending.valid) {
             __atomic_store_n(&dfAwait,false,__ATOMIC_RELEASE);
+            const bool sleeping=__atomic_load_n(&displaySleeping,__ATOMIC_ACQUIRE);
+            if(dfDrainDeadlineUs!=0ull) {
+                const uint64_t nowU=nowUs();
+                if(!sleeping && nowU<dfDrainDeadlineUs) {
+                    const uint64_t rem=dfDrainDeadlineUs-nowU;
+                    if(latchTimer)latchTimer->setTimeoutUS(uint32_t(rem>kDflipQlockDrainUs?kDflipQlockDrainUs:rem));
+                    return;
+                }
+                dfDrainDeadlineUs=0;
+                dfQlockStreak=0;
+            }
             if(latchTimer)latchTimer->cancelTimeout();
-            if(dfReady.valid && !__atomic_load_n(&displaySleeping,__ATOMIC_ACQUIRE)) {
+            if(dfReady.valid && !sleeping) {
                 const DflipFrame n=dfReady;dfReady={};
                 native_legacy_dflip_pipe[1]=native_legacy_dflip_pipe[1]+1;
                 dflipFlipNow(n);
             }
             dflipUpdateTransferred();
-            if(!transferred && !__atomic_load_n(&displaySleeping,__ATOMIC_ACQUIRE))kickSwapQueue();
+            if(!transferred && !sleeping)kickSwapQueue();
             return;
         }
         const uint64_t now=mach_absolute_time();
@@ -1767,6 +1854,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         stat(10);
         const DflipFrame done=dfPending;dfPending={};
+        if(done.direct && done.gpuFenceWaitUs<=kDflipFastGpuUs && done.queueWaitUs>=kDflipQlockWaitUs) {
+            if(dfQlockStreak<255u)++dfQlockStreak;
+        } else {
+            dfQlockStreak=0u;
+        }
         if(done.request)note(5,shownSlot,done.request);
         if(native_legacy_swap_ring) {
             const uint32_t n=native_legacy_swap_count;volatile uint64_t *row=native_legacy_swap_ring[n&4095];
@@ -1785,14 +1877,36 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 IOLog("ELDEN-DFLIP: FP16 fetch off after %u underruns; RGhA frames take the copy\n",underruns);
             }
         }
+        // Prior shownSlot has now left the DPU pipes: safely retire any superseded unflipped requests
+        // ahead of done.request in strict FIFO order before retiring done.request itself.
+        for(unsigned i=0;i<dfPendingSupersededCount;++i) {
+            const OriginalLegacySwapRequest *sup=dfPendingSuperseded[i];
+            dfPendingSuperseded[i]=nullptr;
+            if(sup)(void)dflipRetire(sup,0,timing);
+        }
+        dfPendingSupersededCount=0;
         if(done.request && !done.retired) {
             if(!done.direct)dfCount(15);
             (void)dflipRetire(done.request,done.direct?done.slot+1:0,timing);
         }
         if(dfReady.valid && !__atomic_load_n(&displaySleeping,__ATOMIC_ACQUIRE)) {
-            const DflipFrame n=dfReady;dfReady={};
-            native_legacy_dflip_pipe[1]=native_legacy_dflip_pipe[1]+1;
-            dflipFlipNow(n);
+            const bool wantQlockDrain=dflipQlockDrainEnabled() &&
+                dfQlockStreak>=kDflipQlockStreakThreshold &&
+                dfReady.direct && !dfReady.retired && !dfCopy.valid &&
+                dfReady.gpuFenceWaitUs<=kDflipFastGpuUs &&
+                dfReadySupersededCount<kDflipMaxSuperseded;
+            if(wantQlockDrain) {
+                // Stuck in 2-deep queue-lock with fast (<4 ms) GPU: hold dfReady for up to 3.5 ms
+                // (still leaving 4.83 ms before next 120 Hz VSync) so a freshly arriving fast frame
+                // can supersede stale dfReady and collapse back to 1-deep (~7.3 ms) latency.
+                dfDrainDeadlineUs=nowUs()+kDflipQlockDrainUs;
+                ++dfQlockDrains;
+                if(latchTimer)latchTimer->setTimeoutUS(kDflipQlockDrainUs);
+            } else {
+                const DflipFrame n=dfReady;dfReady={};
+                native_legacy_dflip_pipe[1]=native_legacy_dflip_pipe[1]+1;
+                dflipFlipNow(n);
+            }
         }
         dflipUpdateTransferred();
         if(transferred && !dfPending.valid && !dfReady.valid && !dfCopy.valid && fenceFor &&
@@ -1930,8 +2044,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // One swap: flip the compositor's surface itself when the pipes can fetch it, else copy it into a reserved slot.
     void dflipKick(const OriginalLegacySwapRequest *request,OSObject *surface,IOMemoryDescriptor *memory,uint32_t srcW,uint32_t srcH,
                    uint64_t stride,uint64_t allocation,bool half,uint32_t offerFmt) {
+        const bool superseding=dflipCanSupersedeReady() && dfReady.request!=request;
         // A frame of this swap is already being copied or waits for the flush: a repeated kick changes nothing.
-        if(dfCopy.valid || dfReady.valid || (dfPending.valid && dfPending.request==request && !dfPending.retired)){transferred=true;return;}
+        if(dfCopy.valid || (dfReady.valid && !superseding) || (dfPending.valid && dfPending.request==request && !dfPending.retired)){transferred=true;return;}
         const uint32_t preKickWaitUs=noteKickStart(request);
         const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
         uint32_t fmt=0,unpack=0,bpp=4;
@@ -1943,6 +2058,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!reason && (stride<uint64_t(srcW)*bpp || (stride&15) || stride>0xffffu))reason=5;
         const uint64_t maxDirectBytes=boardDpu?(64ull<<20):(32ull<<20);
         if(!reason && (allocation>maxDirectBytes || memory->getLength()>maxDirectBytes))reason=6;
+        // Only direct-flippable frames may supersede an unflipped dfReady; copy-fallback frames wait in FIFO.
+        if(superseding && reason){transferred=true;return;}
         if(!reason) {
             if(!gpuWrote(request)){transferred=true;return;}   // the fence IRQ/poll kicks again
             const int slot=directSlot(surface,memory);
@@ -1971,6 +2088,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 }
                 return;
             }
+            if(superseding){transferred=true;return;}
             reason=6;
         }
         // The copy also waits for the validated fence: GPU queue order alone did not keep a copy behind the render it reads
@@ -2841,7 +2959,7 @@ public:
         transferred=false;for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedKickAt[i]=0;validatedSeq[i]=0;validatedFence[i]=0;validatedFenceValid[i]=0;}gpuRequest=nullptr;gpuRetired=false;
         directToBoot();latchRequest=nullptr;pendingSlot=-1;
         __atomic_store_n(&dfAwait,false,__ATOMIC_RELEASE);
-        dfPending={};dfReady={};dfCopy={};dflipOn=false;
+        dfPending={};dfReady={};dfCopy={};dflipResetSuperseded();dflipOn=false;
         fenceFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;
         __atomic_store_n(&fenceWaiting,0u,__ATOMIC_RELEASE);
         if(fenceIrqRegistered && &adreno830_register_display_fence_hook){adreno830_register_display_fence_hook(nullptr);fenceIrqRegistered=false;}
@@ -3325,6 +3443,7 @@ public:
             // theirs retires again, and a frame not flipped yet is dropped. A copy still writing keeps its slot until it reports.
             dfPending.request=nullptr;dfPending.retired=true;
             dfReady={};
+            dflipResetSuperseded();
             if(dfCopy.valid){dfCopy.request=nullptr;dfCopy.retired=true;}
             transferred=dfCopy.valid;
         }

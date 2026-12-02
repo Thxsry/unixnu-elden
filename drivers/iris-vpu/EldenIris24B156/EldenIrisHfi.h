@@ -58,6 +58,8 @@ typedef struct EldenIrisSubcrParams {
     uint32_t level;
     uint32_t tier;
     uint32_t color_info;
+    uint32_t film_grain;
+    uint32_t super_block;
 } EldenIrisSubcrParams;
 
 #define ELDEN_IRIS_MSG_MAX_BUFS 16u
@@ -94,12 +96,39 @@ typedef struct EldenIrisVpuBufSizes {
     uint32_t non_comv;
     uint32_t line;
     uint32_t persist;
+    uint32_t partial;
     uint32_t dpb;
+    uint32_t dpb_10bit;
     uint32_t nv12_stride;
     uint32_t nv12_scan_y;
     uint32_t nv12_scan_uv;
     uint32_t nv12_size;
+    uint32_t p010_stride;
+    uint32_t p010_pixel_stride;
+    uint32_t p010_scan_y;
+    uint32_t p010_scan_uv;
+    uint32_t p010_size;
 } EldenIrisVpuBufSizes;
+
+typedef enum EldenIrisPscAction {
+    ELDEN_IRIS_PSC_REJECT_DIMS     = -22,
+    ELDEN_IRIS_PSC_REJECT_BITDEPTH = -95,
+    ELDEN_IRIS_PSC_FIRST_START     = 1,
+    ELDEN_IRIS_PSC_RESUME_ONLY     = 2,
+    ELDEN_IRIS_PSC_RECONFIG        = 3,
+} EldenIrisPscAction;
+
+typedef struct EldenIrisPscPlan {
+    EldenIrisPscAction action;
+    uint32_t coded_w;
+    uint32_t coded_h;
+    uint32_t disp_w;
+    uint32_t disp_h;
+    uint32_t fw_min;
+    uint32_t dpb_count;
+    uint8_t  is_10bit;
+    uint8_t  notify_dpba;
+} EldenIrisPscPlan;
 
 /* Initialize QTBL (456 B header + 3 x 1 MiB rings) and SFR header word (0x1000) inside uc_va. */
 int elden_iris_hfi_init(EldenIrisHfi *hfi, uint8_t *uc_va, uint32_t uc_iova,
@@ -146,9 +175,34 @@ void elden_iris_hfi_parse_msg(const void *msg_buf, uint32_t msg_bytes, EldenIris
 void elden_iris_hfi_parse_sess_msg(const void *msg_buf, uint32_t msg_bytes,
                                    EldenIrisSubcrParams *subcr, EldenIrisSessEvents *ev);
 
-/* Compute exact SM8750 VPU35 (num_vpp_pipes=4, split-mode OPB NV12 + QC08C DPB) buffer sizes. */
+/* Compute exact SM8750 VPU35 (num_vpp_pipes=4, split-mode OPB NV12/P010 + QC08C/QC10C DPB) buffer sizes.
+ * elden_iris_vpu35_buf_sizes defaults to 8-bit, non-DRAP (backwards compatible). */
 void elden_iris_vpu35_buf_sizes(uint32_t hfi_codec, uint32_t width, uint32_t height,
                                 uint32_t fw_min_count, EldenIrisVpuBufSizes *out);
+void elden_iris_vpu35_buf_sizes_ex(uint32_t hfi_codec, uint32_t width, uint32_t height,
+                                   uint32_t fw_min_count, int is_10bit, int drap_enabled,
+                                   EldenIrisVpuBufSizes *out);
+
+/* Validate Iris VPU35 landscape & portrait 4K dimensions (w,h in [64..4096], w*h <= 4096*2304). */
+int elden_iris_dims_valid(uint32_t width, uint32_t height);
+
+/* Check whether a 2-plane IOSurface matches Iris linear NV12 (8-bit) or P010 (10-bit) zero-copy
+ * alignment and ELDEN_IRIS_OUT_SLOT_SIZE (32 MiB) constraints. Returns 1 on match, 0 otherwise. */
+int elden_iris_surface_matches_zc(uint32_t planes, uint64_t p0_offset, uint64_t p0_stride,
+                                  uint64_t p1_offset, uint64_t p1_stride, uint64_t total_bytes,
+                                  uint32_t width, uint32_t height, int is_10bit,
+                                  uint32_t *out_stride, uint32_t *out_pixel_stride,
+                                  uint32_t *out_scan_y, uint32_t *out_size);
+
+/* Compute the PSC / mid-stream ABR transition plan from subscribed firmware parameters.
+ * Returns plan->action (positive enum on accept, negative errno on reject). */
+int elden_iris_psc_plan(uint32_t hfi_codec, const EldenIrisSubcrParams *sp,
+                        uint32_t init_w, uint32_t init_h,
+                        uint32_t cur_coded_w, uint32_t cur_coded_h,
+                        uint32_t cur_disp_w, uint32_t cur_disp_h,
+                        int cur_is_10bit, uint32_t cur_fw_min, uint32_t cur_dpb_count,
+                        int output_started, uint32_t max_dpb_slots,
+                        EldenIrisPscPlan *plan);
 
 /* Parse ISO BMFF 'avcC' or 'hvcC' record into Annex-B extradata + nal_len_size (1..4).
  * Returns Annex-B bytes written (>0), or 0 on malformed/overflow. */
@@ -157,10 +211,27 @@ uint32_t elden_iris_parse_avcc(const uint8_t *avcc, uint32_t len,
 uint32_t elden_iris_parse_hvcc(const uint8_t *hvcc, uint32_t len,
                                uint8_t *out_annexb, uint32_t cap, uint8_t *out_nal_len_size);
 
-/* Convert length-prefixed AVCC/HVCC sample into Annex-B (00 00 00 01 prefixed).
- * If prepend_extradata != 0 (or if an IDR/IRAP NAL is seen and prepend_on_idr != 0),
- * prepends extradata[0..extradata_len-1] before the sample NALUs.
- * Sets *out_is_idr if an IDR/IRAP slice NAL was observed. Returns bytes written or 0 on error. */
+/* Inspect ISO BMFF 'hvcC' record to determine bit depth (8, 10, or 12 for >10-bit). */
+uint8_t elden_iris_hvcc_bit_depth(const uint8_t *hvcc, uint32_t len);
+
+/* Check whether an 'hvcC' configuration is hardware-supported by SM8750 Iris VPU35
+ * (4:2:0 chroma, 8-bit Main or 10-bit Main10; rejects 12-bit and 4:2:2/4:4:4 cleanly). */
+int elden_iris_hvcc_is_supported(const uint8_t *hvcc, uint32_t len, uint8_t *out_bit_depth);
+
+/* Parse ISO BMFF 'vpcC' (FullBox v1 or raw 8-byte payload) -> profile (0..3) and bit depth (8/10/12).
+ * Returns 1 on success, 0 on malformed/unsupported. */
+int elden_iris_parse_vpcc(const uint8_t *vpcc, uint32_t len,
+                          uint8_t *out_profile, uint8_t *out_bit_depth);
+
+/* Parse ISO BMFF 'av1C' record -> profile, bit depth (8/10/12), and optional configOBUs.
+ * Returns 1 on success, 0 on malformed/unsupported. */
+int elden_iris_parse_av1c(const uint8_t *av1c, uint32_t len,
+                          uint8_t *out_profile, uint8_t *out_bit_depth,
+                          uint8_t *out_config_obus, uint32_t cap, uint32_t *out_obu_len);
+
+/* Convert length-prefixed AVCC/HVCC sample into Annex-B (00 00 00 01 prefixed), or pass raw
+ * VP9 frame / AV1 OBU payloads straight through (optionally prepending AV1 configOBUs).
+ * Sets *out_is_idr if an IDR/IRAP/keyframe was observed. Returns bytes written or 0 on error. */
 uint32_t elden_iris_nalu_to_annexb(uint32_t hfi_codec, uint8_t nal_len_size,
                                    const uint8_t *src, uint32_t src_len,
                                    const uint8_t *extradata, uint32_t extradata_len,

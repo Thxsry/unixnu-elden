@@ -88,6 +88,10 @@ int elden_cam_ring_reset(EldenCamRing *ring, bool keep_stats)
     ring->user_in_use_count = 0u;
     ring->free_count = ELDEN_CAM_RING_SLOTS;
     ring->drop_flag_pending = false;
+    ring->last_sof_ns = 0ULL;
+    ring->last_eof_ns = 0ULL;
+    ring->last_sequence = 0u;
+    ring->has_completed_frame = false;
 
     for (uint32_t i = 0u; i < ELDEN_CAM_RING_SLOTS; ++i) {
         ring->slot_state[i] = ELDEN_CAM_SLOT_FREE;
@@ -103,6 +107,9 @@ int elden_cam_ring_reset(EldenCamRing *ring, bool keep_stats)
         ring->frames_error = 0ULL;
         ring->overflow_recoveries = 0ULL;
         ring->next_frame_id = 1ULL;
+        ring->pts_clamps = 0ULL;
+        ring->seq_gaps = 0ULL;
+        ring->max_frame_interval_ns = 0ULL;
         ring->hdr->produce_seq = 0ULL;
         ring->hdr->consume_seq = 0ULL;
         ring->hdr->drops_overrun = 0ULL;
@@ -192,6 +199,32 @@ int elden_cam_ring_on_hw_complete(EldenCamRing *ring, uint32_t slot_idx,
         flags |= ELDEN_CAM_FRAME_FLAG_DROPPED_PRIOR | ELDEN_CAM_FRAME_FLAG_DISCONTINUITY;
         ring->drop_flag_pending = false;
     }
+
+    /* R40 Track 3D: Guarantee strictly monotonic SOF/EOF timestamps and flag sequence gaps
+     * so continuous 30fps video recording never sees regressed PTS or silent drops. */
+    if (ring->has_completed_frame) {
+        if (sof_host_ns <= ring->last_sof_ns) {
+            sof_host_ns = ring->last_sof_ns + 1000000ULL; /* +1 ms minimum monotonic increment */
+            ring->pts_clamps++;
+        }
+        const uint64_t interval_ns = sof_host_ns - ring->last_sof_ns;
+        if (interval_ns > ring->max_frame_interval_ns) {
+            ring->max_frame_interval_ns = interval_ns;
+        }
+        if (sequence > ring->last_sequence + 1u) {
+            flags |= ELDEN_CAM_FRAME_FLAG_DROPPED_PRIOR | ELDEN_CAM_FRAME_FLAG_DISCONTINUITY;
+            ring->seq_gaps++;
+        }
+    }
+    if (eof_host_ns < sof_host_ns) {
+        eof_host_ns = sof_host_ns;
+        ring->pts_clamps++;
+    }
+    ring->last_sof_ns = sof_host_ns;
+    ring->last_eof_ns = eof_host_ns;
+    ring->last_sequence = sequence;
+    ring->has_completed_frame = true;
+
     if (flags & ELDEN_CAM_FRAME_FLAG_ERROR) {
         ring->frames_error++;
         __atomic_store_n(&ring->hdr->error_frames, ring->frames_error, __ATOMIC_RELEASE);
@@ -277,4 +310,15 @@ void elden_cam_ring_get_stats(const EldenCamRing *ring, uint64_t sof_count, uint
     out->ready_count            = ring->ready_count;
     out->user_in_use_count      = ring->user_in_use_count;
     out->free_count             = ring->free_count;
+}
+
+void elden_cam_ring_get_timing_stats(const EldenCamRing *ring,
+                                     uint64_t *pts_clamps_out,
+                                     uint64_t *seq_gaps_out,
+                                     uint64_t *max_interval_ns_out)
+{
+    if (!ring) return;
+    if (pts_clamps_out) *pts_clamps_out = ring->pts_clamps;
+    if (seq_gaps_out) *seq_gaps_out = ring->seq_gaps;
+    if (max_interval_ns_out) *max_interval_ns_out = ring->max_frame_interval_ns;
 }

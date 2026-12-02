@@ -81,6 +81,8 @@ extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(voi
 extern IOReturn armcpu_spi_share(uint32_t intid, void (*handler)(void *), void *ctx) __attribute__((weak_import));
 extern IOReturn armcpu_spi_mask(uint32_t intid, bool mask) __attribute__((weak_import));
 extern void nw_wifi_pm_config(uint32_t wow_flags, uint32_t extra_events, uint32_t pat_mask);
+extern void elden_pm_extend_dark_wake(uint32_t ms) __attribute__((weak_import));
+extern void elden_pm_narrow_dark_wake(uint32_t ms) __attribute__((weak_import));
 extern volatile uint32_t pagani_screen_state __attribute__((weak_import));
 __attribute__((weak)) volatile uint32_t sm8750_aoss_qmp_owner;
 __attribute__((weak)) volatile uint32_t sm8750_gcc_vote_owner;
@@ -240,12 +242,17 @@ struct WifiPlatform {
     uint32_t pmSuspendCount = 0u, pmResumeCount = 0u;
     uint32_t epPmCap = 0u;
     bool pcieGlobalAttached = false, pcieWakeGpioAttached = false;
+    bool pcieClkreqAttached = false, pcieWakePinAttached = false;
     volatile uint32_t pcieGlobalIrqCount = 0u, pcieGlobalStorm = 0u;
     volatile uint32_t lastGlobalParf = 0u, lastGlobalRtsta = 0u;
     volatile uint32_t g104IrqCount = 0u;
-    uint32_t pmWowFlags = 0x2u, pmWowExtraEv = 0u, pmWowPatMask = 0x7u;
-    volatile uint32_t pmD3Enabled = 0u;
-    volatile uint32_t pmD3DelayMs = 0u;
+    volatile uint32_t g103WakeIrqCount = 0u, g104WakeIrqCount = 0u;
+    volatile uint32_t g103BusyAtSleep = 0u, g103ArmedInSleep = 0u, g104ArmedInSleep = 0u;
+    volatile uint32_t lastWowReason = 0u;
+    volatile uint32_t wowPageFaultCount = 0u;
+    uint32_t pmWowFlags = 0x2u, pmWowExtraEv = 0u, pmWowPatMask = 0x6u;
+    volatile uint32_t pmD3Enabled = 1u;
+    volatile uint32_t pmD3DelayMs = 20u;
     uint32_t parfMaskSaved = 0u;
     bool epInD3hot = false;
     uint32_t pmSavedFloor = 1u;
@@ -1085,6 +1092,24 @@ void pcieWakeGpioIsr(void *ctx)
     }
 }
 
+/* Round 39: PDC Pin 131 -> GIC SPI 718 = INTID 750 (GPIO 103 PCIE0_CLKREQ#, PDC falling -> GIC rising edge). */
+void pcieClkreqWakeIsr(void *ctx)
+{
+    auto *p = static_cast<WifiPlatform *>(ctx);
+    if (!p) return;
+    __atomic_add_fetch(&p->g103WakeIrqCount, 1u, __ATOMIC_RELAXED);
+    msiWakeCb(p);
+}
+
+/* Round 39: PDC Pin 132 -> GIC SPI 719 = INTID 751 (GPIO 104 PCIE0_WAKE#, PDC falling -> GIC rising edge). */
+void pcieWakePinIsr(void *ctx)
+{
+    auto *p = static_cast<WifiPlatform *>(ctx);
+    if (!p) return;
+    __atomic_add_fetch(&p->g104WakeIrqCount, 1u, __ATOMIC_RELAXED);
+    msiWakeCb(p);
+}
+
 uint32_t findPcieStdCap(const MmioWin &win, uint8_t wantId)
 {
     uint32_t cap = 0;
@@ -1123,61 +1148,47 @@ void preparePciePmeBeforeSuspend(WifiPlatform *p)
     }
 }
 
-void armPciePmeAndWake(WifiPlatform *p, bool enable)
+void disarmPciePmeAndWake(WifiPlatform *p)
 {
     if (!p || !p->endpointConfirmed) return;
     const uint32_t rcCapOff = p->pcieRoot.root_pcie_cap ? p->pcieRoot.root_pcie_cap : 0x70u;
     if (!p->epPmCap) p->epPmCap = findPcieStdCap(p->pcieWin[EldenPcieConfig], 0x01u);
 
     uint32_t epPmcsr = 0, rcRtSta = 0;
-    if (enable) {
-        /* Phase B (AFTER MHI M3 & D3hot entry, right before IOCPUSleepKernel): clear any stale
-         * Root Port PME_Status + PARF BIT(16) and unmask BIT(16) + INTID 172 + GPIO 104. */
-        if (p->pcieWin[EldenPcieDbi].va) {
-            (void)p->pcieWin[EldenPcieDbi].wr32Checked(rcCapOff + 0x20u, 0x00010000u);
+    uint32_t g103In = 9u, g103Cfg = 0u, g104In = 9u, g104St = 0u, parfSt = 0u, parfMsk = 0u;
+    if (p->pciePinsWin.va) {
+        g103In = p->pciePinsWin.rd32(0x1004u) & 1u;
+        g103Cfg = p->pciePinsWin.rd32(0x1008u);
+        /* Respect hw/pcie/Pins.h:21,36: NEVER set BIT(0) or touch GPIO 103 CTL; only clear BIT(7). */
+        if (g103Cfg & ((1u << 7) | 1u)) {
+            p->pciePinsWin.wr32(0x1008u, g103Cfg & ~((1u << 7) | 1u));
         }
-        if (p->pcieWin[EldenPcieParf].va) {
-            p->pcieWin[EldenPcieParf].wr32(0x228u, 0x003fffffu);
-            const uint32_t curMsk = p->pcieWin[EldenPcieParf].rd32(0x22cu);
-            if (!p->parfMaskSaved) p->parfMaskSaved = curMsk & ~0x00010000u;
-            /* Unmask ONLY BIT(16) (PM_PME -> GIC SPI 140 = INTID 172), keeping bits 22..30 MSI intact. */
-            p->pcieWin[EldenPcieParf].wr32(0x22cu, curMsk | 0x00010000u);
-        }
-        if (p->pcieGlobalAttached && armcpu_spi_mask) {
-            __atomic_store_n(&p->pcieGlobalStorm, 0u, __ATOMIC_RELEASE);
-            (void)armcpu_spi_mask(172u, false);
-        }
-        if (p->pciePinsWin.va && p->pcieWakeGpioAttached) {
-            /* Arm GPIO 104 (PCIE0_WAKE#) falling-edge IRQ routed to APSS TLMM summary (INTID 240). */
-            p->pciePinsWin.wr32(0x200cu, 0u);
-            p->pciePinsWin.wr32(0x2008u, 0x31bu);
-        }
-    } else {
-        uint32_t g104In = 0, g104St = 0, parfSt = 0, parfMsk = 0;
-        if (p->pciePinsWin.va) {
-            g104In = p->pciePinsWin.rd32(0x2004u) & 1u;
-            g104St = p->pciePinsWin.rd32(0x200cu) & 1u;
-            p->pciePinsWin.wr32(0x2008u, 0x31au); /* keep raw latch off GIC while awake */
-            p->pciePinsWin.wr32(0x200cu, 0u);
-        }
-        if (p->pcieWin[EldenPcieDbi].va) (void)p->pcieWin[EldenPcieDbi].rd32Checked(rcCapOff + 0x20u, &rcRtSta);
-        if (p->pcieWin[EldenPcieParf].va) {
-            parfSt = p->pcieWin[EldenPcieParf].rd32(0x224u);
-            parfMsk = p->pcieWin[EldenPcieParf].rd32(0x22cu);
-            /* Re-mask BIT(16) while awake (keep bits 22..30 MSI intact) and clear stale BIT(16). */
-            if (parfMsk & 0x00010000u)
-                p->pcieWin[EldenPcieParf].wr32(0x22cu, parfMsk & ~0x00010000u);
-            if (parfSt & 0x00010000u)
-                p->pcieWin[EldenPcieParf].wr32(0x228u, 0x00010000u);
-        }
-        if (p->epPmCap) (void)p->pcieWin[EldenPcieConfig].rd32Checked(p->epPmCap + 4u, &epPmcsr);
-        if (rcRtSta & 0x00010000u) (void)p->pcieWin[EldenPcieDbi].wr32Checked(rcCapOff + 0x20u, 0x00010000u);
-        if (p->epPmCap && (epPmcsr & 0x8000u)) (void)p->pcieWin[EldenPcieConfig].wr32Checked(p->epPmCap + 4u, epPmcsr);
-        printf("ELDEN-WIFI-WAKE: ep_pmcsr=%04x rc_rtsta=%08x parf=%08x(m=%08x) g104=(in=%u,st=%u,irq=%u) glbl=%u(st=%u,p=%08x,r=%08x) msi=%u\n",
-               epPmcsr & 0xffffu, rcRtSta, parfSt, parfMsk, g104In, g104St, p->g104IrqCount,
-               p->pcieGlobalIrqCount, p->pcieGlobalStorm, p->lastGlobalParf, p->lastGlobalRtsta,
-               p->pcieMsi.irq_count);
+        g104In = p->pciePinsWin.rd32(0x2004u) & 1u;
+        g104St = p->pciePinsWin.rd32(0x200cu) & 1u;
+        p->pciePinsWin.wr32(0x2008u, 0x31au); /* BIT(7)=0, BIT(0)=0 while awake */
+        p->pciePinsWin.wr32(0x200cu, 0u);
     }
+    __atomic_store_n(&p->g103ArmedInSleep, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->g104ArmedInSleep, 0u, __ATOMIC_RELEASE);
+    if (p->pcieWin[EldenPcieDbi].va) (void)p->pcieWin[EldenPcieDbi].rd32Checked(rcCapOff + 0x20u, &rcRtSta);
+    if (p->pcieWin[EldenPcieParf].va) {
+        parfSt = p->pcieWin[EldenPcieParf].rd32(0x224u);
+        parfMsk = p->pcieWin[EldenPcieParf].rd32(0x22cu);
+        /* Re-mask BIT(16) while awake (keep bits 22..30 MSI intact) and clear stale BIT(16). */
+        if (parfMsk & 0x00010000u)
+            p->pcieWin[EldenPcieParf].wr32(0x22cu, parfMsk & ~0x00010000u);
+        if (parfSt & 0x00010000u)
+            p->pcieWin[EldenPcieParf].wr32(0x228u, 0x00010000u);
+    }
+    if (p->epPmCap) (void)p->pcieWin[EldenPcieConfig].rd32Checked(p->epPmCap + 4u, &epPmcsr);
+    if (rcRtSta & 0x00010000u) (void)p->pcieWin[EldenPcieDbi].wr32Checked(rcCapOff + 0x20u, 0x00010000u);
+    if (p->epPmCap && (epPmcsr & 0x8000u)) (void)p->pcieWin[EldenPcieConfig].wr32Checked(p->epPmCap + 4u, epPmcsr);
+    printf("ELDEN-WIFI-WAKE: ep_pmcsr=%04x rc_rtsta=%08x parf=%08x(m=%08x) g103=(in=%u,cfg=%03x,irq=%u,busy=%u) g104=(in=%u,st=%u,irq=%u,pdc=%u) glbl=%u(st=%u,p=%08x,r=%08x) msi=%u\n",
+           epPmcsr & 0xffffu, rcRtSta, parfSt, parfMsk,
+           g103In, g103Cfg & 0xfffu, p->g103WakeIrqCount, p->g103BusyAtSleep,
+           g104In, g104St, p->g104IrqCount, p->g104WakeIrqCount,
+           p->pcieGlobalIrqCount, p->pcieGlobalStorm, p->lastGlobalParf, p->lastGlobalRtsta,
+           p->pcieMsi.irq_count);
 }
 
 /* ---------------- SMMU Callbacks ---------------- */
@@ -1894,7 +1905,7 @@ void runPhase2(WifiPlatform *p, unsigned mode)
         p->wifiPmMask = wifiPm;
         uint32_t awdlProbe = 0u;
         PE_parse_boot_argn("awdl-probe", &awdlProbe, sizeof(awdlProbe));
-        nw_wifi_awdl_probe_set(awdlProbe ? 1 : 0);
+        nw_wifi_awdl_probe_set(awdlProbe >= 2u ? NW_AWDL_CMD_ALWAYS_ON : (awdlProbe ? 1 : 0));
 
         bool scanTriggered = false, apsLogged = false, firstTickDiag = false;
         bool lastScreenOff = false;
@@ -1969,15 +1980,20 @@ void runPhase2(WifiPlatform *p, unsigned mode)
                                        preRt, postRt, preParf, postParf, p->pcieGlobalIrqCount);
                             }
                         }
-                        /* Round 24G: Unmask PARF BIT(16) + INTID 172 AFTER MHI M3 & D3hot entry so pre-sleep
-                         * stray frames during d3delay never one-shot disarm PME before sleepBootWait starts. */
-                        armPciePmeAndWake(p, true);
+                        /* Round 39: Do NOT unmask PARF BIT(16) or TLMM wake bits here while IRQs are still
+                         * enabled (prevents pre-sleep one-shot disarm race). Only ensure GIC SPI 172 is
+                         * unmasked at GICD so armcpu_sleep_keep() retains it; elden_wifi_s2idle_arm_irq(1)
+                         * arms PARF BIT(16) and GPIO 103/104 BIT(7) atomically with DAIF=0xf inside prepare(). */
+                        if (p->pcieGlobalAttached && armcpu_spi_mask) {
+                            __atomic_store_n(&p->pcieGlobalStorm, 0u, __ATOMIC_RELEASE);
+                            (void)armcpu_spi_mask(172u, false);
+                        }
                         /* Drop active PCIe0 interconnect floor (SN4=0, SH1=0) while in M3/D3hot. */
                         p->pmSavedFloor = p->pcieFloorCur;
                         if (p->pcieFloorCur != 0u) (void)setPcieRpmhFloor(p, 0u);
                         __atomic_store_n(&p->pmSleepState, 1u, __ATOMIC_RELEASE);
                     } else {
-                        armPciePmeAndWake(p, false);
+                        disarmPciePmeAndWake(p);
                         nw_wifi_awdl_probe_set(NW_AWDL_CMD_PM_RESUME);
                         __atomic_store_n(&p->pmSleepState, 0u, __ATOMIC_RELEASE);
                     }
@@ -2018,7 +2034,15 @@ void runPhase2(WifiPlatform *p, unsigned mode)
                     syncScreenOff(screenOffNow, true);
                     rtPoll();
                     const int rRc = nw_wifi_pm_resume();
-                    armPciePmeAndWake(p, false);
+                    const uint32_t wowReason = nw_wifi_last_wow_reason();
+                    __atomic_store_n(&p->lastWowReason, wowReason, __ATOMIC_RELEASE);
+                    if (wowReason == 58u) { /* WOW_REASON_PAGE_FAULT: narrow 10s tentative hold to 1.5s */
+                        __atomic_add_fetch(&p->wowPageFaultCount, 1u, __ATOMIC_RELAXED);
+                        if (elden_pm_narrow_dark_wake) elden_pm_narrow_dark_wake(1500u);
+                    } else if (wowReason != 0u) {
+                        if (elden_pm_extend_dark_wake) elden_pm_extend_dark_wake(10000u);
+                    }
+                    disarmPciePmeAndWake(p);
                     rtPoll();
                     __atomic_store_n(&p->pmSleepRc, rRc, __ATOMIC_RELEASE);
                     if (rRc == 0) p->pmResumeCount++;
@@ -2029,8 +2053,10 @@ void runPhase2(WifiPlatform *p, unsigned mode)
                     (void)p->pcieWin[EldenPcieDbi].rd32Checked(0x728u, &dbg0);
                     char pmStats[96] = {};
                     nw_wifi_pm_stats(pmStats, sizeof(pmStats));
-                    printf("ELDEN-WIFI-PM: sys_resume rc=%d ms=%llu ltssm=%02x %s\n",
-                           rRc, (unsigned long long)(rtNowMs() - t0), dbg0 & 0x3fu, pmStats);
+                    printf("ELDEN-WIFI-PM: sys_resume rc=%d ms=%llu wow=%u pf=%u ltssm=%02x g103_irq=%u g104_pdc=%u g103_busy=%u %s\n",
+                           rRc, (unsigned long long)(rtNowMs() - t0), wowReason,
+                           __atomic_load_n(&p->wowPageFaultCount, __ATOMIC_RELAXED), dbg0 & 0x3fu,
+                           p->g103WakeIrqCount, p->g104WakeIrqCount, p->g103BusyAtSleep, pmStats);
                 }
                 if (__atomic_load_n(&p->pmSleepState, __ATOMIC_ACQUIRE) != 0u) {
                     rtMsiWait(p, 500u);
@@ -2388,6 +2414,12 @@ void runPhase1(unsigned mode)
             if (armcpu_spi_attach) {
                 IOReturn grc = armcpu_spi_attach(172u, false, pcieGlobalIsr, p, nullptr, nullptr);
                 p->pcieGlobalAttached = (grc == kIOReturnSuccess);
+                /* Round 39: Attach PDC Range 3 wake SPIs (750 = PDC 131 / GPIO 103 CLKREQ#,
+                 * 751 = PDC 132 / GPIO 104 WAKE#; PDC inverts falling-edge -> GIC rising-edge). */
+                IOReturn crc = armcpu_spi_attach(750u, true, pcieClkreqWakeIsr, p, nullptr, nullptr);
+                p->pcieClkreqAttached = (crc == kIOReturnSuccess);
+                IOReturn wrc2 = armcpu_spi_attach(751u, true, pcieWakePinIsr, p, nullptr, nullptr);
+                p->pcieWakePinAttached = (wrc2 == kIOReturnSuccess);
             }
             if (armcpu_spi_share && p->pciePinsWin.va) {
                 p->pciePinsWin.wr32(0x2008u, 0x31au);
@@ -2396,8 +2428,9 @@ void runPhase1(unsigned mode)
                 p->pcieWakeGpioAttached = (wrc == kIOReturnSuccess);
             }
             p->epPmCap = findPcieStdCap(p->pcieWin[EldenPcieConfig], 0x01u);
-            printf("ELDEN-WIFI-P1: wake_irqs glbl172=%u g104_240=%u ep_pmcap=0x%x parf_init=(st=%08x,msk=%08x)\n",
-                   p->pcieGlobalAttached ? 1u : 0u, p->pcieWakeGpioAttached ? 1u : 0u,
+            printf("ELDEN-WIFI-P1: wake_irqs glbl172=%u clkreq750=%u wake751=%u g104_240=%u ep_pmcap=0x%x parf_init=(st=%08x,msk=%08x)\n",
+                   p->pcieGlobalAttached ? 1u : 0u, p->pcieClkreqAttached ? 1u : 0u,
+                   p->pcieWakePinAttached ? 1u : 0u, p->pcieWakeGpioAttached ? 1u : 0u,
                    p->epPmCap, parfSt0, parfMsk0);
         }
     }
@@ -2604,6 +2637,142 @@ extern "C" __attribute__((weak)) unsigned boot_cpu_kick(char *out, unsigned size
     return 0;
 }
 
+/* Round 39: Lock-free, DAIF=0xf-safe Wi-Fi S2Idle wake hooks called from elden_usb_console.c
+ * inside sleepBootWait() (prepare / should_wake / restore) and USB Safety Guard. */
+extern "C" uint32_t elden_wifi_s2idle_can_wake(void)
+{
+    WifiPlatform *p = gPlat;
+    if (!p || !p->endpointConfirmed || nw_wifi_stats.stage < 4u) return 0u;
+    if (!__atomic_load_n(&p->pmWowEnabled, __ATOMIC_ACQUIRE)) return 0u;
+    uint32_t cap = 0u;
+    if (p->pcieGlobalAttached) cap |= 1u;
+    if (p->pcieClkreqAttached) cap |= 2u;
+    if (p->pcieWakePinAttached) cap |= 4u;
+    return cap;
+}
+
+extern "C" uint32_t elden_wifi_s2idle_arm_irq(uint32_t enable)
+{
+    WifiPlatform *p = gPlat;
+    if (!p || !p->endpointConfirmed) return 0u;
+    const uint32_t rcCapOff = p->pcieRoot.root_pcie_cap ? p->pcieRoot.root_pcie_cap : 0x70u;
+
+    if (enable != 0u) {
+        if (__atomic_load_n(&p->pmSleepState, __ATOMIC_ACQUIRE) != 1u) return 0u;
+        const uint32_t parfSt = p->pcieWin[EldenPcieParf].va ? p->pcieWin[EldenPcieParf].rd32(0x224u) : 0u;
+        const uint32_t rtSta = p->pcieWin[EldenPcieDbi].va ? p->pcieWin[EldenPcieDbi].rd32(rcCapOff + 0x20u) : 0u;
+        /* Pre-sleep race guard: if PME is ALREADY pending, abort sleep WITHOUT clearing BIT(16)! */
+        if ((parfSt & 0x00010000u) || (rtSta & 0x00010000u)) {
+            return (1u << 31);
+        }
+        uint32_t bits = 0u;
+        if (p->pcieWin[EldenPcieParf].va) {
+            const uint32_t curMsk = p->pcieWin[EldenPcieParf].rd32(0x22cu);
+            if (!p->parfMaskSaved) p->parfMaskSaved = curMsk & ~0x00010000u;
+            /* Unmask ONLY BIT(16) (PM_PME -> INTID 172), preserving bits 22..30 MSI intact. */
+            p->pcieWin[EldenPcieParf].wr32(0x22cu, curMsk | 0x00010000u);
+            if (p->pcieGlobalAttached) bits |= 1u;
+        }
+        if (p->pciePinsWin.va) {
+            /* GPIO 103 (PCIE0_CLKREQ#, +0x1000): respect hw/pcie/Pins.h:21,36!
+             * NEVER set BIT(0) (INTR_ENABLE) and NEVER touch CTL (+0x1000).
+             * ONLY set BIT(7) (INTR_WAKEUP_ENABLE) when pad IN == 1 (L1.2 idle). */
+            const uint32_t g103In = p->pciePinsWin.rd32(0x1004u) & 1u;
+            if (g103In == 1u) {
+                const uint32_t cfg103 = p->pciePinsWin.rd32(0x1008u);
+                p->pciePinsWin.wr32(0x1008u, (cfg103 & ~1u) | (1u << 7));
+                __atomic_store_n(&p->g103ArmedInSleep, 1u, __ATOMIC_RELEASE);
+                if (p->pcieClkreqAttached) bits |= 2u;
+            } else {
+                __atomic_store_n(&p->g103ArmedInSleep, 0u, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&p->g103BusyAtSleep, 1u, __ATOMIC_RELAXED);
+            }
+            /* GPIO 104 (PCIE0_WAKE#, +0x2000): set BIT(7) (INTR_WAKEUP_ENABLE) when IN == 1. */
+            const uint32_t g104In = p->pciePinsWin.rd32(0x2004u) & 1u;
+            if (g104In == 1u) {
+                const uint32_t cfg104 = p->pciePinsWin.rd32(0x2008u);
+                p->pciePinsWin.wr32(0x2008u, (cfg104 & ~1u) | (1u << 7));
+                __atomic_store_n(&p->g104ArmedInSleep, 1u, __ATOMIC_RELEASE);
+                if (p->pcieWakePinAttached) bits |= 4u;
+            } else {
+                __atomic_store_n(&p->g104ArmedInSleep, 0u, __ATOMIC_RELEASE);
+            }
+        }
+        return bits;
+    }
+
+    /* enable == 0 (restore path, DAIF=0xf, before GICD_ISENABLER restore): mask PARF BIT(16) and clear BIT(7). */
+    if (p->pcieWin[EldenPcieParf].va) {
+        const uint32_t curMsk = p->pcieWin[EldenPcieParf].rd32(0x22cu);
+        if (curMsk & 0x00010000u) {
+            p->pcieWin[EldenPcieParf].wr32(0x22cu, curMsk & ~0x00010000u);
+        }
+    }
+    if (p->pciePinsWin.va) {
+        const uint32_t cfg103 = p->pciePinsWin.rd32(0x1008u);
+        if (cfg103 & ((1u << 7) | 1u)) {
+            p->pciePinsWin.wr32(0x1008u, cfg103 & ~((1u << 7) | 1u));
+        }
+        const uint32_t cfg104 = p->pciePinsWin.rd32(0x2008u);
+        if (cfg104 & ((1u << 7) | 1u)) {
+            p->pciePinsWin.wr32(0x2008u, cfg104 & ~((1u << 7) | 1u));
+        }
+    }
+    __atomic_store_n(&p->g103ArmedInSleep, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->g104ArmedInSleep, 0u, __ATOMIC_RELEASE);
+    return 0u;
+}
+
+extern "C" int elden_wifi_s2idle_poll_pending(void)
+{
+    WifiPlatform *p = gPlat;
+    if (!p || !p->endpointConfirmed || __atomic_load_n(&p->pmSleepState, __ATOMIC_ACQUIRE) != 1u) return 0;
+    const uint32_t rcCapOff = p->pcieRoot.root_pcie_cap ? p->pcieRoot.root_pcie_cap : 0x70u;
+    if (p->pcieWin[EldenPcieParf].va && (p->pcieWin[EldenPcieParf].rd32(0x224u) & 0x00010000u)) return 1;
+    if (p->pcieWin[EldenPcieDbi].va && (p->pcieWin[EldenPcieDbi].rd32(rcCapOff + 0x20u) & 0x00010000u)) return 1;
+    if (p->pciePinsWin.va) {
+        if (__atomic_load_n(&p->g103ArmedInSleep, __ATOMIC_ACQUIRE) && !(p->pciePinsWin.rd32(0x1004u) & 1u)) return 1;
+        if (__atomic_load_n(&p->g104ArmedInSleep, __ATOMIC_ACQUIRE) && !(p->pciePinsWin.rd32(0x2004u) & 1u)) return 1;
+    }
+    return 0;
+}
+
+extern "C" void elden_wifi_dump_wake_pins(void)
+{
+    WifiPlatform *p = gPlat;
+    if (!p || !p->pciePinsWin.va) {
+        printf("ELDEN-WIFI-REGS: pciePinsWin not mapped\n");
+        return;
+    }
+    const uint32_t g103Ctl = p->pciePinsWin.rd32(0x1000u);
+    const uint32_t g103Io  = p->pciePinsWin.rd32(0x1004u);
+    const uint32_t g103Cfg = p->pciePinsWin.rd32(0x1008u);
+    const uint32_t g103St  = p->pciePinsWin.rd32(0x100cu);
+    const uint32_t g104Ctl = p->pciePinsWin.rd32(0x2000u);
+    const uint32_t g104Io  = p->pciePinsWin.rd32(0x2004u);
+    const uint32_t g104Cfg = p->pciePinsWin.rd32(0x2008u);
+    const uint32_t g104St  = p->pciePinsWin.rd32(0x200cu);
+    const uint32_t rcCapOff = p->pcieRoot.root_pcie_cap ? p->pcieRoot.root_pcie_cap : 0x70u;
+    const uint32_t parfSt  = p->pcieWin[EldenPcieParf].va ? p->pcieWin[EldenPcieParf].rd32(0x224u) : 0u;
+    const uint32_t parfMsk = p->pcieWin[EldenPcieParf].va ? p->pcieWin[EldenPcieParf].rd32(0x22cu) : 0u;
+    uint32_t rtSta = 0u;
+    if (p->pcieWin[EldenPcieDbi].va) (void)p->pcieWin[EldenPcieDbi].rd32Checked(rcCapOff + 0x20u, &rtSta);
+    printf("ELDEN-WIFI-REGS: g103=(ctl=%03x in=%u cfg=%03x[wkPres=%u,wkEn=%u,en=%u] st=%u irq750=%u busy=%u) "
+           "g104=(ctl=%03x in=%u cfg=%03x[wkPres=%u,wkEn=%u,en=%u] st=%u irq751=%u irq240=%u) "
+           "parf=(st=%08x msk=%08x) rtsta=%08x d3=%u(%ums) pat=0x%x lastWow=%u\n",
+           g103Ctl & 0xfffu, g103Io & 1u, g103Cfg & 0xfffu,
+           (g103Cfg >> 6) & 1u, (g103Cfg >> 7) & 1u, g103Cfg & 1u, g103St & 1u,
+           p->g103WakeIrqCount, p->g103BusyAtSleep,
+           g104Ctl & 0xfffu, g104Io & 1u, g104Cfg & 0xfffu,
+           (g104Cfg >> 6) & 1u, (g104Cfg >> 7) & 1u, g104Cfg & 1u, g104St & 1u,
+           p->g104WakeIrqCount, p->g104IrqCount,
+           parfSt, parfMsk, rtSta,
+           __atomic_load_n(&p->pmD3Enabled, __ATOMIC_ACQUIRE),
+           __atomic_load_n(&p->pmD3DelayMs, __ATOMIC_ACQUIRE),
+           p->pmWowPatMask,
+           __atomic_load_n(&p->lastWowReason, __ATOMIC_ACQUIRE));
+}
+
 extern "C" int elden_wifi_system_sleep(uint32_t suspend)
 {
     WifiPlatform *p = gPlat;
@@ -2703,6 +2872,10 @@ extern "C" void elden_wifi_pm_command(const char *args)
         } else {
             printf("ELDEN-WIFI-PM: wowcfg usage: wifipm wowcfg <flags_hex> [ev_hex] [pat_hex]\n");
         }
+        return;
+    }
+    if (args && !strcmp(args, "regs")) {
+        elden_wifi_dump_wake_pins();
         return;
     }
     if (args && !strcmp(args, "suspend")) {

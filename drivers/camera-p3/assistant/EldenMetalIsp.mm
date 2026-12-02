@@ -45,7 +45,8 @@ static CVPixelBufferPoolRef createNv12Pool(uint32_t outW, uint32_t outH)
         (__bridge NSString *)kCVPixelBufferBytesPerRowAlignmentKey: @(64),
     };
     NSDictionary *poolAttrs = @{
-        (__bridge NSString *)kCVPixelBufferPoolMinimumBufferCountKey: @(4),
+        (__bridge NSString *)kCVPixelBufferPoolMinimumBufferCountKey: @(10),
+        (__bridge NSString *)kCVPixelBufferPoolMaximumBufferAgeKey: @(1.0),
     };
     CVPixelBufferPoolRef pool = nullptr;
     if (CVPixelBufferPoolCreate(kCFAllocatorDefault,
@@ -66,6 +67,8 @@ static CVPixelBufferPoolRef createNv12Pool(uint32_t outW, uint32_t outH)
     id<MTLBuffer> _rawScratch;
     size_t _rawScratchLen;
     id<MTLBuffer> _statsBuf;
+    MTLTextureDescriptor *_cachedYDesc;
+    MTLTextureDescriptor *_cachedUVDesc;
     CVPixelBufferPoolRef _pool;
     uint32_t _poolW;
     uint32_t _poolH;
@@ -159,6 +162,18 @@ static CVPixelBufferPoolRef createNv12Pool(uint32_t outW, uint32_t outH)
     if (!_pool) return NO;
     _poolW = outW;
     _poolH = outH;
+    _cachedYDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                                      width:outW
+                                                                     height:outH
+                                                                  mipmapped:NO];
+    _cachedYDesc.usage = MTLTextureUsageShaderWrite;
+    _cachedYDesc.storageMode = MTLStorageModeShared;
+    _cachedUVDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Unorm
+                                                                       width:outW / 2u
+                                                                      height:outH / 2u
+                                                                   mipmapped:NO];
+    _cachedUVDesc.usage = MTLTextureUsageShaderWrite;
+    _cachedUVDesc.storageMode = MTLStorageModeShared;
     return YES;
 }
 
@@ -206,23 +221,9 @@ static CVPixelBufferPoolRef createNv12Pool(uint32_t outW, uint32_t outH)
 
     if (self.usingMetal) {
         IOSurfaceRef surf = CVPixelBufferGetIOSurface(pb);
-        if (surf) {
-            MTLTextureDescriptor *yDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
-                                                                                             width:outW
-                                                                                            height:outH
-                                                                                         mipmapped:NO];
-            yDesc.usage = MTLTextureUsageShaderWrite;
-            yDesc.storageMode = MTLStorageModeShared;
-
-            MTLTextureDescriptor *uvDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Unorm
-                                                                                              width:outW / 2u
-                                                                                             height:outH / 2u
-                                                                                          mipmapped:NO];
-            uvDesc.usage = MTLTextureUsageShaderWrite;
-            uvDesc.storageMode = MTLStorageModeShared;
-
-            id<MTLTexture> yTex = [_device newTextureWithDescriptor:yDesc iosurface:surf plane:0];
-            id<MTLTexture> uvTex = [_device newTextureWithDescriptor:uvDesc iosurface:surf plane:1];
+        if (surf && _cachedYDesc && _cachedUVDesc) {
+            id<MTLTexture> yTex = [_device newTextureWithDescriptor:_cachedYDesc iosurface:surf plane:0];
+            id<MTLTexture> uvTex = [_device newTextureWithDescriptor:_cachedUVDesc iosurface:surf plane:1];
 
             if (yTex && uvTex) {
                 /* Zero-copy page-aligned wrap when raw10 is page-aligned (kernel DMA slots are 4096 B aligned!),
@@ -264,7 +265,8 @@ static CVPixelBufferPoolRef createNv12Pool(uint32_t outW, uint32_t outH)
                     mp.blc_scale       = 1023.0f / (1023.0f - effBl);
 
                     @autoreleasepool {
-                        id<MTLCommandBuffer> cmd = [_queue commandBuffer];
+                        id<MTLCommandBuffer> cmd = [_queue commandBufferWithUnretainedReferences];
+                        if (!cmd) cmd = [_queue commandBuffer];
                         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
                         [enc setComputePipelineState:_pipeline];
                         [enc setBuffer:rawBuf offset:0 atIndex:0];

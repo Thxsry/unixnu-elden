@@ -19,12 +19,30 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if defined(ELDEN_HAS_EMBEDDED_METALLIB)
 #include "EldenRgb10MetalLib.h"
 #endif
 
 namespace {
+
+static constexpr uint32_t kMetalTexCacheSlots = 12u;
+
+struct MetalTexCacheEntry {
+    IOSurfaceID    surfId;
+    uintptr_t      surfPtr;
+    uint32_t       dstW;
+    uint32_t       dstH;
+    uint64_t       lastUse;
+    id<MTLTexture> texY;
+    id<MTLTexture> texUV;
+};
+
+static uint64_t metalNowUs(void)
+{
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000ULL;
+}
 
 struct MetalRgb10Params {
     uint32_t src_w;
@@ -73,9 +91,31 @@ struct EldenRgb10MetalIsp {
     id<MTLComputePipelineState> pipeline;
     id<MTLBuffer> stagingBuf;
     size_t stagingLen;
+    MTLTextureDescriptor *cachedYDesc;
+    MTLTextureDescriptor *cachedUVDesc;
+    uint32_t cachedDstW;
+    uint32_t cachedDstH;
+    MetalTexCacheEntry texCache[kMetalTexCacheSlots];
+    uint64_t texCacheTick;
+    EldenRgb10MetalStats stats;
     char deviceName[128];
     uint32_t consecutiveFailures;
 };
+
+static void flushTexCacheLocked(EldenRgb10MetalIsp *ctx)
+{
+    if (!ctx) return;
+    for (uint32_t i = 0u; i < kMetalTexCacheSlots; ++i) {
+        ctx->texCache[i].surfId = 0u;
+        ctx->texCache[i].surfPtr = 0u;
+        ctx->texCache[i].dstW = 0u;
+        ctx->texCache[i].dstH = 0u;
+        ctx->texCache[i].lastUse = 0ULL;
+        ctx->texCache[i].texY = nil;
+        ctx->texCache[i].texUV = nil;
+    }
+    ctx->texCacheTick = 0ULL;
+}
 
 EldenRgb10MetalIsp *elden_rgb10_metal_isp_create(const char *optional_source_path,
                                                  char *err_buf, size_t err_buf_len)
@@ -145,6 +185,12 @@ EldenRgb10MetalIsp *elden_rgb10_metal_isp_create(const char *optional_source_pat
         ctx->pipeline = pso;
         ctx->stagingBuf = nil;
         ctx->stagingLen = 0;
+        ctx->cachedYDesc = nil;
+        ctx->cachedUVDesc = nil;
+        ctx->cachedDstW = 0u;
+        ctx->cachedDstH = 0u;
+        ctx->texCacheTick = 0ULL;
+        memset(&ctx->stats, 0, sizeof(ctx->stats));
         ctx->consecutiveFailures = 0;
         const char *name = dev.name.UTF8String;
         snprintf(ctx->deviceName, sizeof(ctx->deviceName), "%s", name ? name : "MetalGPU");
@@ -152,10 +198,21 @@ EldenRgb10MetalIsp *elden_rgb10_metal_isp_create(const char *optional_source_pat
     }
 }
 
+void elden_rgb10_metal_isp_flush_cache(EldenRgb10MetalIsp *ctx)
+{
+    if (!ctx) return;
+    @autoreleasepool {
+        flushTexCacheLocked(ctx);
+    }
+}
+
 void elden_rgb10_metal_isp_destroy(EldenRgb10MetalIsp *ctx)
 {
     if (!ctx) return;
     @autoreleasepool {
+        flushTexCacheLocked(ctx);
+        ctx->cachedYDesc = nil;
+        ctx->cachedUVDesc = nil;
         ctx->stagingBuf = nil;
         ctx->pipeline = nil;
         ctx->queue = nil;
@@ -167,6 +224,14 @@ void elden_rgb10_metal_isp_destroy(EldenRgb10MetalIsp *ctx)
 const char *elden_rgb10_metal_isp_device_name(const EldenRgb10MetalIsp *ctx)
 {
     return ctx ? ctx->deviceName : "none";
+}
+
+void elden_rgb10_metal_isp_get_stats(const EldenRgb10MetalIsp *ctx, EldenRgb10MetalStats *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!ctx) return;
+    *out = ctx->stats;
 }
 
 int elden_rgb10_metal_isp_render_cvpb(EldenRgb10MetalIsp *ctx,
@@ -207,45 +272,103 @@ int elden_rgb10_metal_isp_render_cvpb(EldenRgb10MetalIsp *ctx,
     st->crop_h = crop_h;
 
     const size_t srcBytes = (size_t)src_w * (size_t)src_h * sizeof(uint32_t);
+    const size_t alignedSrcBytes = (srcBytes + 4095u) & ~(size_t)4095u;
 
     @autoreleasepool {
         if (!ctx->stagingBuf || ctx->stagingLen < srcBytes) {
-            ctx->stagingBuf = [ctx->device newBufferWithLength:srcBytes
+            ctx->stagingBuf = [ctx->device newBufferWithLength:alignedSrcBytes
                                                         options:MTLResourceStorageModeShared];
             if (!ctx->stagingBuf) {
                 ctx->stagingLen = 0;
                 ctx->consecutiveFailures++;
+                ctx->stats.gpu_errors++;
                 return -12;
             }
-            ctx->stagingLen = srcBytes;
+            ctx->stagingLen = alignedSrcBytes;
+            ctx->stats.staging_allocs++;
         }
         memcpy(ctx->stagingBuf.contents, src_rgb10, srcBytes);
 
-        MTLTextureDescriptor *yDesc = [MTLTextureDescriptor
-            texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
-                                         width:dst_w
-                                        height:dst_h
-                                     mipmapped:NO];
-        yDesc.usage = MTLTextureUsageShaderWrite;
-        yDesc.storageMode = MTLStorageModeShared;
+        /* Cache MTLTextureDescriptor pair across steady-state frames; flush IOSurface wrapper
+         * cache cleanly whenever output dimensions change (e.g. 1080p <-> 720p preset switch). */
+        if (!ctx->cachedYDesc || !ctx->cachedUVDesc ||
+            ctx->cachedDstW != dst_w || ctx->cachedDstH != dst_h) {
+            flushTexCacheLocked(ctx);
 
-        MTLTextureDescriptor *uvDesc = [MTLTextureDescriptor
-            texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Unorm
-                                         width:(dst_w >> 1u)
-                                        height:(dst_h >> 1u)
-                                     mipmapped:NO];
-        uvDesc.usage = MTLTextureUsageShaderWrite;
-        uvDesc.storageMode = MTLStorageModeShared;
+            MTLTextureDescriptor *yDesc = [MTLTextureDescriptor
+                texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                             width:dst_w
+                                            height:dst_h
+                                         mipmapped:NO];
+            yDesc.usage = MTLTextureUsageShaderWrite;
+            yDesc.storageMode = MTLStorageModeShared;
 
-        id<MTLTexture> texY = [ctx->device newTextureWithDescriptor:yDesc
-                                                          iosurface:surf
-                                                              plane:0];
-        id<MTLTexture> texUV = [ctx->device newTextureWithDescriptor:uvDesc
-                                                           iosurface:surf
-                                                               plane:1];
+            MTLTextureDescriptor *uvDesc = [MTLTextureDescriptor
+                texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Unorm
+                                             width:(dst_w >> 1u)
+                                            height:(dst_h >> 1u)
+                                         mipmapped:NO];
+            uvDesc.usage = MTLTextureUsageShaderWrite;
+            uvDesc.storageMode = MTLStorageModeShared;
+
+            ctx->cachedYDesc = yDesc;
+            ctx->cachedUVDesc = uvDesc;
+            ctx->cachedDstW = dst_w;
+            ctx->cachedDstH = dst_h;
+        }
+
+        /* Reuse IOSurface-backed MTLTexture wrappers across CVPixelBufferPool recycling so
+         * Turnip/Metal avoids recreating 2 VkImage+VkImageView handles on every 30fps frame. */
+        const IOSurfaceID surfId = IOSurfaceGetID(surf);
+        const uintptr_t surfPtr = (uintptr_t)surf;
+        id<MTLTexture> texY = nil;
+        id<MTLTexture> texUV = nil;
+        ctx->texCacheTick++;
+        for (uint32_t i = 0u; i < kMetalTexCacheSlots; ++i) {
+            MetalTexCacheEntry &e = ctx->texCache[i];
+            if (e.texY && e.texUV && e.surfPtr == surfPtr && e.surfId == surfId &&
+                e.dstW == dst_w && e.dstH == dst_h) {
+                e.lastUse = ctx->texCacheTick;
+                texY = e.texY;
+                texUV = e.texUV;
+                ctx->stats.tex_cache_hits++;
+                break;
+            }
+        }
         if (!texY || !texUV) {
-            ctx->consecutiveFailures++;
-            return -5;
+            texY = [ctx->device newTextureWithDescriptor:ctx->cachedYDesc
+                                               iosurface:surf
+                                                   plane:0];
+            texUV = [ctx->device newTextureWithDescriptor:ctx->cachedUVDesc
+                                                iosurface:surf
+                                                    plane:1];
+            if (!texY || !texUV) {
+                ctx->consecutiveFailures++;
+                ctx->stats.gpu_errors++;
+                return -5;
+            }
+            ctx->stats.tex_cache_misses++;
+
+            /* Insert into empty or LRU slot (bounded to 12 pool buffers). */
+            uint32_t victim = 0u;
+            uint64_t oldest = UINT64_MAX;
+            for (uint32_t i = 0u; i < kMetalTexCacheSlots; ++i) {
+                if (!ctx->texCache[i].texY) {
+                    victim = i;
+                    break;
+                }
+                if (ctx->texCache[i].lastUse < oldest) {
+                    oldest = ctx->texCache[i].lastUse;
+                    victim = i;
+                }
+            }
+            ctx->texCache[victim].surfId = surfId;
+            ctx->texCache[victim].surfPtr = surfPtr;
+            ctx->texCache[victim].dstW = dst_w;
+            ctx->texCache[victim].dstH = dst_h;
+            ctx->texCache[victim].lastUse = ctx->texCacheTick;
+            ctx->texCache[victim].texY = texY;
+            ctx->texCache[victim].texUV = texUV;
         }
 
         /* Gain-adaptive lightweight denoise + subtle cored sharpening defaults. */
@@ -298,14 +421,23 @@ int elden_rgb10_metal_isp_render_cvpb(EldenRgb10MetalIsp *ctx,
             params.ccm_row2[c] = (float)st->profile.ccm_q10[2][c] / 1024.0f;
         }
 
-        id<MTLCommandBuffer> cmdBuf = [ctx->queue commandBuffer];
+        const uint64_t t0Us = metalNowUs();
+        /* All resources (pipeline, stagingBuf, texY, texUV) remain strongly retained across
+         * synchronous waitUntilCompleted -> use unretained command buffer to skip per-frame
+         * Metal retain-table churn at 30fps (falls back to commandBuffer if unavailable). */
+        id<MTLCommandBuffer> cmdBuf = [ctx->queue commandBufferWithUnretainedReferences];
+        if (!cmdBuf) {
+            cmdBuf = [ctx->queue commandBuffer];
+        }
         if (!cmdBuf) {
             ctx->consecutiveFailures++;
+            ctx->stats.gpu_errors++;
             return -5;
         }
         id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoder];
         if (!enc) {
             ctx->consecutiveFailures++;
+            ctx->stats.gpu_errors++;
             return -5;
         }
 
@@ -325,12 +457,19 @@ int elden_rgb10_metal_isp_render_cvpb(EldenRgb10MetalIsp *ctx,
 
         [cmdBuf commit];
         [cmdBuf waitUntilCompleted];
+        const uint64_t gpuUs = metalNowUs() - t0Us;
 
         if (cmdBuf.status != MTLCommandBufferStatusCompleted || cmdBuf.error != nil) {
             ctx->consecutiveFailures++;
+            ctx->stats.gpu_errors++;
             return -5;
         }
         ctx->consecutiveFailures = 0;
+        ctx->stats.frames_rendered++;
+        ctx->stats.last_gpu_us = gpuUs;
+        if (gpuUs > ctx->stats.max_gpu_us) {
+            ctx->stats.max_gpu_us = gpuUs;
+        }
     }
 
     if (metrics_out) {

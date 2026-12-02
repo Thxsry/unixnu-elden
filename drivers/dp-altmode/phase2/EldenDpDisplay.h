@@ -38,6 +38,22 @@ typedef struct EldenDpDisplayConfig {
     uint32_t dot_pitch_dpi;
     uint32_t fallback_iova;
     uint32_t fallback_stride;
+    /* Optional EDID timing & monitor identity (0 -> CVT reduced-blanking defaults). */
+    uint32_t h_total;
+    uint32_t h_sync_width;
+    uint32_t h_back_porch;
+    uint32_t h_front_porch;
+    uint32_t v_total;
+    uint32_t v_sync_width;
+    uint32_t v_back_porch;
+    uint32_t v_front_porch;
+    uint32_t pixel_clock_khz;
+    uint32_t width_mm;
+    uint32_t height_mm;
+    uint16_t product_id;
+    uint32_t serial_number;
+    char     mfg_id[4];
+    char     product_name[16];
 } EldenDpDisplayConfig;
 
 typedef struct EldenDpDisplayStats {
@@ -61,6 +77,9 @@ int  elden_dp_display_publish(const EldenDpDisplayConfig *cfg,
 /* Update active mode (e.g. hotplug / mode renegotiation) and refresh IOMFBDisplayRefresh. */
 int  elden_dp_display_update_mode(EldenDpDisplayHandle *handle,
                                   uint32_t width, uint32_t height, uint32_t refresh_hz);
+
+/* Notify WindowServer / IOMFB of live DisplayPort hotplug connect (true) or disconnect (false). */
+void elden_dp_display_hotplug(EldenDpDisplayHandle *handle, bool connected);
 
 /* Deliver hardware INTF_0 VSYNC (TOP0 INTR bit 25) to IOMobileFramebufferLegacy::vsync_notify(). */
 void elden_dp_display_on_vsync(EldenDpDisplayHandle *handle,

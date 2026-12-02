@@ -15,6 +15,7 @@
 // Coalesces with the SM8750 Bluetooth/PCIe vote arbiter when those writers are linked.
 extern "C" {
 __attribute__((weak)) volatile uint32_t sm8750_gcc_vote_owner;
+__attribute__((weak)) volatile uint32_t sm8750_qup2_se2_owner;
 // Strong export overriding A830Dcvs.cpp's weak pagani_screen_state:
 // bit 0 = 1 while panel is sleeping (odd), bit 0 = 0 while awake (even),
 // bumped monotonically on every Off/On transition for A830 ScreenSlumber.
@@ -33,6 +34,7 @@ __attribute__((weak)) void elden_iris_set_screen_off(int off) { (void)off; }
 
 namespace {
 constexpr uint32_t GccOwner = 0x4c434432; // LCD2
+constexpr uint32_t Se2Owner = 0x424b4c54; // BKLT (shared QUP2 SE2 / I2C10 lease mutex)
 // SM8750 DSI 6G v2.9.0 (+0x04 shifted register offsets after DSI_6G_HW_VERSION at +0x00).
 constexpr uint64_t kDsi0Phys = 0x0ae94000ULL;
 constexpr uint64_t kDsi1Phys = 0x0ae96000ULL;
@@ -307,6 +309,30 @@ static int gccLock(void *, bool acquire)
                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
             return 0;
         IODelay(1);
+    }
+    return EldenBlBusy;
+}
+
+static int se2Lock(void *, bool acquire)
+{
+    if (!acquire) {
+        uint32_t owner = Se2Owner;
+        return __atomic_compare_exchange_n(&sm8750_qup2_se2_owner, &owner, 0u, false,
+                   __ATOMIC_RELEASE, __ATOMIC_RELAXED) ? 0 : EldenBlBusy;
+    }
+    for (unsigned i = 0; i < 50u; ++i) {
+        uint32_t owner = 0;
+        if (__atomic_compare_exchange_n(&sm8750_qup2_se2_owner, &owner, Se2Owner, false,
+                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return 0;
+        IODelay(2);
+    }
+    for (unsigned i = 0; i < 250u && !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE); ++i) {
+        uint32_t owner = 0;
+        if (__atomic_compare_exchange_n(&sm8750_qup2_se2_owner, &owner, Se2Owner, false,
+                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return 0;
+        IOSleep(2);
     }
     return EldenBlBusy;
 }
@@ -660,7 +686,7 @@ static void runWorker(thread_call_param_t, thread_call_param_t)
         if (lcdMode >= 2 && dsiMode >= 1 && !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE))
             dsiInit(dsiMode);
         if (mapped && !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) {
-            backlight.platform.io = {nullptr, readMmio, writeMmio, nowUs, delayUs, gccLock};
+            backlight.platform.io = {nullptr, readMmio, writeMmio, nowUs, delayUs, gccLock, se2Lock};
             qualified = runBacklight(lcdMode, "initial", EldenBacklightRead);
             if (qualified)
                 savedLevel = EldenLcdPm::updateSavedLevel(savedLevel, backlight.inherited.level);

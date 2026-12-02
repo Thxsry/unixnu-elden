@@ -64,6 +64,13 @@ constexpr uint32_t kBoxVtpv = 0x76747076u; /* 'vtpv' */
 constexpr uint32_t kBoxPara = 0x70617261u; /* 'para' */
 constexpr uint32_t kCodecAvc1 = 0x61766331u; /* 'avc1' */
 constexpr uint32_t kCodecHvc1 = 0x68766331u; /* 'hvc1' */
+constexpr uint32_t kCodecVp09 = 0x76703039u; /* 'vp09' */
+constexpr uint32_t kCodecAv01 = 0x61763031u; /* 'av01' */
+
+static inline bool isSupportedDecodeCodec(uint32_t c)
+{
+    return c == kCodecAvc1 || c == kCodecHvc1 || c == kCodecVp09 || c == kCodecAv01;
+}
 
 constexpr uint32_t kMsgDecs = 0x64656373u; /* 'decs' */
 constexpr uint32_t kMsgDcap = 0x64636170u; /* 'dcap' */
@@ -618,11 +625,13 @@ static bool extractPlistString(const uint8_t *buf, size_t len, char *out, size_t
     return false;
 }
 
-/* Parse big-endian QuickTime ImageDescription ('=fds') -> codec, dims, Annex-B extradata. */
+/* Parse big-endian QuickTime ImageDescription ('=fds') -> codec, dims, Annex-B/OBU extradata, bit depth. */
 static bool parseFormatDesc(const uint8_t *fds, size_t fdsLen,
                             uint32_t *outCodec, uint32_t *outW, uint32_t *outH,
                             uint8_t *outExtra, uint32_t extraCap,
-                            uint32_t *outExtraLen, uint8_t *outNalSz)
+                            uint32_t *outExtraLen, uint8_t *outNalSz,
+                            uint8_t *outBitDepth = nullptr,
+                            bool *outSupported = nullptr)
 {
     if (!fds || fdsLen < 0x56u) return false;
     const uint32_t codec = rdBe32(fds + 4u);
@@ -633,6 +642,8 @@ static bool parseFormatDesc(const uint8_t *fds, size_t fdsLen,
     if (outH) *outH = h;
     if (outExtraLen) *outExtraLen = 0u;
     if (outNalSz) *outNalSz = 4u;
+    if (outBitDepth) *outBitDepth = 8u;
+    bool supported = true;
 
     size_t off = 0x56u;
     while (off + 8u <= fdsLen) {
@@ -654,16 +665,45 @@ static bool parseFormatDesc(const uint8_t *fds, size_t fdsLen,
                 if (outExtraLen) *outExtraLen = n;
                 if (outNalSz) *outNalSz = nsz;
             }
-        } else if (atype == 0x68766343u /* 'hvcC' */ && outExtra && extraCap) {
-            uint8_t nsz = 4u;
-            uint32_t n = elden_iris_parse_hvcc(apay, alen, outExtra, extraCap, &nsz);
-            if (n > 0u) {
-                if (outExtraLen) *outExtraLen = n;
-                if (outNalSz) *outNalSz = nsz;
+        } else if (atype == 0x68766343u /* 'hvcC' */) {
+            uint8_t bd = 8u;
+            if (!elden_iris_hvcc_is_supported(apay, alen, &bd))
+                supported = false;
+            if (outBitDepth) *outBitDepth = bd;
+            if (outExtra && extraCap) {
+                uint8_t nsz = 4u;
+                uint32_t n = elden_iris_parse_hvcc(apay, alen, outExtra, extraCap, &nsz);
+                if (n > 0u) {
+                    if (outExtraLen) *outExtraLen = n;
+                    if (outNalSz) *outNalSz = nsz;
+                }
+            }
+        } else if (atype == 0x76706343u /* 'vpcC' */) {
+            uint8_t prof = 0u, bd = 8u;
+            if (elden_iris_parse_vpcc(apay, alen, &prof, &bd)) {
+                if (outBitDepth) *outBitDepth = bd;
+                /* SM8750 Iris VPU35 supports VP9 Profile 0 (8-bit 4:2:0) & Profile 2 (10-bit 4:2:0). */
+                if ((prof != 0u && prof != 2u) || (bd != 8u && bd != 10u))
+                    supported = false;
+            } else {
+                supported = false;
+            }
+        } else if (atype == 0x61763143u /* 'av1C' */) {
+            uint8_t prof = 0u, bd = 8u;
+            uint32_t obuLen = 0u;
+            if (elden_iris_parse_av1c(apay, alen, &prof, &bd, outExtra, extraCap, &obuLen)) {
+                if (outBitDepth) *outBitDepth = bd;
+                if (outExtraLen && outExtra && extraCap) *outExtraLen = obuLen;
+                /* SM8750 Iris VPU35 supports AV1 Main profile (0: 8-bit & 10-bit 4:2:0). */
+                if (prof != 0u || (bd != 8u && bd != 10u))
+                    supported = false;
+            } else {
+                supported = false;
             }
         }
         off += (size_t)asz;
     }
+    if (outSupported) *outSupported = supported;
     return true;
 }
 
@@ -807,9 +847,9 @@ class AppleVideoToolboxParavirtualizationUserClient;
 
 namespace {
 
-constexpr uint32_t kMaxSyncReplies = 8u;
+constexpr uint32_t kMaxSyncReplies = 16u;
 constexpr uint32_t kMaxOutstanding = 32u;
-constexpr uint32_t kAsyncInFlight  = 3u;
+constexpr uint32_t kAsyncInFlight  = 8u;
 
 struct VtpvSyncReply {
     uint64_t frameId = 0u;
@@ -831,6 +871,7 @@ struct VtpvSession {
     uint32_t codec = 0u;
     uint32_t width = 0u;
     uint32_t height = 0u;
+    uint8_t bitDepth = 8u;
     EldenIrisDecSession *iris = nullptr;
     /* Set by Iris dec_close (abort_waits): the worker's guest round-trips ('Dbuf'/'Demt') of this
      * session return at once instead of waiting out the 2 s deadline while the guest is itself
@@ -1163,6 +1204,7 @@ public:
     void cbDropFrame(VtpvSession *sess, uint64_t frameId);
     void cbTickTimeouts(VtpvSession *sess);
     void cbAbortWaits(VtpvSession *sess) { abortSessionWaits(sess); }
+    void cbReconfigureOutput(VtpvSession *sess, uint32_t dispW, uint32_t dispH, bool is10Bit);
 };
 
 namespace {
@@ -1213,6 +1255,12 @@ static void vtpvCbAbortWaits(void *cbCtx)
     auto *sess = static_cast<VtpvSession *>(cbCtx);
     if (sess && sess->uc)
         sess->uc->cbAbortWaits(sess);
+}
+static void vtpvCbReconfigureOutput(void *cbCtx, uint32_t dispW, uint32_t dispH, bool is10Bit)
+{
+    auto *sess = static_cast<VtpvSession *>(cbCtx);
+    if (sess && sess->uc)
+        sess->uc->cbReconfigureOutput(sess, dispW, dispH, is10Bit);
 }
 } // namespace
 
@@ -2311,51 +2359,65 @@ void AppleVideoToolboxParavirtualizationUserClient::cbEmitFrame(
 
     const uint32_t outInf = isSync ? 0u : 1u;
     if (sess && !__atomic_load_n(&mClosing, __ATOMIC_ACQUIRE)) {
-        uint8_t para[128];
-        size_t p = 0u;
-        /* ',frm' (=s64) */
-        wrBe32(para + p, 24u); wrBe32(para + p + 4u, kBoxPara);
-        wrBe32(para + p + 8u, kKeyFrm); wrBe32(para + p + 12u, kTypS64);
-        wrBe64(para + p + 16u, frameId); p += 24u;
-        /* ',err' (=s32) */
-        wrBe32(para + p, 20u); wrBe32(para + p + 4u, kBoxPara);
-        wrBe32(para + p + 8u, kKeyErr); wrBe32(para + p + 12u, kTypS32);
-        wrBe32(para + p + 16u, static_cast<uint32_t>(err)); p += 20u;
-        /* ',inf' (=u32): 0 for synchronous caller, 1 for asynchronous caller */
-        wrBe32(para + p, 20u); wrBe32(para + p + 4u, kBoxPara);
-        wrBe32(para + p + 8u, kKeyInf); wrBe32(para + p + 12u, kTypU32);
-        wrBe32(para + p + 16u, outInf); p += 20u;
-        /* ',uui' (=uui) when err == 0 */
-        if (err == 0 && uuid) {
-            wrBe32(para + p, 32u); wrBe32(para + p + 4u, kBoxPara);
-            wrBe32(para + p + 8u, kKeyUui); wrBe32(para + p + 12u, kTypUui);
-            memcpy(para + p + 16u, uuid, 16u); p += 32u;
-        }
-        int32_t rErr = 0;
-        uint64_t rttUs = 0u;
-        uint32_t why = kSyncReplied;
-        (void)sendH2GSync(kMsgDemt, sess->guestUUID, para, p, &rErr, nullptr, nullptr, sess, &rttUs, &why);
-        /* The guest answers 'Demt' only after VTDecoderSessionEmitDecodedFrame returns. In videocodecd that call
-         * (vtdss_enqueueFrame) waits until the client app has dequeued the frame, so a slow or unanswered 'Demt'
-         * means the app is not taking decoded frames (consumer stall), not a decoder problem. */
-        if (why != kSyncClosing && why != kSyncAborted && (why != kSyncReplied || rttUs >= 250000ULL)) {
-            uint32_t slow = 0u;
-            uint64_t em = 0u;
+        if (!isSync && err == 0) {
+            /* Async 4K60 pipeline fast path: enqueue 'Demt' fire-and-forget into the strictly-FIFO
+             * H2G ring so irisSessionWorker never stalls per-frame on a guest round-trip; consumer
+             * backpressure is naturally enforced by kAsyncInFlight + 'Dbuf' pool capacity. */
+            uint8_t pkt[256];
+            VtpvWriter dwr = { pkt, sizeof(pkt), 0u };
+            dwr.begin(kMsgDemt, 0u, sess->guestUUID, 0u);
+            dwr.addS64(kKeyFrm, frameId);
+            dwr.addS32(kKeyErr, 0);
+            dwr.addU32(kKeyInf, outInf);
+            if (uuid) dwr.addUuid(kKeyUui, uuid);
+            (void)enqueueH2G(pkt, (uint32_t)dwr.pos);
+        } else {
+            uint8_t para[128];
+            size_t p = 0u;
+            /* ',frm' (=s64) */
+            wrBe32(para + p, 24u); wrBe32(para + p + 4u, kBoxPara);
+            wrBe32(para + p + 8u, kKeyFrm); wrBe32(para + p + 12u, kTypS64);
+            wrBe64(para + p + 16u, frameId); p += 24u;
+            /* ',err' (=s32) */
+            wrBe32(para + p, 20u); wrBe32(para + p + 4u, kBoxPara);
+            wrBe32(para + p + 8u, kKeyErr); wrBe32(para + p + 12u, kTypS32);
+            wrBe32(para + p + 16u, static_cast<uint32_t>(err)); p += 20u;
+            /* ',inf' (=u32): 0 for synchronous caller, 1 for asynchronous caller */
+            wrBe32(para + p, 20u); wrBe32(para + p + 4u, kBoxPara);
+            wrBe32(para + p + 8u, kKeyInf); wrBe32(para + p + 12u, kTypU32);
+            wrBe32(para + p + 16u, outInf); p += 20u;
+            /* ',uui' (=uui) when err == 0 */
+            if (err == 0 && uuid) {
+                wrBe32(para + p, 32u); wrBe32(para + p + 4u, kBoxPara);
+                wrBe32(para + p + 8u, kKeyUui); wrBe32(para + p + 12u, kTypUui);
+                memcpy(para + p + 16u, uuid, 16u); p += 32u;
+            }
+            int32_t rErr = 0;
+            uint64_t rttUs = 0u;
+            uint32_t why = kSyncReplied;
+            (void)sendH2GSync(kMsgDemt, sess->guestUUID, para, p, &rErr, nullptr, nullptr, sess, &rttUs, &why);
+            /* The guest answers 'Demt' only after VTDecoderSessionEmitDecodedFrame returns. In videocodecd that call
+             * (vtdss_enqueueFrame) waits until the client app has dequeued the frame, so a slow or unanswered 'Demt'
+             * means the app is not taking decoded frames (consumer stall), not a decoder problem. */
+            if (why != kSyncClosing && why != kSyncAborted && (why != kSyncReplied || rttUs >= 250000ULL)) {
+                uint32_t slow = 0u;
+                uint64_t em = 0u;
+                if (mSessLock) {
+                    IOLockLock(mSessLock);
+                    slow = ++sess->demtSlowCount;
+                    em = sess->emittedCount;
+                    IOLockUnlock(mSessLock);
+                }
+                if (slow <= 8u || (slow % 64u) == 0u)
+                    IOLog("ELDEN-VTPV: 'Demt' slow #%u proc=%s frm=%llu %s rtt=%llums err=%d emitted=%llu\n",
+                          slow, mProcName, (unsigned long long)frameId, syncWhyName(why),
+                          (unsigned long long)(rttUs / 1000ULL), rErr, (unsigned long long)em);
+            }
             if (mSessLock) {
                 IOLockLock(mSessLock);
-                slow = ++sess->demtSlowCount;
-                em = sess->emittedCount;
+                sess->lastDemtRttUs = rttUs;
                 IOLockUnlock(mSessLock);
             }
-            if (slow <= 8u || (slow % 64u) == 0u)
-                IOLog("ELDEN-VTPV: 'Demt' slow #%u proc=%s frm=%llu %s rtt=%llums err=%d emitted=%llu\n",
-                      slow, mProcName, (unsigned long long)frameId, syncWhyName(why),
-                      (unsigned long long)(rttUs / 1000ULL), rErr, (unsigned long long)em);
-        }
-        if (mSessLock) {
-            IOLockLock(mSessLock);
-            sess->lastDemtRttUs = rttUs;
-            IOLockUnlock(mSessLock);
         }
     }
     if (surface)
@@ -2545,15 +2607,20 @@ static bool addPlsBody(VtpvWriter &wr, uint32_t key, const char *body)
     return (n > 0 && static_cast<size_t>(n) < sizeof(tmp)) ? wr.addPls(key, tmp) : false;
 }
 
-static void formatNv12PbaXml(char *buf, size_t cap, uint32_t fw, uint32_t fh)
+static void formatNv12PbaXml(char *buf, size_t cap, uint32_t fw, uint32_t fh, bool is10Bit = false)
 {
     const uint32_t extBottom = ((fh + 31u) & ~31u) - fh;
     char extTag[64] = "";
     if (extBottom > 0u)
         snprintf(extTag, sizeof(extTag), "<key>ExtendedPixelsBottom</key><integer>%u</integer>", extBottom);
+    /* 8-bit NV12: '420v' (875704438) / '420f' (875704422).
+     * 10-bit P010: 'x420' (2016686640) / 'xf20' (2019963440). */
+    const char *pixFmts = is10Bit
+        ? "<integer>2016686640</integer><integer>2019963440</integer>"
+        : "<integer>875704438</integer><integer>875704422</integer>";
     snprintf(buf, cap,
              "%s<dict>"
-             "<key>PixelFormatType</key><array><integer>875704438</integer><integer>875704422</integer></array>"
+             "<key>PixelFormatType</key><array>%s</array>"
              "<key>Width</key><integer>%u</integer>"
              "<key>Height</key><integer>%u</integer>"
              "<key>BytesPerRowAlignment</key><integer>256</integer>"
@@ -2561,7 +2628,31 @@ static void formatNv12PbaXml(char *buf, size_t cap, uint32_t fw, uint32_t fh)
              "<key>PlaneAlignment</key><integer>4096</integer>"
              "<key>IOSurfaceProperties</key><dict/>"
              "</dict>%s",
-             kXmlHead, fw, fh, extTag, kXmlTail);
+             kXmlHead, pixFmts, fw, fh, extTag, kXmlTail);
+}
+
+void AppleVideoToolboxParavirtualizationUserClient::cbReconfigureOutput(
+    VtpvSession *sess, uint32_t dispW, uint32_t dispH, bool is10Bit)
+{
+    if (!sess || __atomic_load_n(&mClosing, __ATOMIC_ACQUIRE)) return;
+    if (mSessLock) {
+        IOLockLock(mSessLock);
+        sess->width = dispW;
+        sess->height = dispH;
+        sess->bitDepth = is10Bit ? 10u : 8u;
+        IOLockUnlock(mSessLock);
+    }
+    uint8_t *tmp = static_cast<uint8_t *>(IOMallocData(3072u));
+    if (!tmp) return;
+    char *pbaXml = reinterpret_cast<char *>(tmp);
+    formatNv12PbaXml(pbaXml, 1024u, dispW, dispH, is10Bit);
+    VtpvWriter pwr = { tmp + 1024u, 2048u, 0u };
+    pwr.begin(kMsgDpba, 0u, sess->guestUUID, 0u);
+    pwr.addPls(kKeyPba, pbaXml);
+    (void)enqueueH2G(tmp + 1024u, (uint32_t)pwr.pos);
+    IOFreeData(tmp, 3072u);
+    IOLog("ELDEN-VTPV: ABR 'Dpba' update proc=%s %ux%u bd=%u\n",
+          mProcName, dispW, dispH, is10Bit ? 10u : 8u);
 }
 
 void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
@@ -2584,7 +2675,7 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
 
     switch (msgType) {
     case kMsgDecs: {
-        char decsXml[1024];
+        char decsXml[1536];
         static const char kDecFmt[] =
             "<dict><key>VTCodecType</key><string>%s</string>"
             "<key>VTRating</key><integer>500</integer>"
@@ -2595,28 +2686,43 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
         int n = snprintf(decsXml, sizeof(decsXml), "%s<array>", kXmlHead);
         n += snprintf(decsXml + n, sizeof(decsXml) - (size_t)n, kDecFmt, "avc1", "H.264", "h264");
         n += snprintf(decsXml + n, sizeof(decsXml) - (size_t)n, kDecFmt, "hvc1", "HEVC", "hevc");
+        n += snprintf(decsXml + n, sizeof(decsXml) - (size_t)n, kDecFmt, "vp09", "VP9", "vp9");
+        n += snprintf(decsXml + n, sizeof(decsXml) - (size_t)n, kDecFmt, "av01", "AV1", "av1");
         snprintf(decsXml + n, sizeof(decsXml) - (size_t)n, "</array>%s", kXmlTail);
         wr.begin(kMsgDecs, kFlagH2GIsReply, guestUUID, replyId);
         wr.addU32(kKeyVer, 6u);
         wr.addPls(kKeyDec, decsXml);
         (void)enqueueH2G(replyBuf, (uint32_t)wr.pos);
-        IOLog("ELDEN-VTPV: 'decs' -> avc1+hvc1 proc=%s\n", mProcName);
+        IOLog("ELDEN-VTPV: 'decs' -> avc1+hvc1+vp09+av01 proc=%s\n", mProcName);
         return;
     }
 
     case kMsgDcap: {
         int32_t codec = 0;
         (void)getParaS32(msg, msgLen, kKeyCod, &codec);
+        const uint32_t ucodec = static_cast<uint32_t>(codec);
         wr.begin(kMsgDcap, kFlagH2GIsReply, guestUUID, replyId);
         wr.addU32(kKeyVer, 6u);
-        if (static_cast<uint32_t>(codec) == kCodecAvc1 || static_cast<uint32_t>(codec) == kCodecHvc1) {
-            char capXml[256];
-            const bool avc = (static_cast<uint32_t>(codec) == kCodecAvc1);
+        if (isSupportedDecodeCodec(ucodec)) {
+            char capXml[320];
+            const char *profs = "<integer>66</integer><integer>77</integer><integer>100</integer>";
+            uint32_t maxLvl = 52u; /* H.264 Level 5.2 (4K60) */
+            if (ucodec == kCodecHvc1) {
+                /* HEVC Main (1) + Main10 (2) up to Level 6.1 (183) */
+                profs = "<integer>1</integer><integer>2</integer>";
+                maxLvl = 183u;
+            } else if (ucodec == kCodecVp09) {
+                /* VP9 Profile 0 (8-bit) + Profile 2 (10-bit) up to Level 6.0 (60) */
+                profs = "<integer>0</integer><integer>2</integer>";
+                maxLvl = 60u;
+            } else if (ucodec == kCodecAv01) {
+                /* AV1 Main profile (0: 8-bit & 10-bit 4:2:0) up to Level 6.1 (17) */
+                profs = "<integer>0</integer>";
+                maxLvl = 17u;
+            }
             snprintf(capXml, sizeof(capXml),
                      "%s<dict><key>SupportedProfiles</key><array>%s</array><key>MaxLevel</key><integer>%u</integer></dict>%s",
-                     kXmlHead,
-                     avc ? "<integer>66</integer><integer>77</integer><integer>100</integer>" : "<integer>1</integer>",
-                     avc ? 52u : 180u, kXmlTail);
+                     kXmlHead, profs, maxLvl, kXmlTail);
             wr.addPls(kKeyDca, capXml);
         } else {
             wr.addS32(kKeyErr, kVTCouldNotFindVideoDecoderErr);
@@ -2629,6 +2735,14 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
         wr.begin(kMsgEncs, kFlagH2GIsReply, guestUUID, replyId);
         wr.addU32(kKeyVer, 6u);
         if (elden_iris_encode_available()) {
+            /* Iris VPU35 implements full-frame H.264/HEVC video encode, not HEVC tile encode ('ests').
+             * Advertising 'hvc1' to cameracaptured/Camera makes CMPhotoSupportsHEVCHWEncode return YES,
+             * which switches Camera.app to HEIC tile encoding and fails photo saves with -12782.
+             * Keep avc1+hvc1 for general video encoders (mediaserverd/videocodecd/ReplayKit) while
+             * advertising avc1-only to cameracaptured/Camera so still photos save cleanly as JPEG. */
+            const bool isCamProc =
+                (strcmp(mProcName, "cameracaptured") == 0) ||
+                (strcmp(mProcName, "Camera") == 0);
             char encsXml[1024];
             static const char kEncFmt[] =
                 "<dict><key>VTCodecType</key><integer>%s</integer>"
@@ -2638,10 +2752,12 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
                 "<key>CMClassImplementationID</key><string>com.elden.iris.vpu35.%s.enc</string></dict>";
             int n = snprintf(encsXml, sizeof(encsXml), "%s<array>", kXmlHead);
             n += snprintf(encsXml + n, sizeof(encsXml) - (size_t)n, kEncFmt, "1635148593", "H.264", "H.264", "h264");
-            n += snprintf(encsXml + n, sizeof(encsXml) - (size_t)n, kEncFmt, "1752589105", "HEVC", "HEVC", "hevc");
+            if (!isCamProc) {
+                n += snprintf(encsXml + n, sizeof(encsXml) - (size_t)n, kEncFmt, "1752589105", "HEVC", "HEVC", "hevc");
+            }
             snprintf(encsXml + n, sizeof(encsXml) - (size_t)n, "</array>%s", kXmlTail);
             wr.addPls(kKeyEnc, encsXml);
-            IOLog("ELDEN-VTPV: 'encs' -> avc1+hvc1 proc=%s\n", mProcName);
+            IOLog("ELDEN-VTPV: 'encs' -> %s proc=%s\n", isCamProc ? "avc1" : "avc1+hvc1", mProcName);
         } else {
             addPlsBody(wr, kKeyEnc, "<array/>");
         }
@@ -2711,7 +2827,7 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
         (void)getParaS32(msg, msgLen, kKeyCod, &codec);
         const uint32_t ucodec = static_cast<uint32_t>(codec);
         int32_t err = 0;
-        if (ucodec != kCodecAvc1 && ucodec != kCodecHvc1) {
+        if (!isSupportedDecodeCodec(ucodec)) {
             err = kVTCouldNotFindVideoDecoderErr;
         } else {
             IOLockLock(mSessLock);
@@ -2815,10 +2931,13 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
         const uint8_t *fds = nullptr; size_t fdsLen = 0;
         if (findPara(msg, msgLen, kKeyFds, &fds, &fdsLen)) {
             uint32_t fc = 0, fw = 0, fh = 0;
-            if (parseFormatDesc(fds, fdsLen, &fc, &fw, &fh, nullptr, 0u, nullptr, nullptr)) {
+            uint8_t bd = 8u;
+            bool supported = true;
+            if (parseFormatDesc(fds, fdsLen, &fc, &fw, &fh, nullptr, 0u, nullptr, nullptr, &bd, &supported) &&
+                supported) {
                 IOLockLock(mSessLock);
                 VtpvSession *s = findSessionLocked(guestUUID);
-                if (s && s->iris && s->codec == fc && s->width == fw && s->height == fh)
+                if (s && s->iris && s->codec == fc && s->width == fw && s->height == fh && s->bitDepth == bd)
                     can = 1;
                 IOLockUnlock(mSessLock);
             }
@@ -2838,10 +2957,12 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
         if (s && findPara(msg, msgLen, kKeyFds, &fds, &fdsLen)) {
             uint8_t *extra = static_cast<uint8_t *>(IOMallocData(4096u));
             uint32_t fc = 0, fw = 0, fh = 0, extraLen = 0;
-            uint8_t nalSz = 4u;
+            uint8_t nalSz = 4u, bitDepth = 8u;
+            bool supported = true;
             if (extra &&
-                parseFormatDesc(fds, fdsLen, &fc, &fw, &fh, extra, 4096u, &extraLen, &nalSz) &&
-                (fc == kCodecAvc1 || fc == kCodecHvc1) && fw >= 64u && fh >= 64u) {
+                parseFormatDesc(fds, fdsLen, &fc, &fw, &fh, extra, 4096u, &extraLen, &nalSz, &bitDepth, &supported) &&
+                isSupportedDecodeCodec(fc) && supported && bitDepth <= 10u &&
+                elden_iris_dims_valid(fw, fh) != 0) {
                 /* Tear down any previous Iris handle on same UUID before re-opening */
                 if (s->iris) {
                     EldenIrisDecSession *old = s->iris;
@@ -2860,6 +2981,7 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
                 cbs.drop_frame = vtpvCbDropFrame;
                 cbs.tick_timeouts = vtpvCbTickTimeouts;
                 cbs.abort_waits = vtpvCbAbortWaits;
+                cbs.reconfigure_output = vtpvCbReconfigureOutput;
 
                 __atomic_store_n(&s->irisAbort, 0u, __ATOMIC_RELEASE);
                 EldenIrisDecSession *iris = nullptr;
@@ -2869,6 +2991,7 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
                     s->codec = fc;
                     s->width = fw;
                     s->height = fh;
+                    s->bitDepth = bitDepth;
                     s->iris = iris;
                     s->lastInputUs = nowUs();
                     s->emittedCount = 0u;
@@ -2884,20 +3007,23 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
                      * BytesPerRowAlignment=256 gives 1080p stride 2048 & portrait 1080 stride 1280 so
                      * p1_offset is both 4096-byte page aligned AND an exact stride multiple (zero-copy!). */
                     const uint32_t extBottom = ((fh + 31u) & ~31u) - fh;
+                    const bool is10Bit = (bitDepth >= 10u);
                     char *pbaXml = reinterpret_cast<char *>(extra); /* reuse 4K heap buf */
-                    formatNv12PbaXml(pbaXml, 1024u, fw, fh);
+                    formatNv12PbaXml(pbaXml, 1024u, fw, fh, is10Bit);
                     VtpvWriter pwr = { extra + 1024u, 2048u, 0u };
                     pwr.begin(kMsgDpba, 0u, guestUUID, 0u);
                     pwr.addPls(kKeyPba, pbaXml);
                     (void)enqueueH2G(extra + 1024u, (uint32_t)pwr.pos);
                     err = 0;
                     char cstr[5]; formatFourCC(fc, cstr);
-                    IOLog("ELDEN-VTPV: 'dsta' OK proc=%s codec='%s' %ux%u extB=%u extra=%uB\n",
-                          mProcName, cstr, fw, fh, extBottom, extraLen);
+                    IOLog("ELDEN-VTPV: 'dsta' OK proc=%s codec='%s' %ux%u bd=%u extB=%u extra=%uB\n",
+                          mProcName, cstr, fw, fh, (unsigned)bitDepth, extBottom, extraLen);
                 } else {
                     err = kVTCouldNotFindVideoDecoderErr;
                     IOLog("ELDEN-VTPV: 'dsta' iris open fail proc=%s %ux%u rc=%d\n", mProcName, fw, fh, rc);
                 }
+            } else {
+                err = kVTCouldNotFindVideoDecoderErr;
             }
             if (extra) IOFreeData(extra, 4096u);
         }
@@ -3491,7 +3617,7 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
          * through to the next codec candidate (e.g. VCPHEVC.videocodec for HEIC tile snapshots). */
         static volatile uint32_t tileRefusals = 0u;
         const uint32_t n = __atomic_add_fetch(&tileRefusals, 1u, __ATOMIC_RELAXED);
-        if (n == 1u) {
+        if (n <= 5u) {
             IOLog("ELDEN-VTPV: '%s' tile unsupported -> %d proc=%s n=%u\n",
                   (msgType == kMsgEsts) ? "ests" : "dsts",
                   kCMBaseObjectError_UnsupportedOperation, mProcName, n);

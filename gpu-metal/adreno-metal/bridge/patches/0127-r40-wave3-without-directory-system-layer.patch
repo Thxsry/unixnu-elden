@@ -1,0 +1,378 @@
+diff --git a/crates/metal2vulkan-runtime/src/shader_cache/mod.rs b/crates/metal2vulkan-runtime/src/shader_cache/mod.rs
+index 9d6d69f..b649a46 100644
+--- a/crates/metal2vulkan-runtime/src/shader_cache/mod.rs
++++ b/crates/metal2vulkan-runtime/src/shader_cache/mod.rs
+@@ -749,7 +749,7 @@ impl ShaderCache {
+         compile: &metal2vulkan::device::Device,
+         key: &FunctionCompileKey,
+     ) -> bool {
+-        if !self.store.has_directory() {
++        if !self.store.can_read() {
+             return false;
+         }
+         let profile = compile.profile_fingerprint();
+diff --git a/crates/metal2vulkan-runtime/src/shader_cache/store.rs b/crates/metal2vulkan-runtime/src/shader_cache/store.rs
+index 0554cc8..f7bbdcb 100644
+--- a/crates/metal2vulkan-runtime/src/shader_cache/store.rs
++++ b/crates/metal2vulkan-runtime/src/shader_cache/store.rs
+@@ -28,9 +28,11 @@
+ //!   happens at it). A store with no cache thread (the tests') writes on the calling thread.
+ //! - **A store may have no directory** ([`Store::without_directory`]): that of a device whose
+ //!   default directory does not exist or takes no write, which keeps its cache in memory alone
+-//!   (`shader_cache/mod.rs`). Every lookup in it finds nothing and every write is refused, each
+-//!   with no filesystem call, and it scans nothing; a writer asks [`Store::has_directory`] first,
+-//!   so it encodes nothing the store would refuse.
++//!   (`shader_cache/mod.rs`), while still consulting any opened read-only system layer
++//!   (`system.rs`). Every write is refused and it scans nothing; with no system layer, every
++//!   lookup finds nothing with no filesystem call. A writer asks [`Store::has_directory`] first,
++//!   so it encodes nothing the store would refuse; a read-side existence check asks
++//!   [`Store::can_read`].
+ //! - **The directory's time is counted**, in three figures the asking thread's are apart from the
+ //!   cache thread's: the reads ([`Counters::read_nanos`]), the writes a thread that asked made
+ //!   itself ([`Counters::write_nanos`]), and everything the device's cache thread did here
+@@ -229,6 +231,24 @@ pub(crate) struct Failed {
+     pub(crate) error: io::Error,
+ }
+ 
++/// `v1/<build>/<first byte of name, hex>/<name>`: the relative path of the entry named `name`
++/// under a cache directory or system layer root.
++fn entry_relative(build: &Hash256, name: &str) -> PathBuf {
++    Path::new(LAYOUT)
++        .join(hex(build))
++        .join(&name[..2])
++        .join(name)
++}
++
++/// `v1/<content>/<first byte of name, hex>/<name>`: the relative path of the content record named
++/// `name` under a cache directory or system layer root.
++fn record_relative(name: &str) -> PathBuf {
++    Path::new(LAYOUT)
++        .join(hex(&content()))
++        .join(&name[..2])
++        .join(name)
++}
++
+ /// The name of the entry of `kind` under `key` for `profile`, in `build`: the hex SHA-256 of
+ /// all of them after a domain tag.
+ pub(crate) fn entry_name(
+@@ -456,13 +476,27 @@ impl Store {
+     }
+ 
+     /// The store of a device that keeps no directory, naming the entries of `build`, whose
+-    /// warnings go to `sink`, else on stderr: every lookup finds nothing and every write is
+-    /// refused, with no filesystem call (the module docs). Its device says so
++    /// warnings go to `sink`, else on stderr: every write is refused, and lookups consult any
++    /// opened read-only system layer (`system.rs`) without touching or removing it (finding
++    /// nothing with no filesystem call when no system layer is set). Its device says so
+     /// ([`Store::announce_no_directory`]).
+     pub(crate) fn without_directory(build: Hash256, sink: Option<MessageSink>) -> Store {
+         Store::of(None, build, sink, None)
+     }
+ 
++    /// A directory-less store bound to an explicit system layer, for parallel-safe unit tests
++    /// that must not mutate the process-wide `LAYER` static.
++    #[cfg(test)]
++    pub(crate) fn without_directory_with_system(
++        build: Hash256,
++        sink: Option<MessageSink>,
++        system: Option<Arc<super::system::SystemLayer>>,
++    ) -> Store {
++        let mut store = Store::of(None, build, sink, None);
++        store.system = system;
++        store
++    }
++
+     /// The store of `directory`, or of none, for `build` ([`Store::new`]).
+     fn of(
+         directory: Option<Directory>,
+@@ -594,6 +628,12 @@ impl Store {
+         self.directory.is_some()
+     }
+ 
++    /// Whether the store has any on-disk backing it can read from: its own directory or an opened
++    /// read-only system layer (`system.rs`).
++    pub(crate) fn can_read(&self) -> bool {
++        self.directory.is_some() || self.system.is_some()
++    }
++
+     /// The build whose entries the store names.
+     pub(crate) fn build(&self) -> &Hash256 {
+         &self.build
+@@ -601,18 +641,52 @@ impl Store {
+ 
+     /// Whether the entry named `name` is there to be read: its file is in place and of a length
+     /// this directory takes, or its write is queued for the cache thread, whose rename has not
+-    /// happened yet. Reads no contents and counts in no hit or miss -- it is a question about the
+-    /// directory, not a lookup of an entry -- but its `stat` is in [`Counters::read_nanos`].
++    /// happened yet, or an opened read-only system layer holds it. Reads no contents and counts in
++    /// no hit or miss -- it is a question about the directory, not a lookup of an entry -- but
++    /// its `stat` is in [`Counters::read_nanos`].
+     pub(crate) fn holds(&self, name: &str) -> bool {
+-        (self.directory.as_ref())
+-            .is_some_and(|directory| self.holds_at(directory, &directory.entry_path(name)))
++        match &self.directory {
++            Some(directory) => self.holds_at(directory, &directory.entry_path(name)),
++            None if self.system.is_some() => self.system_holds(&entry_relative(&self.build, name)),
++            None => false,
++        }
+     }
+ 
+     /// [`Store::holds`] of the record named `name` in the content directory: a library a pipeline
+     /// record names (`shader_cache/libraries.rs`).
+     pub(crate) fn holds_record(&self, name: &str) -> bool {
+-        (self.directory.as_ref())
+-            .is_some_and(|directory| self.holds_at(directory, &directory.record_path(name)))
++        match &self.directory {
++            Some(directory) => self.holds_at(directory, &directory.record_path(name)),
++            None if self.system.is_some() => self.system_holds(&record_relative(name)),
++            None => false,
++        }
++    }
++
++    /// Whether the system layer holds `relative`, counted in [`Counters::holds_questions`] and
++    /// [`Counters::read_nanos`].
++    fn system_holds(&self, relative: &Path) -> bool {
++        let Some(system) = self.system.as_ref() else {
++            return false;
++        };
++        count(&self.counters.holds_questions);
++        timed(&self.counters.read_nanos, || {
++            system.holds(relative, MAX_ENTRY)
++        })
++    }
++
++    /// Read `relative` from the system layer alone (a store with no directory), counted in
++    /// [`Counters::entry_reads`] and [`Counters::read_nanos`].
++    fn read_system(&self, relative: &Path) -> Found {
++        let Some(system) = self.system.as_ref() else {
++            return Found::Absent;
++        };
++        count(&self.counters.entry_reads);
++        timed(&self.counters.read_nanos, || {
++            match system.read(relative, MAX_ENTRY) {
++                Some(bytes) => Found::System(bytes),
++                None => Found::Absent,
++            }
++        })
+     }
+ 
+     /// [`Store::holds`] of the file at `path` in `directory`.
+@@ -648,6 +722,15 @@ impl Store {
+     ) -> Lookup<T> {
+         match &self.directory {
+             Some(directory) => self.load_at(directory, &directory.entry_path(name), decode),
++            None if self.system.is_some() => {
++                match self.read_system(&entry_relative(&self.build, name)) {
++                    Found::System(bytes) => {
++                        let length = bytes.len() as u64;
++                        self.system_verdict(decode(&bytes).ok(), length)
++                    }
++                    _ => Lookup::Absent,
++                }
++            }
+             None => Lookup::Absent,
+         }
+     }
+@@ -661,7 +744,16 @@ impl Store {
+         decode: impl FnOnce(Vec<u8>) -> Option<T>,
+     ) -> Lookup<T> {
+         let Some(directory) = &self.directory else {
+-            return Lookup::Absent;
++            if self.system.is_none() {
++                return Lookup::Absent;
++            }
++            return match self.read_system(&record_relative(name)) {
++                Found::System(bytes) => {
++                    let length = bytes.len() as u64;
++                    self.system_verdict(decode(bytes), length)
++                }
++                _ => Lookup::Absent,
++            };
+         };
+         let path = directory.record_path(name);
+         let (bytes, file) = match self.read(directory, &path) {
+diff --git a/crates/metal2vulkan-runtime/src/tests/shader_cache.rs b/crates/metal2vulkan-runtime/src/tests/shader_cache.rs
+index c1409bf..c645380 100644
+--- a/crates/metal2vulkan-runtime/src/tests/shader_cache.rs
++++ b/crates/metal2vulkan-runtime/src/tests/shader_cache.rs
+@@ -1372,3 +1372,180 @@ fn the_sweep_preserves_content_dir_across_clock_jumps() {
+         "cross-build content/ driver pipeline cache must survive UNUSED_BUILD age / clock jumps"
+     );
+ }
++
++/// A store with no writable directory still consults an opened read-only system layer for build
++/// entries, whole content records, chunked `M2VCHNK1` content records, and driver pipeline cache
++/// loads, while refusing writes and never modifying or removing entries in the system layer.
++#[cfg(unix)]
++#[test]
++fn a_store_with_no_directory_reads_the_system_layer() {
++    use crate::shader_cache::system::SystemLayer;
++    use std::sync::Arc;
++
++    const CHUNK_WHOLE: usize = 256 << 10;
++    const CHUNK_MAGIC: &[u8; 8] = b"M2VCHNK1";
++
++    let scratch = Scratch::new();
++    let writer = store(scratch.path(), BUILD, 8 << 20);
++
++    // 1) Build-scoped entry.
++    let build_entry = name(&BUILD, 1);
++    let build_framed = seal(&identity(1), &data(1, b"sys-build-entry"));
++    let build_len = build_framed.len() as u64;
++    writer
++        .write_soon(&build_entry, build_framed)
++        .expect("seed build entry");
++
++    // 2) Small whole content record (driver M2VPPL4, matching `described()`'s identity(1)/settings=0).
++    let records = Records {
++        identity: identity(1),
++        settings: [0; 32],
++        profile: NO_PROFILE,
++    };
++    let make_desc = || Making::new("compute").text(&"sys-driver-record");
++    let small_rec = records.name(&records.key(make_desc()));
++    let small_data = data(1, b"sys-driver-pipeline-data");
++    let small_framed = seal(&identity(1), &small_data);
++    let small_len = small_framed.len() as u64;
++    writer
++        .write_record_soon(&small_rec, small_framed)
++        .expect("seed small content record");
++
++    // 3) Large chunked M2VCHNK1 content record (>= chunks::WHOLE).
++    let chunked_rec = entry_name(
++        &crate::shader_cache::store::content(),
++        EntryKind::PipelineData,
++        &[3u8; 32],
++        &NO_PROFILE,
++    );
++    let large_payload: Vec<u8> = (0..(CHUNK_WHOLE + 4096))
++        .map(|i| ((i * 31 + 7) & 0xff) as u8)
++        .collect();
++    let large_framed = seal(&identity(3), &data(3, &large_payload));
++    let large_len = large_framed.len() as u64;
++    writer
++        .write_record_soon(&chunked_rec, large_framed)
++        .expect("seed chunked content record");
++    let chunked_disk = fs::read(writer.directory().unwrap().record_path(&chunked_rec))
++        .expect("chunked manifest written");
++    assert!(
++        chunked_disk.starts_with(CHUNK_MAGIC),
++        "expected chunked M2VCHNK1 manifest on disk"
++    );
++
++    // 4) Corrupt build-scoped entry (must be rejected without removing the RO system layer file).
++    let corrupt_entry = name(&BUILD, 4);
++    writer
++        .write_soon(&corrupt_entry, b"corrupt-entry-bytes".to_vec())
++        .expect("seed corrupt entry");
++    let corrupt_path = writer.directory().unwrap().entry_path(&corrupt_entry);
++
++    let uid = unsafe { libc::geteuid() };
++    let canonical = fs::canonicalize(scratch.path()).expect("canonicalize scratch root");
++    let layer = Arc::new(SystemLayer::open(&canonical, &[uid]).expect("open system layer"));
++    let ro = Store::without_directory_with_system(BUILD, None, Some(Arc::clone(&layer)));
++
++    assert!(!ro.has_directory() && ro.directory().is_none());
++    assert!(ro.can_read());
++
++    let missing_entry = name(&BUILD, 99);
++    assert!(ro.holds(&build_entry));
++    assert!(!ro.holds(&missing_entry));
++    assert!(ro.holds_record(&small_rec));
++    assert!(ro.holds_record(&chunked_rec));
++    assert_eq!(ro.counters.holds_questions.load(Ordering::Relaxed), 4);
++
++    assert_eq!(get(&ro, &build_entry, 1), Lookup::Hit(data(1, b"sys-build-entry")));
++    assert_eq!(get(&ro, &missing_entry, 99), Lookup::Absent);
++
++    let loaded_small = ro.load_content(&small_rec, |bytes| {
++        open(&identity(1), &bytes).map(|range| bytes[range].to_vec())
++    });
++    assert_eq!(loaded_small, Lookup::Hit(small_data));
++
++    let loaded_chunked = ro.load_content(&chunked_rec, |bytes| {
++        open(&identity(3), &bytes).map(|range| bytes[range].to_vec())
++    });
++    assert_eq!(loaded_chunked, Lookup::Hit(data(3, &large_payload)));
++
++    assert_eq!(get(&ro, &corrupt_entry, 4), Lookup::Rejected);
++    assert!(
++        corrupt_path.exists(),
++        "rejected entry in read-only system layer must not be deleted"
++    );
++    assert_eq!(ro.counters.rejected.load(Ordering::Relaxed), 1);
++    assert_eq!(ro.counters.entry_reads.load(Ordering::Relaxed), 5);
++
++    let counts = layer.counts();
++    assert_eq!(counts.accepted, 3);
++    assert_eq!(counts.rejected, 1);
++    assert_eq!(counts.refused, 0);
++    assert_eq!(counts.accepted_bytes, build_len + small_len + large_len);
++
++    // Writes and eviction remain strictly disabled without a writable own directory.
++    assert!(ro.write_soon(&missing_entry, vec![1; 64]).is_err());
++    assert!(ro.write_record_soon(&missing_entry, vec![1; 64]).is_err());
++    assert!(!ro.over_capacity());
++    ro.sweep(&AtomicBool::new(false));
++    ro.evict(&AtomicBool::new(false));
++    assert!(corrupt_path.exists());
++
++    // Driver pipeline cache loads from the system layer via load_content() and skips writeback.
++    let live = LiveCaches::default();
++    let (calls, _) = described(&ro, &live, (false, false), Some(true), make_desc());
++    assert_eq!(calls, ["vkCreatePipelineCache"]);
++    assert_eq!(ro.counters.driver_loads.load(Ordering::Relaxed), 1);
++    assert_eq!(ro.counters.driver_saves.load(Ordering::Relaxed), 0);
++    assert_eq!(torn_down(&live), ["vkDestroyPipelineCache"]);
++}
++
++#[cfg(unix)]
++const SYS_LAYER_DIR: &str = "M2V_TEST_SYS_LAYER_DIR";
++
++/// `Store::without_directory` captures the process-wide `SystemLayer` set via `set_system_layer`.
++#[cfg(unix)]
++#[test]
++fn a_store_without_directory_uses_the_process_system_layer() {
++    let scratch = Scratch::new();
++    let writer = store(scratch.path(), BUILD, 1 << 20);
++    let wanted = name(&BUILD, 11);
++    put(&writer, &wanted, 11, b"process-wide-sys-layer");
++    let canonical = fs::canonicalize(scratch.path()).expect("canonicalize scratch root");
++
++    let status = Command::new(std::env::current_exe().unwrap())
++        .args([
++            "--exact",
++            "tests::shader_cache::without_directory_process_layer_child",
++            "--ignored",
++            "--test-threads=1",
++        ])
++        .env(SYS_LAYER_DIR, &canonical)
++        .status()
++        .expect("spawn child test");
++    assert!(status.success(), "child process failed: {status}");
++}
++
++#[cfg(unix)]
++#[test]
++#[ignore]
++fn without_directory_process_layer_child() {
++    use crate::shader_cache::system::{set_system_layer, SystemLayer};
++    use std::sync::Arc;
++
++    let root = PathBuf::from(std::env::var_os(SYS_LAYER_DIR).expect("SYS_LAYER_DIR"));
++    let uid = unsafe { libc::geteuid() };
++    let layer = Arc::new(SystemLayer::open(&root, &[uid]).expect("open system layer"));
++    set_system_layer(Some(Arc::clone(&layer)));
++
++    let ro = Store::without_directory(BUILD, None);
++    let wanted = name(&BUILD, 11);
++    assert!(!ro.has_directory() && ro.can_read());
++    assert!(ro.holds(&wanted));
++    assert_eq!(
++        get(&ro, &wanted, 11),
++        Lookup::Hit(data(11, b"process-wide-sys-layer"))
++    );
++    assert_eq!(layer.counts().accepted, 1);
++
++    set_system_layer(None);
++}

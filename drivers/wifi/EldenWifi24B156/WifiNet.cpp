@@ -38,6 +38,7 @@ extern "C" {
 #include <kern/locks.h>
 #include <kern/thread.h>
 #include <kern/thread_call.h>
+#include <sys/proc.h>
 #include <sys/systm.h>
 #include <stdarg.h>
 #include "nw_abi.h"
@@ -84,6 +85,8 @@ extern "C" int sheng_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
 extern "C" int boot_kthread_report(const char *name, char *out, unsigned size);   // BootUiTraceProbe.c
 extern "C" unsigned boot_cpu_kick(char *out, unsigned size);                      // BootUiTraceProbe.c
 extern "C" volatile uint32_t pagani_screen_state __attribute__((weak_import));
+extern "C" uint32_t adreno830_screen_off(void) __attribute__((weak_import));
+extern "C" void elden_pm_extend_dark_wake(uint32_t ms) __attribute__((weak_import));
 extern "C" __attribute__((weak, noinline)) void elden_bind_ncc0(unsigned) {}
 
 namespace {
@@ -181,7 +184,32 @@ struct { unsigned count, kicks, cleared, longest; bool kicked; } gStall;   // in
 int gAssocResult = kAssocPending;
 bool gAssocModern;
 bool gJoinPending;
-unsigned gScanCursor, gScanning;
+struct ScanClientCursor { pid_t pid; unsigned idx; uint32_t gen; uint64_t stamp; };
+constexpr unsigned kScanCursorSlots = 16;
+ScanClientCursor gScanCursors[kScanCursorSlots];
+uint32_t gScanCursorGen = 1;
+uint64_t gScanCursorTick = 0;
+unsigned gScanning;
+
+static unsigned &scan_cursor_for_caller() {
+  const pid_t pid = proc_selfpid();
+  const uint32_t gen = __atomic_load_n(&gScanCursorGen, __ATOMIC_ACQUIRE);
+  const uint64_t tick = ++gScanCursorTick;
+  unsigned freeSlot = kScanCursorSlots, lruSlot = 0;
+  uint64_t lruStamp = UINT64_MAX;
+  for (unsigned i = 0; i < kScanCursorSlots; ++i) {
+    if (gScanCursors[i].pid == pid && gScanCursors[i].stamp != 0) {
+      if (gScanCursors[i].gen != gen) { gScanCursors[i].idx = 0; gScanCursors[i].gen = gen; }
+      gScanCursors[i].stamp = tick;
+      return gScanCursors[i].idx;
+    }
+    if (gScanCursors[i].stamp == 0 && freeSlot == kScanCursorSlots) freeSlot = i;
+    if (gScanCursors[i].stamp < lruStamp) { lruStamp = gScanCursors[i].stamp; lruSlot = i; }
+  }
+  const unsigned slot = (freeSlot < kScanCursorSlots) ? freeSlot : lruSlot;
+  gScanCursors[slot] = { pid, 0, gen, tick };
+  return gScanCursors[slot].idx;
+}
 // When the channels were last scanned on the air and since when the link is up (WifiScanPolicy.h), in ms of the clock that counts sleep.
 sheng_wifi_air gAir;
 uint64_t gLinkUpMs;
@@ -281,7 +309,7 @@ void visible_status(nw_wifi_status &st) {
 }
 
 // ---- what the module tells us ----
-void on_scan_done() { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; post_event(kEvScanDone, nullptr, 0); }
+void on_scan_done() { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); __atomic_fetch_add(&gScanCursorGen, 1u, __ATOMIC_RELEASE); post_event(kEvScanDone, nullptr, 0); }
 // A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.
 thread_call_t gCachedScan;
 void cached_scan_done(thread_call_param_t, thread_call_param_t) { on_scan_done(); }
@@ -328,7 +356,21 @@ void note_frame(const uint8_t *e, size_t n, bool out) {
     return; }
   if (type == 0x86dd) { k.ip6++; return; }
   if (type != 0x0800 || n < 34) { k.other++; return; }
-  k.ip4++; const uint8_t *ip = e + 14; const unsigned ihl = (ip[0] & 15) * 4;
+  k.ip4++;
+  /* Round 39: Slide Dark Wake hold (+5 s, rate-limited to 500 ms) on unicast IPv4 RX/TX while screen is off
+   * so active ping/HTTP/SSH/APNs exchanges complete cleanly without mid-request S2Idle re-entry. */
+  if (!(e[0] & 1u) && adreno830_screen_off && adreno830_screen_off() != 0u && elden_pm_extend_dark_wake) {
+    static volatile uint64_t sLastDarkWakeExtTicks = 0;
+    uint64_t cnt = 0, frq = 0;
+    __asm__ volatile("mrs %0, cntvct_el0\n\tmrs %1, cntfrq_el0" : "=r"(cnt), "=r"(frq));
+    const uint64_t interval = frq ? (frq / 2ull) : 9600000ull; /* 500 ms */
+    const uint64_t prev = __atomic_load_n(&sLastDarkWakeExtTicks, __ATOMIC_RELAXED);
+    if (prev == 0 || cnt - prev >= interval) {
+      __atomic_store_n(&sLastDarkWakeExtTicks, cnt, __ATOMIC_RELAXED);
+      elden_pm_extend_dark_wake(5000u);
+    }
+  }
+  const uint8_t *ip = e + 14; const unsigned ihl = (ip[0] & 15) * 4;
   if (ip[9] != 17 || n < 14 + ihl + 8) return;
   const uint8_t *udp = ip + ihl; const unsigned sp = udp[0] << 8 | udp[1], dp = udp[2] << 8 | udp[3];
   if (!((sp == 67 || sp == 68) && (dp == 67 || dp == 68))) return;
@@ -715,7 +757,7 @@ int apple80211(bool set, apple80211req &rq) {
       // _Apple80211ScanAsync finishes arming scanInProgress before kEvScanDone arrives.
       if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) {
         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
-        gScanning = 1; gScanCursor = 0; gResultsShown = 24;
+        gScanning = 1; scan_cursor_for_caller() = 0; gResultsShown = 24;
         uint64_t at; clock_interval_to_deadline(5, kMillisecondScale, &at);
         thread_call_enter_delayed(gCachedScan, at);
         return 0;
@@ -729,10 +771,10 @@ int apple80211(bool set, apple80211req &rq) {
       if (!sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
-        gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(50, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
+        gScanning = 1; scan_cursor_for_caller() = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(50, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
       // (a request that meets a scan under way is merged into it by the module, and its own channels may not be visited)
       const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
-      gScanning = 1; gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
+      gScanning = 1; scan_cursor_for_caller() = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
       int result = nw_wifi_scan_frequencies(ssid && ssidLength && ssidLength <= 32 ? ssid : nullptr,
                                             ssid && ssidLength <= 32 ? ssidLength : 0,
                                             frequencies ? mhz : nullptr, frequencies);
@@ -879,13 +921,15 @@ int apple80211(bool set, apple80211req &rq) {
     out.chans.count = n; return copy_out(rq, &out.chans, sizeof out.chans); }
   case kScanResult: {
     // A held network that has not been heard for a minute is passed over (WifiScanPolicy.h).
+    // Per-PID scan cursor prevents wifid / Settings / locationd from clobbering each other's scan iteration.
     nw_bss_info b; const int count = nw_wifi_bss_count();
+    unsigned &cursor = scan_cursor_for_caller();
     do {
-      if (gScanCursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) { gScanCursor = 0; return EIO; }   // after the last record
-      gScanCursor++;
+      if (cursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(cursor), &b)) { cursor = 0; return EIO; }   // after the last record
+      cursor++;
     } while (sheng_wifi_held_stale(b.age_ms));
     fill_result(out.res, b, rq.req_len);
-    if (gResultsShown < 24) { ++gResultsShown; log(6, "wifi-net: scan result %u: %u MHz, %d dBm, %.*s", gScanCursor, b.freq_mhz, b.signal_dbm, b.ssid_len, reinterpret_cast<const char *>(b.ssid)); }
+    if (gResultsShown < 24) { ++gResultsShown; log(6, "wifi-net: scan result %u: %u MHz, %d dBm, %.*s", cursor, b.freq_mhz, b.signal_dbm, b.ssid_len, reinterpret_cast<const char *>(b.ssid)); }
     return copy_out(rq, &out.res, sizeof out.res); }
   case kCurrentNetwork: {
     if (st.state < NW_STA_ASSOC) return ENOENT;
@@ -1464,7 +1508,10 @@ static ifnet_t attach_wifi_ifnet(const char *name, uint32_t mtu, uint64_t baud, 
 }
 
 /* ---- Native XNU awdl0 interface backed by WCN7861 nw_awdl_probe ---- */
-static void awdl_start(ifnet_t) { sheng_wifi_wake(); }
+static void awdl_start(ifnet_t) {
+  nw_wifi_awdl_probe_set(NW_AWDL_CMD_DEMAND_PULSE);
+  sheng_wifi_wake();
+}
 
 int awdl_apple80211(bool set, apple80211req &rq) {
   const int t = rq.req_type;
@@ -1489,12 +1536,17 @@ int awdl_apple80211(bool set, apple80211req &rq) {
       const uint16_t vlen = (op == 2u && dlen >= 5u) ? nw_awdl_rd16_le(buf + 23) : 0u;
       log(6, "ELDEN-AWDL-PROBE: svc120 rm=%u op=%u klen=%u vlen=%u", is_remove, op, klen, vlen);
       const int rc = nw_wifi_awdl_service_req(is_remove, dlen ? (buf + 20) : nullptr, dlen);
+      if (!rc) sheng_wifi_wake();
       if (rc == -ENOMEM) return ENOMEM;
       return rc ? EINVAL : 0;
     }
     case 217: {  // APPLE80211_IOC_AWDL_OPER_MODE
       uint32_t in[2];
-      if (!copy_in(rq, in, sizeof in)) gAwdlOperMode = in[1];
+      if (!copy_in(rq, in, sizeof in)) {
+        gAwdlOperMode = in[1];
+        nw_wifi_awdl_probe_set(in[1] ? NW_AWDL_CMD_OPER_ON : NW_AWDL_CMD_OPER_OFF);
+        sheng_wifi_wake();
+      }
       return 0;
     }
     case 389: {  // APPLE80211_IOC_USERSPACE_P2P_OPTIONS
@@ -1503,7 +1555,11 @@ int awdl_apple80211(bool set, apple80211req &rq) {
     }
     case 503: {  // APPLE80211_IOC_VIRTUAL_IF_STATE
       uint32_t in[5];
-      if (!copy_in(rq, in, sizeof in) && in[0] == 1u) push_awdl_event(46u, nullptr, 0u);
+      if (!copy_in(rq, in, sizeof in) && in[0] == 1u) {
+        nw_wifi_awdl_probe_set(NW_AWDL_CMD_DEMAND_PULSE);
+        sheng_wifi_wake();
+        push_awdl_event(46u, nullptr, 0u);
+      }
       return 0;
     }
     case 19: case 95: case 163: case 164: case 229: case 415: case 417:
@@ -1552,12 +1608,14 @@ int awdl_apple80211(bool set, apple80211req &rq) {
     struct FreeZ { uint8_t *p; ~FreeZ() { IOFreeData(p, 400u); } } freeZ{z};
     memset(z, 0, 400u);
     const uint32_t ver = 1u;
+    uint32_t ch = NW_AWDL_CH_2G_6, chFlags = NW_AWDL_FLAGS_2G;
+    nw_wifi_awdl_get_channel(&ch, &chFlags);
     memcpy(z + 0x00, &ver, 4);
     z[0x04] = 3u;   // step_count = 3
     z[0x05] = 16u;  // length = 16
     z[0x06] = 1u;   // encoding = 1 (12B apple80211_channel array at +0x0c)
     for (unsigned i = 0; i < 16u; ++i) {
-      channel c{ 1u, 6u, 0x18u };
+      channel c{ 1u, ch, chFlags };
       memcpy(z + 0x0c + i * sizeof(channel), &c, sizeof(channel));
     }
     return copy_out(rq, z, 400u);
@@ -1582,7 +1640,9 @@ int awdl_apple80211(bool set, apple80211req &rq) {
     return copy_out(rq, z, sz);
   }
   case 244: { // APPLE80211_IOC_AWDL_PREFERRED_CHANNELS
-    const uint32_t ch[3] = { 1u, 6u, 0x18u };
+    uint32_t chNum = NW_AWDL_CH_2G_6, chFlags = NW_AWDL_FLAGS_2G;
+    nw_wifi_awdl_get_channel(&chNum, &chFlags);
+    const uint32_t ch[3] = { 1u, chNum, chFlags };
     return copy_out(rq, ch, sizeof ch);
   }
   case 389: { // APPLE80211_IOC_USERSPACE_P2P_OPTIONS (16B)
@@ -1677,7 +1737,8 @@ static void awdl_on_action_rx(const uint8_t sa[6], const uint8_t bssid[6], const
   memset(buf, 0, 0x48u);
   memcpy(buf + 0x00, sa, 6);
   memcpy(buf + 0x06, bssid, 6);
-  const uint32_t ch = 6u, chFlags = 0x18u;
+  uint32_t ch = NW_AWDL_CH_2G_6, chFlags = NW_AWDL_FLAGS_2G;
+  nw_wifi_awdl_get_channel(&ch, &chFlags);
   const int32_t flen = static_cast<int32_t>(body_len);
   memcpy(buf + 0x10, &ch, 4);
   memcpy(buf + 0x14, &chFlags, 4);
@@ -1707,7 +1768,7 @@ static void awdl_pull_tx() {
   if (!gAwdlIf) return;
   mbuf_t m = nullptr;
   uint8_t buf[1424];
-  for (int i = 0; i < 8 && ifnet_dequeue(gAwdlIf, &m) == 0 && m; i++, m = nullptr) {
+  for (int i = 0; i < 32 && ifnet_dequeue(gAwdlIf, &m) == 0 && m; i++, m = nullptr) {
     const size_t plen = mbuf_pkthdr_len(m);
     if (plen >= 54u && plen <= 1414u && mbuf_copydata(m, 0, plen, buf) == 0) {
       bpf_tap_out(gAwdlIf, DLT_EN10MB, m, nullptr, 0);

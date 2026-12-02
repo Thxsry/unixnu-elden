@@ -176,6 +176,94 @@ int elden_aud_hw_i2c_release(EldenAudHw *hw)
     return hw->io.gcc_lock(hw->io.ctx, false);
 }
 
+int elden_aud_hw_i2c_suspend(EldenAudHw *hw)
+{
+    if (!hw || !hw->clocks_on) return 0;
+    if (!hw->io.read32 || !hw->io.write32 || !hw->io.gcc_lock) return -22;
+    hw->se_ready = false;
+    hw->clocks_on = false;
+
+    if (hw->io.gcc_lock(hw->io.ctx, true) != 0) return -16;
+    uint32_t live = rd(hw, EldenAudWinGcc, ELDEN_AUD_GCC_VOTE);
+    uint32_t drop = ELDEN_AUD_GCC_SE1_VOTE | ELDEN_AUD_GCC_COMMON;
+    if (live != UINT32_MAX) {
+        /* Never drop shared wrap2 common bits while backlight (BIT 6), UART14 (BIT 10), or any sibling SE is voted. */
+        if (live & ELDEN_AUD_GCC_SIBLINGS) drop &= ~ELDEN_AUD_GCC_COMMON;
+        uint32_t next = live & ~drop;
+        if (next != live) wr(hw, EldenAudWinGcc, ELDEN_AUD_GCC_VOTE, next);
+    }
+    hw->added_votes = 0;
+    return hw->io.gcc_lock(hw->io.ctx, false);
+}
+
+int elden_aud_hw_i2c_resume(EldenAudHw *hw)
+{
+    if (!hw || !hw->io.read32 || !hw->io.write32 || !hw->io.delay_us || !hw->io.gcc_lock) return -22;
+    if (hw->clocks_on && hw->se_ready) return 0;
+
+    if (hw->io.gcc_lock(hw->io.ctx, true) != 0) return -16;
+    uint32_t live = rd(hw, EldenAudWinGcc, ELDEN_AUD_GCC_VOTE);
+    if (live == UINT32_MAX) {
+        (void)hw->io.gcc_lock(hw->io.ctx, false);
+        return -5;
+    }
+    const uint32_t want_mask = ELDEN_AUD_GCC_COMMON | ELDEN_AUD_GCC_SE1_VOTE;
+    hw->added_votes = want_mask & ~live;
+    const uint32_t next = live | want_mask;
+    if (next != live) wr(hw, EldenAudWinGcc, ELDEN_AUD_GCC_VOTE, next);
+    bool vote_ok = (rd(hw, EldenAudWinGcc, ELDEN_AUD_GCC_VOTE) == next);
+    int uerr = hw->io.gcc_lock(hw->io.ctx, false);
+    if (!vote_ok || uerr) return -5;
+    hw->clocks_on = true;
+
+    static const struct { uint32_t reg; bool hw_ctl; } branches[5] = {
+        { ELDEN_AUD_GCC_HALT_MAHB, true  },
+        { ELDEN_AUD_GCC_HALT_SAHB, true  },
+        { ELDEN_AUD_GCC_HALT_CORE, false },
+        { ELDEN_AUD_GCC_HALT_C2X,  false },
+        { ELDEN_AUD_GCC_HALT_S1,   false },
+    };
+    for (unsigned i = 0; i < 5u; ++i) {
+        bool up = false;
+        for (unsigned n = 0; n < 2000u; ++n) {
+            if (branch_running(rd(hw, EldenAudWinGcc, branches[i].reg), branches[i].hw_ctl)) {
+                up = true;
+                break;
+            }
+            udelay(hw, 10u);
+        }
+        if (!up) {
+            (void)elden_aud_hw_i2c_suspend(hw);
+            return -110;
+        }
+    }
+
+    if (rd(hw, EldenAudWinSe, ELDEN_GENI_STATUS) & 1u) {
+        wr(hw, EldenAudWinSe, GENI_M_CMD_CTRL, GENI_CMD_CTRL_ABORT);
+        for (unsigned n = 0; n < 100u && (rd(hw, EldenAudWinSe, ELDEN_GENI_STATUS) & 1u); ++n) udelay(hw, 10u);
+        wr(hw, EldenAudWinSe, GENI_M_IRQ_CLEAR, 0xffffffffu);
+    }
+    if (!(rd(hw, EldenAudWinSe, GENI_CLK_CFG) & 1u) || !rd(hw, EldenAudWinSe, GENI_SCL_COUNTERS)) {
+        wr(hw, EldenAudWinSe, ELDEN_GENI_CGC_CTRL, rd(hw, EldenAudWinSe, ELDEN_GENI_CGC_CTRL) | 0x7fu);
+        wr(hw, EldenAudWinSe, ELDEN_GENI_DMA_GENERAL_CFG, rd(hw, EldenAudWinSe, ELDEN_GENI_DMA_GENERAL_CFG) | 0xfu);
+        wr(hw, EldenAudWinSe, ELDEN_GENI_OUTPUT_CTRL, 0x7fu);
+        wr(hw, EldenAudWinSe, ELDEN_GENI_FORCE_DEFAULT, 1u);
+        wr(hw, EldenAudWinSe, ELDEN_GENI_GSI_EVENT_EN, 0u);
+        wr(hw, EldenAudWinSe, ELDEN_GENI_CLK_SEL, 0u);
+        wr(hw, EldenAudWinSe, GENI_CLK_CFG, ELDEN_GENI_I2C_CLK_CFG);
+        wr(hw, EldenAudWinSe, GENI_SCL_COUNTERS, ELDEN_GENI_I2C_SCL_400K);
+    }
+    wr(hw, EldenAudWinSe, GENI_M_IRQ_CLEAR, 0xffffffffu);
+
+    const GeniIo gio = { geni_rd, geni_wr, hw };
+    if (geni_i2c_prepare(&hw->geni, &gio, 0u, &hw->se_config) != 0) {
+        (void)elden_aud_hw_i2c_suspend(hw);
+        return -19;
+    }
+    hw->se_ready = true;
+    return 0;
+}
+
 int elden_aud_hw_set_reset(EldenAudHw *hw, uint8_t channel, bool assert_reset)
 {
     if (!hw) return -22;

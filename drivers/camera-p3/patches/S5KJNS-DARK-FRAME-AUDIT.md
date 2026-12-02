@@ -11,7 +11,7 @@ During TB322FC (`elden` / SM8750P) Phase 2 RDI0 bring-up (`EldenCamP2Probe.cpp`,
 ## 2. Root-Cause Analysis (Register-Level & Physics Verification)
 
 ### 2.1 Pedestal Confirmation (`64 DN` @ 10-bit)
-Measurements on TB322FC silicon (Linux camera AE calibration capture, `exposure=2, gain=32`) prove that the S5KJNS 10-bit optical black pedestal is **exact `64 DN`** (`4096` in 16-bit left-aligned representation; mode = `64`, median = `64`).
+Measurements on TB322FC silicon (`refs-tb322fc/.../reports/camera-ae-helper-20261017.md §14`, `exposure=2, gain=32`) prove that the S5KJNS 10-bit optical black pedestal is **exact `64 DN`** (`4096` in 16-bit left-aligned representation; mode = `64`, median = `64`).
 - The observed range **`[59..75]`** is centered at `~64..67 DN` (`64 ± 5..11 DN` dark/read noise + minimal photon signal).
 - In `elden_cam_raw10_to_nv12()`, subtracting `black_level_10b = 64` leaves `0..11 DN`, which after `>> 2` (10-bit → 8-bit) and BT.601 luma weighting collapses to **`Y = 0..2`** (`nv12_center_y = 0`).
 
@@ -30,11 +30,11 @@ Comparing the exact initialized exposure/gain registers of Front `GC08A8` vs Rea
 | Init `0x0204` (`ANALOG_GAIN_CODE_GLOBAL`) | `0x0400` = `1024` (`1.0×`, step `1/1024`) | Omitted in mode table; `32` (`1.0×`, step `1/32`) | `0x0100` = **`256` (`8.0×`)** in mode table + default |
 | Effective Cold-Start Exposure Product (`t_int × gain`) | `29.93 ms × 1.0 = 29.93 ms` | **`2.67 ms × 1.0 = 2.67 ms`** (**11.2× darker** + smaller `0.64 µm` photodiode!) | **`31.43 ms × 8.0 = 251.4 ms`** (**94× brighter** than current!) |
 
-### 2.3 Empirical Silicon Corroboration
-Three independent hardware captures on a TB322FC unit confirm this exact behavior:
-1. **Cold-start vs raised exposure capture:** With `test_pattern=0` and default `exposure=372, gain=32 (1×)` (already `1.45×` longer than our `256` lines!), S5KJNS produced **black frames (`mean = 0.0`, `max = 28`)**. Raising to `exposure=3100, gain=1500` immediately produced crisp indoor imagery (`mean = 61/69/51`, `max = 230`) at 30 fps.
-2. **Converged indoor AE capture:** In a brightly lit indoor room, converged AE for TB322FC `S5KJNS` settled at **`exposure = 3174` (max for 30 fps), `gain = 28×` (raw code `896`)**, producing `mean = 115.2` (RGB `101/108/112`).
-3. **Color-bar test-pattern capture:** With `test_pattern=2` (Color Bars, reg `0x0601 = 2`), S5KJNS immediately outputs `mean = 123.6, max = 248`, independently validating the entire MIPI/CSIPHY/CSID/VFE/RDI digital datapath even when the tablet lies face-down on a bench.
+### 2.3 Empirical Silicon Corroboration (`refs-tb322fc`)
+Three independent hardware captures on TB322FC (`TB322FC-unit`) confirm this exact behavior:
+1. `camera-vk127-20261017.md §6`: With `test_pattern=0` and default `exposure=372, gain=32 (1×)` (already `1.45×` longer than our `256` lines!), S5KJNS produced **black frames (`mean = 0.0`, `max = 28`)**. Raising to `exposure=3100, gain=1500` immediately produced crisp indoor imagery (`mean = 61/69/51`, `max = 230`) at 30 fps.
+2. `libcamera-ae-totalfix-20261018/README.md`: In a brightly lit indoor room, converged AE for TB322FC `S5KJNS` settled at **`exposure = 3174` (max for 30 fps), `gain = 28×` (raw code `896`)**, producing `mean = 115.2` (RGB `101/108/112`).
+3. `camera-vk127-20261017.md §6`: With `test_pattern=2` (Color Bars, reg `0x0601 = 2`), S5KJNS immediately outputs `mean = 123.6, max = 248`, independently validating the entire MIPI/CSIPHY/CSID/VFE/RDI digital datapath even when the tablet lies face-down on a bench.
 
 ### 2.4 Secondary Register-Programming Findings in `EldenCamModes.c`
 1. **Mode table `kS5kjns4080x3072Regs` writes `{ 0x0202, 0x0100 }` inside the `0x6226 = 1 .. 0x6226 = 0` shadow-commit block, and never writes `0x0204` (`ANALOG_GAIN_CODE_GLOBAL`)**:

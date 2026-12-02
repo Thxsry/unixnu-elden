@@ -136,6 +136,10 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     wakeUntil_=touchUntil_=touchStart_=lastTouchNs_=lateUntil_=heavyUntil_=retryAt_=0;lateLevel_=0;lastBusyPermille_=0;
     __atomic_store_n(&heavyFlag_,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&orientUntilNs_,0ull,__ATOMIC_RELEASE);
+    __atomic_store_n(&gestureUntilNs_,0ull,__ATOMIC_RELEASE);
+    __atomic_store_n(&gestureKhz_,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&gestureBoosts_,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&lastTouchWakeNs_,0ull,__ATOMIC_RELEASE);
     __atomic_store_n(&gConsecLastNs,0ull,__ATOMIC_RELEASE);
     __atomic_store_n(&gProactiveUntilNs,0ull,__ATOMIC_RELEASE);
     __atomic_store_n(&gConsecStreak,0u,__ATOMIC_RELEASE);
@@ -303,14 +307,86 @@ void A830Dcvs::noteTouchWake()
     __atomic_fetch_add(&touchHook_,1u,__ATOMIC_RELAXED);
     if(env_.nowNs)__atomic_store_n(&touchActiveNs_,env_.nowNs(env_.context),__ATOMIC_RELEASE);
     if(!initialized_ || !config_.governor || !env_.wake)return;
-    /* Rate-limit DCVS thread wakeups during 120 Hz continuous drag to <=20 Hz (50 ms) unless slumbering. */
+    /* Rate-limit DCVS thread wakeups during 120 Hz continuous drag to <=20 Hz (50 ms)
+     * ONLY when GPU is already active and at/above touch boost OPP; slumbering or low-OPP
+     * transitions wake immediately to eliminate Frame-1 160 MHz cliffs and slumber stalls. */
     if(power_->phase()==A830PowerActive && env_.nowNs) {
-        static uint64_t lastTouchWakeNs=0;
+        const uint8_t needLevel=min8(levelAtLeast(config_.touchBoostKhz),ceiling());
         const uint64_t now=env_.nowNs(env_.context);
-        const uint64_t prev=__atomic_load_n(&lastTouchWakeNs,__ATOMIC_RELAXED);
-        if(prev && now>=prev && (now-prev)<ms(50))return;
-        __atomic_store_n(&lastTouchWakeNs,now,__ATOMIC_RELAXED);
+        if(level_>=needLevel) {
+            const uint64_t prev=__atomic_load_n(&lastTouchWakeNs_,__ATOMIC_RELAXED);
+            if(prev && now>=prev && (now-prev)<ms(50))return;
+        }
+        __atomic_store_n(&lastTouchWakeNs_,now,__ATOMIC_RELEASE);
     }
+    env_.wake(env_.context);
+}
+
+void A830Dcvs::noteGestureBoost(uint32_t kind,uint32_t holdMs)
+{
+    if(!initialized_ || !env_.nowNs)return;
+    if(power_ && power_->config().screenSlumber!=A830SlumberOff && power_->screenOff())return;
+    const uint64_t now=env_.nowNs(env_.context);
+    uint32_t defaultHold=config_.touchHoldMs?config_.touchHoldMs:260u;
+    uint32_t targetKhz=config_.touchBoostKhz?config_.touchBoostKhz:525000u;
+    uint32_t minProtMs=300u;
+    const bool warmGpu=filterValid_ && filtered16_>=550*16; /* >= 55.0 C GPU: avoid 1050 MHz thermal spikes */
+    switch(kind) {
+    case A830GestureDrag:
+        defaultHold=280u;
+        targetKhz=targetKhz>734000u?targetKhz:734000u;
+        minProtMs=350u;
+        break;
+    case A830GestureEdge:
+        defaultHold=400u;
+        {
+            const uint32_t edgeKhz=warmGpu?832000u:1050000u;
+            targetKhz=targetKhz>edgeKhz?targetKhz:edgeKhz;
+        }
+        minProtMs=450u;
+        break;
+    case A830GestureFling:
+        defaultHold=350u;
+        targetKhz=targetKhz>734000u?targetKhz:734000u;
+        minProtMs=400u;
+        break;
+    default: /* A830GestureTap */
+        break;
+    }
+    uint32_t effHold=holdMs?holdMs:defaultHold;
+    if(effHold<50u)effHold=50u;
+    if(effHold>1500u)effHold=1500u;
+    const uint64_t until=now+ms(effHold);
+    const uint64_t prevUntil=__atomic_load_n(&gestureUntilNs_,__ATOMIC_ACQUIRE);
+    const uint32_t prevKhz=__atomic_load_n(&gestureKhz_,__ATOMIC_ACQUIRE);
+    const uint32_t nextKhz=(!prevUntil || now>=prevUntil || targetKhz>prevKhz)?targetKhz:prevKhz;
+    __atomic_store_n(&gestureKhz_,nextKhz,__ATOMIC_RELEASE);
+    uint64_t curUntil=prevUntil;
+    while(until>curUntil &&
+          !__atomic_compare_exchange_n(&gestureUntilNs_,&curUntil,until,true,
+                                       __ATOMIC_RELEASE,__ATOMIC_RELAXED)){}
+    __atomic_fetch_add(&gestureBoosts_,1u,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&touchHook_,1u,__ATOMIC_RELAXED);
+    __atomic_store_n(&touchActiveNs_,now,__ATOMIC_RELEASE);
+    if(kind!=A830GestureTap) {
+        const uint32_t burst=__atomic_load_n(&touchBurstEvents_,__ATOMIC_RELAXED);
+        if(burst<8u)__atomic_store_n(&touchBurstEvents_,8u,__ATOMIC_RELAXED);
+    }
+    const uint64_t protUntil=now+ms(minProtMs);
+    uint64_t curProt=__atomic_load_n(&touchProtectUntil_,__ATOMIC_ACQUIRE);
+    while(protUntil>curProt &&
+          !__atomic_compare_exchange_n(&touchProtectUntil_,&curProt,protUntil,true,
+                                       __ATOMIC_RELEASE,__ATOMIC_RELAXED)){}
+    if(!config_.governor || !env_.wake)return;
+    const uint32_t effKhz=(thermalPressure() && nextKhz>734000u)?734000u:nextKhz;
+    const uint8_t needLevel=min8(levelAtLeast(effKhz),ceiling());
+    const bool needImmediate=!power_ || power_->phase()!=A830PowerActive ||
+                             level_<needLevel || (table_.ddrLevels>kWakeMinBus && bus_<kWakeMinBus);
+    if(!needImmediate) {
+        const uint64_t prevWake=__atomic_load_n(&lastTouchWakeNs_,__ATOMIC_RELAXED);
+        if(prevWake && now>=prevWake && (now-prevWake)<ms(50))return;
+    }
+    __atomic_store_n(&lastTouchWakeNs_,now,__ATOMIC_RELEASE);
     env_.wake(env_.context);
 }
 
@@ -625,10 +701,11 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
         if(pressure && needed>oneUp) {needed=oneUp;++stats_.pressureSteps;}
         if(needed>policy) {policy=needed;raised=true;}
     } else if(policy<level_ && now>=touchUntil_ && now>=wakeUntil_ && now>=lateUntil_ &&
-              now>=__atomic_load_n(&gProactiveUntilNs,__ATOMIC_ACQUIRE) && demand>khz(policy)) {
+              now>=__atomic_load_n(&gProactiveUntilNs,__ATOMIC_ACQUIRE) &&
+              now>=__atomic_load_n(&gestureUntilNs_,__ATOMIC_ACQUIRE) && demand>khz(policy)) {
         /* Only track demand upward once temporary boosts expire (prevents boost-clock ratcheting). */
         policy=levelAtLeast(uint32_t(demand));down_=0;
-    } else if(policy>floor_ && demand*1000<=uint64_t(khz(uint8_t(policy-1)))*((policy>sustainLevel_ && now>=touchUntil_ && now>=heavyUntil_ && now>=__atomic_load_n(&gProactiveUntilNs,__ATOMIC_ACQUIRE))?1000u:config_.downMarginPermille)) {
+    } else if(policy>floor_ && demand*1000<=uint64_t(khz(uint8_t(policy-1)))*((policy>sustainLevel_ && now>=touchUntil_ && now>=heavyUntil_ && now>=__atomic_load_n(&gProactiveUntilNs,__ATOMIC_ACQUIRE) && now>=__atomic_load_n(&gestureUntilNs_,__ATOMIC_ACQUIRE))?1000u:config_.downMarginPermille)) {
         /* Past the sustain level no margin: a level the load no longer needs goes as soon as the next one holds it at the target, or
          * 470 MHz of work, which 734 MHz holds at 64 %, would stay at 832 MHz after every burst (demand 627 > 0.85 x 734). */
         if(++down_>=(raisedLast_?config_.downWindowsAfterUp:config_.downWindows)) {
@@ -674,7 +751,10 @@ void A830Dcvs::steer(uint64_t now)
     const uint8_t level=wanted(now);
     uint8_t bus=busOf(level);
     const uint64_t proactiveUntil=__atomic_load_n(&gProactiveUntilNs,__ATOMIC_ACQUIRE);
-    const bool busFloor=((now<wakeUntil_ && config_.wakeBoostKhz>=734000u) || (proactiveUntil && now<proactiveUntil));
+    const uint64_t gestureUntil=__atomic_load_n(&gestureUntilNs_,__ATOMIC_ACQUIRE);
+    const bool busFloor=((now<wakeUntil_ && config_.wakeBoostKhz>=734000u) ||
+                         (proactiveUntil && now<proactiveUntil) ||
+                         (gestureUntil && now<gestureUntil && __atomic_load_n(&gestureKhz_,__ATOMIC_ACQUIRE)>=832000u));
     if(config_.governor && busFloor && table_.ddrLevels>kWakeMinBus && bus<kWakeMinBus)bus=kWakeMinBus;
     vote(now,level,bus,lastBusyPermille_);
 }
@@ -692,6 +772,12 @@ uint8_t A830Dcvs::wanted(uint64_t now) const
     if(orientUntil && now<orientUntil &&
        ((orientUntil-now)>ms(1000) || !__atomic_load_n(&idle_,__ATOMIC_ACQUIRE))) {
         level=max8(level,levelAtLeast(thermalPressure()?734000u:1050000u));
+    }
+    const uint64_t gestureUntil=__atomic_load_n(&gestureUntilNs_,__ATOMIC_ACQUIRE);
+    if(gestureUntil && now<gestureUntil) {
+        const uint32_t gKhz=__atomic_load_n(&gestureKhz_,__ATOMIC_ACQUIRE);
+        const uint32_t effKhz=(thermalPressure() && gKhz>734000u)?734000u:gKhz;
+        if(effKhz)level=max8(level,levelAtLeast(effKhz));
     }
     if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));
     if(now<lateUntil_)level=max8(level,lateLevel_);
@@ -969,6 +1055,11 @@ extern "C" void adreno830_dcvs_heavy_submit(void)
 extern "C" void adreno830_dcvs_touch(void)
 {
     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteTouchWake();
+}
+
+extern "C" void elden_a830_gesture_boost(uint32_t kind, uint32_t hold_ms)
+{
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteGestureBoost(kind,hold_ms);
 }
 
 extern "C" uint32_t adreno830_dcvs_touch_active(void)

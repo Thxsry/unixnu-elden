@@ -26,6 +26,8 @@ extern kmod_info_t g_kernel_kmod_info;
 extern "C" void elden_touch_service_static_init(void) __asm__("__GLOBAL__sub_I_EldenTouchService.cpp");
 extern "C" volatile uint32_t pagani_input_touch_events;
 extern "C" void adreno830_dcvs_touch(void);
+/* Weak empty default so EldenTouchService compiles/links standalone; A830Dcvs provides the strong implementation. */
+extern "C" __attribute__((weak)) void elden_a830_gesture_boost(uint32_t, uint32_t) {}
 
 static_assert(sizeof(IOHIDEventService) == 0xc8, "original IOHIDEventService instance size (fixture hid-event-service-24B156.json)");
 
@@ -110,7 +112,7 @@ class EldenTouchService : public IOHIDEventService {
     SlotState slotState[ELDEN_TOUCH_SLOTS] = {};
     uint32_t generationCount = 0;
     IOFixed centroidX = 0, centroidY = 0;
-    bool prevAnyTouch = false, prevAnyRange = false;
+    bool prevAnyTouch = false, prevAnyRange = false, gestureMovedOrEdge = false;
 
     uint32_t edgeMarginUm = 4500u;   // 4.5 mm physical edge zone (works in all 4 orientations)
     uint32_t cornerMarginUm = 0u;    // 0 = classify corners as FromEdgeTip so landscape Control Center always passes
@@ -188,6 +190,8 @@ class EldenTouchService : public IOHIDEventService {
         uint32_t childEdgeUnion = 0;
         bool anyTouch = false;
         bool anyRange = false;
+        bool anyActiveEdge = false;
+        bool movedBeyondTap = false;
 
         for (unsigned slot = 0; slot < ELDEN_TOUCH_SLOTS; ++slot) {
             const unsigned bit = 1u << slot;
@@ -242,6 +246,12 @@ class EldenTouchService : public IOHIDEventService {
                 ++touchCount;
                 slotState[slot].lastX = xFix;
                 slotState[slot].lastY = yFix;
+                if (slotState[slot].startEdges != 0u) anyActiveEdge = true;
+                if (wasDown) {
+                    const uint32_t dx = xUm >= slotState[slot].startXUm ? (xUm - slotState[slot].startXUm) : (slotState[slot].startXUm - xUm);
+                    const uint32_t dy = yUm >= slotState[slot].startYUm ? (yUm - slotState[slot].startYUm) : (slotState[slot].startYUm - yUm);
+                    if (dx + dy >= 2000u) movedBeyondTap = true;
+                }
                 if (!wasDown) begun = begun + 1;
             } else {
                 slotState[slot] = {};
@@ -269,6 +279,30 @@ class EldenTouchService : public IOHIDEventService {
         parent->setIntegerValue(kIOHIDEventFieldDigitizerEventMask, (SInt32)parentMask);
         parent->setIntegerValue(kIOHIDEventFieldDigitizerChildEventMask, (SInt32)childMaskUnion);
 
+        const bool wasAnyTouch = prevAnyTouch;
+        bool callGestureBoost = false;
+        uint32_t gestureKind = 0u, gestureHoldMs = 0u;
+        if (!wasAnyTouch && anyTouch) {
+            gestureMovedOrEdge = (childEdgeUnion != 0u);
+            callGestureBoost = true;
+            gestureKind = (childEdgeUnion != 0u) ? 2u /* A830GestureEdge */ : 0u /* A830GestureTap */;
+            gestureHoldMs = (childEdgeUnion != 0u) ? 500u : 260u;
+        } else if (anyTouch) {
+            if (anyActiveEdge || movedBeyondTap) {
+                gestureMovedOrEdge = true;
+                callGestureBoost = true;
+                gestureKind = anyActiveEdge ? 2u /* A830GestureEdge */ : 1u /* A830GestureDrag */;
+                gestureHoldMs = anyActiveEdge ? 450u : 350u;
+            }
+        } else if (wasAnyTouch && !anyTouch) {
+            if (gestureMovedOrEdge) {
+                callGestureBoost = true;
+                gestureKind = 3u /* A830GestureFling */;
+                gestureHoldMs = 450u;
+            }
+            gestureMovedOrEdge = false;
+        }
+
         delivered = frame;
         __atomic_store_n(&prevAnyTouch, anyTouch, __ATOMIC_RELEASE);
         prevAnyRange = anyRange;
@@ -279,6 +313,9 @@ class EldenTouchService : public IOHIDEventService {
         // core-3 pollThread), avoiding nested inputLoop->runAction() double-gating and lock-order hazards.
         IOLockUnlock(deliverLock);
 
+        if (callGestureBoost) {
+            elden_a830_gesture_boost(gestureKind, gestureHoldMs);
+        }
         dispatchEvent(parent, 0);
         parent->release();
         return kIOReturnSuccess;

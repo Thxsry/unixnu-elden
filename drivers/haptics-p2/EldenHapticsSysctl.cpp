@@ -28,6 +28,8 @@
 #include <sys/sysctl.h>
 #include <string.h>
 
+extern "C" int elden_haptics_hw_set_active(int active) __attribute__((weak_import));
+
 namespace {
 
 static constexpr uint32_t kHapticsAbiVersion = 2u;
@@ -324,8 +326,14 @@ extern "C" void elden_haptics_p2_run(void)
         IOLockUnlock(p2->qLock);
 
         IOLockLock(p2->hwLock);
-        int rc = elden_haptics_play_sequence(p2->left, p2->right, &seq, pm,
-                                             sleepMsCb, nullptr, &p2->cancelReq);
+        int clkRc = (&elden_haptics_hw_set_active != nullptr) ? elden_haptics_hw_set_active(1) : 0;
+        int rc = (clkRc == 0)
+            ? elden_haptics_play_sequence(p2->left, p2->right, &seq, pm,
+                                          sleepMsCb, nullptr, &p2->cancelReq)
+            : clkRc;
+        if (&elden_haptics_hw_set_active != nullptr) {
+            (void)elden_haptics_hw_set_active(0);
+        }
         IOLockUnlock(p2->hwLock);
 
         IOLockLock(p2->qLock);
@@ -388,13 +396,21 @@ extern "C" int elden_haptics_stop_all(void)
 
     int rc = 0;
     IOLockLock(p2->hwLock);
-    if (p2->left && p2->left->probed) {
-        int s = elden_aw86937_stop(p2->left);
-        if (rc == 0) rc = s;
+    int clkRc = (&elden_haptics_hw_set_active != nullptr) ? elden_haptics_hw_set_active(1) : 0;
+    if (clkRc != 0) {
+        rc = clkRc;
+    } else {
+        if (p2->left && p2->left->probed) {
+            int s = elden_aw86937_stop(p2->left);
+            if (rc == 0) rc = s;
+        }
+        if (p2->right && p2->right->probed) {
+            int s = elden_aw86937_stop(p2->right);
+            if (rc == 0) rc = s;
+        }
     }
-    if (p2->right && p2->right->probed) {
-        int s = elden_aw86937_stop(p2->right);
-        if (rc == 0) rc = s;
+    if (&elden_haptics_hw_set_active != nullptr) {
+        (void)elden_haptics_hw_set_active(0);
     }
     IOLockUnlock(p2->hwLock);
     return rc;

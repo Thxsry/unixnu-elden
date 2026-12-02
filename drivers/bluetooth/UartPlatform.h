@@ -31,13 +31,16 @@ typedef struct {
     uint32_t baud,level;
     unsigned stage,tx_bytes,rx_bytes,discarded_rx;
     uint8_t first_discarded_rx; /* valid only when discarded_rx is nonzero */
+    uint8_t rx_stash[PB_BYTES_PER_WORD];
+    uint8_t rx_stash_pos,rx_stash_len;
     int error;
     bool clock_changed,rate_changed,pins_changed,engine_changed;
     bool acquired,quarantined,rfr_ready,suspended;
 } EldenWcnUart;
 /* Single executor owns UART14/pins24..27. Full physical radio/reset/parent
  * qualification precedes writes; FIFO-disabled/GPI/active/nonempty refuse.
- * Lossless 1x8 FIFO packing uses the Linux packing stop-vector semantics.
+ * Lossless 4x8 FIFO packing handles partial-word RX tails via RX_FIFO_LAST
+ * and stashes unread tail bytes for sub-word caller capacities.
  * No SMMU, SE firmware, PMIC/RPMh, RF clock or shared PLL programming. */
 int elden_wcn_uart_acquire(EldenWcnUart *);
 int elden_wcn_uart_baud(EldenWcnUart *,uint32_t baud);

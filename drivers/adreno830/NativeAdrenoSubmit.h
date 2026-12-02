@@ -103,6 +103,7 @@ class NativeAdrenoSubmit final {
         uint8_t pending_retries=0;
         uint8_t recent_head=0;
         uint8_t recent_count=0;
+        bool rb0_light_sticky=false;   /* hysteresis latch: proven-light client stays on RB0 across 1 isolated spike */
         uint32_t ema_samples=0;
         uint32_t recent_gpu_us[kRecentSamples]{};
         uint32_t prev_heavy_us=0;      /* decayed historical >14 ms GPU-duration hint (~10 s) */
@@ -183,6 +184,7 @@ class NativeAdrenoSubmit final {
     bool hiAnimatingLocked(uint64_t eff_now_us) const;
     bool isSuperHeavyLocked(const ClientPacing &cp,uint64_t now_us) const;
     bool isProvenLightLocked(const ClientPacing &cp,uint64_t max_ema_us,uint64_t max_recent_us) const;
+    bool isLightForRing0Locked(const ClientPacing &cp) const;
     bool isLightNonFocalLocked(const ClientPacing &cp,uint64_t now_us) const;
     void updateClientEmaLocked(uint32_t range,uint32_t context,uint64_t dur_us,uint64_t now_us);
     bool vmOutstandingLocked(const NativeAdrenoVm *vm) const;

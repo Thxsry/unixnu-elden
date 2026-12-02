@@ -1,0 +1,462 @@
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -51,8 +51,55 @@
+    uint32_t last_fence;
+    NativeAdrenoAbiDeviceInfo info;
+    NativeAdrenoAbiParams params;
++   /* Wave 2 (R2-1): read-only shared dual-ring fence & status page mapped from KMD. */
++   const volatile NativeAdrenoAbiStatusPage *status_page;
++   mach_vm_address_t status_page_addr;
++   uint32_t seen_fault_seq;
++   uint32_t seen_suspend_seq;
++   uint32_t status_synced;
++   uint32_t suspend_synced;
++   uint64_t cached_faults;
++   uint64_t cached_suspends;
++   uint64_t last_zero_poll_ns;
+ } dw = { .lock = PTHREAD_MUTEX_INITIALIZER };
+ 
++static inline uint32_t
++dw_fence_ring(uint32_t fence)
++{
++   return fence >> 31;
++}
++
++static inline uint32_t
++dw_fence_seq(uint32_t fence)
++{
++   return fence & 0x7fffffffu;
++}
++
++static inline bool
++dw_fence_seq_passed(uint32_t completed, uint32_t seq)
++{
++   return !seq || (int32_t)((completed - seq) << 1) >= 0;
++}
++
++static inline bool
++dw_fence_passed_fast(uint32_t fence)
++{
++   if (!fence)
++      return true;
++   const volatile NativeAdrenoAbiStatusPage *sp = __atomic_load_n(&dw.status_page, __ATOMIC_ACQUIRE);
++   if (!sp)
++      return false;
++   if (__atomic_load_n(&sp->device_lost, __ATOMIC_ACQUIRE) != 0u)
++      return false;
++   const uint32_t seq = dw_fence_seq(fence);
++   if (!seq)
++      return true;
++   const uint32_t comp = dw_fence_ring(fence)
++      ? __atomic_load_n(&sp->rb1_completed, __ATOMIC_ACQUIRE)
++      : __atomic_load_n(&sp->rb0_completed, __ATOMIC_ACQUIRE);
++   return dw_fence_seq_passed(comp, seq);
++}
++
+ /* Preserve the native handle, CPU view and IOVA until the captured ring fence
+  * actually completed. An unrelated later submission never extends this lease.
+  * The queue grows with what is waiting; destruction never waits. */
+@@ -270,6 +317,32 @@
+    p_atomic_set(&surface_sync_flags, dw.params.flags);
+    dw.inflight_count = 0;
+    dw.last_fence = 0;
++   __atomic_store_n(&dw.status_page, (const volatile NativeAdrenoAbiStatusPage *)NULL, __ATOMIC_RELEASE);
++   dw.status_page_addr = 0;
++   dw.seen_fault_seq = 0;
++   dw.seen_suspend_seq = 0;
++   __atomic_store_n(&dw.status_synced, 0u, __ATOMIC_RELEASE);
++   __atomic_store_n(&dw.suspend_synced, 0u, __ATOMIC_RELEASE);
++   dw.cached_faults = 0;
++   dw.cached_suspends = 0;
++   dw.last_zero_poll_ns = 0;
++   if (dw.params.flags & NativeAdrenoParamsStatusPage) {
++      mach_vm_address_t sp_addr = 0;
++      mach_vm_size_t sp_size = 0;
++      kern_return_t sp_kr = IOConnectMapMemory64(dw.conn, NativeAdrenoStatusPageType,
++                                                 mach_task_self(), &sp_addr, &sp_size,
++                                                 kIOMapAnywhere | kIOMapDefaultCache);
++      if (sp_kr == KERN_SUCCESS && sp_addr && sp_size >= sizeof(NativeAdrenoAbiStatusPage)) {
++         const volatile NativeAdrenoAbiStatusPage *sp =
++            (const volatile NativeAdrenoAbiStatusPage *)(uintptr_t)sp_addr;
++         if (sp->magic == NativeAdrenoStatusPageMagic && sp->version == NativeAdrenoStatusPageVersion) {
++            dw.status_page_addr = sp_addr;
++            __atomic_store_n(&dw.status_page, sp, __ATOMIC_RELEASE);
++         } else {
++            (void)IOConnectUnmapMemory64(dw.conn, NativeAdrenoStatusPageType, mach_task_self(), sp_addr);
++         }
++      }
++   }
+ 
+    /* Normal until Metal queues publish their current requests. An explicit environment override is also accepted. */
+    {
+@@ -298,8 +371,23 @@
+ struct vk_darwin_ktimeline {
+    struct vk_sync vk;
+    uint64_t handle;
++   uint64_t local_promised; /* highest point signaled or submitted in this process after kernel acceptance */
++   uint32_t last_fence;     /* newest kernel fence attached locally */
++   uint32_t shared;         /* 1 once exported or imported via Mach port (cross-process) */
+ };
+ 
++static inline void
++ktimeline_note_promised(struct vk_darwin_ktimeline *ks, uint64_t value, uint32_t fence)
++{
++   if (fence)
++      __atomic_store_n(&ks->last_fence, fence, __ATOMIC_RELEASE);
++   uint64_t cur = __atomic_load_n(&ks->local_promised, __ATOMIC_ACQUIRE);
++   while (value > cur &&
++          !__atomic_compare_exchange_n(&ks->local_promised, &cur, value, false,
++                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++   }
++}
++
+ /* A private probe for the ordered scanout presenter. The runtime passes its
+  * own queue timeline and a value assigned to that command's final batch.
+  * The kernel timeline records this point only after SubmitSync succeeds.
+@@ -318,8 +406,16 @@
+       return false;
+ 
+    struct vk_sync *sync = vk_semaphore_get_active_sync(semaphore);
+-   return sync && sync->type == &vk_darwin_ktimeline_type &&
+-          vk_sync_wait(device, sync, value, VK_SYNC_WAIT_PENDING, 0) == VK_SUCCESS &&
++   if (!sync || sync->type != &vk_darwin_ktimeline_type)
++      return false;
++   struct vk_darwin_ktimeline *ks = container_of(sync, struct vk_darwin_ktimeline, vk);
++   /* Fast lock-free path: local_promised is raised strictly after kernel SubmitSync/SubmitSurface returns
++    * KERN_SUCCESS, eliminating per-spin SyncWait(PENDING, 0) IOKit traps in waitKernelAccepted. */
++   if (__atomic_load_n(&ks->local_promised, __ATOMIC_ACQUIRE) >= value)
++      return !vk_device_is_lost_no_report(device);
++   if (!__atomic_load_n(&ks->shared, __ATOMIC_ACQUIRE))
++      return false;
++   return vk_sync_wait(device, sync, value, VK_SYNC_WAIT_PENDING, 0) == VK_SUCCESS &&
+           !vk_device_is_lost_no_report(device);
+ }
+ 
+@@ -383,6 +479,7 @@
+    if (dw_call(NativeAdrenoMethodSyncExport, &req, sizeof(req), &rep, sizeof(rep)) != KERN_SUCCESS ||
+        !rep.port_name)
+       return false;
++   __atomic_store_n(&ks->shared, 1u, __ATOMIC_RELEASE);
+    *port_name = rep.port_name;
+    return true;
+ }
+@@ -413,6 +510,9 @@
+       (void)dw_call(NativeAdrenoMethodSyncDestroy, &old, sizeof(old), NULL, 0);
+    }
+    ks->handle = rep.handle;
++   __atomic_store_n(&ks->local_promised, 0ull, __ATOMIC_RELEASE);
++   __atomic_store_n(&ks->last_fence, 0u, __ATOMIC_RELEASE);
++   __atomic_store_n(&ks->shared, 1u, __ATOMIC_RELEASE);
+    return true;
+ }
+ 
+@@ -475,7 +575,15 @@
+ dw_close_connection(void)
+ {
+    p_atomic_set(&surface_sync_flags, 0u);
++   __atomic_store_n(&dw.status_page, (const volatile NativeAdrenoAbiStatusPage *)NULL, __ATOMIC_RELEASE);
++   __atomic_store_n(&dw.status_synced, 0u, __ATOMIC_RELEASE);
++   __atomic_store_n(&dw.suspend_synced, 0u, __ATOMIC_RELEASE);
+    if (dw.open) {
++      if (dw.status_page_addr) {
++         (void)IOConnectUnmapMemory64(dw.conn, NativeAdrenoStatusPageType,
++                                      mach_task_self(), dw.status_page_addr);
++         dw.status_page_addr = 0;
++      }
+       IOServiceClose(dw.conn);
+       dw.conn = 0;
+       dw.open = false;
+@@ -496,6 +604,21 @@
+ static VkResult
+ dw_wait_fence_raw(struct tu_device *dev, uint32_t fence, uint64_t abs_timeout_ns)
+ {
++   /* Wave 2 (R2-1): lock-free shared status-page fast-path (2 ns, 0 syscalls for completed fences). */
++   if (dw_fence_passed_fast(fence))
++      return VK_SUCCESS;
++   if (abs_timeout_ns == 0) {
++      const volatile NativeAdrenoAbiStatusPage *sp = __atomic_load_n(&dw.status_page, __ATOMIC_ACQUIRE);
++      if (sp && __atomic_load_n(&sp->device_lost, __ATOMIC_ACQUIRE) == 0u) {
++         /* Under active IRQ delivery, status_page tracks hardware completion directly. Only fall through
++          * to a kernel WaitFence(0) poll once per 16 ms to stay safe even in polled-IRQ fallback mode. */
++         const uint64_t now = os_time_get_nano();
++         const uint64_t last = __atomic_load_n(&dw.last_zero_poll_ns, __ATOMIC_RELAXED);
++         if (last && now >= last && (now - last) < 16000000ull)
++            return VK_TIMEOUT;
++         __atomic_store_n(&dw.last_zero_poll_ns, now, __ATOMIC_RELAXED);
++      }
++   }
+    for (;;) {
+       uint64_t now = os_time_get_nano();
+       /* The rest of the wait, at most 100 ms a call: the kernel sleeps between fence interrupts until the fence or the
+@@ -2086,6 +2209,9 @@
+    if (kr != KERN_SUCCESS || !rep.handle)
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+    ks->handle = rep.handle;
++   ks->local_promised = initial_value;
++   ks->last_fence = 0;
++   ks->shared = 0;
+    return VK_SUCCESS;
+ }
+ 
+@@ -2098,6 +2224,9 @@
+       (void)dw_call(NativeAdrenoMethodSyncDestroy, &req, sizeof(req), NULL, 0);
+    }
+    ks->handle = 0;
++   ks->local_promised = 0;
++   ks->last_fence = 0;
++   ks->shared = 0;
+ }
+ 
+ static VkResult
+@@ -2107,8 +2236,10 @@
+    struct vk_darwin_ktimeline *ks = container_of(sync, struct vk_darwin_ktimeline, vk);
+    NativeAdrenoAbiSyncPoint req = { .handle = ks->handle, .value = value };
+    kern_return_t kr = dw_call(NativeAdrenoMethodSyncSignal, &req, sizeof(req), NULL, 0);
+-   if (kr == KERN_SUCCESS)
++   if (kr == KERN_SUCCESS) {
++      ktimeline_note_promised(ks, value, 0u);
+       return VK_SUCCESS;
++   }
+    return dw_status_to_vk(dev, kr, "sync signal");
+ }
+ 
+@@ -2130,8 +2261,10 @@
+ 
+ static VkResult
+ darwin_ktimeline_wait_batch(struct tu_device *dev, uint32_t count, const NativeAdrenoAbiSyncPoint *pts,
+-                            uint32_t kflags, uint64_t abs_timeout_ns)
++                            uint32_t kflags, uint64_t abs_timeout_ns, uint32_t *out_dep_fence = nullptr)
+ {
++   if (out_dep_fence)
++      *out_dep_fence = 0;
+    for (;;) {
+       uint64_t now = os_time_get_nano();
+       uint64_t slice = 100000000ull; /* 100 ms max per kernel call */
+@@ -2150,8 +2283,12 @@
+       kern_return_t kr = dw_call(NativeAdrenoMethodSyncWait, &req, sizeof(req), &rep, sizeof(rep));
+       if (kr != KERN_SUCCESS)
+          return dw_status_to_vk(dev, kr, "sync wait");
+-      if (rep.status == 0)
++      if (rep.status == 0) {
++         if (out_dep_fence && (kflags & NativeAdrenoSyncWaitRingOrdered) &&
++             !(kflags & NativeAdrenoSyncWaitAny))
++            *out_dep_fence = rep.first;
+          return darwin_wake_reaper(dev);
++      }
+       if (slice == 0)
+          return VK_TIMEOUT;
+       if (abs_timeout_ns != UINT64_MAX && os_time_get_nano() >= abs_timeout_ns)
+@@ -2320,7 +2457,7 @@
+                     unsigned count, const NativeAdrenoAbiSyncPoint *ksigs, uint32_t ksig_count,
+                     uint32_t ksig_flags, uint32_t *fence, struct tu_darwin_submit_rec *rec,
+                     const NativeAdrenoAbiSurfaceAccess *surfaces = nullptr,
+-                    uint32_t surface_count = 0)
++                    uint32_t surface_count = 0, uint32_t wait_fence = 0)
+ {
+    struct tu_device *dev = queue->device;
+    NativeAdrenoAbiSubmitSurfaceBatch request = {};
+@@ -2334,6 +2471,7 @@
+       sync_req.signals[i] = ksigs[i];
+    sync_req.submit.buffer_count = count;
+    sync_req.submit.queue = 0;
++   sync_req.submit.wait_fence = wait_fence;
+    for (unsigned i = 0; i < count; i++)
+       sync_req.submit.buffers[i] = entries[i];
+ 
+@@ -2363,6 +2501,11 @@
+          *fence = (uint32_t)reply.fence;
+          return VK_SUCCESS;
+       }
++      if (kr == kIOReturnBadArgument && sync_req.submit.wait_fence != 0) {
++         /* Stale wait_fence across a GPU recovery epoch: drop optional ring-migration hint and retry once. */
++         sync_req.submit.wait_fence = 0;
++         continue;
++      }
+       if (kr != kIOReturnBusy && kr != kIOReturnNoSpace)
+          return vk_device_set_lost(&dev->vk, "submit failed: 0x%x", kr);
+       rec->busy++;
+@@ -2388,21 +2531,58 @@
+    struct tu_darwin_queue_submit *submit = (struct tu_darwin_queue_submit *)_submit;
+    struct tu_device *dev = queue->device;
+ 
+-   /* Syncs belong to this client (or cross-process ktimelines on the same global in-order ring).
+-    * Wait-before-signal waits until the producer has attached its point or signaled on the host. */
++   /* Wave 2 async timeline scheduling:
++    * 1. Same-process non-shared ktimelines already accepted by KMD need ZERO CPU wait and ZERO traps:
++    *    hardware FIFO orders same-ring submits and KMD otherRingRangeFenceLocked + wait_fence protect
++    *    any priority/ring migration.
++    * 2. Cross-process (or unpromised) ktimelines are batched into ONE SyncWait(NativeAdrenoSyncWaitRingOrdered)
++    *    call: same-ring cross-process producers return immediately with dep_fence (no GPU stall), while
++    *    cross-ring RB1->RB0 hazards trigger immediate RB1 priority inheritance in KMD. */
+    struct tu_darwin_submit_rec rec = {};
+    rec.ns = tu_trace_clock_ns();
++   const uint32_t kwait_flags = (dw.params.flags & NativeAdrenoParamsAsyncTimeline)
++      ? (uint32_t)NativeAdrenoSyncWaitRingOrdered : 0u;
++   NativeAdrenoAbiSyncPoint kwaits[NativeAdrenoAbiMaxSyncPoints];
++   uint32_t kwait_count = 0;
++   uint32_t dep_fence = 0;
++   auto note_dep_fence = [&](uint32_t f) {
++      if (!f || dw_fence_passed_fast(f))
++         return;
++      if (!dep_fence ||
++          (dw_fence_ring(f) == dw_fence_ring(dep_fence) &&
++           dw_fence_seq_passed(dw_fence_seq(f), dw_fence_seq(dep_fence))))
++         dep_fence = f;
++   };
++   auto flush_kwaits = [&]() -> VkResult {
++      if (!kwait_count)
++         return VK_SUCCESS;
++      uint32_t batch_dep = 0;
++      pthread_mutex_unlock(&dev->submit_mutex);
++      VkResult wr = darwin_ktimeline_wait_batch(dev, kwait_count, kwaits, kwait_flags,
++                                                UINT64_MAX, &batch_dep);
++      pthread_mutex_lock(&dev->submit_mutex);
++      kwait_count = 0;
++      if (wr != VK_SUCCESS)
++         return wr;
++      note_dep_fence(batch_dep);
++      return VK_SUCCESS;
++   };
+    for (uint32_t i = 0; i < wait_count; i++) {
+       if (waits[i].sync->type == &vk_darwin_ktimeline_type) {
+-         /* Under 2-ring HW preemption (RB0 high-prio + RB1 normal), waiting only for VK_SYNC_WAIT_PENDING
+-          * lets an RB0 consumer submit before an RB1 producer has executed. Wait for actual GPU completion
+-          * on cross-process kernel timelines to guarantee cross-ring memory visibility. */
+-         pthread_mutex_unlock(&dev->submit_mutex);
+-         VkResult wr = vk_darwin_ktimeline_wait(&dev->vk, waits[i].sync, waits[i].wait_value,
+-                                                VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+-         pthread_mutex_lock(&dev->submit_mutex);
+-         if (wr != VK_SUCCESS)
+-            return wr;
++         if (waits[i].wait_value == 0)
++            continue;
++         struct vk_darwin_ktimeline *ks = container_of(waits[i].sync, struct vk_darwin_ktimeline, vk);
++         if (!__atomic_load_n(&ks->shared, __ATOMIC_ACQUIRE) &&
++             __atomic_load_n(&ks->local_promised, __ATOMIC_ACQUIRE) >= waits[i].wait_value) {
++            note_dep_fence(__atomic_load_n(&ks->last_fence, __ATOMIC_ACQUIRE));
++            continue;
++         }
++         kwaits[kwait_count++] = { .handle = ks->handle, .value = waits[i].wait_value };
++         if (kwait_count == NativeAdrenoAbiMaxSyncPoints) {
++            VkResult wr = flush_kwaits();
++            if (wr != VK_SUCCESS)
++               return wr;
++         }
+          continue;
+       }
+       struct vk_darwin_sync *s = container_of(waits[i].sync, struct vk_darwin_sync, vk);
+@@ -2411,16 +2591,24 @@
+       while (s->state == DARWIN_SYNC_UNSIGNALED)
+          pthread_cond_wait(&dev->timeline_cond, &dev->submit_mutex);
+    }
++   if (kwait_count) {
++      VkResult wr = flush_kwaits();
++      if (wr != VK_SUCCESS)
++         return wr;
++   }
+    rec.sync_wait_us = (uint32_t)((tu_trace_clock_ns() - rec.ns) / 1000);
+ 
+    /* Partition signals into kernel timelines (attached atomically on last chunk) and binary syncs. */
+    NativeAdrenoAbiSyncPoint ksigs[256];
++   struct vk_darwin_ktimeline *ksig_objs[256];
+    uint32_t ksig_total = 0;
+    for (uint32_t i = 0; i < signal_count; i++) {
+       if (signals[i].sync->type == &vk_darwin_ktimeline_type) {
+          if (ksig_total < ARRAY_SIZE(ksigs)) {
+             struct vk_darwin_ktimeline *ks = container_of(signals[i].sync, struct vk_darwin_ktimeline, vk);
+-            ksigs[ksig_total++] = { .handle = ks->handle, .value = signals[i].signal_value };
++            ksigs[ksig_total] = { .handle = ks->handle, .value = signals[i].signal_value };
++            ksig_objs[ksig_total] = ks;
++            ++ksig_total;
+          } else {
+             mesa_loge("darwin: submission signals more than %u timeline semaphores; the rest are not signaled",
+                       (unsigned)ARRAY_SIZE(ksigs));
+@@ -2506,13 +2694,16 @@
+          const uint32_t surface_count =
+             tu_darwin_surface_sync_enabled() ? submit->surface_access_count : 0u;
+          uint32_t chunk_fence = 0;
++         const uint32_t chunk_wait_fence = (at == 0 && dep_fence && !dw_fence_passed_fast(dep_fence)) ? dep_fence : 0u;
+          VkResult result = darwin_submit_chunk(queue, all + at, count,
+                                                batch_ksigs ? ksigs : NULL, batch_ksigs, 0,
+                                                &chunk_fence, &rec,
+                                                surface_count ? submit->surface_accesses : nullptr,
+-                                               surface_count);
++                                               surface_count, chunk_wait_fence);
+          if (result != VK_SUCCESS)
+             return result;
++         for (uint32_t k = 0; k < batch_ksigs; ++k)
++            ktimeline_note_promised(ksig_objs[k], ksigs[k].value, chunk_fence);
+          ksig_emitted += batch_ksigs;
+          rec.chunks++;
+          pthread_mutex_lock(&dw.lock);
+@@ -2538,6 +2729,9 @@
+                                             NativeAdrenoSubmitSyncNoWork, &nw_fence, &rec);
+       if (result != VK_SUCCESS)
+          return result;
++      const uint32_t attach_fence = nw_fence ? nw_fence : fence;
++      for (uint32_t k = 0; k < batch; ++k)
++         ktimeline_note_promised(ksig_objs[ksig_emitted + k], ksigs[ksig_emitted + k].value, attach_fence);
+       if (!fence && nw_fence)
+          fence = nw_fence;
+       ksig_emitted += batch;
+@@ -2684,11 +2878,27 @@
+ static int
+ darwin_device_get_suspend_count(struct tu_device *dev, uint64_t *suspend_count)
+ {
+-   NativeAdrenoAbiStatus reply = {};
+-   if (dw_call(NativeAdrenoMethodGetStatus, NULL, 0, &reply, sizeof(reply)) != KERN_SUCCESS)
+-      *suspend_count = 0;
+-   else
++   const volatile NativeAdrenoAbiStatusPage *sp = __atomic_load_n(&dw.status_page, __ATOMIC_ACQUIRE);
++   uint32_t sseq_before = 0;
++   if (sp && __atomic_load_n(&sp->device_lost, __ATOMIC_ACQUIRE) == 0u) {
++      sseq_before = __atomic_load_n(&sp->suspend_seq, __ATOMIC_ACQUIRE);
++      if (__atomic_load_n(&dw.suspend_synced, __ATOMIC_ACQUIRE) &&
++          sseq_before == __atomic_load_n(&dw.seen_suspend_seq, __ATOMIC_RELAXED)) {
++         *suspend_count = __atomic_load_n(&dw.cached_suspends, __ATOMIC_RELAXED);
++         return 0;
++      }
++   }
++   NativeAdrenoAbiStatus reply = {};
++   if (dw_call(NativeAdrenoMethodGetStatus, NULL, 0, &reply, sizeof(reply)) != KERN_SUCCESS) {
++      *suspend_count = 0;
++   } else {
+       *suspend_count = reply.suspends;
++      if (sp) {
++         __atomic_store_n(&dw.cached_suspends, reply.suspends, __ATOMIC_RELAXED);
++         __atomic_store_n(&dw.seen_suspend_seq, sseq_before, __ATOMIC_RELAXED);
++         __atomic_store_n(&dw.suspend_synced, 1u, __ATOMIC_RELEASE);
++      }
++   }
+    return 0;
+ }
+ 
+@@ -2704,6 +2914,15 @@
+ static VkResult
+ darwin_device_check_status(struct tu_device *device)
+ {
++   const volatile NativeAdrenoAbiStatusPage *sp = __atomic_load_n(&dw.status_page, __ATOMIC_ACQUIRE);
++   uint32_t fseq_before = 0;
++   if (sp && __atomic_load_n(&sp->device_lost, __ATOMIC_ACQUIRE) == 0u) {
++      fseq_before = __atomic_load_n(&sp->fault_seq, __ATOMIC_ACQUIRE);
++      if (__atomic_load_n(&dw.status_synced, __ATOMIC_ACQUIRE) &&
++          fseq_before == __atomic_load_n(&dw.seen_fault_seq, __ATOMIC_RELAXED) &&
++          __atomic_load_n(&dw.cached_faults, __ATOMIC_RELAXED) == device->fault_count)
++         return VK_SUCCESS;
++   }
+    NativeAdrenoAbiStatus reply = {};
+    kern_return_t kr = dw_call(NativeAdrenoMethodGetStatus, NULL, 0, &reply, sizeof(reply));
+    if (kr == kIOReturnUnsupported)
+@@ -2719,6 +2938,11 @@
+       p_atomic_add(&darwin_restarts, (uint32_t)(reply.faults - device->fault_count));
+       device->fault_count = reply.faults;
+    }
++   if (sp) {
++      __atomic_store_n(&dw.cached_faults, reply.faults, __ATOMIC_RELAXED);
++      __atomic_store_n(&dw.seen_fault_seq, fseq_before, __ATOMIC_RELAXED);
++      __atomic_store_n(&dw.status_synced, 1u, __ATOMIC_RELEASE);
++   }
+    return VK_SUCCESS;
+ }
+ 

@@ -378,6 +378,41 @@ static void test_wl2868c_and_cci0_integration(void)
     assert(vcm.soft_steps == 5u); /* 320 -> 256 -> 192 -> 128 -> 64 -> 0 */
 }
 
+static void test_deferred_off_cooldown_for_kernel_p3(void)
+{
+    MockVcmHw hw;
+    EldenGt9764 vcm;
+    init_mock_vcm(&hw, &vcm);
+
+    assert(!vcm.defer_off_cooldown);
+    elden_gt9764_set_deferred_cooldown(&vcm, true);
+    assert(vcm.defer_off_cooldown);
+
+    assert(elden_gt9764_power_on(&vcm) == 0);
+    assert(vcm.powered && elden_gt9764_get_position(&vcm) == 512u);
+
+    /* Power-off performs full 8-step soft landing + PD + reverse rail teardown,
+     * but skips the blocking 100 ms AN971 sleep so kernel defers cooldown to next rear start. */
+    hw.op_count = 0u;
+    hw.total_delay_us = 0u;
+    assert(elden_gt9764_power_off(&vcm) == 0);
+    assert(!vcm.powered && !hw.vdd && !hw.vddio);
+    assert(vcm.soft_steps == 8u);
+    assert(vcm.position == 0u);
+    for (size_t i = 0u; i < hw.op_count; ++i) {
+        assert(!(hw.ops[i].kind == OpDelay && hw.ops[i].delay_us == 100000u));
+    }
+    assert(hw.ops[hw.op_count - 2u].kind == OpVddOff);
+    assert(hw.ops[hw.op_count - 1u].kind == OpVddioOff);
+
+    /* Toggling defer back to false restores the 100 ms blocking AN971 cooldown. */
+    elden_gt9764_set_deferred_cooldown(&vcm, false);
+    assert(elden_gt9764_power_on(&vcm) == 0);
+    hw.op_count = 0u;
+    assert(elden_gt9764_power_off(&vcm) == 0);
+    assert(hw.ops[hw.op_count - 1u].kind == OpDelay && hw.ops[hw.op_count - 1u].delay_us == 100000u);
+}
+
 int main(void)
 {
     RUN_TEST(test_tb322fc_config_and_encoding);
@@ -385,6 +420,7 @@ int main(void)
     RUN_TEST(test_position_moves_clamping_and_soft_landing);
     RUN_TEST(test_fault_rollback_and_invalid_args);
     RUN_TEST(test_wl2868c_and_cci0_integration);
+    RUN_TEST(test_deferred_off_cooldown_for_kernel_p3);
     printf("\nAll %d GT9764 VCM host tests PASSED (ASan/UBSan clean).\n", g_passed);
     return 0;
 }

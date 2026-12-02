@@ -1812,24 +1812,112 @@ bool elden_cdaf_step(EldenCdafState *af, uint64_t sharpness, uint8_t roi_luma,
 
 /* ==================== Phase C3: Deterministic Bounded Global-Sweep CDAF V2 ==================== */
 
-void elden_isp_cdaf_roi_metrics(const uint8_t *nv12_y, size_t y_stride,
-                                uint32_t width, uint32_t height,
-                                uint32_t gain_code,
-                                EldenCdafRoiMetrics *out)
+void elden_cdaf_focus_roi_default(EldenCdafFocusRoi *roi)
+{
+    if (!roi) return;
+    roi->norm_x = 0.5f;
+    roi->norm_y = 0.5f;
+    roi->width_frac = ELDEN_CDAF_DEFAULT_ROI_W_FRAC;
+    roi->height_frac = ELDEN_CDAF_DEFAULT_ROI_H_FRAC;
+    roi->custom = false;
+}
+
+void elden_cdaf_focus_roi_from_poi(EldenCdafFocusRoi *roi, float norm_x, float norm_y)
+{
+    if (!roi) return;
+    if (isnan(norm_x) || isnan(norm_y)) {
+        elden_cdaf_focus_roi_default(roi);
+        return;
+    }
+    if (norm_x < 0.0f) norm_x = 0.0f;
+    if (norm_x > 1.0f) norm_x = 1.0f;
+    if (norm_y < 0.0f) norm_y = 0.0f;
+    if (norm_y > 1.0f) norm_y = 1.0f;
+    roi->norm_x = norm_x;
+    roi->norm_y = norm_y;
+    roi->width_frac = ELDEN_CDAF_TAP_ROI_W_FRAC;
+    roi->height_frac = ELDEN_CDAF_TAP_ROI_H_FRAC;
+    roi->custom = true;
+}
+
+void elden_isp_cdaf_roi_bounds(uint32_t width, uint32_t height,
+                               const EldenCdafFocusRoi *roi_cfg,
+                               uint32_t *x0_out, uint32_t *y0_out,
+                               uint32_t *x1_out, uint32_t *y1_out)
+{
+    uint32_t x0 = 0u, y0 = 0u, x1 = 0u, y1 = 0u;
+    if (width >= 8u && height >= 8u) {
+        if (!roi_cfg || !roi_cfg->custom || isnan(roi_cfg->norm_x) || isnan(roi_cfg->norm_y)) {
+            /* Legacy central 40% x 40% ROI: x in [30%..70%], y in [30%..70%]. */
+            x0 = (width * 30u) / 100u;
+            x1 = (width * 70u) / 100u;
+            y0 = (height * 30u) / 100u;
+            y1 = (height * 70u) / 100u;
+        } else {
+            float nx = roi_cfg->norm_x;
+            float ny = roi_cfg->norm_y;
+            float wf = roi_cfg->width_frac;
+            float hf = roi_cfg->height_frac;
+            if (nx < 0.0f) nx = 0.0f;
+            if (nx > 1.0f) nx = 1.0f;
+            if (ny < 0.0f) ny = 0.0f;
+            if (ny > 1.0f) ny = 1.0f;
+            if (!(wf >= ELDEN_CDAF_ROI_MIN_FRAC)) wf = ELDEN_CDAF_TAP_ROI_W_FRAC;
+            if (wf > ELDEN_CDAF_ROI_MAX_FRAC) wf = ELDEN_CDAF_ROI_MAX_FRAC;
+            if (!(hf >= ELDEN_CDAF_ROI_MIN_FRAC)) hf = ELDEN_CDAF_TAP_ROI_H_FRAC;
+            if (hf > ELDEN_CDAF_ROI_MAX_FRAC) hf = ELDEN_CDAF_ROI_MAX_FRAC;
+
+            const uint32_t max_w = width - 2u;
+            const uint32_t max_h = height - 2u;
+            uint32_t rw = (uint32_t)((double)width * (double)wf + 0.5);
+            uint32_t rh = (uint32_t)((double)height * (double)hf + 0.5);
+            if (rw < 4u) rw = 4u;
+            if (rh < 4u) rh = 4u;
+            if (rw > max_w) rw = max_w;
+            if (rh > max_h) rh = max_h;
+
+            int32_t cx = (int32_t)((double)nx * (double)width + 0.5);
+            int32_t cy = (int32_t)((double)ny * (double)height + 0.5);
+            int32_t ix0 = cx - (int32_t)(rw / 2u);
+            int32_t iy0 = cy - (int32_t)(rh / 2u);
+            if (ix0 < 1) ix0 = 1;
+            if (iy0 < 1) iy0 = 1;
+            if (ix0 + (int32_t)rw > (int32_t)(width - 1u)) {
+                ix0 = (int32_t)(width - 1u) - (int32_t)rw;
+                if (ix0 < 1) ix0 = 1;
+            }
+            if (iy0 + (int32_t)rh > (int32_t)(height - 1u)) {
+                iy0 = (int32_t)(height - 1u) - (int32_t)rh;
+                if (iy0 < 1) iy0 = 1;
+            }
+            x0 = (uint32_t)ix0;
+            y0 = (uint32_t)iy0;
+            x1 = x0 + rw;
+            y1 = y0 + rh;
+        }
+        if (x0 < 1u) x0 = 1u;
+        if (y0 < 1u) y0 = 1u;
+        if (x1 > width - 1u) x1 = width - 1u;
+        if (y1 > height - 1u) y1 = height - 1u;
+    }
+    if (x0_out) *x0_out = x0;
+    if (y0_out) *y0_out = y0;
+    if (x1_out) *x1_out = x1;
+    if (y1_out) *y1_out = y1;
+}
+
+void elden_isp_cdaf_roi_metrics_ex(const uint8_t *nv12_y, size_t y_stride,
+                                   uint32_t width, uint32_t height,
+                                   uint32_t gain_code,
+                                   const EldenCdafFocusRoi *roi_cfg,
+                                   EldenCdafRoiMetrics *out)
 {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     if (!nv12_y || width < 8u || height < 8u || y_stride < width) return;
 
-    /* Central 40% x 40% ROI: x in [30%..70%], y in [30%..70%]. */
-    uint32_t x0 = (width * 30u) / 100u;
-    uint32_t x1 = (width * 70u) / 100u;
-    uint32_t y0 = (height * 30u) / 100u;
-    uint32_t y1 = (height * 70u) / 100u;
-    if (x0 < 1u) x0 = 1u;
-    if (y0 < 1u) y0 = 1u;
-    if (x1 > width - 1u) x1 = width - 1u;
-    if (y1 > height - 1u) y1 = height - 1u;
+    uint32_t x0 = 0u, y0 = 0u, x1 = 0u, y1 = 0u;
+    elden_isp_cdaf_roi_bounds(width, height, roi_cfg, &x0, &y0, &x1, &y1);
     if (x1 <= x0 || y1 <= y0) return;
 
     /* Gain-scaled Sobel |gx|+|gy| noise-floor deadband so dim high-gain sensor noise
@@ -1923,6 +2011,14 @@ void elden_isp_cdaf_roi_metrics(const uint8_t *nv12_y, size_t y_stride,
     out->norm_score = (energy * 1024ULL) / (count * denom);
 }
 
+void elden_isp_cdaf_roi_metrics(const uint8_t *nv12_y, size_t y_stride,
+                                uint32_t width, uint32_t height,
+                                uint32_t gain_code,
+                                EldenCdafRoiMetrics *out)
+{
+    elden_isp_cdaf_roi_metrics_ex(nv12_y, y_stride, width, height, gain_code, NULL, out);
+}
+
 static inline uint16_t cdaf_v2_clamp_dac(int32_t v)
 {
     if (v < (int32_t)ELDEN_CDAF_V2_MIN_DAC) return (uint16_t)ELDEN_CDAF_V2_MIN_DAC;
@@ -1976,6 +2072,9 @@ void elden_cdaf_v2_init(EldenCdafV2State *af, uint16_t init_dac)
     af->cur_dac = cdaf_v2_clamp_dac((int32_t)init_dac);
     af->target_dac = af->cur_dac;
     af->locked_dac = ELDEN_CDAF_V2_HYPERFOCAL_DAC;
+    elden_cdaf_focus_roi_default(&af->focus_roi);
+    af->force_rescan = false;
+    af->roi_generation = 0u;
     cdaf_v2_init_coarse_table(af);
 }
 
@@ -1989,8 +2088,37 @@ void elden_cdaf_v2_trigger(EldenCdafV2State *af)
     af->waiting_settle = false;
     af->settle_frames = 0u;
     af->lock_baseline_valid = false;
+    af->lock_cooldown = 0u;
     af->change_streak = 0u;
     cdaf_v2_init_coarse_table(af);
+}
+
+void elden_cdaf_v2_set_focus_poi(EldenCdafV2State *af, float norm_x, float norm_y)
+{
+    if (!af) return;
+    elden_cdaf_focus_roi_from_poi(&af->focus_roi, norm_x, norm_y);
+    af->roi_generation++;
+    af->lock_reason = EldenCdafV2LockNone;
+    af->lock_baseline_valid = false;
+    af->lock_cooldown = 0u;
+    af->change_streak = 0u;
+    af->waiting_settle = false;
+    af->settle_frames = 0u;
+    af->force_rescan = true;
+}
+
+void elden_cdaf_v2_reset_focus_poi(EldenCdafV2State *af)
+{
+    if (!af) return;
+    elden_cdaf_focus_roi_default(&af->focus_roi);
+    af->roi_generation++;
+    af->lock_reason = EldenCdafV2LockNone;
+    af->lock_baseline_valid = false;
+    af->lock_cooldown = 0u;
+    af->change_streak = 0u;
+    af->waiting_settle = false;
+    af->settle_frames = 0u;
+    af->force_rescan = true;
 }
 
 bool elden_cdaf_v2_step(EldenCdafV2State *af,
@@ -2039,6 +2167,26 @@ bool elden_cdaf_v2_step(EldenCdafV2State *af,
         if (af->ae_stable_streak < 1000u) af->ae_stable_streak++;
     } else {
         af->ae_stable_streak = 0u;
+    }
+
+    /* R40 Track 3D: Explicit Tap-to-Focus POI update or reset forces immediate coarse sweep
+     * on an active stream (bypassing post-lock cooldown and AE wait once stream started). */
+    if (af->force_rescan) {
+        if (af->stream_frames >= ELDEN_CDAF_V2_AE_MIN_FRAMES) {
+            af->force_rescan = false;
+            cdaf_v2_init_coarse_table(af);
+            af->phase = EldenCdafV2CoarseSweep;
+            af->lock_reason = EldenCdafV2LockNone;
+            af->lock_baseline_valid = false;
+            af->lock_cooldown = 0u;
+            af->change_streak = 0u;
+            if (event_out) *event_out = af->focus_roi.custom ? "roi_rescan" : "roi_reset";
+            cdaf_v2_issue_move(af, af->coarse_dacs[0], next_dac_out);
+            return true;
+        }
+        /* Still in initial startup AE settle window -> let WaitAe finish, then scan new ROI. */
+        af->force_rescan = false;
+        af->phase = EldenCdafV2WaitAe;
     }
 
     if (af->phase == EldenCdafV2WaitAe) {
@@ -2229,4 +2377,101 @@ bool elden_cdaf_v2_step(EldenCdafV2State *af,
         af->change_streak = 0u;
     }
     return false;
+}
+
+/* ==================== R40 Track 3D: Monotonic Video Frame Pacer ==================== */
+
+static const uint64_t kEldenCamDefaultDurNs = 33333333ULL; /* 30 fps */
+static const uint64_t kEldenCamMinPtsStepNs = 1000000ULL;  /* 1 ms strict monotonic floor */
+
+void elden_cam_pacer_init(EldenCamFramePacer *p, uint64_t nominal_dur_ns)
+{
+    if (!p) return;
+    memset(p, 0, sizeof(*p));
+    p->nominal_dur_ns = (nominal_dur_ns >= 1000000ULL) ? nominal_dur_ns : kEldenCamDefaultDurNs;
+    p->min_interval_ns = UINT64_MAX;
+}
+
+void elden_cam_pacer_set_nominal_dur(EldenCamFramePacer *p, uint64_t nominal_dur_ns)
+{
+    if (!p) return;
+    p->nominal_dur_ns = (nominal_dur_ns >= 1000000ULL) ? nominal_dur_ns : kEldenCamDefaultDurNs;
+}
+
+void elden_cam_pacer_step(EldenCamFramePacer *p,
+                          uint32_t hw_seq,
+                          uint64_t raw_ts_ns,
+                          uint64_t host_now_ns,
+                          bool prior_drop_hint,
+                          EldenCamPacedTiming *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!p) {
+        out->pts_ns = raw_ts_ns ? raw_ts_ns : (host_now_ns ? host_now_ns : kEldenCamDefaultDurNs);
+        out->duration_ns = kEldenCamDefaultDurNs;
+        out->discontinuity_time = true;
+        out->discontinuity_drop = prior_drop_hint;
+        return;
+    }
+
+    const uint64_t nom = (p->nominal_dur_ns >= 1000000ULL) ? p->nominal_dur_ns : kEldenCamDefaultDurNs;
+    uint64_t pts = raw_ts_ns;
+    bool clamped = false;
+
+    /* Reject zero, future-skewed (>50 ms ahead of host clock), or stale (>500 ms behind) raw TS. */
+    if (pts == 0ULL ||
+        (host_now_ns > 0ULL && (pts > host_now_ns + 50000000ULL ||
+                                (host_now_ns > pts && (host_now_ns - pts) > 500000000ULL)))) {
+        pts = (host_now_ns > 0ULL) ? host_now_ns
+                                   : (p->has_frame ? (p->last_pts_ns + nom) : nom);
+        clamped = true;
+    }
+
+    /* Guarantee strictly monotonic PTS (never equal or backward -> prevents AVAssetWriter stalls). */
+    if (p->has_frame && pts <= p->last_pts_ns) {
+        if (host_now_ns > p->last_pts_ns) {
+            pts = host_now_ns;
+        } else {
+            pts = p->last_pts_ns + kEldenCamMinPtsStepNs;
+        }
+        clamped = true;
+    }
+
+    if (clamped) {
+        p->pts_clamps++;
+    }
+
+    bool disc_time = false;
+    bool disc_drop = prior_drop_hint;
+
+    if (!p->has_frame) {
+        disc_time = true;
+    } else {
+        const uint64_t dt = pts - p->last_pts_ns;
+        if (dt < p->min_interval_ns) p->min_interval_ns = dt;
+        if (dt > p->max_interval_ns) p->max_interval_ns = dt;
+
+        /* Detect hardware frame sequence skips (e.g. sensor/DMA dropped frame). */
+        if (hw_seq != 0u && p->last_seq != 0u && hw_seq > p->last_seq + 1u) {
+            disc_drop = true;
+            p->seq_gaps++;
+        }
+        /* Detect wall-clock timing gaps > 2.5x nominal frame interval. */
+        if (dt > (nom * 5ULL) / 2ULL) {
+            disc_time = true;
+            p->time_gaps++;
+        }
+    }
+
+    p->last_pts_ns = pts;
+    p->last_seq = hw_seq;
+    p->has_frame = true;
+    p->frames_paced++;
+
+    out->pts_ns = pts;
+    out->duration_ns = nom;
+    out->discontinuity_time = disc_time;
+    out->discontinuity_drop = disc_drop;
+    out->pts_was_clamped = clamped;
 }

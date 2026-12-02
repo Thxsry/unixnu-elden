@@ -40,13 +40,28 @@ typedef struct EldenIrisDecodeCallbacks {
     /* Called by elden_iris_dec_close before it waits for the session worker: makes the worker's
      * in-flight and later guest round-trips (alloc_output / emit_frame) return immediately. */
     void (*abort_waits)(void *cb_ctx);
+    /* Optional: called on mid-stream ABR resolution or bit-depth change (late PSC) BEFORE
+     * allocating fresh guest IOSurfaces so VTPV can emit an updated H2G 'Dpba' dictionary. */
+    void (*reconfigure_output)(void *cb_ctx, uint32_t disp_w, uint32_t disp_h, bool is_10bit);
 } EldenIrisDecodeCallbacks;
 
 /* Returns true iff boot-arg `iris >= 2`, Phase 1 HFI init succeeded, and dispatcher is live. */
 bool elden_iris_decode_ready(void);
 
-/* Open a hardware H.264 ('avc1') or HEVC ('hvc1') decode session and start input port.
- * `extradata` is Annex-B formatted [VPS/]SPS/PPS; `nal_len_size` is 1, 2, or 4.
+/* Lock-free active state check for S2Idle / dark-SS3 power management:
+ * returns 1 while Iris VPU35 is powered or has an open/opening session, else 0. */
+int elden_iris_is_active(void);
+
+/* Multi-client RPMh MMCX / MM0 arbiters (Display=0x01, Iris=0x02, Camera=0x04 for MMCX;
+ * Display=0x01, Camera=0x02 for MM0). */
+int elden_mmcx_set_vote(uint32_t client_bit, uint32_t vlvl);
+int elden_mm0_set_vote(uint32_t client_bit, int active);
+int elden_disp_mm0_set(int active);
+
+/* Open a hardware H.264 ('avc1'), HEVC ('hvc1', Main & Main10/P010), VP9 ('vp09'),
+ * or AV1 ('av01') decode session and start input port.
+ * For AVC/HEVC, `extradata` is Annex-B formatted [VPS/]SPS/PPS and `nal_len_size` is 1..4.
+ * For VP9/AV1, `extradata` is optional (AV1 configOBUs) and `nal_len_size` is ignored.
  * Returns 0 on success or negative errno. */
 int elden_iris_dec_open(uint32_t codec_fourcc, uint32_t width, uint32_t height,
                         const uint8_t *extradata, uint32_t extradata_len, uint8_t nal_len_size,

@@ -921,6 +921,82 @@ int main(void)
         CHECK(pb_bridge_quiesce_ibs(&h.b) == PbBridgeStop);
     }
 
+    /* 15. ACL/SCO handle tracking (0x03/0x2C/0x05, excludes 0x2edc) + screen-off A2DP cadence + ACL TX burst */
+    {
+        /* 15a. Screen-off sleep policy clamps to PbBridgeAclPollMs (4ms) whenever acl_active > 0 */
+        CHECK(pb_bridge_sleep_ms(PbBridgeIdlePollMs, 1, 1, 1, 1) == PbBridgeAclPollMs);
+        CHECK(pb_bridge_sleep_ms(PbBridgeIdlePollMs, 1, 0, 1, 1) == PbBridgeAclPollMs);
+        CHECK(pb_bridge_sleep_ms(PbBridgeIdlePollMs, 0, 0, 1, 1) == PbBridgeAclPollMs);
+        CHECK(pb_bridge_sleep_ms(PbBridgeBusyPollMs, 1, 1, 1, 1) == PbBridgeBusyPollMs);
+        CHECK(pb_bridge_sleep_ms(0, 1, 1, 1, 1) == 0);
+        CHECK(pb_bridge_sleep_ms(PbBridgeStop, 1, 1, 1, 1) == PbBridgeStop);
+        /* When acl_active == 0, reverts to exact dark-awake policy */
+        CHECK(pb_bridge_sleep_ms(PbBridgeIdlePollMs, 1, 1, 1, 0) == PbBridgeDarkEventPollMs);
+        CHECK(pb_bridge_sleep_ms(PbBridgeIdlePollMs, 1, 0, 1, 0) == PbBridgeScreenOffPollMs);
+        CHECK(pb_bridge_sleep_ms(PbBridgeIdlePollMs, 0, 0, 1, 0) == PbBridgeIdlePollMs);
+
+        /* 15b. Snoop Connection Complete (0x03), Sync Conn Complete (0x2C), Disconnection Complete (0x05) */
+        Harness h; init_up(&h);
+        CHECK(pb_bridge_acl_active(&h.b) == 0u);
+        CHECK(pb_bridge_acl_active(NULL) == 0u);
+
+        /* Failed Connection Complete (status != 0) is ignored */
+        const uint8_t conn_fail[14] = { PbH4Evt, 0x03, 11, 0x04, 0x0b, 0x00, 1,2,3,4,5,6, 0x01, 0x00 };
+        push_rx(&h, conn_fail, sizeof(conn_fail));
+        CHECK(pb_bridge_step(&h.b) >= 0 && pb_bridge_acl_active(&h.b) == 0u);
+
+        /* Debug handle 0x2edc (masked 0x0edc) and out-of-range 0x0f00 are ignored */
+        const uint8_t conn_dbg[14] = { PbH4Evt, 0x03, 11, 0x00, 0xdc, 0x2e, 1,2,3,4,5,6, 0x01, 0x00 };
+        const uint8_t conn_oob[14] = { PbH4Evt, 0x03, 11, 0x00, 0x00, 0x0f, 1,2,3,4,5,6, 0x01, 0x00 };
+        push_rx(&h, conn_dbg, sizeof(conn_dbg));
+        push_rx(&h, conn_oob, sizeof(conn_oob));
+        CHECK(pb_bridge_step(&h.b) >= 0 && pb_bridge_acl_active(&h.b) == 0u);
+
+        /* Valid ACL handle 0x000b (e.g. A2DP earbuds) + duplicate idempotent + valid SCO handle 0x000c */
+        const uint8_t conn_acl[14] = { PbH4Evt, 0x03, 11, 0x00, 0x0b, 0x00, 1,2,3,4,5,6, 0x01, 0x00 };
+        const uint8_t conn_sco[20] = { PbH4Evt, 0x2c, 17, 0x00, 0x0c, 0x00, 1,2,3,4,5,6, 0x02, 0,0,0,0,0,0,0 };
+        push_rx(&h, conn_acl, sizeof(conn_acl));
+        push_rx(&h, conn_acl, sizeof(conn_acl)); /* duplicate */
+        push_rx(&h, conn_sco, sizeof(conn_sco));
+        CHECK(pb_bridge_step(&h.b) >= 0 && pb_bridge_acl_active(&h.b) == 2u);
+
+        /* 15c. Burst TX drain during active ACL: 6 queued A2DP ACL frames drain 4 in step 1 + 2 in step 2 */
+        const uint8_t a2dp[15] = { PbH4Acl, 0x0b, 0x20, 10, 0, 1,2,3,4,5,6,7,8,9,10 };
+        const unsigned tx_before = h.tx_count;
+        for (unsigned i = 0; i < 6u; ++i) pb_bridge_write(&h.b, 1u, a2dp, sizeof(a2dp));
+        CHECK(pb_bridge_step(&h.b) == 0); /* 4 drained, 2 remain -> sleep 0ms */
+        CHECK(h.tx_count == tx_before + PbBridgeTxBurstMax);
+        CHECK(pb_bridge_step(&h.b) == PbBridgeBusyPollMs); /* remaining 2 drained */
+        CHECK(h.tx_count == tx_before + 6u);
+
+        /* Failed Disconnection Complete (status != 0) keeps handles intact */
+        const uint8_t disc_fail[7] = { PbH4Evt, 0x05, 4, 0x02, 0x0b, 0x00, 0x13 };
+        push_rx(&h, disc_fail, sizeof(disc_fail));
+        CHECK(pb_bridge_step(&h.b) >= 0 && pb_bridge_acl_active(&h.b) == 2u);
+
+        /* Disconnection Complete removes 0x000b -> count 1, then 0x000c -> count 0 */
+        const uint8_t disc_acl[7] = { PbH4Evt, 0x05, 4, 0x00, 0x0b, 0x00, 0x13 };
+        const uint8_t disc_sco[7] = { PbH4Evt, 0x05, 4, 0x00, 0x0c, 0x00, 0x13 };
+        push_rx(&h, disc_acl, sizeof(disc_acl));
+        CHECK(pb_bridge_step(&h.b) >= 0 && pb_bridge_acl_active(&h.b) == 1u);
+        push_rx(&h, disc_sco, sizeof(disc_sco));
+        CHECK(pb_bridge_step(&h.b) >= 0 && pb_bridge_acl_active(&h.b) == 0u);
+
+        /* HCI_Reset clears active ACL handles */
+        push_rx(&h, conn_acl, sizeof(conn_acl));
+        CHECK(pb_bridge_step(&h.b) >= 0 && pb_bridge_acl_active(&h.b) == 1u);
+        send_cmd(&h, PbOpReset);
+        CHECK(pb_bridge_step(&h.b) >= 0 && h.last_op == PbOpReset);
+        push_cc(&h, PbOpReset, 0);
+        CHECK(pb_bridge_step(&h.b) >= 0 && pb_bridge_acl_active(&h.b) == 0u);
+
+        /* Disconnect clears active ACL handles */
+        push_rx(&h, conn_acl, sizeof(conn_acl));
+        CHECK(pb_bridge_step(&h.b) >= 0 && pb_bridge_acl_active(&h.b) == 1u);
+        pb_bridge_disconnect(&h.b, 1u);
+        CHECK(pb_bridge_acl_active(&h.b) == 0u);
+    }
+
     printf("PASS BtBridge 24B156 Phase 2 tests (%u assertions)\n", checks);
     return 0;
 }

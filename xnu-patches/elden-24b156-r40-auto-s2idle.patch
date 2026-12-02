@@ -1,0 +1,730 @@
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -566,7 +566,11 @@
+ static uint32_t         gNoIdleFlag = 0;
+ static uint32_t         gSleepDisabledFlag = 0;
+ static volatile uint32_t gEldenForceDemandSleep = 0;
++static volatile uint32_t gEldenDemandSleepArmed = 0;
+ static volatile uint32_t gEldenLastPreventErr = 0;
++static volatile uint32_t gEldenLastPreventSubReason = 0;
++static volatile uint64_t gEldenLastPreventLogMs = 0ull;
++static volatile uint32_t gEldenLastPreventLogKey = 0u;
+ static volatile uint32_t gEldenSleepKernelEnters = 0;
+ static volatile uint32_t gEldenSleepKernelExits = 0;
+ static volatile uint32_t gEldenPmSnapIdleEn = 0;
+@@ -576,12 +580,21 @@
+ static volatile uint32_t gEldenPmSnapUserDis = 0;
+ static volatile uint32_t gEldenPmSnapBooting = 1;
+ static volatile uint32_t gEldenPmSnapAc = 0;
++extern "C" uint32_t adreno830_screen_off(void) __attribute__((weak_import));
++extern "C" int elden_cam_is_active(void) __attribute__((weak_import));
++extern "C" int elden_iris_is_active(void) __attribute__((weak_import));
++extern "C" int elden_audio_is_active(void) __attribute__((weak_import));
++extern "C" int elden_bt_is_ready(void) __attribute__((weak_import));
++extern "C" int elden_bt_acl_active(void) __attribute__((weak_import));
+ extern "C" int elden_wifi_system_sleep(uint32_t suspend) __attribute__((weak_import));
+ extern "C" int elden_bt_system_sleep(int entering) __attribute__((weak_import));
++extern "C" int elden_haptics_system_sleep(int entering) __attribute__((weak_import));
+ extern "C" int elden_ufs_system_sleep(uint32_t suspend) __attribute__((weak_import));
+ extern "C" int elden_adsp_system_sleep(uint32_t suspend) __attribute__((weak_import));
+ extern "C" void elden_buttons_s2idle_arm(uint32_t enable) __attribute__((weak_import));
+ extern "C" bool elden_s2idle_usb_guard_blocks_sleep(void) __attribute__((weak_import));
++extern "C" bool elden_s2idle_idle_sleep_allowed(void) __attribute__((weak_import));
++extern "C" void elden_s2idle_pre_sleep_sync(void) __attribute__((weak_import));
+ extern "C" bool elden_pm_dark_wake_held(void);
+ extern "C" uint32_t elden_pm_dark_wake_remaining_ms(void);
+ static volatile uint64_t gEldenDarkWakeUntilMs = 0ull;
+@@ -3276,8 +3289,17 @@
+ 				IOLog("ELDEN-S2IDLE-PM: adsp suspend rc=%d\n", arc);
+ 			}
+ 		}
++		if (&elden_haptics_system_sleep != NULL) {
++			int hrc = elden_haptics_system_sleep(1);
++			if (hrc != 0) {
++				IOLog("ELDEN-S2IDLE-PM: haptics suspend rc=%d\n", hrc);
++			}
++		}
+ 		if (elden_buttons_s2idle_arm != NULL) {
+ 			elden_buttons_s2idle_arm(1u);
++		}
++		if (&elden_s2idle_pre_sleep_sync != NULL) {
++			elden_s2idle_pre_sleep_sync();
+ 		}
+ 
+ 		getPlatform()->sleepKernel();
+@@ -3287,6 +3309,12 @@
+ 		if (elden_buttons_s2idle_arm != NULL) {
+ 			elden_buttons_s2idle_arm(0u);
+ 		}
++		if (&elden_haptics_system_sleep != NULL) {
++			int hrc = elden_haptics_system_sleep(0);
++			if (hrc != 0) {
++				IOLog("ELDEN-S2IDLE-PM: haptics resume rc=%d\n", hrc);
++			}
++		}
+ 		if (elden_adsp_system_sleep != NULL) {
+ 			int arc = elden_adsp_system_sleep(0u);
+ 			if (arc != 0) {
+@@ -3312,6 +3340,7 @@
+ 			}
+ 		}
+ 		__atomic_store_n(&gEldenForceDemandSleep, 0u, __ATOMIC_RELEASE);
++		__atomic_store_n(&gEldenDemandSleepArmed, 0u, __ATOMIC_RELEASE);
+ 		__atomic_fetch_add(&gEldenSleepKernelExits, 1u, __ATOMIC_RELAXED);
+ 		IOLog("ELDEN-S2IDLE-PM: sleepKernel() returned #%u\n",
+ 		    __atomic_load_n(&gEldenSleepKernelExits, __ATOMIC_RELAXED));
+@@ -7902,6 +7931,7 @@
+     uint32_t     sleepReason )
+ {
+ 	uint32_t err = 0;
++	uint32_t subReason = 0;
+ 
+ 	gEldenPmSnapIdleEn = idleSleepEnabled ? 1u : 0u;
+ 	gEldenPmSnapIdleMs = idleMilliSeconds;
+@@ -7976,11 +8006,69 @@
+ 
+ 		if (elden_pm_dark_wake_held()) {
+ 			err = kPMConfigPreventSystemSleep;
++			subReason = 1u; /* dark_wake_held */
+ 			break;
+ 		}
+ 
+ 		if (&elden_s2idle_usb_guard_blocks_sleep != NULL && elden_s2idle_usb_guard_blocks_sleep()) {
+ 			err = kPMConfigPreventSystemSleep;
++			subReason = 2u; /* usb_guard */
++			break;
++		}
++
++		/* R40 Idle-Sleep Misfire Guard: stock iPadOS IOPMrootDomain fires kIOPMSleepReasonIdle
++		 * (idleMs=1000) immediately whenever gSleepDisabledFlag==0. Never allow unsolicited Idle
++		 * Sleep unless our guarded auto-S2Idle state machine explicitly authorizes it. */
++		const bool demandArmed = (__atomic_load_n(&gEldenDemandSleepArmed, __ATOMIC_ACQUIRE) != 0u);
++		if (sleepReason == kIOPMSleepReasonIdle && !demandArmed) {
++			const bool autoIdleOk = (&elden_s2idle_idle_sleep_allowed != NULL &&
++			    elden_s2idle_idle_sleep_allowed());
++			if (!autoIdleOk) {
++				err = kPMConfigPreventSystemSleep;
++				subReason = 3u; /* idle_ungoverned */
++				break;
++			}
++		}
++
++		if (&adreno830_screen_off != NULL && adreno830_screen_off() == 0u) {
++			err = kPMConfigPreventSystemSleep;
++			subReason = 4u; /* screen_on */
++			break;
++		}
++
++		if (!demandArmed && elden_pm_now_ms() < 60000ull) {
++			err = kPMConfigPreventSystemSleep;
++			subReason = 5u; /* boot_grace */
++			break;
++		}
++
++		if (&elden_cam_is_active != NULL && elden_cam_is_active() != 0) {
++			err = kPMConfigPreventSystemSleep;
++			subReason = 6u; /* camera_active */
++			break;
++		}
++
++		if (&elden_iris_is_active != NULL && elden_iris_is_active() != 0) {
++			err = kPMConfigPreventSystemSleep;
++			subReason = 7u; /* iris_active */
++			break;
++		}
++
++		if (&elden_audio_is_active != NULL && elden_audio_is_active() != 0) {
++			err = kPMConfigPreventSystemSleep;
++			subReason = 8u; /* audio_active */
++			break;
++		}
++
++		if (&elden_bt_is_ready != NULL && elden_bt_is_ready() == 0) {
++			err = kPMConfigPreventSystemSleep;
++			subReason = 9u; /* bt_not_ready */
++			break;
++		}
++
++		if (&elden_bt_acl_active != NULL && elden_bt_acl_active() != 0) {
++			err = kPMConfigPreventSystemSleep;
++			subReason = 10u; /* bt_acl_active */
+ 			break;
+ 		}
+ 
+@@ -8020,10 +8108,19 @@
+ 	}while (false);
+ 
+ 	__atomic_store_n(&gEldenLastPreventErr, err, __ATOMIC_RELEASE);
++	__atomic_store_n(&gEldenLastPreventSubReason, subReason, __ATOMIC_RELEASE);
+ 	if (err) {
+ 		if (!gSleepDisabledFlag) {
+-			IOLog("ELDEN-S2IDLE-PM: sleep prevented err=%u (%s) reason=%u opts=0x%x\n",
+-			    err, getSystemSleepPreventerString(err), sleepReason, (unsigned)options);
++			const uint64_t nowMs = elden_pm_now_ms();
++			const uint32_t key = (err & 0xffu) | ((subReason & 0xffu) << 8) | ((sleepReason & 0xffffu) << 16);
++			const uint32_t prevKey = __atomic_load_n(&gEldenLastPreventLogKey, __ATOMIC_RELAXED);
++			const uint64_t prevMs = __atomic_load_n(&gEldenLastPreventLogMs, __ATOMIC_RELAXED);
++			if (key != prevKey || nowMs >= prevMs + 5000ull) {
++				__atomic_store_n(&gEldenLastPreventLogKey, key, __ATOMIC_RELAXED);
++				__atomic_store_n(&gEldenLastPreventLogMs, nowMs, __ATOMIC_RELAXED);
++				IOLog("ELDEN-S2IDLE-PM: sleep prevented err=%u sub=%u (%s) reason=%u opts=0x%x\n",
++				    err, subReason, getSystemSleepPreventerString(err), sleepReason, (unsigned)options);
++			}
+ 		}
+ 		DLOG("System sleep prevented by %s\n", getSystemSleepPreventerString(err));
+ 		return false;
+@@ -13662,6 +13759,7 @@
+ 	__atomic_store_n(&gSleepDisabledFlag, disabled ? 1u : 0u, __ATOMIC_RELEASE);
+ 	if (disabled) {
+ 		__atomic_store_n(&gEldenForceDemandSleep, 0u, __ATOMIC_RELEASE);
++		__atomic_store_n(&gEldenDemandSleepArmed, 0u, __ATOMIC_RELEASE);
+ 	}
+ }
+ 
+@@ -13676,9 +13774,11 @@
+ 		__atomic_store_n(&gSleepDisabledFlag, 0u, __ATOMIC_RELEASE);
+ 	}
+ 	__atomic_store_n(&gEldenForceDemandSleep, force ? 1u : 0u, __ATOMIC_RELEASE);
++	__atomic_store_n(&gEldenDemandSleepArmed, 1u, __ATOMIC_RELEASE);
+ 	IOReturn rc = rd->sleepSystem();
+ 	if (rc != kIOReturnSuccess) {
+ 		__atomic_store_n(&gEldenForceDemandSleep, 0u, __ATOMIC_RELEASE);
++		__atomic_store_n(&gEldenDemandSleepArmed, 0u, __ATOMIC_RELEASE);
+ 	}
+ 	return (int)rc;
+ }
+@@ -13786,12 +13886,13 @@
+ 	uint32_t cpuAssert = rd ? (uint32_t)rd->getPMAssertionLevel(kIOPMDriverAssertionCPUBit) : 0u;
+ 	bool enabled = (!__atomic_load_n(&gSleepDisabledFlag, __ATOMIC_ACQUIRE) && !gEldenPmSnapUserDis && !gEldenPmSnapBooting);
+ 	printf("ELDEN-S2IDLE-PM: disabled=%u enabled=%u force=%u pstate=%lu cpuAssert=%u dwRem=%ums "
+-	    "lastErr=%u enters=%u exits=%u snap=(idleEn=%u idleMs=%u pIdle=%u pSys=%u userDis=%u boot=%u ac=%u)\n",
++	    "lastErr=%u subErr=%u enters=%u exits=%u snap=(idleEn=%u idleMs=%u pIdle=%u pSys=%u userDis=%u boot=%u ac=%u)\n",
+ 	    __atomic_load_n(&gSleepDisabledFlag, __ATOMIC_ACQUIRE),
+ 	    enabled ? 1u : 0u,
+ 	    __atomic_load_n(&gEldenForceDemandSleep, __ATOMIC_ACQUIRE),
+ 	    pstate, cpuAssert, elden_pm_dark_wake_remaining_ms(),
+ 	    __atomic_load_n(&gEldenLastPreventErr, __ATOMIC_ACQUIRE),
++	    __atomic_load_n(&gEldenLastPreventSubReason, __ATOMIC_ACQUIRE),
+ 	    __atomic_load_n(&gEldenSleepKernelEnters, __ATOMIC_ACQUIRE),
+ 	    __atomic_load_n(&gEldenSleepKernelExits, __ATOMIC_ACQUIRE),
+ 	    gEldenPmSnapIdleEn, gEldenPmSnapIdleMs, gEldenPmSnapPrevIdle, gEldenPmSnapPrevSys,
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -82,6 +82,8 @@
+ size_t elden_pm_diag_format(char *out, size_t cap);
+ int elden_pm_cmd_submit(const char *arg);
+ bool elden_s2idle_usb_guard_blocks_sleep(void);
++bool elden_s2idle_idle_sleep_allowed(void);
++void elden_s2idle_pre_sleep_sync(void);
+ 
+ static uint8_t ring[ELDEN_RING_BYTES];
+ static uint64_t ring_end, tx_cursor, ring_lost;
+@@ -2019,7 +2021,10 @@
+ extern uint32_t elden_pm_dark_wake_remaining_ms(void) __attribute__((weak_import));
+ extern void elden_pm_kick_idle_recheck(void) __attribute__((weak_import));
+ extern int elden_bt_is_ready(void) __attribute__((weak_import));
++extern int elden_bt_acl_active(void) __attribute__((weak_import));
+ extern int elden_audio_is_active(void) __attribute__((weak_import));
++extern int elden_cam_is_active(void) __attribute__((weak_import));
++extern int elden_iris_is_active(void) __attribute__((weak_import));
+ extern void elden_buttons_s2idle_arm(uint32_t enable) __attribute__((weak_import));
+ extern uint32_t elden_wifi_s2idle_can_wake(void) __attribute__((weak_import));
+ extern uint32_t elden_wifi_s2idle_arm_irq(uint32_t enable) __attribute__((weak_import));
+@@ -2094,13 +2099,20 @@
+ #define ELDEN_S2IDLE_BLK_COOLDOWN  (1u << 7)
+ #define ELDEN_S2IDLE_BLK_INFLIGHT  (1u << 8)
+ #define ELDEN_S2IDLE_BLK_DWELL     (1u << 9)
+-#define ELDEN_S2IDLE_BLK_DARKWAKE  (1u << 10)
+-#define ELDEN_S2IDLE_BLK_USBGUARD  (1u << 11)
++#define ELDEN_S2IDLE_BLK_DARKWAKE   (1u << 10)
++#define ELDEN_S2IDLE_BLK_USBGUARD   (1u << 11)
++#define ELDEN_S2IDLE_BLK_CAM        (1u << 12)
++#define ELDEN_S2IDLE_BLK_IRIS       (1u << 13)
++#define ELDEN_S2IDLE_BLK_BT_ACL     (1u << 14)
++#define ELDEN_S2IDLE_BLK_BOOTGRACE  (1u << 15)
++#define ELDEN_S2IDLE_BLK_UNSAFEWAKE (1u << 16)
++#define ELDEN_S2IDLE_BOOT_GRACE_MS  60000ull
++#define ELDEN_S2IDLE_DEFAULT_WDOG_S 300u
+ 
+ static uint32_t elden_s2idle_wake_spis[8];
+ static volatile uint32_t elden_s2idle_wakeflags = 0u;
+ static volatile uint32_t elden_s2idle_board_reg = 0u;
+-static volatile uint32_t elden_s2idle_auto_sec = 0u;      /* default 0 (disabled until validated) */
++static volatile uint32_t elden_s2idle_auto_sec = 0u;      /* STRICT SAFE DEFAULT 0 (s2idle-auto=0) */
+ static volatile uint32_t elden_s2idle_auto_inflight = 0u;
+ static volatile uint32_t elden_s2idle_auto_triggers = 0u;
+ static volatile uint32_t elden_s2idle_auto_blocked = ELDEN_S2IDLE_BLK_OFF;
+@@ -2113,6 +2125,13 @@
+ static volatile uint32_t elden_pdc_probed_ok = 0u;
+ static volatile uint32_t elden_pdc_arm_enabled = 0u;
+ static volatile uint32_t elden_s2idle_usb_ss3_override = 0u;
++static volatile uint32_t elden_s2idle_pdc751_verified = 0u;
++static volatile uint32_t elden_s2idle_wf_auto = 1u;
++static volatile uint32_t elden_s2idle_watchdog_s = ELDEN_S2IDLE_DEFAULT_WDOG_S;
++static volatile uint32_t elden_s2idle_unbounded_ok = 0u;
++static volatile uint32_t elden_s2idle_manual_sleep = 0u;
++static volatile uint32_t elden_s2idle_wdog_armed = 0u;
++static volatile uint32_t elden_s2idle_wdog_saved_wa = 0u;
+ static volatile uint32_t s2idle_usb165_armed = 0u;
+ static volatile uint32_t s2idle_usb_rx_pre = 0u;
+ static volatile uint32_t s2idle_pdc131_armed = 0u;
+@@ -2298,6 +2317,61 @@
+ 	}
+ }
+ 
++/* Compute depth-appropriate wakeflags when wf_auto==1:
++ *   - Plugged (effective <= 0x01000054): 0x49 (778 Power + 172 PME + 165 USB0; no noisy 750)
++ *   - Unplugged APSS_OFF (0x0200c354):   0x29 (778 + 172 + 751 WAKE#) once pdc751-ok=1, else 0x09
++ *   - Unplugged Cluster (<= 0x01000054): 0x09 (778 + 172) */
++static uint32_t
++elden_s2idle_effective_wakeflags(bool usb_plugged, uint32_t psci_state, uint32_t wa)
++{
++	if (__atomic_load_n(&elden_s2idle_wf_auto, __ATOMIC_ACQUIRE) == 0u) {
++		return __atomic_load_n(&elden_s2idle_wakeflags, __ATOMIC_ACQUIRE);
++	}
++	const bool pdc751_ok = (__atomic_load_n(&elden_s2idle_pdc751_verified, __ATOMIC_ACQUIRE) != 0u);
++	if (usb_plugged) {
++		if (psci_state == ELDEN_PSCI_APSS_OFF &&
++		    __atomic_load_n(&elden_s2idle_usb_ss3_override, __ATOMIC_ACQUIRE) != 0u &&
++		    wa > 0u) {
++			return pdc751_ok ? 0x29u : 0x09u;
++		}
++		return ELDEN_S2IDLE_DEFAULT_WF; /* 0x49 */
++	}
++	if (psci_state == ELDEN_PSCI_APSS_OFF) {
++		return pdc751_ok ? 0x29u : 0x09u;
++	}
++	return 0x09u;
++}
++
++static bool
++elden_s2idle_unbounded_verified(void)
++{
++	if (__atomic_load_n(&elden_s2idle_unbounded_ok, __ATOMIC_ACQUIRE) == 0u) {
++		return false;
++	}
++	const uint32_t vbus = (&elden_usb_vbus_state != NULL) ? __atomic_load_n(&elden_usb_vbus_state, __ATOMIC_ACQUIRE) : 0u;
++	const bool usb_active = (active != 0u && !usb_vbus_parked && !handed_off);
++	const bool usb_plugged = (vbus == 2u || usb_active);
++	const uint32_t psci_state = (&armcpu_sleep_psci_state != NULL) ? __atomic_load_n(&armcpu_sleep_psci_state, __ATOMIC_ACQUIRE) : 0u;
++	const uint32_t wf = elden_s2idle_effective_wakeflags(usb_plugged, psci_state, 0u);
++	const uint32_t wcap = (elden_wifi_s2idle_can_wake != NULL) ? elden_wifi_s2idle_can_wake() : 0u;
++	if ((wf & 0x01u) == 0u) {
++		return false;
++	}
++	if (usb_plugged) {
++		const bool usb_ok = (usb_active && ((wf & 0x40u) != 0u) &&
++		    __atomic_load_n(&usb_wake_irq_attached, __ATOMIC_ACQUIRE) != 0u &&
++		    __atomic_load_n(&usb_wake_irq_storm, __ATOMIC_ACQUIRE) == 0u);
++		const bool wifi_pme_ok = (((wcap & 1u) != 0u) && ((wf & 0x08u) != 0u));
++		return usb_ok && wifi_pme_ok;
++	}
++	if (psci_state == ELDEN_PSCI_APSS_OFF) {
++		const bool pdc751_ok = (__atomic_load_n(&elden_s2idle_pdc751_verified, __ATOMIC_ACQUIRE) != 0u) &&
++		    ((wcap & 4u) != 0u) && ((wf & 0x20u) != 0u);
++		return pdc751_ok;
++	}
++	return (((wcap & 1u) != 0u) && ((wf & 0x08u) != 0u));
++}
++
+ /* Layer 3 USB Unattended Safety Guard: exported to IOPMrootDomain::checkSystemSleepAllowed()
+  * so neither native Idle Sleep nor manual `s2idle sleep` can ever trap a USB-connected tablet
+  * into an indefinite sleep with no active remote wake path (USB-165 or Wi-Fi PME/PDC). */
+@@ -2314,7 +2388,8 @@
+ 	if (wa > 0u) {
+ 		return false;
+ 	}
+-	const uint32_t wf = __atomic_load_n(&elden_s2idle_wakeflags, __ATOMIC_ACQUIRE);
++	const uint32_t psci_state = (&armcpu_sleep_psci_state != NULL) ? __atomic_load_n(&armcpu_sleep_psci_state, __ATOMIC_ACQUIRE) : 0u;
++	const uint32_t wf = elden_s2idle_effective_wakeflags(true, psci_state, 0u);
+ 	const bool usb_ok = (usb_active && ((wf & 0x40u) != 0u) &&
+ 	    __atomic_load_n(&usb_wake_irq_attached, __ATOMIC_ACQUIRE) != 0u &&
+ 	    __atomic_load_n(&usb_wake_irq_storm, __ATOMIC_ACQUIRE) == 0u);
+@@ -2493,6 +2568,12 @@
+ 	if (&armcpu_sleep_psci_override != NULL) {
+ 		__atomic_store_n(&armcpu_sleep_psci_override, 0xffffffffu, __ATOMIC_RELEASE);
+ 	}
++	if (__atomic_exchange_n(&elden_s2idle_wdog_armed, 0u, __ATOMIC_ACQ_REL) != 0u &&
++	    &armcpu_sleep_wake_after_s != NULL) {
++		__atomic_store_n(&armcpu_sleep_wake_after_s,
++		    __atomic_load_n(&elden_s2idle_wdog_saved_wa, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
++	}
++	__atomic_store_n(&elden_s2idle_manual_sleep, 0u, __ATOMIC_RELEASE);
+ 
+ 	const uint32_t wid = s2idle_last_wake_id;
+ 	const uint32_t pcause = s2idle_last_poll_cause;
+@@ -2622,75 +2703,53 @@
+ 	    (elden_s2idle_board.wake_spi_count > 0u);
+ }
+ 
+-static void __attribute__((noreturn))
+-elden_s2idle_auto_worker(void *arg __unused, wait_result_t wr __unused)
+-{
+-	thread_set_thread_name(current_thread(), "elden-s2idle-auto");
+-	const uint32_t auto_sec = __atomic_load_n(&elden_s2idle_auto_sec, __ATOMIC_ACQUIRE);
+-	const bool pm_en = (elden_pm_sleep_get_disabled != NULL && elden_pm_demand_sleep != NULL &&
+-	    elden_pm_sleep_get_disabled() == 0u);
+-	const bool scr_off = (adreno830_screen_off() != 0u);
+-	const bool bt_ok = (&elden_bt_is_ready == NULL || elden_bt_is_ready() != 0);
+-	const bool aud_ok = (&elden_audio_is_active == NULL || elden_audio_is_active() == 0);
+-	const bool wake778_ok = elden_s2idle_wake778_armed();
+-	const bool dw_ok = (elden_pm_dark_wake_held == NULL || !elden_pm_dark_wake_held());
+-	const bool guard_ok = !elden_s2idle_usb_guard_blocks_sleep();
+-	if (auto_sec > 0u && pm_en && scr_off && bt_ok && aud_ok && wake778_ok && dw_ok && guard_ok &&
+-	    !panic_once && !in_reset && !sync_reboot_requested && !sync_reboot_in_flight) {
+-		elden_usb_try_attach_wake_irq();
+-		if (__atomic_load_n(&elden_pdc_arm_enabled, __ATOMIC_ACQUIRE) != 0u && !elden_pdc_va) {
++/* Synchronize depth-selected wake SPIs and Layer-5 bounded watchdog BEFORE
++ * ArmCpu::sleepBootWait() snapshots board->wake_spis and armcpu_sleep_wake_after_s. */
++void
++elden_s2idle_pre_sleep_sync(void)
++{
++	elden_s2idle_register_board();
++	const uint32_t vbus = (&elden_usb_vbus_state != NULL) ? __atomic_load_n(&elden_usb_vbus_state, __ATOMIC_ACQUIRE) : 0u;
++	const bool usb_active = (active != 0u && !usb_vbus_parked && !handed_off);
++	const bool usb_plugged = (vbus == 2u || usb_active);
++	const uint32_t psci_state = (&armcpu_sleep_psci_state != NULL) ? __atomic_load_n(&armcpu_sleep_psci_state, __ATOMIC_ACQUIRE) : 0u;
++	uint32_t wa = (&armcpu_sleep_wake_after_s != NULL) ? __atomic_load_n(&armcpu_sleep_wake_after_s, __ATOMIC_ACQUIRE) : 0u;
++
++	if (__atomic_load_n(&elden_s2idle_wf_auto, __ATOMIC_ACQUIRE) != 0u) {
++		const uint32_t eff_wf = elden_s2idle_effective_wakeflags(usb_plugged, psci_state, wa);
++		if (eff_wf != __atomic_load_n(&elden_s2idle_wakeflags, __ATOMIC_ACQUIRE)) {
++			elden_s2idle_apply_wakeflags(eff_wf);
++		}
++		if ((eff_wf & 0x30u) != 0u && __atomic_load_n(&elden_pdc_arm_enabled, __ATOMIC_ACQUIRE) != 0u && !elden_pdc_va) {
+ 			(void)elden_pdc_probe();
+ 		}
+-		const uint32_t trig = __atomic_fetch_add(&elden_s2idle_auto_triggers, 1u, __ATOMIC_RELAXED) + 1u;
+-		printf("ELDEN-S2IDLE: auto trigger #%u (auto=%us wakeflags=0x%x)\n",
+-		    trig, auto_sec, __atomic_load_n(&elden_s2idle_wakeflags, __ATOMIC_ACQUIRE));
+-		int rc = elden_pm_demand_sleep(0u);
+-		printf("ELDEN-S2IDLE: auto demand_sleep rc=0x%x\n", (unsigned)rc);
+-	}
+-	__atomic_store_n(&elden_s2idle_cooldown_until_ms, elden_cpugov_now_ms() + ELDEN_S2IDLE_COOLDOWN_MS, __ATOMIC_RELEASE);
+-	__atomic_store_n(&elden_s2idle_scr_off_since_ms, 0ull, __ATOMIC_RELEASE);
+-	__atomic_store_n(&elden_s2idle_auto_inflight, 0u, __ATOMIC_RELEASE);
+-	thread_terminate(current_thread());
+-	__builtin_unreachable();
+-}
+-
+-static void
+-elden_s2idle_auto_tick(uint64_t now_ms)
+-{
+-	const uint32_t cur_epoch = __atomic_load_n(&elden_s2idle_wake_epoch, __ATOMIC_ACQUIRE);
+-	const uint32_t cur_entries = (&armcpu_sleep_stats != NULL) ? armcpu_sleep_stats.entries : 0u;
+-	if (cur_epoch != elden_s2idle_seen_wake_epoch || cur_entries != elden_s2idle_seen_entries) {
+-		elden_s2idle_seen_wake_epoch = cur_epoch;
+-		elden_s2idle_seen_entries = cur_entries;
+-		__atomic_store_n(&elden_s2idle_cooldown_until_ms, now_ms + ELDEN_S2IDLE_COOLDOWN_MS, __ATOMIC_RELEASE);
+-		__atomic_store_n(&elden_s2idle_scr_off_since_ms, 0ull, __ATOMIC_RELEASE);
+-	}
+-
+-	/* Clean Dark Wake expiry re-sleep trigger: when the sliding Dark Wake hold transitions
+-	 * active -> expired while screen is off and PM sleep is enabled, poke IOPMrootDomain. */
+-	const bool dw_held = (elden_pm_dark_wake_held != NULL) ? elden_pm_dark_wake_held() : false;
+-	if (s2idle_dw_was_held && !dw_held) {
+-		if (adreno830_screen_off() != 0u &&
+-		    elden_pm_sleep_get_disabled != NULL && elden_pm_sleep_get_disabled() == 0u &&
+-		    !elden_s2idle_usb_guard_blocks_sleep() &&
+-		    elden_pm_kick_idle_recheck != NULL) {
+-			elden_pm_kick_idle_recheck();
+-		}
+-	}
+-	s2idle_dw_was_held = dw_held;
+-
++	}
++
++	/* Layer 5 Unattended Safety Floor: auto/idle sleep NEVER enters with wake_after==0
++	 * unless verified remote wake + explicit unbounded opt-in are both satisfied. */
++	if (wa == 0u && __atomic_load_n(&elden_s2idle_manual_sleep, __ATOMIC_ACQUIRE) == 0u &&
++	    !elden_s2idle_unbounded_verified() && &armcpu_sleep_wake_after_s != NULL) {
++		uint32_t wdog = __atomic_load_n(&elden_s2idle_watchdog_s, __ATOMIC_ACQUIRE);
++		if (wdog == 0u) {
++			wdog = ELDEN_S2IDLE_DEFAULT_WDOG_S;
++		}
++		__atomic_store_n(&elden_s2idle_wdog_saved_wa, 0u, __ATOMIC_RELEASE);
++		__atomic_store_n(&elden_s2idle_wdog_armed, 1u, __ATOMIC_RELEASE);
++		__atomic_store_n(&armcpu_sleep_wake_after_s, wdog, __ATOMIC_RELEASE);
++		printf("ELDEN-S2IDLE: Layer-5 safety armed bounded watchdog=%us (unbounded unverified)\n", wdog);
++	}
++}
++
++static uint32_t
++elden_s2idle_eval_blockers(uint64_t now_ms, bool check_dwell)
++{
+ 	const uint32_t auto_sec = __atomic_load_n(&elden_s2idle_auto_sec, __ATOMIC_ACQUIRE);
+ 	if (auto_sec == 0u) {
+-		__atomic_store_n(&elden_s2idle_scr_off_since_ms, 0ull, __ATOMIC_RELEASE);
+-		__atomic_store_n(&elden_s2idle_auto_blocked, ELDEN_S2IDLE_BLK_OFF, __ATOMIC_RELEASE);
+-		return;
++		return ELDEN_S2IDLE_BLK_OFF;
+ 	}
+ 	if (panic_once || in_reset || sync_reboot_requested || sync_reboot_in_flight) {
+-		__atomic_store_n(&elden_s2idle_scr_off_since_ms, 0ull, __ATOMIC_RELEASE);
+-		__atomic_store_n(&elden_s2idle_auto_blocked, ELDEN_S2IDLE_BLK_DISABLED, __ATOMIC_RELEASE);
+-		return;
+-	}
+-
++		return ELDEN_S2IDLE_BLK_DISABLED;
++	}
+ 	uint32_t blk = 0u;
+ 	const bool pm_en = (elden_pm_sleep_get_disabled != NULL && elden_pm_demand_sleep != NULL &&
+ 	    elden_pm_sleep_get_disabled() == 0u);
+@@ -2701,22 +2760,122 @@
+ 	if (!hook_ok) { blk |= ELDEN_S2IDLE_BLK_HOOK; }
+ 	const bool scr_off = (adreno830_screen_off() != 0u);
+ 	if (!scr_off) { blk |= ELDEN_S2IDLE_BLK_SCREEN; }
++	if (now_ms < ELDEN_S2IDLE_BOOT_GRACE_MS) { blk |= ELDEN_S2IDLE_BLK_BOOTGRACE; }
+ 	const bool bt_ok = (&elden_bt_is_ready == NULL || elden_bt_is_ready() != 0);
+ 	if (!bt_ok) { blk |= ELDEN_S2IDLE_BLK_BT; }
++	const bool bt_acl_ok = (&elden_bt_acl_active == NULL || elden_bt_acl_active() == 0);
++	if (!bt_acl_ok) { blk |= ELDEN_S2IDLE_BLK_BT_ACL; }
+ 	const bool aud_ok = (&elden_audio_is_active == NULL || elden_audio_is_active() == 0);
+ 	if (!aud_ok) { blk |= ELDEN_S2IDLE_BLK_AUDIO; }
++	const bool cam_ok = (&elden_cam_is_active == NULL || elden_cam_is_active() == 0);
++	if (!cam_ok) { blk |= ELDEN_S2IDLE_BLK_CAM; }
++	const bool iris_ok = (&elden_iris_is_active == NULL || elden_iris_is_active() == 0);
++	if (!iris_ok) { blk |= ELDEN_S2IDLE_BLK_IRIS; }
+ 	const bool wake778_ok = elden_s2idle_wake778_armed();
+ 	if (!wake778_ok) { blk |= ELDEN_S2IDLE_BLK_WAKE778; }
++	const bool dw_held = (elden_pm_dark_wake_held != NULL) ? elden_pm_dark_wake_held() : false;
+ 	if (dw_held) { blk |= ELDEN_S2IDLE_BLK_DARKWAKE; }
+ 	const bool guard_ok = !elden_s2idle_usb_guard_blocks_sleep();
+ 	if (!guard_ok) { blk |= ELDEN_S2IDLE_BLK_USBGUARD; }
++	const uint32_t wa = (&armcpu_sleep_wake_after_s != NULL) ? __atomic_load_n(&armcpu_sleep_wake_after_s, __ATOMIC_ACQUIRE) : 0u;
++	const uint32_t wdog = __atomic_load_n(&elden_s2idle_watchdog_s, __ATOMIC_ACQUIRE);
++	if (wa == 0u && wdog == 0u && !elden_s2idle_unbounded_verified()) {
++		blk |= ELDEN_S2IDLE_BLK_UNSAFEWAKE;
++	}
+ 	const uint64_t cd_until = __atomic_load_n(&elden_s2idle_cooldown_until_ms, __ATOMIC_ACQUIRE);
+ 	if (now_ms < cd_until) { blk |= ELDEN_S2IDLE_BLK_COOLDOWN; }
++	if (check_dwell) {
++		const uint64_t since = __atomic_load_n(&elden_s2idle_scr_off_since_ms, __ATOMIC_ACQUIRE);
++		if (since == 0ull || now_ms < since + (uint64_t)auto_sec * 1000ull) {
++			blk |= ELDEN_S2IDLE_BLK_DWELL;
++		}
++	}
++	return blk;
++}
++
++bool
++elden_s2idle_idle_sleep_allowed(void)
++{
++	return elden_s2idle_eval_blockers(elden_cpugov_now_ms(), true) == 0u;
++}
++
++static void __attribute__((noreturn))
++elden_s2idle_auto_worker(void *arg __unused, wait_result_t wr __unused)
++{
++	thread_set_thread_name(current_thread(), "elden-s2idle-auto");
++	const uint32_t auto_sec = __atomic_load_n(&elden_s2idle_auto_sec, __ATOMIC_ACQUIRE);
++	const uint32_t blk = elden_s2idle_eval_blockers(elden_cpugov_now_ms(), false) & ~ELDEN_S2IDLE_BLK_COOLDOWN;
++	if (auto_sec > 0u && blk == 0u) {
++		elden_usb_try_attach_wake_irq();
++		if (__atomic_load_n(&elden_pdc_arm_enabled, __ATOMIC_ACQUIRE) != 0u && !elden_pdc_va) {
++			(void)elden_pdc_probe();
++		}
++		__atomic_store_n(&elden_s2idle_manual_sleep, 0u, __ATOMIC_RELEASE);
++		const uint32_t trig = __atomic_fetch_add(&elden_s2idle_auto_triggers, 1u, __ATOMIC_RELAXED) + 1u;
++		printf("ELDEN-S2IDLE: auto trigger #%u (auto=%us wakeflags=0x%x wdog=%us)\n",
++		    trig, auto_sec, __atomic_load_n(&elden_s2idle_wakeflags, __ATOMIC_ACQUIRE),
++		    __atomic_load_n(&elden_s2idle_watchdog_s, __ATOMIC_ACQUIRE));
++		int rc = elden_pm_demand_sleep(0u);
++		printf("ELDEN-S2IDLE: auto demand_sleep rc=0x%x\n", (unsigned)rc);
++	}
++	if (__atomic_exchange_n(&elden_s2idle_wdog_armed, 0u, __ATOMIC_ACQ_REL) != 0u &&
++	    &armcpu_sleep_wake_after_s != NULL) {
++		__atomic_store_n(&armcpu_sleep_wake_after_s,
++		    __atomic_load_n(&elden_s2idle_wdog_saved_wa, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
++	}
++	__atomic_store_n(&elden_s2idle_cooldown_until_ms, elden_cpugov_now_ms() + ELDEN_S2IDLE_COOLDOWN_MS, __ATOMIC_RELEASE);
++	__atomic_store_n(&elden_s2idle_scr_off_since_ms, 0ull, __ATOMIC_RELEASE);
++	__atomic_store_n(&elden_s2idle_auto_inflight, 0u, __ATOMIC_RELEASE);
++	thread_terminate(current_thread());
++	__builtin_unreachable();
++}
++
++static void
++elden_s2idle_auto_tick(uint64_t now_ms)
++{
++	const uint32_t cur_epoch = __atomic_load_n(&elden_s2idle_wake_epoch, __ATOMIC_ACQUIRE);
++	const uint32_t cur_entries = (&armcpu_sleep_stats != NULL) ? armcpu_sleep_stats.entries : 0u;
++	if (cur_epoch != elden_s2idle_seen_wake_epoch || cur_entries != elden_s2idle_seen_entries) {
++		elden_s2idle_seen_wake_epoch = cur_epoch;
++		elden_s2idle_seen_entries = cur_entries;
++		__atomic_store_n(&elden_s2idle_cooldown_until_ms, now_ms + ELDEN_S2IDLE_COOLDOWN_MS, __ATOMIC_RELEASE);
++		__atomic_store_n(&elden_s2idle_scr_off_since_ms, 0ull, __ATOMIC_RELEASE);
++	}
++
++	/* Clean Dark Wake expiry re-sleep trigger: only poke IOPMrootDomain when auto-S2Idle
++	 * is explicitly armed and all R40 subsystem/safety blockers are clear. */
++	const bool dw_held = (elden_pm_dark_wake_held != NULL) ? elden_pm_dark_wake_held() : false;
++	if (s2idle_dw_was_held && !dw_held) {
++		if (elden_s2idle_eval_blockers(now_ms, true) == 0u &&
++		    elden_pm_kick_idle_recheck != NULL) {
++			elden_pm_kick_idle_recheck();
++		}
++	}
++	s2idle_dw_was_held = dw_held;
++
++	const uint32_t auto_sec = __atomic_load_n(&elden_s2idle_auto_sec, __ATOMIC_ACQUIRE);
++	if (auto_sec == 0u) {
++		__atomic_store_n(&elden_s2idle_scr_off_since_ms, 0ull, __ATOMIC_RELEASE);
++		__atomic_store_n(&elden_s2idle_auto_blocked, ELDEN_S2IDLE_BLK_OFF, __ATOMIC_RELEASE);
++		return;
++	}
++	if (panic_once || in_reset || sync_reboot_requested || sync_reboot_in_flight) {
++		__atomic_store_n(&elden_s2idle_scr_off_since_ms, 0ull, __ATOMIC_RELEASE);
++		__atomic_store_n(&elden_s2idle_auto_blocked, ELDEN_S2IDLE_BLK_DISABLED, __ATOMIC_RELEASE);
++		return;
++	}
++
++	uint32_t blk = elden_s2idle_eval_blockers(now_ms, false);
+ 	if (__atomic_load_n(&elden_s2idle_auto_inflight, __ATOMIC_ACQUIRE) != 0u) {
+ 		blk |= ELDEN_S2IDLE_BLK_INFLIGHT;
+ 	}
+ 
+-	if (!scr_off || !pm_en || !hook_ok || !bt_ok || !aud_ok || !wake778_ok || !guard_ok) {
++	const uint32_t dwell_reset_mask = ELDEN_S2IDLE_BLK_DISABLED | ELDEN_S2IDLE_BLK_HOOK |
++	    ELDEN_S2IDLE_BLK_SCREEN | ELDEN_S2IDLE_BLK_BT | ELDEN_S2IDLE_BLK_BT_ACL |
++	    ELDEN_S2IDLE_BLK_AUDIO | ELDEN_S2IDLE_BLK_CAM | ELDEN_S2IDLE_BLK_IRIS |
++	    ELDEN_S2IDLE_BLK_WAKE778 | ELDEN_S2IDLE_BLK_USBGUARD | ELDEN_S2IDLE_BLK_BOOTGRACE |
++	    ELDEN_S2IDLE_BLK_UNSAFEWAKE;
++	if ((blk & dwell_reset_mask) != 0u) {
+ 		__atomic_store_n(&elden_s2idle_scr_off_since_ms, 0ull, __ATOMIC_RELEASE);
+ 	} else {
+ 		uint64_t since = __atomic_load_n(&elden_s2idle_scr_off_since_ms, __ATOMIC_ACQUIRE);
+@@ -3062,10 +3221,47 @@
+ 		printf("ELDEN-S2IDLE: psci_state=0x%x\n", st);
+ 		return;
+ 	}
++	if (!strncmp(a, "pdc751-ok ", 10)) {
++		uint32_t ok = elden_parse_u32(a + 10) ? 1u : 0u;
++		__atomic_store_n(&elden_s2idle_pdc751_verified, ok, __ATOMIC_RELEASE);
++		if (ok) {
++			__atomic_store_n(&elden_pdc_arm_enabled, 1u, __ATOMIC_RELEASE);
++			(void)elden_pdc_probe();
++		}
++		printf("ELDEN-S2IDLE: pdc751_verified=%u pdc_en=%u probed=%u\n", ok,
++		    __atomic_load_n(&elden_pdc_arm_enabled, __ATOMIC_ACQUIRE),
++		    __atomic_load_n(&elden_pdc_probed_ok, __ATOMIC_ACQUIRE));
++		return;
++	}
++	if (!strncmp(a, "wf-auto ", 8)) {
++		uint32_t on = elden_parse_u32(a + 8) ? 1u : 0u;
++		__atomic_store_n(&elden_s2idle_wf_auto, on, __ATOMIC_RELEASE);
++		printf("ELDEN-S2IDLE: wf_auto=%u\n", on);
++		return;
++	}
++	if (!strncmp(a, "watchdog ", 9)) {
++		uint32_t sec = elden_parse_u32(a + 9);
++		if (sec != 0u && (sec < 10u || sec > 3600u)) {
++			printf("ELDEN-S2IDLE: watchdog=%us invalid (use 0 or 10..3600)\n", sec);
++			return;
++		}
++		__atomic_store_n(&elden_s2idle_watchdog_s, sec, __ATOMIC_RELEASE);
++		printf("ELDEN-S2IDLE: watchdog=%us (unbounded_ok=%u)\n", sec,
++		    __atomic_load_n(&elden_s2idle_unbounded_ok, __ATOMIC_ACQUIRE));
++		return;
++	}
++	if (!strncmp(a, "unbounded ", 10)) {
++		uint32_t on = elden_parse_u32(a + 10) ? 1u : 0u;
++		__atomic_store_n(&elden_s2idle_unbounded_ok, on, __ATOMIC_RELEASE);
++		printf("ELDEN-S2IDLE: unbounded_ok=%u verified=%u\n", on,
++		    elden_s2idle_unbounded_verified() ? 1u : 0u);
++		return;
++	}
+ 	if (!strncmp(a, "wakeflags ", 10)) {
+ 		uint32_t wf = elden_parse_u32(a + 10);
++		__atomic_store_n(&elden_s2idle_wf_auto, 0u, __ATOMIC_RELEASE);
+ 		elden_s2idle_apply_wakeflags(wf);
+-		printf("ELDEN-S2IDLE: wakeflags=0x%x spi_count=%u\n", wf, elden_s2idle_board.wake_spi_count);
++		printf("ELDEN-S2IDLE: wakeflags=0x%x spi_count=%u (wf_auto=0)\n", wf, elden_s2idle_board.wake_spi_count);
+ 		return;
+ 	}
+ 	if (!strncmp(a, "ufsclk ", 7)) {
+@@ -3191,7 +3387,11 @@
+ 		    __atomic_load_n(&elden_pdc_ver, __ATOMIC_ACQUIRE),
+ 		    (unsigned long long)abs_ms, (unsigned long long)cont_ms,
+ 		    (unsigned long long)(cont_ms >= abs_ms ? cont_ms - abs_ms : 0ULL));
++		__atomic_store_n(&elden_s2idle_manual_sleep, 1u, __ATOMIC_RELEASE);
+ 		int rc = elden_pm_demand_sleep ? elden_pm_demand_sleep(force) : -1;
++		if (rc != 0) {
++			__atomic_store_n(&elden_s2idle_manual_sleep, 0u, __ATOMIC_RELEASE);
++		}
+ 		printf("ELDEN-S2IDLE: demand_sleep rc=0x%x\n", (unsigned)rc);
+ 		return;
+ 	}
+@@ -3213,21 +3413,28 @@
+ 	    elden_s2idle_board.wake_spi_count,
+ 	    (unsigned long long)abs_ms, (unsigned long long)cont_ms,
+ 	    (unsigned long long)(cont_ms >= abs_ms ? cont_ms - abs_ms : 0ULL));
+-	printf("ELDEN-S2IDLE: auto=%us triggers=%u blk=0x%x dwell=%llums scrOff=%u btReady=%d audAct=%d wake778=%u usb165=%u(irq=%u,st=%u) pdc=%u(en=%u,ver=0x%x) dwRem=%ums usbGuard=(blk=%u,aborts=%u,ss3=%u) poll=0x%x\n",
++	printf("ELDEN-S2IDLE: auto=%us triggers=%u blk=0x%x dwell=%llums scrOff=%u btReady=%d btAcl=%d audAct=%d camAct=%d irisAct=%d wake778=%u usb165=%u(irq=%u,st=%u) pdc=%u(en=%u,v751=%u,ver=0x%x) wfAuto=%u wdog=%us unb=%u dwRem=%ums usbGuard=(blk=%u,aborts=%u,ss3=%u) poll=0x%x\n",
+ 	    auto_sec,
+ 	    __atomic_load_n(&elden_s2idle_auto_triggers, __ATOMIC_ACQUIRE),
+ 	    __atomic_load_n(&elden_s2idle_auto_blocked, __ATOMIC_ACQUIRE),
+ 	    (unsigned long long)dwell_ms,
+ 	    adreno830_screen_off() ? 1u : 0u,
+ 	    (&elden_bt_is_ready != NULL) ? (elden_bt_is_ready() ? 1 : 0) : -1,
++	    (&elden_bt_acl_active != NULL) ? (elden_bt_acl_active() ? 1 : 0) : -1,
+ 	    (&elden_audio_is_active != NULL) ? (elden_audio_is_active() ? 1 : 0) : -1,
++	    (&elden_cam_is_active != NULL) ? (elden_cam_is_active() ? 1 : 0) : -1,
++	    (&elden_iris_is_active != NULL) ? (elden_iris_is_active() ? 1 : 0) : -1,
+ 	    elden_s2idle_wake778_armed() ? 1u : 0u,
+ 	    __atomic_load_n(&usb_wake_irq_attached, __ATOMIC_ACQUIRE),
+ 	    __atomic_load_n(&usb_wake_irq_count, __ATOMIC_ACQUIRE),
+ 	    __atomic_load_n(&usb_wake_irq_storm, __ATOMIC_ACQUIRE),
+ 	    __atomic_load_n(&elden_pdc_probed_ok, __ATOMIC_ACQUIRE),
+ 	    __atomic_load_n(&elden_pdc_arm_enabled, __ATOMIC_ACQUIRE),
++	    __atomic_load_n(&elden_s2idle_pdc751_verified, __ATOMIC_ACQUIRE),
+ 	    __atomic_load_n(&elden_pdc_ver, __ATOMIC_ACQUIRE),
++	    __atomic_load_n(&elden_s2idle_wf_auto, __ATOMIC_ACQUIRE),
++	    __atomic_load_n(&elden_s2idle_watchdog_s, __ATOMIC_ACQUIRE),
++	    __atomic_load_n(&elden_s2idle_unbounded_ok, __ATOMIC_ACQUIRE),
+ 	    (elden_pm_dark_wake_remaining_ms != NULL) ? elden_pm_dark_wake_remaining_ms() : 0u,
+ 	    elden_s2idle_usb_guard_blocks_sleep() ? 1u : 0u,
+ 	    __atomic_load_n(&s2idle_usb_guard_aborts, __ATOMIC_ACQUIRE),
+@@ -3813,6 +4020,15 @@
+ 		    (&elden_psci_osi_rc != NULL) ? __atomic_load_n(&elden_psci_osi_rc, __ATOMIC_ACQUIRE) : -1);
+ 	}
+ 	elden_s2idle_register_board();
++	{
++		uint32_t boot_auto = 0u;
++		if (PE_parse_boot_argn("s2idle-auto", &boot_auto, sizeof(boot_auto)) &&
++		    boot_auto >= ELDEN_S2IDLE_AUTO_MIN_S && boot_auto <= ELDEN_S2IDLE_AUTO_MAX_S) {
++			__atomic_store_n(&elden_s2idle_auto_sec, boot_auto, __ATOMIC_RELEASE);
++			printf("ELDEN-S2IDLE: boot-arg s2idle-auto=%us armed (wdog=%us)\n",
++			    boot_auto, __atomic_load_n(&elden_s2idle_watchdog_s, __ATOMIC_ACQUIRE));
++		}
++	}
+ 	elden_usb_try_attach_wake_irq();
+ 	if (!capture) {
+ 		return;
+@@ -4163,7 +4379,7 @@
+ 
+ 	if (&armcpu_sleep_stats != NULL) {
+ 		n = snprintf(out + pos, cap - pos,
+-		    "s2idle: entries=%u phase=%u asleep=%llums last_id=%u reason=%u cpu_off_fail=%u spur=%u wakeflags=0x%x eff_psci=0x%x usb165=%u(irq=%u) pdc=%u(0x%x) dwRem=%ums guardAborts=%u auto=%us blk=0x%x abs=%llums cont=%llums diff=%llums scrOff=%u\n",
++		    "s2idle: entries=%u phase=%u asleep=%llums last_id=%u reason=%u cpu_off_fail=%u spur=%u wakeflags=0x%x eff_psci=0x%x usb165=%u(irq=%u) pdc=%u(v751=%u,0x%x) wfAuto=%u wdog=%us dwRem=%ums guardAborts=%u auto=%us blk=0x%x cam=%d iris=%d btAcl=%d abs=%llums cont=%llums diff=%llums scrOff=%u\n",
+ 		    armcpu_sleep_stats.entries, armcpu_sleep_stats.phase,
+ 		    (unsigned long long)(armcpu_sleep_stats.asleep_ticks * 1000ULL / f),
+ 		    armcpu_sleep_stats.last_intid, armcpu_sleep_stats.last_reason,
+@@ -4173,11 +4389,17 @@
+ 		    __atomic_load_n(&usb_wake_irq_attached, __ATOMIC_ACQUIRE),
+ 		    __atomic_load_n(&usb_wake_irq_count, __ATOMIC_ACQUIRE),
+ 		    __atomic_load_n(&elden_pdc_probed_ok, __ATOMIC_ACQUIRE),
++		    __atomic_load_n(&elden_s2idle_pdc751_verified, __ATOMIC_ACQUIRE),
+ 		    __atomic_load_n(&elden_pdc_ver, __ATOMIC_ACQUIRE),
++		    __atomic_load_n(&elden_s2idle_wf_auto, __ATOMIC_ACQUIRE),
++		    __atomic_load_n(&elden_s2idle_watchdog_s, __ATOMIC_ACQUIRE),
+ 		    (elden_pm_dark_wake_remaining_ms != NULL) ? elden_pm_dark_wake_remaining_ms() : 0u,
+ 		    __atomic_load_n(&s2idle_usb_guard_aborts, __ATOMIC_ACQUIRE),
+ 		    __atomic_load_n(&elden_s2idle_auto_sec, __ATOMIC_ACQUIRE),
+ 		    __atomic_load_n(&elden_s2idle_auto_blocked, __ATOMIC_ACQUIRE),
++		    (&elden_cam_is_active != NULL) ? (elden_cam_is_active() ? 1 : 0) : -1,
++		    (&elden_iris_is_active != NULL) ? (elden_iris_is_active() ? 1 : 0) : -1,
++		    (&elden_bt_acl_active != NULL) ? (elden_bt_acl_active() ? 1 : 0) : -1,
+ 		    (unsigned long long)abs_ms, (unsigned long long)cont_ms,
+ 		    (unsigned long long)(cont_ms >= abs_ms ? cont_ms - abs_ms : 0ULL),
+ 		    adreno830_screen_off());

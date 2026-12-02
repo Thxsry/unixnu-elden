@@ -348,6 +348,7 @@ void NativeAdrenoSubmit::expireClientSamples(ClientPacing &client,uint64_t now_u
     client.ema_gpu_us=0;
     client.recent_count=0;
     client.recent_head=0;
+    client.rb0_light_sticky=false;
     client.last_sample_us=0;
 }
 bool NativeAdrenoSubmit::isSuperHeavyLocked(const ClientPacing &cp,uint64_t now_us) const
@@ -391,6 +392,24 @@ bool NativeAdrenoSubmit::isProvenLightLocked(const ClientPacing &cp,uint64_t max
     }
     return true;
 }
+bool NativeAdrenoSubmit::isLightForRing0Locked(const ClientPacing &cp) const
+{
+    if(!cp.valid || !cp.has_ema || cp.recent_count<ClientPacing::kRecentSamples)
+        return false;
+    /* Strict entry bar: 4 recent completions <= 6.0 ms and EMA <= 3.5 ms. */
+    if(isProvenLightLocked(cp,3500u,6000u))return true;
+    /* Hysteresis retention: once proven light on RB0, tolerate a single isolated (6..12 ms) spike
+     * while EMA stays <= 4.5 ms so ~2.5-3.5 ms clients (MercuryPosterExtension, PosterBoard) don't
+     * bounce to RB1 and incur cross-ring m=0x40 CPU fence waits or Level-0 ring-switch stalls.
+     * Evict immediately on any >= 12 ms heavyweight frame, >= 2 of 4 > 6 ms, or EMA > 4.5 ms. */
+    if(!cp.rb0_light_sticky || cp.ema_gpu_us>4500u)return false;
+    uint32_t over6ms=0u;
+    for(uint8_t i=0;i<ClientPacing::kRecentSamples;++i) {
+        if(cp.recent_gpu_us[i]>=12000u)return false;
+        if(cp.recent_gpu_us[i]>6000u)++over6ms;
+    }
+    return over6ms<2u;
+}
 bool NativeAdrenoSubmit::isLightNonFocalLocked(const ClientPacing &cp,uint64_t now_us) const
 {
     if(!cp.valid)return true;
@@ -432,7 +451,7 @@ uint32_t NativeAdrenoSubmit::targetRingForClient(uint32_t range,bool high_prio,u
     const uint64_t eff_now=nowUs(now_us);
     const ClientPacing &cp=client_pacing_[range%NativeAdrenoSubmitRanges];
     const bool fresh=cp.valid && cp.range==range && !NativeAdrenoPacing::samplesExpired(eff_now,cp.last_sample_us);
-    if(fresh && isProvenLightLocked(cp,3500u,6000u))return 0u;
+    if(fresh && isLightForRing0Locked(cp))return 0u;
     return 1u;
 }
 bool NativeAdrenoSubmit::hasUnfinishedJobLocked() const
@@ -517,6 +536,12 @@ void NativeAdrenoSubmit::updateClientEmaLocked(uint32_t range,uint32_t context,u
         cp.ema_gpu_us=uint32_t((uint64_t(cp.ema_gpu_us)+sample+1u)>>1);
     } else {
         cp.ema_gpu_us=uint32_t((uint64_t(cp.ema_gpu_us)*3u+sample+2u)>>2);
+    }
+    /* Maintain RB0 proven-light hysteresis latch (enter <=3.5ms EMA & 4/4 <=6ms; evict on >=12ms, >=2/4 >6ms, or >4.5ms EMA). */
+    if(!cp.rb0_light_sticky) {
+        if(isProvenLightLocked(cp,3500u,6000u))cp.rb0_light_sticky=true;
+    } else if(!isLightForRing0Locked(cp)) {
+        cp.rb0_light_sticky=false;
     }
     if(now_us) {
         const uint32_t heavy_obs=sample>cp.ema_gpu_us?sample:cp.ema_gpu_us;
@@ -841,7 +866,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     const bool hw_preempt=(ring1_!=nullptr) && (table_mode_!=1) && a830_preempt_active();
     const uint32_t hw_level=hw_preempt?a830_preempt_level():0u;
     const bool light_interactive=!high_prio && pacing &&
-        isProvenLightLocked(*pacing,3500u,6000u);
+        isLightForRing0Locked(*pacing);
     const uint32_t ring_id=(!hw_preempt || high_prio || light_interactive ||
         source==NativeAdrenoRingSourceRender || source==NativeAdrenoRingSourceKernel)?0u:1u;
     NativeAdrenoRing *target_ring=ringFor(ring_id);
@@ -933,7 +958,24 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
             rot_fresh_wake=fresh_wake;
             rot_super_heavy=super_heavy_focal;
             const bool heavy_non_focal=allow_heavy_pace && pacing && pacing->has_ema && pacing->ema_gpu_us>4000u;
-            const uint32_t max_in_flight=(heavy_non_focal || heavy_focal || super_heavy_focal)?1u:2u;
+            /* Hysteresis animation state: latches only after >=4 consecutive high-prio submits
+             * at <20 ms spacing (true 60-120 Hz animation, never 30 Hz wallpaper recomposite),
+             * resets streak on >=35 ms gap, and exits after 80 ms without high-prio activity. */
+            if(hi_anim_active_ && eff_now_us>=ref_after && (eff_now_us-ref_after)>=80000u) {
+                hi_anim_active_=false;
+                hi_anim_streak_=0u;
+            }
+            const bool hi_animating=hi_anim_active_ && eff_now_us>=ref_after && (eff_now_us-ref_after)<80000u;
+            /* During sustained 120 Hz animation (<=12 ms high-prio spacing), medium (>=1.5 ms EMA)
+             * non-high-prio clients such as screen-recording BGRA->NV12 conversion (mediaplaybackd
+             * ~2.5 ms) run on RB0 with zero ring-switch cost, but must not stack 2-deep or launch
+             * right before the next 8.33 ms VSync ahead of backboardd. Cap to 1 in-flight, yield
+             * while backboardd is on GPU, and launch in the 1.8 ms post-hi gap immediately after
+             * backboardd retires. */
+            const bool high_rate_anim=hi_animating && ema_high_gap_us_>0u && ema_high_gap_us_<=12000u;
+            const bool med_120hz_yield=high_rate_anim && pacing && pacing->has_ema &&
+                pacing->ema_gpu_us>=1500u && !fresh_wake;
+            const uint32_t max_in_flight=(heavy_non_focal || heavy_focal || super_heavy_focal || med_120hz_yield)?1u:2u;
             /* Non-bypassable hardware concurrency caps under high-prio contention:
              * even when allow_throttle == false (anti-starvation bypass), never exceed max_in_flight
              * per client or stack >1 active heavy (>6 ms) RB1 job across all clients simultaneously.
@@ -965,7 +1007,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                     ++stats_.retries;
                     return NativeAdrenoSubmitRetry;
                 }
-                if((heavy_focal || super_heavy_focal) && hi_unfinished>0) {
+                if((heavy_focal || super_heavy_focal || med_120hz_yield) && hi_unfinished>0) {
                     if(retry_fence)*retry_fence=hi_newest;
                     noteRetry(0x02u);
                     __atomic_fetch_add(&native_adreno_prio_stats[3],1u,__ATOMIC_RELAXED);
@@ -973,20 +1015,24 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
                     return NativeAdrenoSubmitRetry;
                 }
                 const bool orient_active=adreno830_dcvs_orient_active()!=0u;
-                /* Hysteresis animation state: latches only after >=4 consecutive high-prio submits
-                 * at <20 ms spacing (true 60-120 Hz animation, never 30 Hz wallpaper recomposite),
-                 * resets streak on >=35 ms gap, and exits after 80 ms without high-prio activity. */
-                if(hi_anim_active_ && eff_now_us>=ref_after && (eff_now_us-ref_after)>=80000u) {
-                    hi_anim_active_=false;
-                    hi_anim_streak_=0u;
-                }
-                const bool hi_animating=hi_anim_active_ && eff_now_us>=ref_after && (eff_now_us-ref_after)<80000u;
                 // The compositor may be waiting for rotated content. After four
                 // empty 120 Hz refreshes its last completion no longer reserves
                 // a launch window. Heavy-client cadence still applies.
                 constexpr uint64_t rotationIdleUs=33334u;
                 const bool rotation_idle=orient_active && !hi_unfinished && ref_after &&
                     eff_now_us>=ref_after && eff_now_us-ref_after>=rotationIdleUs;
+                if(med_120hz_yield && !orient_active && !rotation_idle && last_high_complete_us_ &&
+                   eff_now_us>=last_high_complete_us_) {
+                    const uint64_t since_hi=eff_now_us-last_high_complete_us_;
+                    if(since_hi>2800u && since_hi<10000u) {
+                        if(retry_fence)*retry_fence=0;
+                        if(retry_wait_us)*retry_wait_us=500u;
+                        noteRetry(0x10u);
+                        __atomic_fetch_add(&native_adreno_prio_stats[3],1u,__ATOMIC_RELAXED);
+                        ++stats_.retries;
+                        return NativeAdrenoSubmitRetry;
+                    }
+                }
                 const uint64_t post_hi_window_us=orient_active?5000u:NativeAdrenoSubmitPostHighWindowUs;
                 const bool outside_post_hi_window=!rotation_idle && (!last_high_complete_us_ ||
                     eff_now_us<last_high_complete_us_ || eff_now_us-last_high_complete_us_>post_hi_window_us);

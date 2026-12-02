@@ -1,8 +1,8 @@
 # iPadOS 27.2.1 (`24B156`) Camera Integration Audit (`CoreMediaIO` / `CMIOExtension` / `cameracaptured` / `AVFoundation`)
 
 Evidence-backed binary, plist, SDK TBD, and donor kernelcache audit performed strictly read-only against:
-- Extracted 24B156 OS root: `<OS_ROOT_MOUNT>`
-- Donor 24B156 kernelcache (`iPad17,1..4`, J817/J818/J820/J821): `<LOCAL_INPUTS>/ipados-27.2.1-24B156/decompressed/kernelcache.im4p.decompressed` + `/private/tmp/prelinkinfo24b156.plist`
+- Extracted 24B156 OS root: `/private/tmp/elden-os.yPRm`
+- Donor 24B156 kernelcache (`iPad17,1..4`, J817/J818/J820/J821): `$ELDEN_IPSW_DIR/decompressed/kernelcache.im4p.decompressed` + `/private/tmp/prelinkinfo24b156.plist`
 - Matching Xcode `iPhoneOS27.2.sdk` TBDs & headers (`CoreMediaIO.tbd`, `AVCaptureDevice.h`)
 
 ---
@@ -24,8 +24,8 @@ Evidence-backed binary, plist, SDK TBD, and donor kernelcache audit performed st
 
 ### 2.1 `com.apple.cameracaptured` (`/usr/libexec/cameracaptured`)
 
-- **Plist:** `<OS_ROOT_MOUNT>/System/Library/LaunchDaemons/com.apple.cameracaptured.plist`
-- **Feature Flag:** `<OS_ROOT_MOUNT>/System/Library/FeatureFlags/Domain/CameraCapture.plist` → `cameracaptured.DevelopmentPhase = "FeatureComplete"` (`KeepAlive = true`, `UserName = mobile`, `ProcessType = Interactive`, `_Conclave = com.apple.cameracaptured.conclave`)
+- **Plist:** `/private/tmp/elden-os.yPRm/System/Library/LaunchDaemons/com.apple.cameracaptured.plist`
+- **Feature Flag:** `/private/tmp/elden-os.yPRm/System/Library/FeatureFlags/Domain/CameraCapture.plist` → `cameracaptured.DevelopmentPhase = "FeatureComplete"` (`KeepAlive = true`, `UserName = mobile`, `ProcessType = Interactive`, `_Conclave = com.apple.cameracaptured.conclave`)
 - **Linked Frameworks (`otool -L`):** `CMCapture.framework` (`CameraCapture-764.42.8`), `CMCaptureCore.framework`, `CoreMedia.framework`, `MediaSafetyNet.framework`, `Foundation.framework`
 - **Imported Server Entry Points (`nm -u`):**
   - `_FigCaptureSourceServerStart`

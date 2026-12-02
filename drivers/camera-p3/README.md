@@ -30,7 +30,7 @@ Front GC08A8 (3264x2448 RGGB, 270° CW)
 
 | Path | Purpose |
 |---|---|
-| `patches/S5KJNS-DARK-FRAME-AUDIT.md` | Full register & physics root-cause audit for Phase 2 S5KJNS dark frame (`y=0`, `min=59 max=75`), corroborated by empirical TB322FC silicon captures. |
+| `patches/S5KJNS-DARK-FRAME-AUDIT.md` | Full register & physics root-cause audit for Phase 2 S5KJNS dark frame (`y=0`, `min=59 max=75`), corroborated by TB322FC silicon captures in `refs-tb322fc`. |
 | `patches/0001-s5kjns-exposure-gain-init-and-atomic-group-hold.patch` | Unified diff against `camera-p2/EldenCamModes.{h,c}`: raises S5KJNS init `0x0202` (`256` -> `3008` lines, `2.67 ms` -> `31.43 ms`) & `0x0204` (`32` -> `256`, `1.0x` -> `8.0x`, now explicitly written before `0x6226=0x0000`), adds atomic single-group-hold `elden_cam_mode_set_exposure_gain()` and diagnostic `elden_cam_mode_read_exposure_gain()`. |
 | `vcm/EldenGt9764.{h,c}` | Pure freestanding C11 `giantec,gt9764` rear VCM AF driver (`cci0_i2c0 @ 0x0c`, WL2868C `LDO7 1.800 V` VDDIO + `LDO5 2.808 V` VDD, `AAC_MODE=0x40`, `AAC_TIMING=0x7c`, `7000 us` settle, `100 ms` AN971 cooldown, smooth soft-landing ramp to 0 before `PD=0x01` and reverse rail disable). |
 | `vcm/tests/test_gt9764.c` | 5 host ASan/UBSan tests (encoding, power-on sequence, clamping/ramp/soft-landing, fault rollback, WL2868C+CCI0 integration). |
@@ -51,7 +51,7 @@ Front GC08A8 (3264x2448 RGGB, 270° CW)
 
 ## Verified Offline Audit Results
 
-Running `python3 <ELDEN_REPO>/drivers/camera-p3/test_and_audit.py` passes **7/7 gates** (exit 0):
+Running `python3 drivers/camera-p3/test_and_audit.py` passes **7/7 gates** (exit 0):
 
 1. **GT9764 VCM Host ASan/UBSan (`5/5 PASS`)**: 10-bit BE encoding, WL2868C+CCI0 power-on, clamping/ramp/soft-landing, fault rollback, integration.
 2. **4-Slot DMA Ring & ABI Host ASan/UBSan (`4/4 PASS`)**: ABI layout asserts, 1000-frame wraparound, slow-consumer reclaim (never evicts `IN_USE_USER`), malicious requeue/double-requeue/cancel/reset rejection.

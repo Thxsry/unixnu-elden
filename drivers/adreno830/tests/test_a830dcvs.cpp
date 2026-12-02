@@ -1115,6 +1115,91 @@ static void testR39Smoothness()
     CHECK(gDcvs.level()==9 && gDcvs.bus()==5);   /* kWakeMinBus floor enforced despite table bus=2 */
 }
 
+static void testR40Wave3GestureBoost()
+{
+    /* Wave 3 Track 1: Gesture-classified boost API (elden_a830_gesture_boost) + immediate wake on low OPP/slumber. */
+    A830DcvsConfig c;
+    c.windowMs=8;
+    c.teWindowVsyncs=1;
+    c.touchBoostKhz=525000u;
+    c.touchHoldMs=260u;
+    c.wakeBoostKhz=525000u;
+    c.wakeBoostMs=50u;
+    c.idleMs=200u;
+    c.acd=true;
+    A830PowerConfig pcfg;
+    pcfg.screenSlumber=A830SlumberCxKeep;
+    boot(c,true,pcfg);
+    steps(100,0,false);
+    CHECK(gDcvs.level()==1 && gDcvs.ceiling()==11);
+
+    /* 1. Drag boost from idle 160 MHz: wakes immediately (no 50 ms delay), jumps to 734 MHz (level 9, cool-tuned). */
+    const unsigned wakesBefore=gEnv.wakes;
+    gEnv.now+=1000000ull;
+    elden_a830_gesture_boost(A830GestureDrag,280u);
+    CHECK(gEnv.wakes==wakesBefore+1u);
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==9 && adreno830_dcvs_touch_active()==1u);
+    /* Still held at 224 ms, expires after 300 ms. */
+    for(unsigned i=0;i<28;++i)step(50,true,8000000ull); /* +224 ms */
+    CHECK(gDcvs.level()==9);
+    for(unsigned i=0;i<12;++i)step(50,true,8000000ull); /* +96 ms -> past 280 ms */
+    CHECK(gDcvs.level()<9);
+
+    /* 2. Cool Edge boost (400 ms, <55 C -> 1050 MHz + bus >= 5) overlapped by a shorter Tap MUST NOT shorten expiry or lower floor. */
+    steps(40,0,false);
+    CHECK(gDcvs.level()==1);
+    gEnv.now+=1000000ull;
+    elden_a830_gesture_boost(A830GestureEdge,400u);
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==11 && gDcvs.bus()>=5);
+    gEnv.now+=10000000ull;
+    elden_a830_gesture_boost(A830GestureTap,100u);
+    for(unsigned i=0;i<40;++i)step(50,true,8000000ull); /* +320 ms: still under 400 ms Edge boost! */
+    CHECK(gDcvs.level()==11);
+
+    /* 3. Fling boost (350 ms) holds >= 734 MHz (level 9, cool-tuned). */
+    steps(80,0,false);
+    CHECK(gDcvs.level()==1);
+    gEnv.now+=1000000ull;
+    elden_a830_gesture_boost(A830GestureFling,350u);
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==9);
+
+    /* 3b. Warm (>= 55 C, below thermal pressure) Edge boost caps cleanly at 832 MHz (level 10) + bus >= 5. */
+    steps(80,0,false);
+    temperature(620); /* 62.0 C -> warmGpu=true, thermalPressure=false */
+    steps(60,100);
+    gEnv.now+=1000000ull;
+    elden_a830_gesture_boost(A830GestureEdge,350u);
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==10 && gDcvs.bus()>=5);
+
+    /* 4. Under thermal pressure (default 95 C target / 5 C band -> >= 90 C filtered), gesture boost caps at 734 MHz (level 9). */
+    steps(80,0,false);
+    temperature(910); /* 91.0 C -> inside 5 C pressure band of 95 C target */
+    steps(60,100);    /* let thermal EMA settle into pressure band */
+    gEnv.now+=1000000ull;
+    elden_a830_gesture_boost(A830GestureEdge,350u);
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==9);
+    temperature(450);
+
+    /* 5. Dark screen ignores gesture boost (pocket touch safety). */
+    pagani_screen_state=1;
+    steps(70,0,false);
+    CHECK(gPower.phase()==A830PowerSlumber && gPower.screenOff());
+    const unsigned darkWakes=gEnv.wakes;
+    elden_a830_gesture_boost(A830GestureEdge,500u);
+    CHECK(gEnv.wakes==darkWakes && gPower.phase()==A830PowerSlumber);
+    pagani_screen_state=2;
+    adreno830_dcvs_vsync();
+    gEnv.now+=1000000ull;
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gPower.phase()==A830PowerActive);
+    pagani_screen_state=0;
+}
+
 static void testPark()
 {
     boot();
@@ -1156,6 +1241,7 @@ int main()
     adreno830_profile_value=A830ProfileDesign;
     testScreen();
     testR39Smoothness();
+    testR40Wave3GestureBoost();
     testPark();
     std::printf("PASS: A830 DCVS on busy and temperature traces: up 90 %%/x1.25 and x1.1, down 4/6 windows, idle 64 ms, "
                 "wake/touch/late boosts, ACD ceiling; %u composited-load cases (steady desktops at 75 %% or less, a burst stops at 734 "

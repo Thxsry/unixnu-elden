@@ -344,12 +344,115 @@ static void test_metal_graceful_fallback_errors(void)
     free(src);
 }
 
+static CVPixelBufferPoolRef create_video_pool(uint32_t w, uint32_t h, NSUInteger minCount)
+{
+    NSDictionary *poolAttrs = @{
+        (id)kCVPixelBufferPoolMinimumBufferCountKey: @(minCount),
+        (id)kCVPixelBufferPoolMaximumBufferAgeKey: @(1.0),
+    };
+    NSDictionary *pbAttrs = @{
+        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
+        (id)kCVPixelBufferWidthKey: @(w),
+        (id)kCVPixelBufferHeightKey: @(h),
+        (id)kCVPixelBufferBytesPerRowAlignmentKey: @64,
+        (id)kCVPixelBufferMetalCompatibilityKey: @YES,
+        (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+    };
+    CVPixelBufferPoolRef pool = NULL;
+    CVReturn rc = CVPixelBufferPoolCreate(kCFAllocatorDefault,
+                                          (__bridge CFDictionaryRef)poolAttrs,
+                                          (__bridge CFDictionaryRef)pbAttrs,
+                                          &pool);
+    assert(rc == kCVReturnSuccess && pool != NULL);
+    return pool;
+}
+
+static void test_metal_continuous_video_pool_and_tex_cache_reuse(void)
+{
+    const uint32_t sw = 2040u, sh = 1536u;
+    uint32_t *src = (uint32_t *)malloc((size_t)sw * sh * sizeof(uint32_t));
+    assert(src);
+    for (uint32_t y = 0u; y < sh; ++y) {
+        for (uint32_t x = 0u; x < sw; ++x) {
+            src[(size_t)y * sw + x] = pack_rgb10(200u + (x & 255u), 240u + (y & 255u), 220u);
+        }
+    }
+
+    elden_rgb10_metal_isp_flush_cache(g_metal);
+    EldenRgb10MetalStats before;
+    elden_rgb10_metal_isp_get_stats(g_metal, &before);
+
+    /* Simulate 60 continuous 1080p30 video frames with 3 in-flight encoder/preview buffers retained. */
+    CVPixelBufferPoolRef pool1080 = create_video_pool(1920u, 1080u, 10u);
+    EldenRgb10IspState st;
+    elden_rgb10_isp_init(&st, ELDEN_ISP_SENSOR_REAR);
+    EldenRgb10MetalTuning tuning = { -1.0f, -1.0f, -1.0f, -1.0f, 128u };
+
+    CVPixelBufferRef inflight[3] = { NULL, NULL, NULL };
+    uint64_t stagingAfterFrame1 = 0ULL;
+    for (int f = 0; f < 60; ++f) {
+        CVPixelBufferRef pb = NULL;
+        assert(CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool1080, &pb) == kCVReturnSuccess && pb != NULL);
+        int rc = elden_rgb10_metal_isp_render_cvpb(g_metal, &st, src, sw, sh, 64u, false, pb, &tuning, NULL);
+        assert(rc == 0);
+        if (f == 0) {
+            EldenRgb10MetalStats s1;
+            elden_rgb10_metal_isp_get_stats(g_metal, &s1);
+            stagingAfterFrame1 = s1.staging_allocs;
+        }
+        /* Rotate 3-deep encoder/preview retention queue. */
+        int slot = f % 3;
+        if (inflight[slot]) CVPixelBufferRelease(inflight[slot]);
+        inflight[slot] = pb;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (inflight[i]) { CVPixelBufferRelease(inflight[i]); inflight[i] = NULL; }
+    }
+
+    EldenRgb10MetalStats mid;
+    elden_rgb10_metal_isp_get_stats(g_metal, &mid);
+    const uint64_t hits1080 = mid.tex_cache_hits - before.tex_cache_hits;
+    const uint64_t miss1080 = mid.tex_cache_misses - before.tex_cache_misses;
+    printf("  [VIDEO-1080p] 60 frames: texCache hits=%llu misses=%llu stagingAllocs=%llu lastGpu=%lluus maxGpu=%lluus\n",
+           (unsigned long long)hits1080, (unsigned long long)miss1080,
+           (unsigned long long)(mid.staging_allocs - stagingAfterFrame1),
+           (unsigned long long)mid.last_gpu_us, (unsigned long long)mid.max_gpu_us);
+    assert(mid.frames_rendered - before.frames_rendered == 60ULL);
+    assert(mid.gpu_errors == before.gpu_errors);
+    assert(mid.staging_allocs == stagingAfterFrame1); /* Zero staging reallocations during steady video */
+    assert(hits1080 >= 45ULL && miss1080 <= 15ULL);   /* Pool recycles IOSurfaces -> high texture cache hit rate */
+
+    /* Mid-stream preset switch 1080p -> 720p (20 frames): auto-flushes cache and re-warms cleanly. */
+    CVPixelBufferPoolRef pool720 = create_video_pool(1280u, 720u, 10u);
+    for (int f = 0; f < 20; ++f) {
+        CVPixelBufferRef pb = NULL;
+        assert(CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool720, &pb) == kCVReturnSuccess && pb != NULL);
+        assert(elden_rgb10_metal_isp_render_cvpb(g_metal, &st, src, sw, sh, 64u, false, pb, &tuning, NULL) == 0);
+        CVPixelBufferRelease(pb);
+    }
+    EldenRgb10MetalStats after;
+    elden_rgb10_metal_isp_get_stats(g_metal, &after);
+    const uint64_t hits720 = after.tex_cache_hits - mid.tex_cache_hits;
+    const uint64_t miss720 = after.tex_cache_misses - mid.tex_cache_misses;
+    printf("  [VIDEO-720p]  20 frames: texCache hits=%llu misses=%llu\n",
+           (unsigned long long)hits720, (unsigned long long)miss720);
+    assert(after.frames_rendered - mid.frames_rendered == 20ULL);
+    assert(after.gpu_errors == before.gpu_errors);
+    assert(hits720 >= 15ULL && miss720 <= 5ULL);
+
+    elden_rgb10_metal_isp_flush_cache(g_metal);
+    CVPixelBufferPoolRelease(pool1080);
+    CVPixelBufferPoolRelease(pool720);
+    elden_rgb10_isp_destroy(&st);
+    free(src);
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
         const char *shader_path = (argc > 1)
             ? argv[1]
-            : "EldenRgb10MetalIsp.metal";
+            : "drivers/camera-p3/assistant/EldenRgb10MetalIsp.metal";
         char err[256] = {0};
         g_metal = elden_rgb10_metal_isp_create(shader_path, err, sizeof(err));
         if (!g_metal) {
@@ -361,6 +464,7 @@ int main(int argc, char **argv)
         RUN_TEST(test_metal_vs_neon_raw_parity);
         RUN_TEST(test_metal_lsc_ccm_shoulder_and_denoise_sharpen);
         RUN_TEST(test_metal_graceful_fallback_errors);
+        RUN_TEST(test_metal_continuous_video_pool_and_tex_cache_reuse);
 
         elden_rgb10_metal_isp_destroy(g_metal);
         printf("ALL %d METAL GPU ISP PARITY & QUALITY TESTS PASSED\n", g_passed);

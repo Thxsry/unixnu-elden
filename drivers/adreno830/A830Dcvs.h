@@ -172,6 +172,7 @@ public:
     void noteSubmit();                  /* every submission (wake boost, idle clock) */
     void noteHeavySubmit();             /* heavy (>2ms EMA) or high-prio submit: avoid 160 MHz cliff */
     void noteTouchWake();               /* touch down/move: wake DCVS thread immediately */
+    void noteGestureBoost(uint32_t kind,uint32_t holdMs); /* gesture-classified boost (tap/drag/edge/fling) */
     bool touchActiveNow();              /* true during touch + active 1200 ms spring tail (lock-free) */
     void noteOrientChange();            /* accelerometer gravity quadrant transition: open 1200 ms rotation grace + pre-boost */
     bool orientActiveNow() const;       /* true within 1200 ms of orientation transition (lock-free) */
@@ -255,8 +256,9 @@ private:
     uint64_t lastSubmitNs_=0,lastVsyncNs_=0,lastWindow_=0;
     uint32_t seenSeqno_=0,hookedSubmits_=0;   /* ring seqno seen, hook count at that time (submissions without the hook) */
     uint32_t touchSeen_=0,touchHook_=0,touchHookSeen_=0,parked_=0;
-    uint32_t touchActiveSeen_=0,touchBurstEvents_=0;
+    uint32_t touchActiveSeen_=0,touchBurstEvents_=0,gestureKhz_=0,gestureBoosts_=0;
     uint64_t touchActiveNs_=0,touchUntilAtomic_=0,touchProtectUntil_=0,orientUntilNs_=0;
+    uint64_t gestureUntilNs_=0,lastTouchWakeNs_=0;
     bool touchPrimed_=false;
     /* periodic */
     uint64_t nextStatus_=0,nextWatchdog_=0,residencyStart_=0,statusStart_=0,statusBusyNs_=0,statusNs_=0,lastAccount_=0;
@@ -276,6 +278,13 @@ void adreno830_dcvs_underruns(uint32_t total);     /* cumulative MDP INTF1 under
 /* The submit path (NativeAdrenoUserClient/Submit): one call per submission, lock-free. */
 void adreno830_dcvs_submit(void);
 void adreno830_dcvs_touch(void);
+enum : uint32_t {
+    A830GestureTap   = 0u,
+    A830GestureDrag  = 1u,
+    A830GestureEdge  = 2u,
+    A830GestureFling = 3u,
+};
+void elden_a830_gesture_boost(uint32_t kind, uint32_t hold_ms);
 uint32_t adreno830_dcvs_touch_active(void);
 void adreno830_dcvs_orient_change(void);
 uint32_t adreno830_dcvs_orient_active(void);

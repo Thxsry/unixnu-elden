@@ -248,12 +248,72 @@ static void test_malicious_requeue_cancel_and_reset(void)
     assert_ring_conservation(&ring);
 }
 
+static void test_video_timestamp_monotonicity_and_seq_gaps(void)
+{
+    uint8_t page[ELDEN_CAM_RING_HEADER_BYTES];
+    EldenCamSharedRingHeader *hdr = (EldenCamSharedRingHeader *)page;
+    EldenCamRing ring;
+    EldenCamRingGeometry g = make_rear_geom();
+    assert(elden_cam_ring_init(&ring, hdr, &g) == 0);
+    elden_cam_ring_set_streaming(&ring, true);
+
+    const struct {
+        uint32_t seq;
+        uint64_t sof;
+        uint64_t eof;
+        bool     expect_drop_flag;
+    } cases[] = {
+        { 1u, 1000000000ULL, 1015000000ULL, false },
+        { 2u, 1033333333ULL, 1048333333ULL, false },
+        /* Regressed SOF (< prev SOF) & inverted EOF (< SOF) -> clamped strictly monotonic! */
+        { 3u, 1020000000ULL, 1010000000ULL, false },
+        /* Duplicate SOF (== prev clamped SOF) -> bumped by +1 ms! */
+        { 4u, 1034333333ULL, 1050000000ULL, false },
+        /* Hardware sequence skip (4 -> 7) -> DROPPED_PRIOR | DISCONTINUITY flagged! */
+        { 7u, 1166666666ULL, 1180000000ULL, true  },
+    };
+
+    uint64_t prev_sof = 0ULL;
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        uint32_t idx = 99u;
+        assert(elden_cam_ring_claim_for_hw(&ring, &idx, NULL, NULL) == 0);
+        assert(elden_cam_ring_on_hw_complete(&ring, idx, cases[i].seq,
+                                             cases[i].sof, cases[i].eof,
+                                             3008u, 128u, 496u, 0u) == 0);
+        EldenCamRingSlotMeta m;
+        assert(elden_cam_ring_dequeue_user(&ring, &m) == 0);
+        assert(m.sof_host_ns > prev_sof);
+        assert(m.eof_host_ns >= m.sof_host_ns);
+        if (cases[i].expect_drop_flag) {
+            assert((m.flags & ELDEN_CAM_FRAME_FLAG_DROPPED_PRIOR) != 0u);
+            assert((m.flags & ELDEN_CAM_FRAME_FLAG_DISCONTINUITY) != 0u);
+        } else {
+            assert((m.flags & ELDEN_CAM_FRAME_FLAG_DROPPED_PRIOR) == 0u);
+        }
+        prev_sof = m.sof_host_ns;
+        assert(elden_cam_ring_requeue_user(&ring, m.slot_index) == 0);
+        assert_ring_conservation(&ring);
+    }
+
+    uint64_t clamps = 0ULL, seq_gaps = 0ULL, max_int = 0ULL;
+    elden_cam_ring_get_timing_stats(&ring, &clamps, &seq_gaps, &max_int);
+    assert(clamps >= 3ULL);   /* regressed SOF + inverted EOF + duplicate SOF */
+    assert(seq_gaps == 1ULL); /* seq 4 -> 7 */
+    assert(max_int > 100000000ULL);
+
+    /* Reset with keep_stats=false clears timing telemetry too. */
+    assert(elden_cam_ring_reset(&ring, false) == 0);
+    elden_cam_ring_get_timing_stats(&ring, &clamps, &seq_gaps, &max_int);
+    assert(clamps == 0ULL && seq_gaps == 0ULL && max_int == 0ULL);
+}
+
 int main(void)
 {
     RUN_TEST(test_abi_and_geometry_validation);
     RUN_TEST(test_full_steady_state_wraparound_1000_frames);
     RUN_TEST(test_slow_consumer_reclaim_and_drop_flags);
     RUN_TEST(test_malicious_requeue_cancel_and_reset);
+    RUN_TEST(test_video_timestamp_monotonicity_and_seq_gaps);
     printf("\nAll %d Phase 3 DMA Ring & ABI host tests PASSED (ASan/UBSan clean).\n", g_passed);
     return 0;
 }

@@ -126,6 +126,11 @@ int elden_aud_hw_i2c_init(EldenAudHw *hw, const EldenAudHwIo *io);
 /* Release GCC clock votes cleanly (preserving wrap2 common bits if any sibling SE is active). */
 int elden_aud_hw_i2c_release(EldenAudHw *hw);
 
+/* Suspend / resume I2C9 GCC Wrap2 SE1 clocks when speaker playback is idle so Audio holds
+ * 0 QUP2 votes during standby (unblocking BT Wrap2 common drop -> CXSD/AOSD). */
+int elden_aud_hw_i2c_suspend(EldenAudHw *hw);
+int elden_aud_hw_i2c_resume(EldenAudHw *hw);
+
 /* Configure reset pin (channel 0=GPIO120, 1=GPIO128) as ACTIVE_LOW output and drive reset state. */
 int elden_aud_hw_set_reset(EldenAudHw *hw, uint8_t channel, bool assert_reset);
 

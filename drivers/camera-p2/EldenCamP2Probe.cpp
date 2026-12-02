@@ -22,6 +22,7 @@
 #include "EldenWl2868c.h"
 #include "EldenGt9764.h"
 #include "EldenBacklightResources.h"
+#include "EldenMm0Arbiter.h"
 #include "GeniI2c.h"
 #include "Sm8750Rpmh.h"
 
@@ -40,15 +41,22 @@
 
 extern "C" {
 __attribute__((weak)) volatile uint32_t sm8750_gcc_vote_owner;
+__attribute__((weak)) volatile uint32_t sm8750_qup2_se2_owner;
+__attribute__((weak_import)) int elden_mm0_set_vote(uint32_t client_bit, int active);
+__attribute__((weak_import)) int elden_mmcx_set_vote(uint32_t client_bit, uint32_t vlvl);
 __attribute__((weak_import)) int elden_disp_mm0_set(int active);
+__attribute__((weak_import)) int elden_iris_is_active(void);
+__attribute__((weak_import)) void elden_sleeptcs_command(const char *args);
 __attribute__((weak_import)) extern volatile uint32_t pagani_screen_state;
 extern uint32_t elden_psci_ss3_inhibit __attribute__((weak_import));
+extern uint32_t elden_psci_in_ss3 __attribute__((weak_import));
 void elden_bind_ncc0(unsigned core);
 }
 
 namespace {
 
 constexpr uint32_t kGccCam2OwnerTag            = 0x43414d32u; /* 'CAM2' */
+constexpr uint32_t kSe2CamOwnerTag             = 0x43414d57u; /* 'CAMW' (shared QUP2 SE2 / I2C10 lock) */
 constexpr uint64_t kGccBasePa                  = ELDEN_BL_GCC_BASE;
 constexpr uint32_t kGccMapBytes                = 0xb0000u;
 constexpr uint64_t kCamBistMclkBasePa          = 0x01760000ULL;
@@ -271,6 +279,8 @@ struct P2ProbeState {
         bool valid;
         bool hasMm0;
         bool hasMm1;
+        bool arbHeld;
+        bool arbHandledRails;
         uint32_t mxcAddr;
         uint32_t mmcxAddr;
         uint32_t mmcxActiveHlvl;
@@ -295,14 +305,17 @@ struct P2ProbeState {
     bool rootChanged;
     bool votesChanged;
     bool engineChanged;
+    bool se2Locked;
     bool ss3Inhibited;
+    bool camActiveHeld;
 
     EldenCamP2ProbeStatus status;
 };
 
-/* Minimal __DATA_rw footprint: 4 B + 8 B (+ 4 B weak merged symbol) = 16 B raw <= 64 B. */
+/* Minimal __DATA_rw footprint: 4 B + 8 B + 4 B (+ weak merged symbols) <= 64 B. */
 static volatile uint32_t gP2Started;
 static P2ProbeState *gP2State;
+static volatile uint32_t gCamActiveCount;
 
 static unsigned readConfigU32(const char *key, unsigned fallback)
 {
@@ -462,6 +475,32 @@ static int gccVoteLock(bool acquire)
     return -16;
 }
 
+static int se2LeaseLock(bool acquire)
+{
+    if (!acquire) {
+        uint32_t expected = kSe2CamOwnerTag;
+        return __atomic_compare_exchange_n(&sm8750_qup2_se2_owner, &expected, 0u, false,
+                                           __ATOMIC_RELEASE, __ATOMIC_RELAXED) ? 0 : -16;
+    }
+    for (unsigned i = 0u; i < 50u; ++i) {
+        uint32_t expected = 0u;
+        if (__atomic_compare_exchange_n(&sm8750_qup2_se2_owner, &expected, kSe2CamOwnerTag, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return 0;
+        }
+        IODelay(2);
+    }
+    for (unsigned i = 0u; i < 250u; ++i) {
+        uint32_t expected = 0u;
+        if (__atomic_compare_exchange_n(&sm8750_qup2_se2_owner, &expected, kSe2CamOwnerTag, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return 0;
+        }
+        IOSleep(2);
+    }
+    return -16;
+}
+
 static int applyTlmmPin(const P2ProbeState *st, P2Win w, uint8_t func, uint8_t driveMa,
                         uint8_t pull, bool output, bool outHigh)
 {
@@ -556,6 +595,10 @@ static void i2c10ReleaseLease(P2ProbeState *st)
         }
         st->rootChanged = false;
     }
+    if (st->se2Locked) {
+        (void)se2LeaseLock(false);
+        st->se2Locked = false;
+    }
 }
 
 static int i2c10AcquireLease(P2ProbeState *st, uint8_t addr7)
@@ -563,10 +606,17 @@ static int i2c10AcquireLease(P2ProbeState *st, uint8_t addr7)
     st->rootChanged = false;
     st->votesChanged = false;
     st->engineChanged = false;
+    st->se2Locked = false;
     st->addedVotes = 0u;
 
+    if (se2LeaseLock(true) != 0) return -16;
+    st->se2Locked = true;
+
     st->savedRcg = mmioRd(st, P2WinGcc, ELDEN_BL_GCC_RCG);
-    if (st->savedRcg == UINT32_MAX || (st->savedRcg & 1u)) return -16;
+    if (st->savedRcg == UINT32_MAX || (st->savedRcg & 1u)) {
+        i2c10ReleaseLease(st);
+        return -16;
+    }
     if (!(st->savedRcg & 2u)) {
         mmioWr(st, P2WinGcc, ELDEN_BL_GCC_RCG, st->savedRcg | 2u);
         st->rootChanged = true;
@@ -777,9 +827,10 @@ static int camssVoteRpmh(P2ProbeState *st)
     mmcx.count = (uint8_t)mmcxCnt; mmcx.present = 1u;
 
     uint32_t mxcHlvl = 0u, mmcxHlvl = 0u, mmcxIdleHlvl = 0u;
-    if (Sm8750RpmhArcLevel(&mxc, 0x100u, &mxcHlvl) != 0) Sm8750RpmhArcTop(&mxc, &mxcHlvl);
-    if (Sm8750RpmhArcLevel(&mmcx, 0x100u, &mmcxHlvl) != 0) Sm8750RpmhArcTop(&mmcx, &mmcxHlvl);
-    if (Sm8750RpmhArcLevel(&mmcx, 0x40u, &mmcxIdleHlvl) != 0) mmcxIdleHlvl = 0u;
+    if (Sm8750RpmhArcLevel(&mxc, ELDEN_MXC_VLVL_ACTIVE, &mxcHlvl) != 0) Sm8750RpmhArcTop(&mxc, &mxcHlvl);
+    if (Sm8750RpmhArcLevel(&mmcx, ELDEN_MMCX_VLVL_ACTIVE, &mmcxHlvl) != 0) Sm8750RpmhArcTop(&mmcx, &mmcxHlvl);
+    /* Match Display dark-standby floor (0x30 MIN_SVS) — never 0x40 which leaks standby power. */
+    if (Sm8750RpmhArcLevel(&mmcx, ELDEN_MMCX_VLVL_DARK, &mmcxIdleHlvl) != 0) mmcxIdleHlvl = 0u;
 
     uint32_t mm0Addr = 0u, mm0Unit = 0u, mm1Addr = 0u, mm1Unit = 0u;
     uint16_t mm0Width = 0u, mm1Width = 0u;
@@ -812,22 +863,77 @@ static int camssVoteRpmh(P2ProbeState *st)
     st->rpmh.mm0Addr = mm0Addr;
     st->rpmh.mm1Addr = mm1Addr;
 
+    /* Coordinate shared MM0 / mmcx.lvl / mxc.lvl / SLEEP_TCS via the multi-client arbiter.
+     * When a backend is registered, the arbiter disarms SLEEP_TCS, invalidates stale HW
+     * shadows after Dark-SS3, and raises mxc + mmcx + MM0 atomically. Otherwise fall back
+     * to explicit SLEEP_TCS disarm + direct RPMh active writes. */
+    const int arbRc = elden_pwr_arbiter_acquire(ELDEN_PWR_CLIENT_CAMERA, true,
+                                                ELDEN_MMCX_VLVL_ACTIVE,
+                                                ELDEN_MXC_VLVL_ACTIVE, true);
+    if (arbRc < 0) {
+        printf("ELDEN-CAM-P2: pwr arbiter acquire fail rc=%d\n", arbRc);
+        st->rpmh.valid = false;
+        return arbRc;
+    }
+    st->rpmh.arbHeld = true;
+    st->rpmh.arbHandledRails = (arbRc == ELDEN_PWR_ARB_OK);
+
     IODeviceMemory *rscMem = IODeviceMemory::withRange(kRscPa, kRscSz);
     IOMemoryMap *rscMap = rscMem ? rscMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
     OSSafeReleaseNULL(rscMem);
     if (!rscMap || !rscMap->getVirtualAddress()) {
         OSSafeReleaseNULL(rscMap);
+        (void)elden_pwr_arbiter_release(ELDEN_PWR_CLIENT_CAMERA);
+        st->rpmh.arbHeld = false;
+        st->rpmh.arbHandledRails = false;
+        st->rpmh.valid = false;
         return -12;
     }
     uintptr_t rscVa = rscMap->getVirtualAddress();
     Sm8750RpmhIo rscIo = { &rscVa, rpmhMapRd, rpmhMapWr, delayUs };
     Sm8750RpmhResult res = {};
-    const Sm8750RpmhCmd railCmds[2] = { { mxc.addr, mxcHlvl }, { mmcx.addr, mmcxHlvl } };
-    rc = Sm8750RpmhWriteActive(&rscIo, railCmds, 2u, 0x3u, &res);
-    if (rc != 0) {
-        printf("ELDEN-CAM-P2: rpmh rails fail rc=%d step=%u tcs=%u st=%#x\n", rc, res.step, res.tcs, res.status);
-        OSSafeReleaseNULL(rscMap);
-        return rc;
+    if (!st->rpmh.arbHandledRails) {
+        const bool screenOff = (&pagani_screen_state == nullptr) ||
+                               ((__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u);
+        if (screenOff && elden_sleeptcs_command != nullptr) {
+            elden_sleeptcs_command("disarm");
+        }
+        const Sm8750RpmhCmd mxcCmd[1] = { { mxc.addr, mxcHlvl } };
+        rc = Sm8750RpmhWriteActive(&rscIo, mxcCmd, 1u, 0x1u, &res);
+        if (rc != 0) {
+            printf("ELDEN-CAM-P2: rpmh mxc fail rc=%d step=%u tcs=%u st=%#x\n", rc, res.step, res.tcs, res.status);
+            OSSafeReleaseNULL(rscMap);
+            (void)elden_pwr_arbiter_release(ELDEN_PWR_CLIENT_CAMERA);
+            st->rpmh.arbHeld = false;
+            st->rpmh.valid = false;
+            return rc;
+        }
+        const int mmcxArbRc = (elden_mmcx_set_vote != nullptr)
+            ? elden_mmcx_set_vote(ELDEN_PWR_CLIENT_CAMERA, ELDEN_MMCX_VLVL_ACTIVE)
+            : -19;
+        if (mmcxArbRc != 0) {
+            const Sm8750RpmhCmd mmcxCmd[1] = { { mmcx.addr, mmcxHlvl } };
+            rc = Sm8750RpmhWriteActive(&rscIo, mmcxCmd, 1u, 0x1u, &res);
+            if (rc != 0) {
+                printf("ELDEN-CAM-P2: rpmh mmcx fail rc=%d step=%u tcs=%u st=%#x\n", rc, res.step, res.tcs, res.status);
+                OSSafeReleaseNULL(rscMap);
+                (void)elden_pwr_arbiter_release(ELDEN_PWR_CLIENT_CAMERA);
+                st->rpmh.arbHeld = false;
+                st->rpmh.valid = false;
+                return rc;
+            }
+        }
+        const int mm0ArbRc = (elden_mm0_set_vote != nullptr)
+            ? elden_mm0_set_vote(ELDEN_PWR_CLIENT_CAMERA, 1)
+            : ((elden_disp_mm0_set != nullptr) ? elden_disp_mm0_set(1) : -19);
+        if (mm0ArbRc != 0 && hasMm0) {
+            uint64_t peak = (15000000ULL * mm0Width) / 32ULL;
+            uint64_t vote = (peak * 1000ULL) / mm0Unit;
+            if (vote < 1ULL) vote = 1ULL;
+            if (vote > 0x3fffULL) vote = 0x3fffULL;
+            const Sm8750RpmhCmd bcm0[1] = { { mm0Addr, Sm8750BcmCommand(1, 1, (uint32_t)vote, (uint32_t)vote) } };
+            (void)Sm8750RpmhWriteActive(&rscIo, bcm0, 1u, 0x1u, &res);
+        }
     }
     if (hasMm1) {
         uint64_t peak = (15000000ULL * mm1Width) / 32ULL;
@@ -836,15 +942,6 @@ static int camssVoteRpmh(P2ProbeState *st)
         if (vote > 0x3fffULL) vote = 0x3fffULL;
         const Sm8750RpmhCmd bcm1[1] = { { mm1Addr, Sm8750BcmCommand(1, 1, (uint32_t)vote, (uint32_t)vote) } };
         (void)Sm8750RpmhWriteActive(&rscIo, bcm1, 1u, 0x1u, &res);
-    }
-    const int mm0ArbRc = (elden_disp_mm0_set != nullptr) ? elden_disp_mm0_set(1) : -19;
-    if (mm0ArbRc != 0 && hasMm0) {
-        uint64_t peak = (15000000ULL * mm0Width) / 32ULL;
-        uint64_t vote = (peak * 1000ULL) / mm0Unit;
-        if (vote < 1ULL) vote = 1ULL;
-        if (vote > 0x3fffULL) vote = 0x3fffULL;
-        const Sm8750RpmhCmd bcm0[1] = { { mm0Addr, Sm8750BcmCommand(1, 1, (uint32_t)vote, (uint32_t)vote) } };
-        (void)Sm8750RpmhWriteActive(&rscIo, bcm0, 1u, 0x1u, &res);
     }
     /* Vote CSIPHY3/4 analog VRM supplies (voltage in mV @ +0, HPM=7 @ +8, enable=1 @ +4).
      * Never disable shared rails on teardown (shared with DSI and PCIe0/Wi-Fi). */
@@ -859,9 +956,10 @@ static int camssVoteRpmh(P2ProbeState *st)
     }
     OSSafeReleaseNULL(rscMap);
     IODelay(500);
-    printf("ELDEN-CAM-P2: rpmh OK mxc=%#x(hlvl=%u) mmcx=%#x(hlvl=%u) mm0=%u mm1=%u "
+    printf("ELDEN-CAM-P2: rpmh OK arb=%u mxc=%#x(hlvl=%u) mmcx=%#x(hlvl=%u) mm0=%u mm1=%u "
            "ldof1=%#x(%d) ldog3=%#x(%d) ldoi3=%#x(%d)\n",
-           mxc.addr, mxcHlvl, mmcx.addr, mmcxHlvl, (unsigned)hasMm0, (unsigned)hasMm1,
+           (unsigned)st->rpmh.arbHandledRails, mxc.addr, mxcHlvl, mmcx.addr, mmcxHlvl,
+           (unsigned)hasMm0, (unsigned)hasMm1,
            vrms[0].addr, vrms[0].rc, vrms[1].addr, vrms[1].rc, vrms[2].addr, vrms[2].rc);
     return 0;
 }
@@ -872,43 +970,77 @@ static bool camssUnvoteRpmh(P2ProbeState *st)
     constexpr uint64_t kRscPa = 0x16520000ULL;
     constexpr uint32_t kRscSz = 0x00010000u;
 
-    /* Preserve active 120 Hz MDSS display MM0/mmcx while screen is awake (Display releases
-     * both via setDisplaySleep(true)); when screen is OFF, drop MM0 and lower mmcx immediately
-     * so background camera captures NEVER leak power into dark standby. */
-    const bool screenOff = (&pagani_screen_state == nullptr) ||
-                           ((__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u);
     bool mm0Dropped = false;
 
-    if (screenOff) {
-        if (elden_disp_mm0_set != nullptr && elden_disp_mm0_set(0) == 0) {
-            mm0Dropped = true;
+    /* Always drop camera-exclusive MM1 BCM vote. */
+    if (st->rpmh.hasMm1 && st->rpmh.mm1Addr) {
+        IODeviceMemory *rscMem = IODeviceMemory::withRange(kRscPa, kRscSz);
+        IOMemoryMap *rscMap = rscMem ? rscMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+        OSSafeReleaseNULL(rscMem);
+        if (rscMap && rscMap->getVirtualAddress()) {
+            uintptr_t rscVa = rscMap->getVirtualAddress();
+            Sm8750RpmhIo rscIo = { &rscVa, rpmhMapRd, rpmhMapWr, delayUs };
+            Sm8750RpmhResult res = {};
+            const Sm8750RpmhCmd bcm1Off[1] = { { st->rpmh.mm1Addr, Sm8750BcmCommand(1, 0, 0u, 0u) } };
+            (void)Sm8750RpmhWriteActive(&rscIo, bcm1Off, 1u, 0x1u, &res);
+            OSSafeReleaseNULL(rscMap);
         }
     }
 
-    IODeviceMemory *rscMem = IODeviceMemory::withRange(kRscPa, kRscSz);
-    IOMemoryMap *rscMap = rscMem ? rscMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-    OSSafeReleaseNULL(rscMem);
-    if (rscMap && rscMap->getVirtualAddress()) {
-        uintptr_t rscVa = rscMap->getVirtualAddress();
-        Sm8750RpmhIo rscIo = { &rscVa, rpmhMapRd, rpmhMapWr, delayUs };
-        Sm8750RpmhResult res = {};
-        if (st->rpmh.hasMm1 && st->rpmh.mm1Addr) {
-            const Sm8750RpmhCmd bcm1Off[1] = { { st->rpmh.mm1Addr, Sm8750BcmCommand(1, 0, 0u, 0u) } };
-            (void)Sm8750RpmhWriteActive(&rscIo, bcm1Off, 1u, 0x1u, &res);
+    if (st->rpmh.arbHandledRails) {
+        /* Arbiter preserves MM0/mmcx/mxc if Display or Iris still votes, drops to Display's
+         * 0x30 dark floor when scrOff==1, and re-arms deferred SLEEP_TCS when all idle. */
+        (void)elden_pwr_arbiter_release(ELDEN_PWR_CLIENT_CAMERA);
+        EldenPwrArbiterSnapshot snap = {};
+        elden_pwr_arbiter_snapshot(&snap);
+        mm0Dropped = !snap.mm0_hw_on;
+        st->rpmh.arbHeld = false;
+        st->rpmh.arbHandledRails = false;
+    } else {
+        if (st->rpmh.arbHeld) {
+            (void)elden_pwr_arbiter_release(ELDEN_PWR_CLIENT_CAMERA);
+            st->rpmh.arbHeld = false;
         }
-        if (screenOff && !mm0Dropped && st->rpmh.hasMm0 && st->rpmh.mm0Addr) {
-            const Sm8750RpmhCmd bcm0Off[1] = { { st->rpmh.mm0Addr, Sm8750BcmCommand(1, 0, 0u, 0u) } };
-            if (Sm8750RpmhWriteActive(&rscIo, bcm0Off, 1u, 0x1u, &res) == 0) mm0Dropped = true;
+        const bool screenOff = (&pagani_screen_state == nullptr) ||
+                               ((__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u);
+        const bool irisActive = (elden_iris_is_active != nullptr) && (elden_iris_is_active() != 0);
+
+        bool mmcxHandled = false;
+        if (elden_mm0_set_vote != nullptr) {
+            if (elden_mm0_set_vote(ELDEN_PWR_CLIENT_CAMERA, 0) == 0) {
+                mm0Dropped = (screenOff && !irisActive);
+            }
+        } else if (screenOff && !irisActive) {
+            if (elden_disp_mm0_set != nullptr && elden_disp_mm0_set(0) == 0) {
+                mm0Dropped = true;
+            }
         }
-        if (screenOff && st->rpmh.mmcxAddr) {
-            const Sm8750RpmhCmd mmcxLow[1] = { { st->rpmh.mmcxAddr, st->rpmh.mmcxIdleHlvl } };
-            (void)Sm8750RpmhWriteActive(&rscIo, mmcxLow, 1u, 0x1u, &res);
+        if (elden_mmcx_set_vote != nullptr && elden_mmcx_set_vote(ELDEN_PWR_CLIENT_CAMERA, 0u) == 0) {
+            mmcxHandled = true;
         }
-        if (st->rpmh.mxcAddr) {
-            const Sm8750RpmhCmd mxcOff[1] = { { st->rpmh.mxcAddr, 0u } };
-            (void)Sm8750RpmhWriteActive(&rscIo, mxcOff, 1u, 0x1u, &res);
+
+        IODeviceMemory *rscMem = IODeviceMemory::withRange(kRscPa, kRscSz);
+        IOMemoryMap *rscMap = rscMem ? rscMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+        OSSafeReleaseNULL(rscMem);
+        if (rscMap && rscMap->getVirtualAddress()) {
+            uintptr_t rscVa = rscMap->getVirtualAddress();
+            Sm8750RpmhIo rscIo = { &rscVa, rpmhMapRd, rpmhMapWr, delayUs };
+            Sm8750RpmhResult res = {};
+            if (screenOff && !irisActive && !mm0Dropped && elden_mm0_set_vote == nullptr &&
+                st->rpmh.hasMm0 && st->rpmh.mm0Addr) {
+                const Sm8750RpmhCmd bcm0Off[1] = { { st->rpmh.mm0Addr, Sm8750BcmCommand(1, 0, 0u, 0u) } };
+                if (Sm8750RpmhWriteActive(&rscIo, bcm0Off, 1u, 0x1u, &res) == 0) mm0Dropped = true;
+            }
+            if (screenOff && !irisActive && !mmcxHandled && st->rpmh.mmcxAddr) {
+                const Sm8750RpmhCmd mmcxLow[1] = { { st->rpmh.mmcxAddr, st->rpmh.mmcxIdleHlvl } };
+                (void)Sm8750RpmhWriteActive(&rscIo, mmcxLow, 1u, 0x1u, &res);
+            }
+            if (!irisActive && st->rpmh.mxcAddr) {
+                const Sm8750RpmhCmd mxcOff[1] = { { st->rpmh.mxcAddr, 0u } };
+                (void)Sm8750RpmhWriteActive(&rscIo, mxcOff, 1u, 0x1u, &res);
+            }
+            OSSafeReleaseNULL(rscMap);
         }
-        OSSafeReleaseNULL(rscMap);
     }
     /* Shared VRM rails (ldof1/ldog3/ldoi3) intentionally kept enabled (shared w/ DSI & Wi-Fi). */
     st->rpmh.valid = false;
@@ -1801,13 +1933,30 @@ static void runBoundedCaptureTest(P2ProbeState *st, EldenCamSensor *sensor, Elde
 
 static void camSs3InhibitSet(P2ProbeState *st, bool hold)
 {
-    if (&elden_psci_ss3_inhibit == nullptr) return;
-    if (hold && !st->ss3Inhibited) {
-        __atomic_fetch_add(&elden_psci_ss3_inhibit, 1u, __ATOMIC_ACQ_REL);
-        st->ss3Inhibited = true;
-    } else if (!hold && st->ss3Inhibited) {
-        __atomic_fetch_sub(&elden_psci_ss3_inhibit, 1u, __ATOMIC_RELEASE);
-        st->ss3Inhibited = false;
+    if (hold) {
+        if (!st->camActiveHeld) {
+            __atomic_fetch_add(&gCamActiveCount, 1u, __ATOMIC_ACQ_REL);
+            st->camActiveHeld = true;
+        }
+        if (&elden_psci_ss3_inhibit != nullptr && !st->ss3Inhibited) {
+            __atomic_fetch_add(&elden_psci_ss3_inhibit, 1u, __ATOMIC_ACQ_REL);
+            st->ss3Inhibited = true;
+            /* Drain any CPU currently inside APSS SS3 before touching I2C10 / RPMh / CAMSS. */
+            if (&elden_psci_in_ss3 != nullptr) {
+                for (unsigned w = 0u; w < 200u && __atomic_load_n(&elden_psci_in_ss3, __ATOMIC_ACQUIRE) != 0u; ++w) {
+                    IODelay(100);
+                }
+            }
+        }
+    } else {
+        if (&elden_psci_ss3_inhibit != nullptr && st->ss3Inhibited) {
+            __atomic_fetch_sub(&elden_psci_ss3_inhibit, 1u, __ATOMIC_RELEASE);
+            st->ss3Inhibited = false;
+        }
+        if (st->camActiveHeld) {
+            __atomic_fetch_sub(&gCamActiveCount, 1u, __ATOMIC_RELEASE);
+            st->camActiveHeld = false;
+        }
     }
 }
 
@@ -3100,6 +3249,11 @@ extern "C" void elden_cam_p2_probe(void)
         IOLockFree(st->lock);
         IOFreeData(st, sizeof(*st));
     }
+}
+
+extern "C" int elden_cam_is_active(void)
+{
+    return (__atomic_load_n(&gCamActiveCount, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
 }
 
 extern "C" int elden_cam_p2_probe_status(EldenCamP2ProbeStatus *out)

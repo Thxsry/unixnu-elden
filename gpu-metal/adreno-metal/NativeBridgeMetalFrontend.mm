@@ -2155,8 +2155,20 @@ static std::atomic<uint64_t> gTiledShadowBytes{0};
 static uint64_t tiledShadowBudgetBytes() {
  return isRenderServer()?(64ull<<20):(32ull<<20);
 }
+static constexpr uint64_t kNbFmtBGRA10_XR      = 552ull; // MTLPixelFormatBGRA10_XR (8 Bpp -> VK_FORMAT_R16G16B16A16_UINT)
+static constexpr uint64_t kNbFmtBGRA10_XR_sRGB = 553ull; // MTLPixelFormatBGRA10_XR_sRGB (8 Bpp -> VK_FORMAT_R16G16B16A16_UINT)
+static constexpr uint64_t kNbFmtBGR10_XR       = 554ull; // MTLPixelFormatBGR10_XR (4 Bpp -> VK_FORMAT_R32_UINT)
+static constexpr uint64_t kNbFmtBGR10_XR_sRGB  = 555ull; // MTLPixelFormatBGR10_XR_sRGB (4 Bpp -> VK_FORMAT_R32_UINT)
+#if TARGET_OS_IPHONE
+static_assert((uint64_t)MTLPixelFormatBGRA10_XR == kNbFmtBGRA10_XR, "MTLPixelFormatBGRA10_XR mismatch");
+static_assert((uint64_t)MTLPixelFormatBGRA10_XR_sRGB == kNbFmtBGRA10_XR_sRGB, "MTLPixelFormatBGRA10_XR_sRGB mismatch");
+static_assert((uint64_t)MTLPixelFormatBGR10_XR == kNbFmtBGR10_XR, "MTLPixelFormatBGR10_XR mismatch");
+static_assert((uint64_t)MTLPixelFormatBGR10_XR_sRGB == kNbFmtBGR10_XR_sRGB, "MTLPixelFormatBGR10_XR_sRGB mismatch");
+#endif
 static uint64_t tiledShadowEstimateBytes(const NmbTextureDescriptor &d) {
- const uint64_t bpp=(d.format==MTLPixelFormatRGBA16Float)?8ull:4ull;
+ const uint64_t bpp=(d.format==MTLPixelFormatRGBA16Float ||
+                     d.format==kNbFmtBGRA10_XR ||
+                     d.format==kNbFmtBGRA10_XR_sRGB)?8ull:4ull;
  return d.width*d.height*bpp;
 }
 static uint64_t reclaimIdleTiledShadows(uint64_t nowNsVal,uint64_t maxIdleNs,uint64_t *pendingIdleOut);
@@ -3822,6 +3834,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  uint32_t _tshFlushes,_tshPreCopies,_tshShadowReads;
 }
 - (BOOL)hasDirtyTiledShadow:(NBTexture *)texture;
+- (void)clearDirtyTiledShadow:(NBTexture *)texture;
 @property(nonatomic) NmbCommandBuffer *handle;
 @property(nonatomic,strong) NBQueue *queue;
 @property(atomic,copy) NSString *encodeFailure;
@@ -5635,12 +5648,56 @@ static std::vector<uint32_t> nbFanLoopIndices(bool fan,const uint8_t *source,uns
 }
 @end
 
+static NBTexture *nbTiledShadowRoot(NBTexture *texture) {
+ NBTexture *cur=texture;
+ while(cur && !cur->_tiledShadowEligible && cur.parent && [(id)cur.parent isKindOfClass:[NBTexture class]]) {
+  cur=(NBTexture *)cur.parent;
+ }
+ return (cur && cur->_tiledShadowEligible)?cur:nil;
+}
+static bool nbIsFullTiledShadowOverwrite(NBTexture *dst,NBTexture *dstRoot,NSUInteger slice,NSUInteger level,MTLOrigin origin,MTLSize size) {
+ return dst==dstRoot && slice==0 && level==0 && origin.x==0 && origin.y==0 && origin.z==0 &&
+        size.width==dstRoot.descriptor.width && size.height==dstRoot.descriptor.height && size.depth==1;
+}
+
 @interface NBBlitEncoder : NBEncoder
 @end
 @implementation NBBlitEncoder
 // The arguments are passed as a plain array: an NSArray literal raises on a nil element, and a nil resource (a refused allocation) must fail the
 // command buffer like any invalid argument, not abort the host process.
 #define NB_OBJECTS(...) ((__unsafe_unretained id[]){__VA_ARGS__})
+- (void)flushTiledShadowIfDirty:(NBTexture *)texture {
+ NBCommandBuffer *cb=self.commandBuffer;
+ if(!cb)return;
+ NBTexture *root=nbTiledShadowRoot(texture);
+ if(!root || ![cb hasDirtyTiledShadow:root])return;
+ NmbTexture *sh=[root tiledShadowHandle];
+ [cb clearDirtyTiledShadow:root];
+ if(!sh)return;
+ [cb own:root];
+ cb->_tshFlushes++;
+ const std::array<uint64_t,3> zero={0,0,0};
+ const std::array<uint64_t,3> size={root.descriptor.width,root.descriptor.height,1};
+ NmbTexture *dstHandle=root.handle;
+ ENCODE([self check:nmb_blit_copy_texture(self.handle,sh,0,0,zero.data(),size.data(),dstHandle,0,0,zero.data())
+               what:"tiled shadow targeted blit flush"]);
+}
+- (void)prepareBlitWriteForTexture:(NBTexture *)dst sourceRoot:(NBTexture *)srcRoot
+                             slice:(NSUInteger)slice level:(NSUInteger)level origin:(MTLOrigin)origin size:(MTLSize)size {
+ NBTexture *dstRoot=nbTiledShadowRoot(dst);
+ if(!dstRoot)return;
+ NBCommandBuffer *cb=self.commandBuffer;
+ if(cb && [cb hasDirtyTiledShadow:dstRoot]) {
+  if(dstRoot!=srcRoot && nbIsFullTiledShadowOverwrite(dst,dstRoot,slice,level,origin,size)) {
+   // Full-surface overwrite of an eligible 2D level-0 slice-0 texture replaces every texel
+   // in dstRoot.handle; discard dirty shadow state instead of paying a wasted shadow->linear copy.
+   [cb clearDirtyTiledShadow:dstRoot];
+  } else {
+   [self flushTiledShadowIfDirty:dstRoot];
+  }
+ }
+ dstRoot->_standingState.store(0,std::memory_order_release);
+}
 - (bool)buffers:(__unsafe_unretained id *)objects count:(size_t)count {
  for(size_t i=0;i<count;i++)if(![objects[i] isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"missing or foreign blit buffer"];return false;}
  for(size_t i=0;i<count;i++)[self.commandBuffer own:objects[i]];
@@ -5671,7 +5728,9 @@ static std::vector<uint32_t> nbFanLoopIndices(bool fan,const uint8_t *source,uns
               toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dO {
  if(![self textures:NB_OBJECTS(s,d) count:2])return;
  if([(NBTexture *)d surface])[self.commandBuffer.writtenSurfaces addObject:d];
- if(((NBTexture *)d)->_tiledShadowEligible)((NBTexture *)d)->_standingState.store(0,std::memory_order_release);
+ NBTexture *srcRoot=nbTiledShadowRoot((NBTexture *)s);
+ [self flushTiledShadowIfDirty:(NBTexture *)s];
+ [self prepareBlitWriteForTexture:(NBTexture *)d sourceRoot:srcRoot slice:ds level:dl origin:dO size:z];
  self.commandBuffer->_totalWorkOps++;
  if(scanoutCoverOn() && [(NBTexture *)d surface]) {   // elden-scanout-cover: a copy into an IOSurface, its destination box
   const uint32_t box[4]={(uint32_t)dO.x,(uint32_t)dO.y,(uint32_t)(dO.x+z.width),(uint32_t)(dO.y+z.height)};
@@ -5709,7 +5768,7 @@ static std::vector<uint32_t> nbFanLoopIndices(bool fan,const uint8_t *source,uns
      destinationOrigin:(MTLOrigin)dO {
  if(![self buffers:NB_OBJECTS(s) count:1] || ![self textures:NB_OBJECTS(d) count:1])return;
  if([(NBTexture *)d surface])[self.commandBuffer.writtenSurfaces addObject:d];
- if(((NBTexture *)d)->_tiledShadowEligible)((NBTexture *)d)->_standingState.store(0,std::memory_order_release);
+ [self prepareBlitWriteForTexture:(NBTexture *)d sourceRoot:nil slice:slice level:level origin:dO size:z];
  if(gLogTextures && textureLogTurn()) {
   const NmbTextureDescriptor t=[(NBTexture *)d descriptor];
   GLOG(@"native-metal: texture-log %llu bufferToTexture size %lux%lu origin %lu,%lu level %lu slice %lu | rows %lu image %lu offset %lu "
@@ -5756,6 +5815,7 @@ static bool nbIsCombinedDepthStencilFormat(MTLPixelFormat f) {
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
                toBuffer:(id<MTLBuffer>)d destinationOffset:(NSUInteger)o destinationBytesPerRow:(NSUInteger)row destinationBytesPerImage:(NSUInteger)image {
  if(![self textures:NB_OBJECTS(s) count:1] || ![self buffers:NB_OBJECTS(d) count:1])return;
+ [self flushTiledShadowIfDirty:(NBTexture *)s];
  if([(NBBuffer *)d wrapped])self.commandBuffer->_hasNoCopyWrite=YES;
  const std::array<uint64_t,3> a={so.x,so.y,so.z},size={z.width,z.height,z.depth};
  self.commandBuffer->_totalWorkOps++;
@@ -5774,19 +5834,32 @@ static bool nbIsCombinedDepthStencilFormat(MTLPixelFormat f) {
 }
 - (void)generateMipmapsForTexture:(id<MTLTexture>)t {
  if(![self textures:NB_OBJECTS(t) count:1])return;
+ [self flushTiledShadowIfDirty:(NBTexture *)t];
+ if(NBTexture *root=nbTiledShadowRoot((NBTexture *)t))root->_standingState.store(0,std::memory_order_release);
  // A refusal names the texture's pixel format, type and levels: what decides whether the runtime can filter it.
  const std::string what=[NSString stringWithFormat:@"generateMipmapsForTexture: (pixel format %lu, type %lu, %lu levels)",
                          (unsigned long)t.pixelFormat,(unsigned long)t.textureType,(unsigned long)t.mipmapLevelCount].UTF8String;
  self.commandBuffer->_totalWorkOps++;
  ENCODE([self check:nmb_blit_generate_mipmaps(self.handle,[(NBTexture *)t handle]) what:what.c_str()]);
 }
-// Layout optimization hints: Turnip/metal2vulkan manages Vulkan image layout transitions automatically, so these are valid Metal-spec no-ops.
+// Layout optimization hints: Turnip/metal2vulkan manages Vulkan image layout transitions automatically, so GPU hints are no-ops;
+// explicit CPU-access / synchronize hints flush only the targeted texture if its tiled shadow is currently dirty.
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)t {(void)t;}
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)t slice:(NSUInteger)s level:(NSUInteger)l {(void)t;(void)s;(void)l;}
-- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)t {(void)t;}
-- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)t slice:(NSUInteger)s level:(NSUInteger)l {(void)t;(void)s;(void)l;}
-- (void)synchronizeResource:(id<MTLResource>)r {(void)r;}
-- (void)synchronizeTexture:(id<MTLTexture>)t slice:(NSUInteger)s level:(NSUInteger)l {(void)t;(void)s;(void)l;}
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)t {
+ if(t && [(id)t isKindOfClass:[NBTexture class]])[self flushTiledShadowIfDirty:(NBTexture *)t];
+}
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)t slice:(NSUInteger)s level:(NSUInteger)l {
+ (void)s;(void)l;
+ if(t && [(id)t isKindOfClass:[NBTexture class]])[self flushTiledShadowIfDirty:(NBTexture *)t];
+}
+- (void)synchronizeResource:(id<MTLResource>)r {
+ if(r && [(id)r isKindOfClass:[NBTexture class]])[self flushTiledShadowIfDirty:(NBTexture *)r];
+}
+- (void)synchronizeTexture:(id<MTLTexture>)t slice:(NSUInteger)s level:(NSUInteger)l {
+ (void)s;(void)l;
+ if(t && [(id)t isKindOfClass:[NBTexture class]])[self flushTiledShadowIfDirty:(NBTexture *)t];
+}
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)sampleIndex withBarrier:(BOOL)barrier {
  nbSampleCounters(self,sampleBuffer,sampleIndex,barrier);
 }
@@ -6529,6 +6602,9 @@ static char kUserDictionaryKey;
 - (BOOL)hasDirtyTiledShadow:(NBTexture *)texture {
  return texture && [_dirtyTiledShadows containsObject:texture];
 }
+- (void)clearDirtyTiledShadow:(NBTexture *)texture {
+ if(texture)[_dirtyTiledShadows removeObject:texture];
+}
 - (void)flushTiledShadows {
  if(!_dirtyTiledShadows.count)return;
  std::vector<SingleSampleCopy> copies;
@@ -6563,7 +6639,10 @@ static char kUserDictionaryKey;
   }
  }
  if(prev)[prev endEncoding];
- if([encoder isKindOfClass:[NBBlitEncoder class]])[self flushTiledShadows];
+ // Wave 3: NBBlitEncoder flushes individual dirty tiled shadows on demand only when a blit
+ // actually reads/writes that texture (or its PixelFormatView), instead of blanket-flushing
+ // 23-46 MiB scanout shadows on unrelated buffer/atlas blit encoders. Remaining dirty shadows
+ // flush once at -commit (or before -encodeSignalEvent:).
  encoder.commandBuffer=self;
  @synchronized(self){_openEncoder=encoder;}
  encoder->_encoderOrdinal=_encoderOrdinalNext++;
@@ -6967,6 +7046,7 @@ static bool presentOnCompleteEnv() {
 - (void)event:(id<MTLEvent>)event value:(uint64_t)value signal:(bool)signal {
  if(![(id)event isKindOfClass:[NBEvent class]]){[self refuse:@"foreign event"];return;}
  if(self.committed){[self refuse:@"event encoded after commit"];return;}
+ if(signal)[self flushTiledShadows];
  ENCODE(NmbEvent *handle=[(NBEvent *)event handle];
         if(!(signal?nmb_command_buffer_signal_event(self->_handle,handle,value):nmb_command_buffer_wait_event(self->_handle,handle,value)))
          [self refuse:[NSString stringWithFormat:@"%s: %@",signal?"encodeSignalEvent":"encodeWaitForEvent",lastError()]]);
@@ -8873,7 +8953,9 @@ static bool isTiledShadowEligible(const NmbTextureDescriptor &d,NSUInteger plane
  if((d.usage&MTLTextureUsageShaderWrite)!=0)return false;
  if(d.format!=MTLPixelFormatBGRA8Unorm && d.format!=MTLPixelFormatBGRA8Unorm_sRGB &&
     d.format!=MTLPixelFormatRGBA8Unorm && d.format!=MTLPixelFormatRGBA8Unorm_sRGB &&
-    d.format!=MTLPixelFormatBGR10A2Unorm && d.format!=MTLPixelFormatRGBA16Float)return false;
+    d.format!=MTLPixelFormatBGR10A2Unorm && d.format!=MTLPixelFormatRGBA16Float &&
+    d.format!=kNbFmtBGR10_XR && d.format!=kNbFmtBGR10_XR_sRGB &&
+    d.format!=kNbFmtBGRA10_XR && d.format!=kNbFmtBGRA10_XR_sRGB)return false;
  return !isYCbCrDestWrapper(d,plane);
 }
 // The surface's pages are the texels: its mapping in this process is imported without a copy (pinned by the kernel, mapped into the GPU's

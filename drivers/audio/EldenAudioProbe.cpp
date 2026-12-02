@@ -1120,6 +1120,7 @@ static bool startRxPath(AudioState *st, RxSession &rx, uint32_t session)
     if (sendCmdExpectOk(st, elden_ar_graph_cmd(st->pktBuf, sizeof(st->pktBuf), tok, ELDEN_AR_OP_GRAPH_START, ELDEN_AR_SG_SPEAKER), tok, 2000u, "1c-be-start") != 0) return false;
     rx.beStarted = true;
 
+    if (elden_aud_hw_i2c_resume(&st->hw) != 0) return false;
     uint32_t vstep = __atomic_load_n(&st->volStep, __ATOMIC_ACQUIRE);
     bool muted = (__atomic_load_n(&st->volMuted, __ATOMIC_ACQUIRE) != 0u);
     __atomic_store_n(&st->volDirty, 0u, __ATOMIC_RELEASE);
@@ -1178,7 +1179,7 @@ static void stopRxPath(AudioState *st, RxSession &rx)
                rx.sessionId, rx.submitted, rx.untouchedPeriods, rx.zeroedPeriods, rx.lowPeriods, rx.nonzeroPeriods,
                st->writeErrCount, st->limiter.peak_in, st->limiter.peak_out);
     }
-    if (st->hasSpeakers) {
+    if (st->hasSpeakers && st->hw.clocks_on) {
         (void)elden_aw88461_stop(&st->left);
         (void)elden_aw88461_stop(&st->right);
     }
@@ -1207,6 +1208,9 @@ static void stopRxPath(AudioState *st, RxSession &rx)
         uint32_t tok = ++st->nextToken;
         (void)sendCmdExpectOk(st, elden_ar_prm_sec_mi2s_clk(st->pktBuf, sizeof(st->pktBuf), tok, 0u), tok, 1000u, "1c-prm-off");
         rx.clkOn = false;
+    }
+    if (st->hasSpeakers) {
+        (void)elden_aud_hw_i2c_suspend(&st->hw);
     }
     rx.active = false;
     __atomic_fetch_and(&gAudioActiveMask, ~1u, __ATOMIC_RELEASE);
@@ -1324,6 +1328,12 @@ static void runPhase1C(AudioState *st)
     TxSession tx = {};
     uint32_t rxSessCount = 0u, txSessCount = 0u;
 
+    /* Gate I2C9 GCC Wrap2 SE1 clocks while idle so Audio holds 0 QUP2 votes during standby;
+     * startRxPath() resumes I2C9 on demand and stopRxPath() re-suspends it. */
+    if (st->hasSpeakers) {
+        (void)elden_aud_hw_i2c_suspend(&st->hw);
+    }
+
     for (;;) {
         const bool wantRx = st->hasSpeakers && ringPcm && (__atomic_load_n(&st->wantRx, __ATOMIC_ACQUIRE) != 0u);
         const uint32_t curRxGen = __atomic_load_n(&st->rxGen, __ATOMIC_ACQUIRE);
@@ -1359,7 +1369,7 @@ static void runPhase1C(AudioState *st)
                 (enableInput && inRingPcm && (__atomic_load_n(&st->wantTx, __ATOMIC_ACQUIRE) != 0u));
             if (!anyWant) {
                 uint64_t dl = 0;
-                clock_interval_to_deadline(500u, kMillisecondScale, &dl);
+                clock_interval_to_deadline(5000u, kMillisecondScale, &dl);
                 IOLockSleepDeadline(st->lock, const_cast<uint32_t *>(&st->wantRx), dl, THREAD_UNINT);
             }
             IOLockUnlock(st->lock);

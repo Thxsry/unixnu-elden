@@ -44,6 +44,15 @@ typedef struct {
     uint64_t frames_error;
     uint64_t overflow_recoveries;
     uint64_t next_frame_id;
+
+    /* R40 Track 3D: Monotonic video timestamp & sequence-gap guard (pure integer, 0 ABI impact). */
+    uint64_t last_sof_ns;
+    uint64_t last_eof_ns;
+    uint32_t last_sequence;
+    bool     has_completed_frame;
+    uint64_t pts_clamps;
+    uint64_t seq_gaps;
+    uint64_t max_frame_interval_ns;
 } EldenCamRing;
 
 typedef struct {
@@ -104,6 +113,12 @@ void elden_cam_ring_note_overflow_recovery(EldenCamRing *ring);
 /* Snapshot counters into ABI EldenCamStreamStats. */
 void elden_cam_ring_get_stats(const EldenCamRing *ring, uint64_t sof_count, uint64_t eof_count,
                               EldenCamStreamStats *out);
+
+/* Snapshot monotonic timestamp / sequence-gap diagnostics. */
+void elden_cam_ring_get_timing_stats(const EldenCamRing *ring,
+                                     uint64_t *pts_clamps_out,
+                                     uint64_t *seq_gaps_out,
+                                     uint64_t *max_interval_ns_out);
 
 #ifdef __cplusplus
 }

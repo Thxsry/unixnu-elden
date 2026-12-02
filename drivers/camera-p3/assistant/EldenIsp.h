@@ -296,11 +296,27 @@ bool elden_cdaf_step(EldenCdafState *af, uint64_t sharpness, uint8_t roi_luma,
 #define ELDEN_CDAF_V2_RETRIGGER_FRAMES     15u
 #define ELDEN_CDAF_V2_LOCK_COOLDOWN        45u
 
+/* Tap-to-Focus ROI metering fractions */
+#define ELDEN_CDAF_DEFAULT_ROI_W_FRAC      0.40f /* Default central 40% x 40% ROI */
+#define ELDEN_CDAF_DEFAULT_ROI_H_FRAC      0.40f
+#define ELDEN_CDAF_TAP_ROI_W_FRAC          0.24f /* Focused 24% x 24% window around tapped (x, y) */
+#define ELDEN_CDAF_TAP_ROI_H_FRAC          0.24f
+#define ELDEN_CDAF_ROI_MIN_FRAC            0.10f
+#define ELDEN_CDAF_ROI_MAX_FRAC            0.80f
+
+typedef struct {
+    float norm_x;      /* Normalized ROI center X in [0.0..1.0] (0.5 = image center) */
+    float norm_y;      /* Normalized ROI center Y in [0.0..1.0] (0.5 = image center) */
+    float width_frac;  /* ROI width fraction of frame width in [0.10..0.80] */
+    float height_frac; /* ROI height fraction of frame height in [0.10..0.80] */
+    bool  custom;      /* false = default center 40%x40%, true = tap-to-focus ROI */
+} EldenCdafFocusRoi;
+
 typedef struct {
     uint64_t norm_score;    /* Brightness-normalized, deadband-filtered Tenengrad energy */
     uint64_t raw_sharpness; /* Unnormalized deadband-filtered Tenengrad energy */
-    uint8_t  roi_luma;      /* Mean Y in central 40%x40% ROI */
-    uint8_t  roi_stddev;    /* Stddev of Y in central 40%x40% ROI */
+    uint8_t  roi_luma;      /* Mean Y in active CDAF ROI */
+    uint8_t  roi_stddev;    /* Stddev of Y in active CDAF ROI */
     uint16_t noise_thresh;  /* Effective gradient deadband applied */
 } EldenCdafRoiMetrics;
 
@@ -370,7 +386,30 @@ typedef struct {
     uint32_t change_streak;
     uint32_t sweeps_completed;
     uint32_t moves_issued;
+
+    /* R40 Track 3D: Tap-to-Focus ROI + immediate forced AF rescan */
+    EldenCdafFocusRoi focus_roi;
+    bool              force_rescan;
+    uint32_t          roi_generation;
 } EldenCdafV2State;
+
+/* Initialize default center 40%x40% focus ROI or normalized tap-to-focus ROI (clamped to [0..1]). */
+void elden_cdaf_focus_roi_default(EldenCdafFocusRoi *roi);
+void elden_cdaf_focus_roi_from_poi(EldenCdafFocusRoi *roi, float norm_x, float norm_y);
+
+/* Resolve safe in-bounds [1..width-1] x [1..height-1] pixel rectangle for Sobel CDAF ROI.
+ * Passing roi_cfg == NULL or !roi_cfg->custom yields exact legacy central [30%..70%] ROI. */
+void elden_isp_cdaf_roi_bounds(uint32_t width, uint32_t height,
+                               const EldenCdafFocusRoi *roi_cfg,
+                               uint32_t *x0_out, uint32_t *y0_out,
+                               uint32_t *x1_out, uint32_t *y1_out);
+
+/* Brightness-normalized, gain-deadband Tenengrad metric over configurable (or default center) ROI. */
+void elden_isp_cdaf_roi_metrics_ex(const uint8_t *nv12_y, size_t y_stride,
+                                   uint32_t width, uint32_t height,
+                                   uint32_t gain_code,
+                                   const EldenCdafFocusRoi *roi_cfg,
+                                   EldenCdafRoiMetrics *out);
 
 /* Brightness-normalized, gain-deadband Tenengrad metric over central 40%x40% ROI. */
 void elden_isp_cdaf_roi_metrics(const uint8_t *nv12_y, size_t y_stride,
@@ -380,14 +419,51 @@ void elden_isp_cdaf_roi_metrics(const uint8_t *nv12_y, size_t y_stride,
 
 void elden_cdaf_v2_init(EldenCdafV2State *af, uint16_t init_dac);
 void elden_cdaf_v2_trigger(EldenCdafV2State *af);
+/* Set normalized Tap-to-Focus POI (x, y in [0..1]) and force an immediate AF rescan
+ * bypassing lock cooldown and post-startup AE wait. */
+void elden_cdaf_v2_set_focus_poi(EldenCdafV2State *af, float norm_x, float norm_y);
+/* Reset Tap-to-Focus ROI cleanly back to default center 40%x40% window and trigger AF rescan. */
+void elden_cdaf_v2_reset_focus_poi(EldenCdafV2State *af);
 /* Step CDAF V2 on each frame. Returns true and writes *next_dac_out when VCM should move.
- * Writes optional short transition event string (e.g., "ae_settled", "coarse_peak",
- * "locked_peak", "locked_hyperfocal", "retrigger") into event_out when a phase changes. */
+ * Writes optional short transition event string (e.g., "ae_settled", "roi_rescan",
+ * "coarse_peak", "locked_peak", "locked_hyperfocal", "retrigger") into event_out. */
 bool elden_cdaf_v2_step(EldenCdafV2State *af,
                         const EldenCdafRoiMetrics *roi,
                         const EldenCdafV2FrameCtx *ctx,
                         uint16_t *next_dac_out,
                         const char **event_out);
+
+/* ==================== R40 Track 3D: Monotonic Video Frame Pacer ==================== */
+
+typedef struct {
+    uint64_t nominal_dur_ns;    /* Active nominal frame period (default 33,333,333 ns = 30 fps) */
+    uint64_t last_pts_ns;       /* Last emitted strictly monotonic PTS (ns) */
+    uint32_t last_seq;          /* Last emitted hardware sequence number */
+    bool     has_frame;         /* True once at least one frame has been paced */
+    uint64_t frames_paced;
+    uint64_t pts_clamps;        /* Count of invalid/stale/regressed raw timestamps corrected */
+    uint64_t seq_gaps;          /* Count of hw_seq > last_seq + 1 drop discontinuities */
+    uint64_t time_gaps;         /* Count of dt > 2.5 * nominal_dur_ns time discontinuities */
+    uint64_t min_interval_ns;
+    uint64_t max_interval_ns;
+} EldenCamFramePacer;
+
+typedef struct {
+    uint64_t pts_ns;            /* Strictly monotonic host-clock PTS (ns) */
+    uint64_t duration_ns;       /* Valid non-zero CMSampleTimingInfo duration (ns) */
+    bool     discontinuity_time;/* Set on first frame or large time gap (> 2.5x nominal) */
+    bool     discontinuity_drop;/* Set on sequence gap or upstream drop hint */
+    bool     pts_was_clamped;   /* True if raw_ts_ns was missing/out-of-range/regressed */
+} EldenCamPacedTiming;
+
+void elden_cam_pacer_init(EldenCamFramePacer *p, uint64_t nominal_dur_ns);
+void elden_cam_pacer_set_nominal_dur(EldenCamFramePacer *p, uint64_t nominal_dur_ns);
+void elden_cam_pacer_step(EldenCamFramePacer *p,
+                          uint32_t hw_seq,
+                          uint64_t raw_ts_ns,
+                          uint64_t host_now_ns,
+                          bool prior_drop_hint,
+                          EldenCamPacedTiming *out);
 
 #ifdef __cplusplus
 }

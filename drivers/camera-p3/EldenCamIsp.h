@@ -13,14 +13,20 @@
 #include <stddef.h>
 #include <string.h>
 
-static uint8_t gEldenSrgbLut[1024];
+static uint8_t gEldenSrgbLut[2048];
 static int gEldenSrgbLutReady = 0;
 
 static inline void eldenCamIspInitLut(void)
 {
     if (gEldenSrgbLutReady) return;
-    for (int i = 0; i < 1024; ++i) {
+    const double knee = 0.80;
+    const double headroom = 1.0 - knee;
+    for (int i = 0; i < 2048; ++i) {
         double x = (double)i / 1023.0;
+        if (x > knee) {
+            x = knee + headroom * tanh((x - knee) / headroom);
+        }
+        if (x > 1.0) x = 1.0;
         double y = (x <= 0.0031308) ? (12.92 * x) : (1.055 * pow(x, 1.0 / 2.4) - 0.055);
         int v = (int)(y * 255.0 + 0.5);
         if (v < 0) v = 0;
@@ -129,16 +135,16 @@ static inline void eldenCamMapRgbLsc(uint32_t p, const EldenCamIspGains *g, uint
     r  = (int32_t)((((uint32_t)r  * lsc_q10 + 512u) >> 10) * (uint32_t)g->gR_q10 + 512u) >> 10;
     gv = (int32_t)((((uint32_t)gv * lsc_q10 + 512u) >> 10) * (uint32_t)g->gG_q10 + 512u) >> 10;
     b  = (int32_t)((((uint32_t)b  * lsc_q10 + 512u) >> 10) * (uint32_t)g->gB_q10 + 512u) >> 10;
-    if (r > 1023) r = 1023;
-    if (gv > 1023) gv = 1023;
-    if (b > 1023) b = 1023;
+    if (r > 2047) r = 2047;
+    if (gv > 2047) gv = 2047;
+    if (b > 2047) b = 2047;
 
     int32_t rc = (g->ccm_q10[0][0] * r + g->ccm_q10[0][1] * gv + g->ccm_q10[0][2] * b + 512) >> 10;
     int32_t gc = (g->ccm_q10[1][0] * r + g->ccm_q10[1][1] * gv + g->ccm_q10[1][2] * b + 512) >> 10;
     int32_t bc = (g->ccm_q10[2][0] * r + g->ccm_q10[2][1] * gv + g->ccm_q10[2][2] * b + 512) >> 10;
-    if (rc < 0) rc = 0; else if (rc > 1023) rc = 1023;
-    if (gc < 0) gc = 0; else if (gc > 1023) gc = 1023;
-    if (bc < 0) bc = 0; else if (bc > 1023) bc = 1023;
+    if (rc < 0) rc = 0; else if (rc > 2047) rc = 2047;
+    if (gc < 0) gc = 0; else if (gc > 2047) gc = 2047;
+    if (bc < 0) bc = 0; else if (bc > 2047) bc = 2047;
 
     *rOut = gEldenSrgbLut[rc];
     *gOut = gEldenSrgbLut[gc];

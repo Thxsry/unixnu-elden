@@ -20,10 +20,13 @@ typedef struct {
     uint32_t gcc[0x60000 / 4];
     uint32_t pins[4];
     uint32_t se[0x4000 / 4];
-    uint8_t  rx_fifo[64];
-    unsigned rx_head, rx_count;
-    uint8_t  tx_seen[64];
+    uint32_t rx_fifo_words[64];
+    unsigned rx_word_head, rx_word_count;
+    uint32_t rx_last_bytes; /* 0 or 4 = full last word; 1..3 = partial last word with PB_RX_FIFO_LAST */
+    uint8_t  tx_seen[1024];
     unsigned tx_seen_len;
+    unsigned tx_remaining;
+    unsigned tx_fifo_writes;
     uint64_t us;
     bool     m_active, s_active, locked, foreign_lock, power_valid, radio_stopped;
     unsigned se_ops;
@@ -66,14 +69,21 @@ static uint32_t m_rd(void *p, EldenWcnUartSpace space, uint32_t reg)
         return (m->m_active ? PB_STATUS_M_ACTIVE : 0u) | (m->s_active ? PB_STATUS_S_ACTIVE : 0u);
     case PB_SE_TX_FIFO_STATUS:
         return 0u;
-    case PB_SE_RX_FIFO_STATUS:
-        return m->rx_count;
+    case PB_SE_RX_FIFO_STATUS: {
+        uint32_t st = m->rx_word_count;
+        if (m->rx_word_count > 0u && m->rx_last_bytes > 0u && m->rx_last_bytes < PB_BYTES_PER_WORD) {
+            st |= PB_RX_FIFO_LAST | (m->rx_last_bytes << PB_RX_FIFO_LAST_SHIFT);
+        }
+        return st;
+    }
     case PB_SE_RX_FIFO: {
-        CHECK(m->rx_count > 0u);
-        const uint8_t b = m->rx_fifo[m->rx_head];
-        m->rx_head = (m->rx_head + 1u) % 64u;
-        m->rx_count--;
-        return b;
+        CHECK(m->rx_word_count > 0u);
+        CHECK(m->se[PB_SE_RX_PACK0 / 4] == PB_PACK0_4X8 && m->se[PB_SE_RX_PACK1 / 4] == PB_PACK1_4X8);
+        const uint32_t w = m->rx_fifo_words[m->rx_word_head];
+        m->rx_word_head = (m->rx_word_head + 1u) % 64u;
+        m->rx_word_count--;
+        if (m->rx_word_count == 0u) m->rx_last_bytes = 0u;
+        return w;
     }
     default:
         return m->se[reg / 4];
@@ -105,6 +115,8 @@ static void m_wr(void *p, EldenWcnUartSpace space, uint32_t reg, uint32_t val)
     case PB_SE_M_CMD0:
         CHECK(!m->m_active && val == PB_UART_START_TX);
         m->m_active = true;
+        m->tx_remaining = m->se[PB_SE_UART_TX_TRANS_LEN / 4];
+        CHECK(m->tx_remaining > 0u);
         break;
     case PB_SE_S_CMD0:
         CHECK(!m->s_active && val == PB_UART_START_RX);
@@ -120,12 +132,22 @@ static void m_wr(void *p, EldenWcnUartSpace space, uint32_t reg, uint32_t val)
     case PB_SE_S_IRQ_CLEAR:
         m->se[PB_SE_S_IRQ_STATUS / 4] &= ~val;
         break;
-    case PB_SE_TX_FIFO:
-        CHECK(m->tx_seen_len < sizeof(m->tx_seen));
-        m->tx_seen[m->tx_seen_len++] = (uint8_t)val;
-        m->m_active = false;
-        m->se[PB_SE_M_IRQ_STATUS / 4] |= PB_IRQ_DONE;
+    case PB_SE_TX_FIFO: {
+        CHECK(m->m_active && m->tx_remaining > 0u);
+        CHECK(m->se[PB_SE_TX_PACK0 / 4] == PB_PACK0_4X8 && m->se[PB_SE_TX_PACK1 / 4] == PB_PACK1_4X8);
+        m->tx_fifo_writes++;
+        const unsigned take = m->tx_remaining < PB_BYTES_PER_WORD ? m->tx_remaining : PB_BYTES_PER_WORD;
+        for (unsigned i = 0; i < take; ++i) {
+            CHECK(m->tx_seen_len < sizeof(m->tx_seen));
+            m->tx_seen[m->tx_seen_len++] = (uint8_t)(val >> (8u * i));
+        }
+        m->tx_remaining -= take;
+        if (m->tx_remaining == 0u) {
+            m->m_active = false;
+            m->se[PB_SE_M_IRQ_STATUS / 4] |= PB_IRQ_DONE;
+        }
         break;
+    }
     default:
         m->se[reg / 4] = val;
         break;
@@ -179,11 +201,27 @@ static MockUart *setup_uart(EldenWcnUart *u)
     return m;
 }
 
+static void push_rx_bytes(MockUart *m, const uint8_t *data, size_t len)
+{
+    CHECK(m->rx_word_count == 0u && len > 0u);
+    size_t pos = 0;
+    while (pos < len) {
+        CHECK(m->rx_word_count < 64u);
+        uint32_t w = 0xdeadbeefu; /* fill unused upper tail bytes with non-zero poison */
+        size_t take = (len - pos) < PB_BYTES_PER_WORD ? (len - pos) : PB_BYTES_PER_WORD;
+        for (size_t i = 0; i < take; ++i) {
+            w = (w & ~(0xffu << (8u * i))) | ((uint32_t)data[pos + i] << (8u * i));
+        }
+        m->rx_fifo_words[(m->rx_word_head + m->rx_word_count++) % 64u] = w;
+        m->rx_last_bytes = (uint32_t)(take < PB_BYTES_PER_WORD ? take : 0u);
+        pos += take;
+    }
+    m->se[PB_SE_S_IRQ_STATUS / 4] |= PB_IRQ_RX_LAST;
+}
+
 static void push_rx_byte(MockUart *m, uint8_t b)
 {
-    CHECK(m->rx_count < 64u);
-    m->rx_fifo[(m->rx_head + m->rx_count++) % 64u] = b;
-    m->se[PB_SE_S_IRQ_STATUS / 4] |= PB_IRQ_RX_LAST;
+    push_rx_bytes(m, &b, 1u);
 }
 
 int main(void)
@@ -311,6 +349,64 @@ int main(void)
         free(m);
     }
 
-    printf("PASS UartPlatform RX-IRQ + S2Idle suspend/resume tests (%u assertions)\n", checks);
+    /* 5. PACK_4X8 TX & RX partial-word tail handling + 679B A2DP ACL burst + sub-word rx_stash */
+    {
+        EldenWcnUart u;
+        MockUart *m = setup_uart(&u);
+        CHECK(m->se[PB_SE_TX_PACK0 / 4] == PB_PACK0_4X8 && m->se[PB_SE_TX_PACK1 / 4] == PB_PACK1_4X8);
+        CHECK(m->se[PB_SE_RX_PACK0 / 4] == PB_PACK0_4X8 && m->se[PB_SE_RX_PACK1 / 4] == PB_PACK1_4X8);
+
+        /* 5a. TX lengths 1, 2, 3, 4, 5, 6, 7, 679 (A2DP ACL MTU) verify exact bytes & 4x fewer FIFO writes */
+        const size_t tx_lens[] = { 1, 2, 3, 4, 5, 6, 7, 679 };
+        uint8_t tx_buf[679];
+        for (size_t i = 0; i < sizeof(tx_buf); ++i) tx_buf[i] = (uint8_t)((i * 37u + 0x11u) & 0xffu);
+        for (unsigned k = 0; k < sizeof(tx_lens) / sizeof(tx_lens[0]); ++k) {
+            const size_t len = tx_lens[k];
+            m->tx_seen_len = 0;
+            m->tx_fifo_writes = 0;
+            CHECK(elden_wcn_uart_write(&u, tx_buf, len, 100) == 0);
+            CHECK(m->tx_seen_len == len);
+            CHECK(memcmp(m->tx_seen, tx_buf, len) == 0);
+            const unsigned exp_words = (unsigned)((len + 3u) / 4u);
+            CHECK(m->tx_fifo_writes == exp_words); /* 679B -> 170 FIFO writes (4x reduction vs 679) */
+        }
+
+        /* 5b. RX partial tails for 1, 2, 3, 4, 5, 6, 7, 13 bytes (non-zero poison in unused upper bytes!) */
+        for (size_t len = 1; len <= 13; ++len) {
+            uint8_t expect[13], got_buf[32];
+            for (size_t i = 0; i < len; ++i) expect[i] = (uint8_t)(0x40u + len * 7u + i);
+            push_rx_bytes(m, expect, len);
+            size_t got = 0;
+            memset(got_buf, 0xaa, sizeof(got_buf));
+            CHECK(elden_wcn_uart_read(&u, got_buf, sizeof(got_buf), &got) == 0);
+            CHECK(got == len && memcmp(got_buf, expect, len) == 0);
+            CHECK(elden_wcn_uart_rx_pending(&u) == 0);
+        }
+
+        /* 5c. Sub-word caller capacity (1B and 3B reads over a 7B partial-tail RX packet) uses rx_stash losslessly */
+        const uint8_t seven[7] = { 0x04, 0x13, 0x05, 0x01, 0x0b, 0x00, 0x02 };
+        push_rx_bytes(m, seven, sizeof(seven));
+        uint8_t out1 = 0; size_t n1 = 0;
+        CHECK(elden_wcn_uart_read(&u, &out1, 1u, &n1) == 0 && n1 == 1u && out1 == seven[0]);
+        /* Stash now holds 3 residual bytes -> rx_pending == 1, rx_irq_enable == 1, suspend returns Busy */
+        CHECK(elden_wcn_uart_rx_pending(&u) == 1);
+        CHECK(elden_wcn_uart_rx_irq_enable(&u, true) == 1);
+        CHECK(elden_wcn_uart_suspend(&u) == EldenWcnUartBusy && !u.suspended && !u.quarantined);
+        uint8_t out_rest[6] = {0}; size_t nr = 0;
+        CHECK(elden_wcn_uart_read(&u, out_rest, 3u, &nr) == 0 && nr == 3u && memcmp(out_rest, seven + 1, 3u) == 0);
+        CHECK(elden_wcn_uart_read(&u, out_rest, 6u, &nr) == 0 && nr == 3u && memcmp(out_rest, seven + 4, 3u) == 0);
+        CHECK(elden_wcn_uart_rx_pending(&u) == 0);
+
+        /* 5d. Release discards both stashed bytes and partial-tail FIFO bytes accurately */
+        const uint8_t leftover[6] = { 0xfc, 0x11, 0x22, 0x33, 0x44, 0x55 };
+        push_rx_bytes(m, leftover, sizeof(leftover));
+        CHECK(elden_wcn_uart_read(&u, &out1, 1u, &n1) == 0 && n1 == 1u && out1 == 0xfcu);
+        m->radio_stopped = true;
+        CHECK(elden_wcn_uart_release(&u) == 0);
+        CHECK(u.discarded_rx == 5u && u.first_discarded_rx == 0x11u);
+        free(m);
+    }
+
+    printf("PASS UartPlatform PACK_4X8 + RX-IRQ + S2Idle suspend/resume tests (%u assertions)\n", checks);
     return 0;
 }

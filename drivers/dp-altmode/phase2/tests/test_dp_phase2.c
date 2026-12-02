@@ -350,12 +350,15 @@ typedef struct {
     bool aux_rx_dummy_done;
     uint16_t i2c_edid_off;
 
-    /* Recorded RPMh writes */
+    /* Recorded RPMh writes & shared MMCX arbiter calls */
     bool rpmh_locked;
     unsigned rpmh_triggers;
     uint32_t last_rpmh_addrs[16];
     uint32_t last_rpmh_vals[16];
     unsigned rpmh_cmd_count;
+    int      mmcx_arbiter_rc;
+    unsigned mmcx_vote_calls;
+    uint32_t mmcx_votes[8];
 } MockPhase2AHw;
 
 static void build_1080p_edid(uint8_t e[128])
@@ -583,11 +586,26 @@ static int mock_rpmh_lock(void *ctx, bool acq)
     return 0;
 }
 
+static int mock_mmcx_vote(void *ctx, uint32_t vlvl)
+{
+    MockPhase2AHw *m = (MockPhase2AHw *)ctx;
+    if (m->mmcx_vote_calls < 8u) {
+        m->mmcx_votes[m->mmcx_vote_calls] = vlvl;
+    }
+    ++m->mmcx_vote_calls;
+    return m->mmcx_arbiter_rc;
+}
+
 static void noop_delay(void *ctx, unsigned us) { (void)ctx; (void)us; }
 static void noop_mb(void *ctx) { (void)ctx; }
 
 static void test_phase2a_rpmh_clocks_and_tpg_selftest(void)
 {
+    /* Verify SM8750 APPS RSC DRV2 & cmd-db hardware addresses (Bug 1 fix). */
+    CHECK(ELDEN_DP_RPMH_RSC_DRV2_PA == 0x16520000ULL);
+    CHECK(ELDEN_DP_RPMH_CMD_DB_PA == 0x81c60000ULL);
+    CHECK(ELDEN_DP_MMCX_CLIENT_BIT == 0x08u);
+
     /* 1. Verify pure-integer DISP_CC Pixel0 M/N/D calculator across 1080p60, 1440p120, 4K60 */
     EldenDpPixelRcgConfig rcg;
     /* 1080p60 (148.5 MHz) at HBR2 (540 MHz, vco_div = 5400/4 = 1350 MHz) with widebus (74.25 MHz) */
@@ -619,7 +637,7 @@ static void test_phase2a_rpmh_clocks_and_tpg_selftest(void)
     const EldenDpOps dp_ops = { mock_dp_rd, mock_dp_wr, noop_delay, noop_mb };
     EldenDpHw dp_hw = { &dp_ops, &m, 0, 0, 0, 0, 0 };
 
-    const EldenDpP2AOps p2a_ops = { &m, mock_p2a_rd, mock_p2a_wr, noop_delay, noop_mb, mock_rpmh_lock };
+    const EldenDpP2AOps p2a_ops = { &m, mock_p2a_rd, mock_p2a_wr, noop_delay, noop_mb, mock_rpmh_lock, NULL };
     EldenDpPhase2AState p2a;
     CHECK(elden_dp_phase2a_init(&p2a, &p2a_ops, &addrs) == ELDEN_DP_OK);
 
@@ -653,6 +671,48 @@ static void test_phase2a_rpmh_clocks_and_tpg_selftest(void)
     CHECK(!p2a.tpg_active && !p2a.link_clocks_on && !p2a.pixel_clock_on && !p2a.rails_on);
     CHECK((m.dispcc[ELDEN_DISPCC_MDSS_GDSCR / 4u] & ELDEN_GDSCR_PWR_ON) != 0u);
     CHECK(fsa_bus.regs43[0x04] == 0x98u && fsa_bus.regs43[0x05] == 0x18u);
+
+    /* 4. Shared MMCX arbiter delegation (Bug 1) + PinAssignD 2-lane combo mode (Bug 6) */
+    MockPhase2AHw m_arb;
+    mock_p2a_init(&m_arb);
+    m_arb.mmcx_arbiter_rc = 0; /* arbiter active */
+    EldenDpHw dp_hw_arb = { &dp_ops, &m_arb, 0, 0, 0, 0, 0 };
+    const EldenDpP2AOps p2a_arb_ops = {
+        &m_arb, mock_p2a_rd, mock_p2a_wr, noop_delay, noop_mb, mock_rpmh_lock, mock_mmcx_vote
+    };
+    EldenDpPhase2AState p2a_arb;
+    CHECK(elden_dp_phase2a_init(&p2a_arb, &p2a_arb_ops, &addrs) == ELDEN_DP_OK);
+    EldenDpPhase2AResult res_arb;
+    CHECK(elden_dp_phase2a_self_test(&p2a_arb, &dp_hw_arb, &fsa, EldenDpOrientNormal,
+                                     EldenDpPinAssignD /* 2-lane combo + USB3 */,
+                                     true, true /* teardown_after */, &res_arb) == ELDEN_DP_OK);
+    CHECK(res_arb.train.lane_count == 2u); /* PinAssignD clamps to 2 DP lanes preserving USB3! */
+    /* Shared arbiter received LOW_SVS -> SVS_L1 -> OFF(0), and direct TCS NEVER wrote mmcx_addr (0x30300)! */
+    CHECK(m_arb.mmcx_vote_calls == 3u);
+    CHECK(m_arb.mmcx_votes[0] == ELDEN_DP_MMCX_LVL_LOW_SVS);
+    CHECK(m_arb.mmcx_votes[1] == ELDEN_DP_MMCX_LVL_SVS_L1);
+    CHECK(m_arb.mmcx_votes[2] == ELDEN_DP_MMCX_LVL_OFF);
+    for (unsigned k = 0; k < m_arb.rpmh_cmd_count; ++k) {
+        CHECK(m_arb.last_rpmh_addrs[k] != addrs.mmcx_addr);
+    }
+
+    /* 5. Shared MMCX arbiter unavailable (-11 / -EAGAIN) falls back cleanly to direct TCS mmcx_addr */
+    MockPhase2AHw m_fb;
+    mock_p2a_init(&m_fb);
+    m_fb.mmcx_arbiter_rc = -11;
+    const EldenDpP2AOps p2a_fb_ops = {
+        &m_fb, mock_p2a_rd, mock_p2a_wr, noop_delay, noop_mb, mock_rpmh_lock, mock_mmcx_vote
+    };
+    EldenDpPhase2AState p2a_fb;
+    CHECK(elden_dp_phase2a_init(&p2a_fb, &p2a_fb_ops, &addrs) == ELDEN_DP_OK);
+    CHECK(elden_dp_rpmh_set_power(&p2a_fb, true, ELDEN_DP_RATE_HBR3_KHZ) == ELDEN_DP_OK);
+    CHECK(!p2a_fb.mmcx_via_arbiter && m_fb.mmcx_vote_calls == 1u);
+    bool saw_direct_mmcx = false;
+    for (unsigned k = 0; k < m_fb.rpmh_cmd_count; ++k) {
+        if (m_fb.last_rpmh_addrs[k] == addrs.mmcx_addr) saw_direct_mmcx = true;
+    }
+    CHECK(saw_direct_mmcx);
+    CHECK(elden_dp_rpmh_set_power(&p2a_fb, false, 0u) == ELDEN_DP_OK);
 }
 
 /* ============================================================================

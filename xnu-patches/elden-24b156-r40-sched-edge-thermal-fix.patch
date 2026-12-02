@@ -1,0 +1,197 @@
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1473,7 +1473,7 @@
+ }
+ 
+ /* On-demand USB serial diagnostics: `top [ms]` and `bt <substr>` (heap-allocated, zero static BSS). */
+-#define ELDEN_TOP_MAX_PROCS 320u
++#define ELDEN_TOP_MAX_PROCS 1024u
+ 
+ struct elden_top_proc_row {
+ 	int pid;
+@@ -1483,6 +1483,7 @@
+ struct elden_top_proc_snap {
+ 	struct elden_top_proc_row rows[ELDEN_TOP_MAX_PROCS];
+ 	unsigned count;
++	unsigned total;
+ 	int max_pid;
+ };
+ 
+@@ -1492,7 +1493,9 @@
+ 	struct elden_top_proc_snap *snap = (struct elden_top_proc_snap *)arg;
+ 	int pid = proc_getpid(p);
+ 	if (pid > snap->max_pid) snap->max_pid = pid;
+-	if (snap->count >= ELDEN_TOP_MAX_PROCS || (p->p_lflag & P_LEXIT)) return PROC_RETURNED;
++	if (p->p_lflag & P_LEXIT) return PROC_RETURNED;
++	snap->total++;
++	if (snap->count >= ELDEN_TOP_MAX_PROCS) return PROC_RETURNED;
+ 	task_t t = proc_task(p);
+ 	if (t == TASK_NULL) return PROC_RETURNED;
+ 	struct recount_times_mach rt = recount_task_times(t);
+@@ -1520,7 +1523,7 @@
+ 	thread_block(THREAD_CONTINUE_NULL);
+ 	proc_iterate(PROC_ALLPROCLIST, elden_top_proc_cb, p1, NULL, NULL);
+ 
+-	printf("ELDEN-TOP: procs=%u max_pid=%d dpid=%d\n", p1->count, p1->max_pid, p1->max_pid - p0->max_pid);
++	printf("ELDEN-TOP: procs=%u/%u max_pid=%d dpid=%d\n", p1->count, p1->total, p1->max_pid, p1->max_pid - p0->max_pid);
+ 	for (unsigned i = 0; i < p1->count; i++) {
+ 		uint64_t u0 = 0, s0 = 0;
+ 		for (unsigned j = 0; j < p0->count; j++) {
+@@ -1533,7 +1536,7 @@
+ 		p1->rows[i].user_mach = (p1->rows[i].user_mach > u0) ? (p1->rows[i].user_mach - u0) : 0;
+ 		p1->rows[i].sys_mach = (p1->rows[i].sys_mach > s0) ? (p1->rows[i].sys_mach - s0) : 0;
+ 	}
+-	for (unsigned k = 0; k < 15 && k < p1->count; k++) {
++	for (unsigned k = 0; k < 20 && k < p1->count; k++) {
+ 		unsigned best = k;
+ 		uint64_t best_t = p1->rows[k].user_mach + p1->rows[k].sys_mach;
+ 		for (unsigned i = k + 1; i < p1->count; i++) {
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -1050,7 +1050,7 @@
+ 	const uint64_t now_ms = elden_cpugov_now_ms();
+ 	__atomic_store_n(&elden_cpugov_wi_until_ms, now_ms + 120ull, __ATOMIC_RELEASE);
+ 	const uint64_t last_wake = __atomic_load_n(&elden_cpugov_wi_last_wake_ms, __ATOMIC_RELAXED);
+-	if (now_ms >= last_wake + 4ull || elden_cpugov.rec_mask != 0xFFu) {
++	if (now_ms >= last_wake + 16ull || (elden_cpugov.rec_mask == 0x3Fu && now_ms >= last_wake + 4ull)) {
+ 		__atomic_store_n(&elden_cpugov_wi_last_wake_ms, now_ms, __ATOMIC_RELAXED);
+ 		thread_wakeup((event_t)(uintptr_t)&elden_cpugov);
+ 	}
+@@ -1084,7 +1084,7 @@
+ 	    tg_data->thread_group_id == THREAD_GROUP_VM ||
+ 	    tg_data->thread_group_id == THREAD_GROUP_IO_STORAGE;
+ 	if (!eff_only) {
+-		overrides[PERFCONTROL_CLASS_ABOVEUI] = 1u;
++		/* Keep ABOVEUI (FIXPRI/kernel_task) on E-cluster; route only UI & USER_INITIATED to Prime. */
+ 		overrides[PERFCONTROL_CLASS_UI] = 1u;
+ 		overrides[PERFCONTROL_CLASS_USER_INITIATED] = 1u;
+ 	}
+@@ -1194,7 +1194,7 @@
+ 	__atomic_store_n(&elden_cpugov_rec_mask, cur_rec, __ATOMIC_RELEASE);
+ 	if (turbo_mode) {
+ 		static struct sched_perfcontrol_callbacks elden_perfctl_cb = {
+-			.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_10,
++			.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_6,
+ 			.work_interval_notify = elden_work_interval_notify,
+ #if CONFIG_SCHED_EDGE && __AMP__
+ 			.thread_group_init = elden_perfctl_tg_init,
+@@ -1472,7 +1472,7 @@
+ 					elden_cpugov.tier = t;
+ 				}
+ 			}
+-			const bool fast_tsens = turbo_mode && (ui_active || elden_cpugov.cpu0_deci >= 640 || elden_cpugov.cpu1_deci >= 640);
++			const bool fast_tsens = turbo_mode && ((!cur_scr_off && ui_active) || elden_cpugov.cpu0_deci >= 720 || elden_cpugov.cpu1_deci >= 720);
+ 			next_tsens = now + (fast_tsens ? 10ull : 20ull);
+ 		}
+ 
+@@ -1506,7 +1506,7 @@
+ 			    (!cur_scr_off && (input_boost || now < flip_until || now < wi_until || now < high0_until ||
+ 			        now < load0_until || now < act1_until || now < high1_until || now < load1_until ||
+ 			        max_pct0 >= 40u || b0 >= 2u || b1 >= 1u)) ||
+-			    (cur_scr_off && (b0_heavy >= 2u || b1 >= 1u)));
++			    (cur_scr_off && (b1 >= 1u)));
+ 			uint32_t want_rec = cur_rec;
+ 			if (prime_hot_park) {
+ 				want_rec = 0x3Fu;
+@@ -1673,9 +1673,9 @@
+ 			printf("ELDEN-CPUGOV: too many SCMI errors, stopping\n");
+ 			break;
+ 		}
+-		uint32_t gov_sleep = (turbo_mode && (ui_active || elden_cpugov.cpu0_deci >= 640 || elden_cpugov.cpu1_deci >= 640)) ? 10u : tick_ms;
++		uint32_t gov_sleep = (turbo_mode && ((!cur_scr_off && ui_active) || elden_cpugov.cpu0_deci >= 720 || elden_cpugov.cpu1_deci >= 720)) ? 10u : tick_ms;
+ 		if (turbo_mode && !cur_scr_off && !ui_active && now >= flip_until + 1000ull && want0 <= 3u && want1 == idle1 &&
+-		    elden_cpugov.cpu0_deci < 640 && elden_cpugov.cpu1_deci < 640) {
++		    elden_cpugov.cpu0_deci < 720 && elden_cpugov.cpu1_deci < 720) {
+ 			gov_sleep = 50u;
+ 		}
+ 		if (turbo_mode && adreno830_screen_off() != 0u &&
+@@ -1760,7 +1760,7 @@
+ extern void elden_bsd_top_report(unsigned ms);
+ extern void elden_bsd_bt_report(const char *substr);
+ 
+-#define ELDEN_TOP_MAX_KTH 256u
++#define ELDEN_TOP_MAX_KTH 1024u
+ struct elden_top_kth_row {
+ 	uint64_t tid, sys_mach;
+ 	char name[32];
+@@ -1816,6 +1816,7 @@
+ 	const uint32_t sets0 = elden_cpugov.sets;
+ 	elden_bsd_top_report(ms);
+ 	unsigned nk1 = k1 ? elden_top_kth_snap(k1, ELDEN_TOP_MAX_KTH) : 0;
++	uint64_t kth_tot_mach = 0;
+ 	if (k0 && k1) {
+ 		for (unsigned i = 0; i < nk1; i++) {
+ 			uint64_t s0 = 0;
+@@ -1823,6 +1824,7 @@
+ 				if (k0[j].tid == k1[i].tid) { s0 = k0[j].sys_mach; break; }
+ 			}
+ 			k1[i].sys_mach = (k1[i].sys_mach > s0) ? (k1[i].sys_mach - s0) : 0;
++			kth_tot_mach += k1[i].sys_mach;
+ 		}
+ 		for (unsigned k = 0; k < 8 && k < nk1; k++) {
+ 			unsigned best = k;
+@@ -1855,8 +1857,11 @@
+ 			if (da + di > 0) pct[c] = (unsigned)((da * 100ull) / (da + di));
+ 		}
+ 	}
+-	printf("ELDEN-TOP: ms=%u dsets=%u cpu0..7=[%u,%u,%u,%u,%u,%u|%u,%u]%% temp=(%d.%d/%d.%d/%d.%dC) opp=(%u/%u)\n",
+-	    ms, elden_cpugov.sets - sets0,
++	uint64_t kth_tot_ns = 0;
++	absolutetime_to_nanoseconds(kth_tot_mach, &kth_tot_ns);
++	printf("ELDEN-TOP: ms=%u dsets=%u kth=%u(%llu.%01llums) rec=0x%02x cpu0..7=[%u,%u,%u,%u,%u,%u|%u,%u]%% temp=(%d.%d/%d.%d/%d.%dC) opp=(%u/%u)\n",
++	    ms, elden_cpugov.sets - sets0, nk1, kth_tot_ns / 1000000ull, (kth_tot_ns / 100000ull) % 10ull,
++	    elden_cpugov.rec_mask,
+ 	    pct[0], pct[1], pct[2], pct[3], pct[4], pct[5], pct[6], pct[7],
+ 	    elden_cpugov.cpu0_deci / 10, (elden_cpugov.cpu0_deci < 0 ? -elden_cpugov.cpu0_deci : elden_cpugov.cpu0_deci) % 10,
+ 	    elden_cpugov.cpu1_deci / 10, (elden_cpugov.cpu1_deci < 0 ? -elden_cpugov.cpu1_deci : elden_cpugov.cpu1_deci) % 10,
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1409,8 +1409,9 @@
+ #if CONFIG_SCHED_EDGE && __AMP__ && defined(BCM2837)
+ 	/* Without AppleCLPC, route latency-critical / interactive buckets to the P cluster
+ 	 * (Prime cpu6..7) once all clusters are initialized, while keeping DF/UT/BG on E (cpu0..5). */
++	/* Keep TH_BUCKET_FIXPRI (incl. kernel_task) on E-cluster; route only FG/IN to Prime. */
+ 	if (os_atomic_load(&sched_edge_p_core_map, relaxed) != 0ULL &&
+-	    (bucket == TH_BUCKET_FIXPRI || bucket == TH_BUCKET_SHARE_FG || bucket == TH_BUCKET_SHARE_IN)) {
++	    (bucket == TH_BUCKET_SHARE_FG || bucket == TH_BUCKET_SHARE_IN)) {
+ 		pset_node_t p_node = pset_node_for_pset_type(PSET_AMP_P);
+ 		if (p_node != NULL && p_node->psets != NULL) {
+ 			default_pset = p_node->psets->pset_id;
+@@ -5676,10 +5677,14 @@
+  * Called with idle_pset's lock held but drops it before returning.
+  */
+ static bool
+-sched_edge_balance(__unused processor_t idle_processor, processor_set_t idle_pset)
++sched_edge_balance(processor_t idle_processor, processor_set_t idle_pset)
+ {
+ 	assert(idle_processor == current_processor());
++	const bool is_rec = idle_processor->is_recommended && pset_is_recommended(idle_pset);
+ 	pset_unlock(idle_pset);
++	if (!is_rec) {
++		return false;
++	}
+ 
+ 	/*
+ 	 * Iterate over all psets without acquiring pset locks, and racily
+@@ -6500,7 +6505,11 @@
+ extern int sched_amp_spill_deferred_ipi;
+ extern int sched_amp_pcores_preempt_immediate_ipi;
+ 
++#if defined(BCM2837) && !defined(HAS_IPI)
++int sched_edge_migrate_ipi_immediate = 0;
++#else
+ int sched_edge_migrate_ipi_immediate = 1;
++#endif
+ 
+ sched_ipi_type_t
+ sched_edge_ipi_policy(processor_t dst, thread_t thread, boolean_t dst_idle, sched_ipi_event_t event)
+@@ -6546,7 +6555,8 @@
+ 				 */
+ 				uint64_t avg_execution_time_us =
+ 				    os_atomic_load(&preferred_pset->pset_execution_time[thread->th_sched_bucket].pset_avg_thread_execution_time, relaxed);
+-				if ((avg_execution_time_us * NSEC_PER_USEC) >= ml_cpu_signal_deferred_get_timer()) {
++				uint64_t defer_timer_ns = ml_cpu_signal_deferred_get_timer();
++				if (defer_timer_ns != 0 && (avg_execution_time_us * NSEC_PER_USEC) >= defer_timer_ns) {
+ 					return dst_idle ? SCHED_IPI_IDLE : SCHED_IPI_IMMEDIATE;
+ 				}
+ 			}

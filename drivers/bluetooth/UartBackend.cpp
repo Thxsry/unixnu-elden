@@ -224,7 +224,7 @@ extern "C" int elden_wcn_uart_backend_open(uint64_t epoch, EldenWcnStartupIo *ou
     }
     c->uart.io = { c, mmioRead, mmioWrite, nowUs, delayUs, admitCb, parentCb, gccLockCb };
     rc = elden_wcn_uart_acquire(&c->uart);
-    printf("ELDEN-BT-UART: acquire rc=%d stage=%u baud=%u pack=1x8\n", rc, c->uart.stage, c->uart.baud);
+    printf("ELDEN-BT-UART: acquire rc=%d stage=%u baud=%u pack=4x8\n", rc, c->uart.stage, c->uart.baud);
     if (rc) {
         if (!c->uart.clock_changed && !c->uart.engine_changed && !c->uart.pins_changed)
             disposeContext(c);

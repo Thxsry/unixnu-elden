@@ -150,6 +150,17 @@ constexpr uint64_t kFmtBGRA8Unorm_sRGB = 81ull;
 constexpr uint64_t kFmtBGR10A2Unorm = 94ull;
 constexpr uint64_t kFmtRGBA16Float = 115ull;
 constexpr uint64_t kFmtYCbCr420 = 500ull;
+constexpr uint64_t kFmtBGRA10_XR = 552ull;
+constexpr uint64_t kFmtBGRA10_XR_sRGB = 553ull;
+constexpr uint64_t kFmtBGR10_XR = 554ull;
+constexpr uint64_t kFmtBGR10_XR_sRGB = 555ull;
+
+uint64_t tiledShadowEstimateBytes(uint64_t width, uint64_t height, uint64_t format) {
+    const uint64_t bpp = (format == kFmtRGBA16Float ||
+                          format == kFmtBGRA10_XR ||
+                          format == kFmtBGRA10_XR_sRGB) ? 8ull : 4ull;
+    return width * height * bpp;
+}
 
 struct ShadowSurfaceDesc {
     uint64_t type;
@@ -179,7 +190,9 @@ bool isTiledShadowEligible(const ShadowSurfaceDesc &d, bool noTiledScanout) {
     if ((d.usage & kUsageShaderWrite) != 0) return false;
     if (d.format != kFmtBGRA8Unorm && d.format != kFmtBGRA8Unorm_sRGB &&
         d.format != kFmtRGBA8Unorm && d.format != kFmtRGBA8Unorm_sRGB &&
-        d.format != kFmtBGR10A2Unorm && d.format != kFmtRGBA16Float) return false;
+        d.format != kFmtBGR10A2Unorm && d.format != kFmtRGBA16Float &&
+        d.format != kFmtBGR10_XR && d.format != kFmtBGR10_XR_sRGB &&
+        d.format != kFmtBGRA10_XR && d.format != kFmtBGRA10_XR_sRGB) return false;
     return !isYCbCrDestWrapper(d);
 }
 
@@ -600,6 +613,97 @@ int main() {
         assert(!isNoOpMissingChannelSwizzle(10, 0x01020202u));  // R8Unorm RRR1 (GL_LUMINANCE) -> NOT a no-op
     }
 
-    std::puts("PASS: Track B2 + Track 2A + R39 Wave 1 Metal frontend policies");
+    // 13. R40 Wave 3: BGR10_XR / BGRA10_XR TILED+UBWC eligibility, byte estimates & targeted blit shadow flush
+    {
+        const ShadowSurfaceDesc xrBase = {2, kFmtBGR10_XR, 1904, 3040, 1, 1, 1,
+                                          kUsageRenderTarget | kUsageShaderRead | kUsagePixelFormatView, 0, 0, 0};
+        for (uint64_t fmt : {kFmtBGR10_XR, kFmtBGR10_XR_sRGB, kFmtBGRA10_XR, kFmtBGRA10_XR_sRGB}) {
+            ShadowSurfaceDesc d = xrBase;
+            d.format = fmt;
+            assert(isTiledShadowEligible(d, false));
+            assert(!isTiledShadowEligible(d, true));
+            d.rotation = 1;
+            assert(!isTiledShadowEligible(d, false)); // rotated stays on _externalStanding
+            d.rotation = 0;
+            d.usage |= kUsageShaderWrite;
+            assert(!isTiledShadowEligible(d, false)); // ShaderWrite forbidden
+        }
+        assert(tiledShadowEstimateBytes(1904, 3040, kFmtBGR10_XR) == 1904ull * 3040ull * 4ull);
+        assert(tiledShadowEstimateBytes(1904, 3040, kFmtBGR10_XR_sRGB) == 1904ull * 3040ull * 4ull);
+        assert(tiledShadowEstimateBytes(1904, 3040, kFmtBGRA10_XR) == 1904ull * 3040ull * 8ull);
+        assert(tiledShadowEstimateBytes(1904, 3040, kFmtBGRA10_XR_sRGB) == 1904ull * 3040ull * 8ull);
+        assert(tiledShadowEstimateBytes(1904, 3040, kFmtBGRA8Unorm) == 1904ull * 3040ull * 4ull);
+        assert(tiledShadowEstimateBytes(1904, 3040, kFmtRGBA16Float) == 1904ull * 3040ull * 8ull);
+
+        // Targeted blit dirty-shadow flush model (mirrors NBBlitEncoder::flushTiledShadowIfDirty / prepareBlitWriteForTexture)
+        struct TexNode {
+            bool eligible = false;
+            bool dirty = false;
+            uint64_t width = 1904, height = 3040;
+            uint64_t standingState = 0x100000001ull;
+            TexNode *parent = nullptr;
+        };
+        auto rootOf = [](TexNode *t) -> TexNode * {
+            TexNode *cur = t;
+            while (cur && !cur->eligible && cur->parent) cur = cur->parent;
+            return (cur && cur->eligible) ? cur : nullptr;
+        };
+        uint32_t flushes = 0;
+        auto flushIfDirty = [&](TexNode *t) {
+            TexNode *r = rootOf(t);
+            if (!r || !r->dirty) return;
+            r->dirty = false;
+            ++flushes;
+        };
+        auto prepWrite = [&](TexNode *dst, TexNode *srcRoot, uint64_t ox, uint64_t oy, uint64_t w, uint64_t h) {
+            TexNode *dr = rootOf(dst);
+            if (!dr) return;
+            if (dr->dirty) {
+                const bool full = (dst == dr && ox == 0 && oy == 0 && w == dr->width && h == dr->height);
+                if (dr != srcRoot && full) dr->dirty = false;
+                else flushIfDirty(dr);
+            }
+            dr->standingState = 0;
+        };
+
+        TexNode scanout{true, true, 1904, 3040, 0x100000005ull, nullptr};
+        TexNode card{true, true, 1024, 1024, 0x100000009ull, nullptr};
+        TexNode cardSrgbView{false, false, 1024, 1024, 0, &card};
+        TexNode glyphAtlas{false, false, 512, 512, 0, nullptr};
+
+        // 1. Unrelated blit encoder (buffer copy / glyph atlas upload) -> ZERO shadow flushes!
+        prepWrite(&glyphAtlas, nullptr, 0, 0, 512, 512);
+        assert(flushes == 0 && scanout.dirty && card.dirty);
+
+        // 2. Blit reading cardSrgbView flushes ONLY card (through parent chain), leaving scanout dirty!
+        flushIfDirty(&cardSrgbView);
+        assert(flushes == 1 && !card.dirty && scanout.dirty);
+        // Repeated read of card in same blit encoder does NOT double-flush!
+        flushIfDirty(&card);
+        assert(flushes == 1);
+
+        // 3. Partial copy into dirty scanout flushes scanout first and clears standingState!
+        prepWrite(&scanout, nullptr, 100, 100, 200, 200);
+        assert(flushes == 2 && !scanout.dirty && scanout.standingState == 0);
+
+        // 4. Full-surface overwrite of dirty card discards dirty WITHOUT wasting a shadow->linear flush!
+        card.dirty = true; card.standingState = 0x100000009ull;
+        prepWrite(&card, rootOf(&glyphAtlas), 0, 0, 1024, 1024);
+        assert(flushes == 2 && !card.dirty && card.standingState == 0);
+
+        // 5. Self-copy on dirty scanout flushes before copying and clears standingState!
+        scanout.dirty = true; scanout.standingState = 0x100000006ull;
+        TexNode *sRoot = rootOf(&scanout);
+        flushIfDirty(&scanout);
+        prepWrite(&scanout, sRoot, 0, 0, 1904, 3040);
+        assert(flushes == 3 && !scanout.dirty && scanout.standingState == 0);
+
+        // 6. Commit flushes any remaining dirty shadows once!
+        scanout.dirty = true; card.dirty = true;
+        for (TexNode *t : {&scanout, &card}) flushIfDirty(t);
+        assert(flushes == 5 && !scanout.dirty && !card.dirty);
+    }
+
+    std::puts("PASS: Track B2 + Track 2A + R39 Wave 1 + R40 Wave 3 Metal frontend policies");
     return 0;
 }

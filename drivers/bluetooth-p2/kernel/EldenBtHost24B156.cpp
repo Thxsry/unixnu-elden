@@ -552,9 +552,9 @@ extern "C" void elden_bt_p2_run(void)
                 break;
             }
             IOLockLock(h->lock);
-            const bool stillPending = (h->bridge.pending != 0u);
+            const bool stillBusy = (h->bridge.pending != 0u || h->bridge.acl_count != 0u);
             IOLockUnlock(h->lock);
-            if (stillPending) {
+            if (stillBusy) {
                 __atomic_store_n(&h->sleepRc, -EBUSY, __ATOMIC_RELEASE);
                 __atomic_store_n(&h->sleepReq, 0u, __ATOMIC_RELEASE);
                 continue;
@@ -624,13 +624,16 @@ extern "C" void elden_bt_p2_run(void)
         const bool txEmpty = (h->bridge.to_uart.tail == h->bridge.to_uart.head &&
                               h->bridge.pending == 0u);
         const bool rxRoom = ((PbBridgeRingBytes - (h->bridge.to_client.tail - h->bridge.to_client.head)) >= PbBridgeReadRoom);
+        const bool aclActive = (h->bridge.acl_count > 0u);
         IOLockUnlock(h->lock);
         const bool btReady = (__atomic_load_n(&h->boot.state, __ATOMIC_ACQUIRE) == EldenBtBootReady);
         const int screenOff = (adreno830_screen_off() != 0u) ? 1 : 0;
-        const bool eventWait = (screenOff != 0 && btReady && ibsAsleep && txEmpty && rxRoom && h->rxIrqAttached != 0u);
-        const int ms = pb_bridge_dark_sleep_ms(rawMs, screenOff, (ibsAsleep && txEmpty) ? 1 : 0, eventWait ? 1 : 0);
+        const bool eventWait = (!aclActive && screenOff != 0 && btReady && ibsAsleep && txEmpty && rxRoom && h->rxIrqAttached != 0u);
+        const int ms = pb_bridge_sleep_ms(rawMs, screenOff, (ibsAsleep && txEmpty) ? 1 : 0, eventWait ? 1 : 0, aclActive ? 1 : 0);
         if (ms > 0) {
-            waitWorker(h, (unsigned)ms, eventWait && (ms == PbBridgeDarkEventPollMs));
+            const bool armRx = (eventWait && (ms == PbBridgeDarkEventPollMs)) ||
+                               (aclActive && btReady && rxRoom && h->rxIrqAttached != 0u);
+            waitWorker(h, (unsigned)ms, armRx);
         }
     }
     if (h->rxIrqAttached) (void)elden_wcn_uart_backend_irq_arm(h->uart.context, false);
@@ -679,6 +682,15 @@ extern "C" int elden_bt_is_ready(void)
     return (st == EldenBtBootStarting) ? 0 : 1;
 }
 
+extern "C" int elden_bt_acl_active(void)
+{
+    HostState *h = __atomic_load_n(&gBtHost, __ATOMIC_ACQUIRE);
+    if (!h || __atomic_load_n(&h->boot.state, __ATOMIC_ACQUIRE) != EldenBtBootReady ||
+        __atomic_load_n(&h->withdrawing, __ATOMIC_ACQUIRE))
+        return 0;
+    return (int)pb_bridge_acl_active(&h->bridge);
+}
+
 extern "C" int elden_bt_system_sleep(int entering)
 {
     HostState *h = __atomic_load_n(&gBtHost, __ATOMIC_ACQUIRE);
@@ -690,6 +702,10 @@ extern "C" int elden_bt_system_sleep(int entering)
     }
     if (!h || st != EldenBtBootReady || __atomic_load_n(&h->withdrawing, __ATOMIC_ACQUIRE))
         return 0;
+    if (entering && pb_bridge_acl_active(&h->bridge) > 0u) {
+        printf("ELDEN-BT-S2IDLE: %s rc=%d ibs=%u clk=%u\n", "suspend", -EBUSY, 0u, 0u);
+        return -EBUSY;
+    }
 
     uint32_t expect = 0u;
     if (!__atomic_compare_exchange_n(&h->sleepBusy, &expect, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))

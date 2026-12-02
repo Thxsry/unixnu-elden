@@ -261,11 +261,33 @@ int elden_dp_rpmh_set_power(EldenDpPhase2AState *st, bool enable, uint32_t link_
     if (!st->has_rpmh) return ELDEN_DP_ERR_NODEV;
 
     const uint32_t vlvl = enable ? elden_dp_mmcx_corner_for_rate(link_rate_khz) : ELDEN_DP_MMCX_LVL_OFF;
+    bool use_arbiter = false;
+
+    if (enable && st->ops.mmcx_vote) {
+        const int arc = st->ops.mmcx_vote(st->ops.ctx, vlvl);
+        if (arc == 0) {
+            use_arbiter = true;
+        } else if (arc != -11) {
+            return arc;
+        }
+    } else if (!enable && st->mmcx_via_arbiter && st->ops.mmcx_vote) {
+        use_arbiter = true;
+    }
+
+    EldenDpRpmhAddrs local = st->rpmh;
+    if (use_arbiter) {
+        /* Shared mmcx arbiter owns mmcx.lvl max-vote; only send ldog3 / ldod2 via TCS. */
+        local.mmcx_addr = 0u;
+    }
+
     EldenDpRpmhCmdPair pairs[8];
-    const unsigned total = elden_dp_rpmh_build_votes(&st->rpmh, enable, vlvl, pairs, 8u);
+    const unsigned total = elden_dp_rpmh_build_votes(&local, enable, vlvl, pairs, 8u);
     if (total == 0u) return ELDEN_DP_ERR_INVAL;
 
     if (st->ops.rpmh_lock && st->ops.rpmh_lock(st->ops.ctx, true) != 0) {
+        if (enable && use_arbiter && st->ops.mmcx_vote) {
+            (void)st->ops.mmcx_vote(st->ops.ctx, ELDEN_DP_MMCX_LVL_OFF);
+        }
         return ELDEN_DP_ERR_BUSY;
     }
 
@@ -278,10 +300,18 @@ int elden_dp_rpmh_set_power(EldenDpPhase2AState *st, bool enable, uint32_t link_
 
     if (st->ops.rpmh_lock) (void)st->ops.rpmh_lock(st->ops.ctx, false);
 
+    if (rc == ELDEN_DP_OK && !enable && use_arbiter && st->ops.mmcx_vote) {
+        const int arc = st->ops.mmcx_vote(st->ops.ctx, ELDEN_DP_MMCX_LVL_OFF);
+        if (arc != 0 && arc != -11) rc = arc;
+    }
+
     if (rc == ELDEN_DP_OK) {
         st->rails_on         = enable;
+        st->mmcx_via_arbiter = enable ? use_arbiter : false;
         st->active_mmcx_vlvl = vlvl;
         if (enable) p2a_delay(st, 500u); /* LDO ramp settle */
+    } else if (enable && use_arbiter && st->ops.mmcx_vote) {
+        (void)st->ops.mmcx_vote(st->ops.ctx, ELDEN_DP_MMCX_LVL_OFF);
     }
     return rc;
 }

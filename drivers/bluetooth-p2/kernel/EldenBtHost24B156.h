@@ -33,10 +33,13 @@ unsigned elden_bt_p2_state(void);
 /* Phase 2 S2Idle hooks for IOPMrootDomain:
  *  - elden_bt_is_ready(): 1 if BT is disabled/not started, Ready, or Failed;
  *    0 while mid-initialization / mid-firmware-download (prevents mid-FW suspend crash).
+ *  - elden_bt_acl_active(): number of active BR/EDR ACL/SCO handles (0x0000..0x0EFF,
+ *    excluding debug handle 0x2edc); non-zero inhibits S2Idle so lock-screen A2DP never drops.
  *  - elden_bt_system_sleep(entering): parks IBS (0xFE) + worker + UART14 SE6 clock on
- *    entering=1 (returns -EBUSY mid-FW-download); ungates SE6 clock strictly before
- *    re-enabling RX/TX and resuming worker on entering=0 (leaving IBS asleep). */
+ *    entering=1 (returns -EBUSY mid-FW-download or while ACL/SCO is active); ungates SE6
+ *    clock strictly before re-enabling RX/TX and resuming worker on entering=0. */
 int      elden_bt_is_ready(void);
+int      elden_bt_acl_active(void);
 int      elden_bt_system_sleep(int entering);
 
 #ifdef __cplusplus

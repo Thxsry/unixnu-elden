@@ -232,7 +232,7 @@ static int associate(struct cfg80211_registered_device *rdev, const struct nw_co
   if (akm) { assoc_request.crypto.n_akm_suites = 1; assoc_request.crypto.akm_suites[0] = akm; }
   assoc_request.crypto.control_port = true;
   assoc_request.crypto.control_port_ethertype = cpu_to_be16(ETH_P_PAE);
-  assoc_request.crypto.control_port_no_encrypt = true;
+  assoc_request.crypto.control_port_no_encrypt = !wpa_versions;
   assoc_request.crypto.control_port_over_nl80211 = true;
   assoc_request.crypto.control_port_no_preauth = true;
   int result = cfg80211_mlme_assoc(rdev, primary, &assoc_request, NULL);
@@ -270,6 +270,7 @@ static int set_key(struct cfg80211_registered_device *rdev, const struct nw_cont
     result = rdev->ops->set_default_key ? rdev_set_default_key(rdev, primary, -1, index, false, true) : -EOPNOTSUPP;
   if (!result && (flags & NW_CONTROL_KEY_DEFAULT_MGMT))
     result = rdev->ops->set_default_mgmt_key ? rdev_set_default_mgmt_key(rdev, primary, -1, index) : -EOPNOTSUPP;
+  lx_log(5, "wifi: set_key idx=%u pw=%d cipher=0x%08x seq=%u rc=%d", index, pairwise ? 1 : 0, cipher, (unsigned)sequence_length, result);
   return result;
 }
 static int request_locked(struct cfg80211_registered_device *rdev, const struct nw_control_view *request, struct nw_control_builder *reply) {
@@ -347,6 +348,7 @@ static int request_locked(struct cfg80211_registered_device *rdev, const struct 
     if (!rdev->ops->tx_control_port) return NW_CONTROL_UNSUPPORTED;
     u64 cookie = 0;
     int result = rdev_tx_control_port(rdev, primary, payload, length, destination, cpu_to_be16(protocol), no_encrypt, -1, &cookie);
+    lx_log(5, "wifi: TX_EAPOL no_encrypt=%u len=%u rc=%d", no_encrypt, (unsigned)length, result);
     if (!result && nw_control_put_u64(reply, NW_CONTROL_ATTR_COOKIE, cookie)) return NW_CONTROL_NO_MEMORY;
     return common_error(result);
   }
@@ -573,6 +575,7 @@ bool cfg80211_rx_control_port(struct net_device *dev, struct sk_buff *skb, bool 
     nw_control_put_u32(&b, NW_CONTROL_ATTR_NO_ENCRYPT, unencrypted) ||
     nw_control_put(&b, NW_CONTROL_ATTR_EAPOL, payload, skb->len);
   if (!result) result = nw_cfg80211_event_send(&b);
+  lx_log(5, "wifi: RX_EAPOL no_encrypt=%d len=%u rc=%d", unencrypted ? 1 : 0, skb->len, result);
   memzero_explicit(bytes, allocation); kfree(bytes);
   return result == 0;
 }
