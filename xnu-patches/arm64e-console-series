@@ -204,3 +204,12 @@ elden-24b156-r38c-scroll-cpugov.patch
 elden-24b156-fileset-expanded-native-segments.patch
 # Round 39 Track 3A: Lenovo TB322FC Stage 1 CPU thermal alignment (4090MHz cool 1T cap, 10ms warm TSENS, TSENS3 DDR, 66/72/78/82C Prime + 115C emerg, battery thermal coupling).
 elden-24b156-r39-cpugov-thermal-align.patch
+# Round 39 Track 4: sys-pm-vx@0x0c320000 AOP violator dump in pmstats, IOPMrootDomain BT sleep hook, and guarded runtime-configurable `s2idle auto <sec>` governor.
+elden-24b156-r39-s2idle-phase1.patch
+# Round 39 Wave 1 Track C: strip DEVELOPMENT/UBSan/recount/IOASSERT hot-path overhead (0 XNU UBSan sites), __AMP__/CONFIG_SCHED_EDGE dual-cluster + screen-on Prime warmth + async elden_usb_putc, decmpfs 4K 4 MiB UPL cap, xsmall->large ceilings.
+elden-24b156-r39-smoothness-wave1.patch
+# Round 39 Track 4B: SM8750P/WCN7861 WoWLAN Dark-Wake (PDC 131/132 + PARF PME), Unbrickable USB-165 Wake, and 4-Layer USB Safety Guard.
+elden-24b156-r39-wowlan-usbwake.patch
+
+# On-device sapd / AMSMescal + PAT fast-fail dylib injection (13 allowlisted Weather/AppStore/Stocks procs)
+elden-24b156-mescal-inject.patch

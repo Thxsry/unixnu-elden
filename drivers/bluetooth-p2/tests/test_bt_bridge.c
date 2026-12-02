@@ -868,6 +868,59 @@ int main(void)
         CHECK(h.b.le_adv_rand_dirty == 1u); /* untouched! */
     }
 
+    /* 14. Dark-awake event wait policy (pb_bridge_dark_sleep_ms) + S2Idle IBS quiesce (pb_bridge_quiesce_ibs) */
+    {
+        /* 14a. Dark-awake event wait truth table */
+        CHECK(pb_bridge_dark_sleep_ms(PbBridgeIdlePollMs, 1, 1, 1) == PbBridgeDarkEventPollMs);
+        CHECK(pb_bridge_dark_sleep_ms(PbBridgeNoClientPollMs, 1, 1, 1) == PbBridgeDarkEventPollMs);
+        CHECK(pb_bridge_dark_sleep_ms(PbBridgeIdlePollMs, 1, 0, 1) == PbBridgeScreenOffPollMs);
+        CHECK(pb_bridge_dark_sleep_ms(PbBridgeIdlePollMs, 1, 1, 0) == PbBridgeScreenOffPollMs);
+        CHECK(pb_bridge_dark_sleep_ms(PbBridgeIdlePollMs, 0, 1, 1) == PbBridgeScreenOffPollMs);
+        CHECK(pb_bridge_dark_sleep_ms(PbBridgeIdlePollMs, 0, 0, 1) == PbBridgeIdlePollMs);
+        CHECK(pb_bridge_dark_sleep_ms(PbBridgeNoClientPollMs, 1, 0, 1) == PbBridgeNoClientPollMs);
+        CHECK(pb_bridge_dark_sleep_ms(PbBridgeNoClientPollMs, 0, 1, 1) == PbBridgeNoClientPollMs);
+        CHECK(pb_bridge_dark_sleep_ms(PbBridgeBusyPollMs, 1, 1, 1) == PbBridgeBusyPollMs);
+        CHECK(pb_bridge_dark_sleep_ms(0, 1, 1, 1) == 0);
+        CHECK(pb_bridge_dark_sleep_ms(PbBridgeStop, 1, 1, 1) == PbBridgeStop);
+
+        /* 14b. pb_bridge_quiesce_ibs with IBS disabled -> no-op */
+        Harness h; init_up(&h);
+        CHECK(pb_bridge_quiesce_ibs(NULL) == PbBridgeStop);
+        CHECK(pb_bridge_quiesce_ibs(&h.b) == 0 && h.tx_count == 0);
+
+        /* 14c. pb_bridge_quiesce_ibs with IBS enabled & awake -> sends 0xFE once, then idempotent */
+        pb_bridge_set_ibs_sleep(&h.b, 1);
+        CHECK(h.b.ibs.tx == PbIbsAwake);
+        CHECK(pb_bridge_quiesce_ibs(&h.b) == 1);
+        CHECK(h.tx_count == 1 && h.tx_last_len == 1 && h.tx_last[0] == PbIbsSleep);
+        CHECK(h.b.ibs.tx == PbIbsAsleep && h.b.ibs.sleeps_sent == 1);
+        CHECK(pb_bridge_quiesce_ibs(&h.b) == 0 && h.tx_count == 1);
+
+        /* 14d. Post-resume natural TX wake (0xFD -> 0xFC -> HCI cmd) and RX wake (0xFD -> 0xFC) */
+        send_cmd(&h, 0x1001);
+        CHECK(pb_bridge_step(&h.b) >= 0);
+        CHECK(h.tx_count == 2 && h.tx_last_len == 1 && h.tx_last[0] == PbIbsWake && h.b.ibs.tx == PbIbsWaking);
+        const uint8_t ack = PbIbsWakeAck;
+        push_rx(&h, &ack, 1);
+        CHECK(pb_bridge_step(&h.b) >= 0 && h.b.ibs.tx == PbIbsAwake);
+        CHECK(pb_bridge_step(&h.b) >= 0 && h.last_op == 0x1001 && h.b.pending == 1);
+        push_cc(&h, 0x1001, 0);
+        CHECK(pb_bridge_step(&h.b) >= 0 && h.b.pending == 0);
+
+        /* Quiesce again and verify peer-initiated 0xFD -> 0xFC still works */
+        CHECK(pb_bridge_quiesce_ibs(&h.b) == 1 && h.b.ibs.tx == PbIbsAsleep);
+        const uint8_t peer_wake = PbIbsWake;
+        push_rx(&h, &peer_wake, 1);
+        CHECK(pb_bridge_step(&h.b) >= 0 && h.ibs_acks == 1 && h.b.ibs.peer_awake == 1);
+
+        /* 14e. Write error during quiesce trips PbGuardWrite and returns PbBridgeStop */
+        h.b.ibs.tx = PbIbsAwake;
+        h.write_err = true;
+        CHECK(pb_bridge_quiesce_ibs(&h.b) == PbBridgeStop);
+        CHECK(h.b.guard == PbGuardWrite && h.b.link == PbLinkDead);
+        CHECK(pb_bridge_quiesce_ibs(&h.b) == PbBridgeStop);
+    }
+
     printf("PASS BtBridge 24B156 Phase 2 tests (%u assertions)\n", checks);
     return 0;
 }

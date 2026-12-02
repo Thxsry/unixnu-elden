@@ -48,6 +48,7 @@
 
 class A830Irq;
 struct Adreno830StatusQueue;
+struct NativeAdrenoAbiStatusPage;
 enum : uint32_t {A830FenceQueueStamps=64,A830FenceQueueSlowUs=16000,A830FenceQueueFwUs=4000};
 
 struct A830FenceConfig {
@@ -221,6 +222,13 @@ public:
     void *event() {return &event_;}
     /* The device's fence (set by start(); null before): for the publish shell, the submit path and recovery. */
     static A830Fence *instance();
+    /* Wave 2 shared read-only status & dual-ring fence page (R2-1). Uses file-static storage in A830Fence.cpp
+     * so A830Fence class layout stays binary-identical. All update hooks are lock-free and IRQ-safe. */
+    static void setStatusPage(volatile NativeAdrenoAbiStatusPage *page);
+    static void noteStatusFault();
+    static void noteStatusSuspend();
+    static void noteStatusLost(bool lost);
+    void publishStatusCompleted() const;
 };
 #ifdef ADRENO830_HOST_TEST
 /* Host tests only: called inside every accounting pass right after it read the completed fence, the accountant's q_busy_ held (a

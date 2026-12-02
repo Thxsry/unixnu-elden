@@ -41,6 +41,7 @@
 #include "hw/wcn/EldenTouchBoard.h"
 #include "hw/smmu/DmaMemory.h"
 #include "nw_abi.h"
+#include "nw_awdl_probe.h"
 #include "nw_control_endpoint.h"
 
 extern "C" {
@@ -233,7 +234,7 @@ struct WifiPlatform {
     volatile uint32_t pcieFloorReq = 0xffffffffu;
     bool pcieFloorManual = false;
     volatile uint32_t pmWowEnabled = 1u;
-    volatile uint32_t pmSleepReq = 0u;   /* 0=none, 1=suspend, 2=resume */
+    volatile uint32_t pmSleepReq = 0u;   /* 0=none, 1=suspend, 2=resume, 3=claiming */
     volatile uint32_t pmSleepState = 0u; /* 0=active, 1=suspended (M3+WoW) */
     volatile int32_t pmSleepRc = 0;
     uint32_t pmSuspendCount = 0u, pmResumeCount = 0u;
@@ -1893,7 +1894,7 @@ void runPhase2(WifiPlatform *p, unsigned mode)
         p->wifiPmMask = wifiPm;
         uint32_t awdlProbe = 0u;
         PE_parse_boot_argn("awdl-probe", &awdlProbe, sizeof(awdlProbe));
-        nw_wifi_awdl_probe_set((int)awdlProbe);
+        nw_wifi_awdl_probe_set(awdlProbe ? 1 : 0);
 
         bool scanTriggered = false, apsLogged = false, firstTickDiag = false;
         bool lastScreenOff = false;
@@ -1902,12 +1903,43 @@ void runPhase2(WifiPlatform *p, unsigned mode)
         const uint64_t deadline = rtNowMs() + 45000ull;
         unsigned busyStreak = 0;
 
+        auto readScreenOff = []() -> bool {
+            return (&pagani_screen_state != nullptr) &&
+                   ((__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u);
+        };
+        auto syncScreenOff = [&](bool screenOffNow, bool forceAwdlSync) {
+            const bool changed = (screenOffNow != lastScreenOff);
+            if (changed) {
+                lastScreenOff = screenOffNow;
+                nw_wifi_set_screen_off(screenOffNow ? 1 : 0);
+                if (scanTriggered && (p->wifiPmMask & 1u)) {
+                    /* Disable 802.11 STA PS while screen is ON (eliminates 100-405 ms DTIM wake
+                     * latency spikes during scrolling/image loads); keep 100 ms PS while screen OFF
+                     * so dark standby stays at 0.248 W with WoWLAN/MHI M3. */
+                    nw_wifi_set_power_save(screenOffNow ? 1 : 0, 100);
+                }
+            }
+            if (changed || forceAwdlSync) {
+                nw_wifi_awdl_probe_set(screenOffNow ? NW_AWDL_CMD_SCREEN_OFF : NW_AWDL_CMD_SCREEN_ON);
+            }
+        };
+
         while (mode >= 3u || rtNowMs() < deadline) {
             /* Handle synchronous S2Idle WoWLAN + MHI M3 suspend/resume requests on the worker thread. */
             {
                 const uint32_t sreq = __atomic_load_n(&p->pmSleepReq, __ATOMIC_ACQUIRE);
                 if (sreq == 1u) {
                     const uint64_t t0 = rtNowMs();
+                    const bool screenOffNow = readScreenOff();
+                    syncScreenOff(screenOffNow, true);
+                    if (p->pcieFloorCur == 0u) (void)setPcieRpmhFloor(p, 1u);
+                    /* Ensure awdl0 vdev1 tears down cleanly and pending WMI/mgmt_tx/PS state
+                     * drains BEFORE configuring WoW + MHI M3 (nw_wifi_pm_suspend also calls
+                     * nw_awdl_probe_suspend under wiphy_lock as a final safety net). */
+                    nw_wifi_awdl_probe_set(NW_AWDL_CMD_PM_SUSPEND);
+                    rtPoll();
+                    (void)nw_wifi_step();
+                    rtPoll();
                     const uint32_t ip4 = sheng_wifi_net_get_ipv4();
                     nw_wifi_set_ipv4(ip4);
                     preparePciePmeBeforeSuspend(p);
@@ -1946,6 +1978,7 @@ void runPhase2(WifiPlatform *p, unsigned mode)
                         __atomic_store_n(&p->pmSleepState, 1u, __ATOMIC_RELEASE);
                     } else {
                         armPciePmeAndWake(p, false);
+                        nw_wifi_awdl_probe_set(NW_AWDL_CMD_PM_RESUME);
                         __atomic_store_n(&p->pmSleepState, 0u, __ATOMIC_RELEASE);
                     }
                     __atomic_store_n(&p->pmSleepReq, 0u, __ATOMIC_RELEASE);
@@ -1979,9 +2012,14 @@ void runPhase2(WifiPlatform *p, unsigned mode)
                                pmPre & 0xffffu, pmPost & 0xffffu, rcRtSta, parfSt,
                                g104In, g104St, p->g104IrqCount, p->pcieGlobalIrqCount);
                     }
+                    /* Sync live screenOff BEFORE nw_wifi_pm_resume() calls nw_awdl_probe_resume(),
+                     * keeping awdl0 suspended on dark/watchdog wakes until screenOff == 0. */
+                    const bool screenOffNow = readScreenOff();
+                    syncScreenOff(screenOffNow, true);
                     rtPoll();
                     const int rRc = nw_wifi_pm_resume();
                     armPciePmeAndWake(p, false);
+                    rtPoll();
                     __atomic_store_n(&p->pmSleepRc, rRc, __ATOMIC_RELEASE);
                     if (rRc == 0) p->pmResumeCount++;
                     __atomic_store_n(&p->pmSleepState, 0u, __ATOMIC_RELEASE);
@@ -1999,23 +2037,13 @@ void runPhase2(WifiPlatform *p, unsigned mode)
                     continue;
                 }
             }
+            const bool screenOff = readScreenOff();
+            syncScreenOff(screenOff, false);
             rtPoll();
             bool pulled = sheng_wifi_net_pull_tx();
             const int busy = nw_wifi_step();
             if (!busy && !pulled) pulled = sheng_wifi_net_pull_tx();
             const uint64_t now = rtNowMs();
-            const bool screenOff = (&pagani_screen_state != nullptr) &&
-                                   ((__atomic_load_n(&pagani_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u);
-            if (screenOff != lastScreenOff) {
-                lastScreenOff = screenOff;
-                nw_wifi_set_screen_off(screenOff ? 1 : 0);
-                if (scanTriggered && (p->wifiPmMask & 1u)) {
-                    /* Disable 802.11 STA PS while screen is ON (eliminates 100-405 ms DTIM wake
-                     * latency spikes during scrolling/image loads); keep 100 ms PS while screen OFF
-                     * so dark standby stays at 0.248 W with WoWLAN/MHI M3. */
-                    nw_wifi_set_power_save(screenOff ? 1 : 0, 100);
-                }
-            }
 
             if (!scanTriggered && nw_wifi_stats.stage >= 4u) {
                 struct nw_wifi_status st = {};
@@ -2583,10 +2611,14 @@ extern "C" int elden_wifi_system_sleep(uint32_t suspend)
     if (suspend) {
         if (!__atomic_load_n(&p->pmWowEnabled, __ATOMIC_ACQUIRE)) return 0;
         if (__atomic_load_n(&p->pmSleepState, __ATOMIC_ACQUIRE) != 0u) return 0;
+        uint32_t expected = 0u;
+        if (!__atomic_compare_exchange_n(&p->pmSleepReq, &expected, 3u,
+                                         false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return -16;
         __atomic_store_n(&p->pmSleepRc, -110, __ATOMIC_RELEASE);
         __atomic_store_n(&p->pmSleepReq, 1u, __ATOMIC_RELEASE);
         msiWakeCb(p);
-        for (unsigned i = 0; i < 800u; ++i) {
+        for (unsigned i = 0; i < 1200u; ++i) {
             if (__atomic_load_n(&p->pmSleepReq, __ATOMIC_ACQUIRE) == 0u)
                 return __atomic_load_n(&p->pmSleepRc, __ATOMIC_ACQUIRE);
             IOSleep(5);
@@ -2596,10 +2628,14 @@ extern "C" int elden_wifi_system_sleep(uint32_t suspend)
         return -110;
     } else {
         if (__atomic_load_n(&p->pmSleepState, __ATOMIC_ACQUIRE) == 0u) return 0;
+        uint32_t expected = 0u;
+        if (!__atomic_compare_exchange_n(&p->pmSleepReq, &expected, 3u,
+                                         false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return -16;
         __atomic_store_n(&p->pmSleepRc, -110, __ATOMIC_RELEASE);
         __atomic_store_n(&p->pmSleepReq, 2u, __ATOMIC_RELEASE);
         msiWakeCb(p);
-        for (unsigned i = 0; i < 800u; ++i) {
+        for (unsigned i = 0; i < 1200u; ++i) {
             if (__atomic_load_n(&p->pmSleepReq, __ATOMIC_ACQUIRE) == 0u)
                 return __atomic_load_n(&p->pmSleepRc, __ATOMIC_ACQUIRE);
             IOSleep(5);

@@ -211,6 +211,61 @@ uint32_t elden_btn_poll_interval_ms(bool screen_off, uint8_t raw_mask, uint8_t s
     return ELDEN_BTN_SCREEN_OFF_POLL_MS;
 }
 
+uint32_t elden_btn_demux_int778(uint32_t pon_pic_st, uint32_t volup_pic_st)
+{
+    uint32_t flags = EldenBtnWakeNone;
+    const uint8_t pon = (uint8_t)(pon_pic_st & 0xffu);
+    const uint8_t vol = (uint8_t)(volup_pic_st & 0xffu);
+    if (pon != 0u) {
+        flags |= EldenBtnWakePon;
+        if (pon & ELDEN_BTN_PON_POWER_BIT)   flags |= EldenBtnWakePower;
+        if (pon & ELDEN_BTN_PON_VOLDOWN_BIT) flags |= EldenBtnWakeVolDown;
+    }
+    if (vol & ELDEN_BTN_GPIO_VOLUP_BIT) {
+        flags |= EldenBtnWakeVolUp;
+    }
+    return flags;
+}
+
+enum EldenBtnS2IdleAction elden_btn_s2idle_wake_action(uint32_t pon_isr_st, uint32_t pon_pic_st,
+                                                       uint8_t pon_rt, uint8_t pon_lat,
+                                                       bool pon_rt_ok, bool pon_lat_ok)
+{
+    const bool kpdpwr_isr = (((pon_isr_st | pon_pic_st) & ELDEN_BTN_PON_POWER_BIT) != 0u);
+    const bool kpdpwr_lat = pon_lat_ok && ((pon_lat & ELDEN_BTN_PON_POWER_BIT) != 0u);
+    const bool kpdpwr_rt  = pon_rt_ok  && ((pon_rt  & ELDEN_BTN_PON_POWER_BIT) != 0u);
+
+    if (!kpdpwr_isr && !kpdpwr_lat && !kpdpwr_rt) {
+        return EldenBtnS2IdleNoAction;
+    }
+    if (kpdpwr_rt) {
+        return EldenBtnS2IdleDeferToPoll;
+    }
+    return EldenBtnS2IdleTapNow;
+}
+
+bool elden_btn_dark_irq_power_fired(uint32_t pon_isr_st, uint8_t pon_lat, bool pon_lat_ok)
+{
+    if ((pon_isr_st & ELDEN_BTN_PON_POWER_BIT) != 0u) return true;
+    if (pon_lat_ok && ((pon_lat & ELDEN_BTN_PON_POWER_BIT) != 0u)) return true;
+    return false;
+}
+
+bool elden_btn_should_enter_dark_irq(bool irq_ready, bool screen_off,
+                                     uint8_t raw_mask, uint8_t stable_mask,
+                                     bool filter_pending, bool power_wake_pending,
+                                     uint64_t idle_since_ms, uint64_t now_ms)
+{
+    if (!irq_ready || !screen_off || raw_mask != 0u || stable_mask != 0u ||
+        filter_pending || power_wake_pending) {
+        return false;
+    }
+    if (idle_since_ms == 0ull || now_ms < idle_since_ms) {
+        return false;
+    }
+    return (now_ms - idle_since_ms) >= ELDEN_BTN_DARK_IRQ_GRACE_MS;
+}
+
 unsigned elden_btn_diff_edges(uint8_t prev_stable, uint8_t next_stable, EldenBtnEdge out[3])
 {
     static const uint32_t usages[3] = {

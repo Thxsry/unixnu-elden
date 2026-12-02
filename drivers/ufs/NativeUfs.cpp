@@ -1213,6 +1213,25 @@ static void hostEnableInterrupt (void)
   native_ufs_irq_mode = 1;
 }
 
+#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
+static bool gAh8Supported = false;
+static uint32_t gAh8ScreenOnAhit = 0U;       /* Screen ON: Auto-Hibern8 OFF by default (0 ms Hibern8 exit stalls) */
+static uint32_t gAh8ScreenOffAhit = 0x0C0AU; /* Screen OFF / s2idle: 10 ms Auto-Hibern8 (scale=3, timer=10) */
+static volatile uint32_t gAh8ScreenOff = 0U;
+static volatile uint32_t gUfsPmClocksGated = 0U;
+
+static void hostApplyAh8Policy (uint32_t screenOff)
+{
+  if (!gHost.ready || gHost.poisoned || !gHost.hc || !gAh8Supported) return;
+  if (__atomic_load_n (&gUfsPmClocksGated, __ATOMIC_ACQUIRE) != 0U) return;
+  const uint32_t wantAhit = screenOff ? gAh8ScreenOffAhit : gAh8ScreenOnAhit;
+  if (read32 (gHost.hc, 0x18) != wantAhit) {
+    hostWrite (0x18, wantAhit);
+    gRootDiagnostic.ahit = read32 (gHost.hc, 0x18);
+  }
+}
+#endif
+
 // The request list on a write-combined page of its own (RootTransportLayout.h): every entry serves a slot, and region A's slots use
 // entries 0..n-1. With 32 entries and region A's 16 slots, region B adds slots 16..31. Any refusal (allocation, address beyond the
 // stream's bypass width or 32 bits without 64-bit addressing, mapping) keeps region A's list and entries 0, 2, ...
@@ -1560,22 +1579,32 @@ static bool hostBringUp (const char **why)
 #if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
       {
         uint32_t ah8Arg = 1U;
+        uint32_t ah8OnArg = 0U;
         (void) PE_parse_boot_argn ("native-ufs-ah8", &ah8Arg, sizeof (ah8Arg));
+        (void) PE_parse_boot_argn ("native-ufs-ah8-on", &ah8OnArg, sizeof (ah8OnArg));
         const uint32_t hcCap = read32 (gHost.hc, 0x00);
         if (ah8Arg != 0U && (hcCap & (1U << 23))) {
           /* JEDEC UFSHCI AHIT (0x18): scale=3 (1 ms), timer=10 -> 10 ms Auto-Hibern8 (0x0C0A).
-           * Qualcomm UFS_AH8_CFG (0xFC): enable hardware clk_req drop during Auto-Hibern8 (bits 2..5 = 0x3C,
-           * Linux commit 76417038c4d6) so axi/aggre/ice/unipro/aux drop GCC votes cleanly when idle. */
-          const uint32_t wantAhit = (ah8Arg == 1U) ? 0x0C0AU : (ah8Arg & 0x1FFFU);
-          hostWrite (0x18, wantAhit);
+           * Wave 1 smoothness policy: keep Auto-Hibern8 OFF (0x0, or native-ufs-ah8-on=<ahit>) while
+           * screen is ON so APFS tx_flush / page-in never pays 4-26 ms Hibern8 exit stalls, and engage
+           * 10 ms Auto-Hibern8 (0x0C0A) when screen is OFF or entering s2idle.
+           * Qualcomm UFS_AH8_CFG (0xFC): arm hardware clk_req drop during Auto-Hibern8 (bits 2..5 = 0x3C,
+           * Linux commit 76417038c4d6) so axi/aggre/ice/unipro/aux drop GCC votes cleanly when AH8 triggers. */
+          gAh8Supported = true;
+          gAh8ScreenOffAhit = (ah8Arg <= 2U) ? 0x0C0AU : (ah8Arg & 0x1FFFU);
+          gAh8ScreenOnAhit = (ah8Arg == 2U) ? 0x0C0AU : (ah8OnArg & 0x1FFFU);
           const uint32_t ah8CfgBefore = read32 (gHost.hc, 0xFC);
           hostWrite (0xFC, ah8CfgBefore | 0x3CU);
+          const uint32_t scrOff = __atomic_load_n (&gAh8ScreenOff, __ATOMIC_ACQUIRE);
+          const uint32_t wantAhit = scrOff ? gAh8ScreenOffAhit : gAh8ScreenOnAhit;
+          hostWrite (0x18, wantAhit);
           const uint32_t rbAhit = read32 (gHost.hc, 0x18);
           const uint32_t rbAh8Cfg = read32 (gHost.hc, 0xFC);
           gRootDiagnostic.ahit = rbAhit;
-          IOLog ("NativeUfs: auto-hibern8 ahit=0x%x (boot=0x%x cap=0x%x) ah8_cfg=0x%x->0x%x\n",
-                 rbAhit, gRootDiagnostic.linkAhit, hcCap, ah8CfgBefore, rbAh8Cfg);
+          IOLog ("NativeUfs: auto-hibern8 policy on=0x%x off=0x%x cur=0x%x (boot=0x%x cap=0x%x) ah8_cfg=0x%x->0x%x\n",
+                 gAh8ScreenOnAhit, gAh8ScreenOffAhit, rbAhit, gRootDiagnostic.linkAhit, hcCap, ah8CfgBefore, rbAh8Cfg);
         } else {
+          gAh8Supported = false;
           IOLog ("NativeUfs: auto-hibern8 disabled arg=%u cap=0x%x\n", ah8Arg, hcCap);
         }
       }
@@ -3461,6 +3490,15 @@ static uintptr_t gUfsPmGcc = 0;
 static uint32_t gUfsPmSavedMask = 0u;
 static uint32_t gUfsPmSavedVal[9] = {};
 
+extern "C" void native_ufs_set_screen_off (uint32_t off)
+{
+  const uint32_t norm = off ? 1U : 0U;
+  const uint32_t prev = __atomic_exchange_n (&gAh8ScreenOff, norm, __ATOMIC_ACQ_REL);
+  if (prev != norm) {
+    hostApplyAh8Policy (norm);
+  }
+}
+
 extern "C" int elden_ufs_system_sleep (uint32_t suspend)
 {
   /* Root-to-leaf order matching SM8750 GCC_UFS_PHY_* CBCRs (GccUfs.h).
@@ -3494,6 +3532,11 @@ extern "C" int elden_ufs_system_sleep (uint32_t suspend)
         __asm__ volatile ("dsb sy" ::: "memory");
       }
     }
+    /* Ensure aggressive 10 ms Auto-Hibern8 is armed before waiting for Hibern8 settle. */
+    if (gAh8Supported && gAh8ScreenOffAhit != 0U && read32 (gHost.hc, 0x18) != gAh8ScreenOffAhit) {
+      hostWrite (0x18, gAh8ScreenOffAhit);
+      gRootDiagnostic.ahit = read32 (gHost.hc, 0x18);
+    }
     /* Wait up to 40 ms for zero in-flight UFS I/O + AHIT Hibern8 settle (>=15 ms idle). */
     for (unsigned i = 0; i < 40u; ++i) {
       const uint32_t act = __atomic_load_n (&native_ufs_active_io, __ATOMIC_ACQUIRE);
@@ -3511,6 +3554,7 @@ extern "C" int elden_ufs_system_sleep (uint32_t suspend)
     const uint32_t ahit = read32 (gHost.hc, 0x18);
     const uint32_t ah8Cfg = read32 (gHost.hc, 0xFC);
     const uint32_t h8Cnt = read32 (gHost.hc, 0x2700);
+    __atomic_store_n (&gUfsPmClocksGated, 1U, __ATOMIC_RELEASE);
     uint32_t saved = 0u, offMask = 0u;
     /* Gate leaf -> root (indices 8..0): enable HWCG BIT(1) on voted core branches when clearing BIT(0). */
     for (int i = 8; i >= 0; --i) {
@@ -3562,7 +3606,10 @@ extern "C" int elden_ufs_system_sleep (uint32_t suspend)
       }
     }
     gUfsPmSavedMask = 0u;
-    printf ("ELDEN-UFS-PM: sleep=0 saved=0x%x on=0x%x\n", saved, onMask);
+    __atomic_store_n (&gUfsPmClocksGated, 0U, __ATOMIC_RELEASE);
+    hostApplyAh8Policy (__atomic_load_n (&gAh8ScreenOff, __ATOMIC_ACQUIRE));
+    printf ("ELDEN-UFS-PM: sleep=0 saved=0x%x on=0x%x ahit=0x%x\n",
+            saved, onMask, read32 (gHost.hc, 0x18));
     return (onMask == saved) ? 0 : -110;
   }
 }

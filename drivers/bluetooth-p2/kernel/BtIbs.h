@@ -60,6 +60,7 @@ unsigned pb_ibs_want_tx(PbIbs *s, uint64_t now_ms);
 void     pb_ibs_tx_done(PbIbs *s, uint64_t now_ms);
 unsigned pb_ibs_rx(PbIbs *s, uint8_t byte, uint64_t now_ms);
 unsigned pb_ibs_tick(PbIbs *s, uint64_t now_ms);
+unsigned pb_ibs_force_sleep(PbIbs *s);
 
 #ifdef __cplusplus
 }

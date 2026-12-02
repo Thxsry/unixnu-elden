@@ -17,9 +17,10 @@
 #define ELDEN_ISP_HAS_NEON 0
 #endif
 
-/* ==================== Precomputed sRGB OETF LUT (10-bit linear -> 8-bit sRGB) ==================== */
+/* ==================== Precomputed sRGB OETF LUTs ==================== */
 
 static uint8_t g_srgb_lut[1024];
+static uint8_t g_srgb_ext_lut[2048]; /* Extended [0..2047] (1023 = 1.0) with C2 highlight shoulder */
 static int g_srgb_lut_ready = 0;
 
 static void ensure_srgb_lut(void)
@@ -27,16 +28,28 @@ static void ensure_srgb_lut(void)
     if (__atomic_load_n(&g_srgb_lut_ready, __ATOMIC_ACQUIRE)) return;
     for (uint32_t i = 0u; i < 1024u; ++i) {
         const double x = (double)i / 1023.0;
-        double y;
-        if (x <= 0.0031308) {
-            y = 12.92 * x;
-        } else {
-            y = 1.055 * pow(x, 1.0 / 2.4) - 0.055;
-        }
+        double y = (x <= 0.0031308) ? (12.92 * x) : (1.055 * pow(x, 1.0 / 2.4) - 0.055);
         int v = (int)(y * 255.0 + 0.5);
         if (v < 0) v = 0;
         if (v > 255) v = 255;
         g_srgb_lut[i] = (uint8_t)v;
+    }
+    /* C2-smooth highlight shoulder above knee = 0.80:
+     *   x <= 0.80: exact IEC 61966-2-1 sRGB (preserves midtone/skin/neutral chart accuracy)
+     *   x >  0.80: x_comp = 0.80 + 0.20 * tanh((x - 0.80) / 0.20) -> soft highlight roll-off */
+    const double knee = 0.80;
+    const double headroom = 1.0 - knee;
+    for (uint32_t i = 0u; i < 2048u; ++i) {
+        double x = (double)i / 1023.0;
+        if (x > knee) {
+            x = knee + headroom * tanh((x - knee) / headroom);
+        }
+        if (x > 1.0) x = 1.0;
+        double y = (x <= 0.0031308) ? (12.92 * x) : (1.055 * pow(x, 1.0 / 2.4) - 0.055);
+        int v = (int)(y * 255.0 + 0.5);
+        if (v < 0) v = 0;
+        if (v > 255) v = 255;
+        g_srgb_ext_lut[i] = (uint8_t)v;
     }
     __atomic_store_n(&g_srgb_lut_ready, 1, __ATOMIC_RELEASE);
 }
@@ -45,6 +58,12 @@ uint8_t elden_isp_srgb_lut_lookup(uint16_t linear10)
 {
     ensure_srgb_lut();
     return g_srgb_lut[(linear10 > 1023u) ? 1023u : linear10];
+}
+
+uint8_t elden_isp_srgb_shoulder_lut_lookup(uint16_t linear11)
+{
+    ensure_srgb_lut();
+    return g_srgb_ext_lut[(linear11 > 2047u) ? 2047u : linear11];
 }
 
 int elden_isp_output_dims(uint32_t in_w, uint32_t in_h, uint16_t rotation_deg,
@@ -749,6 +768,13 @@ EldenRgb10SensorProfile elden_rgb10_sensor_profile(uint32_t sensor_id)
     return p;
 }
 
+static double rgb10_clamp_zoom(double z)
+{
+    if (!(z >= 1.0)) return 1.0;
+    if (z > 5.0) return 5.0;
+    return z;
+}
+
 void elden_rgb10_isp_init(EldenRgb10IspState *st, uint32_t sensor_id)
 {
     if (!st) return;
@@ -759,6 +785,8 @@ void elden_rgb10_isp_init(EldenRgb10IspState *st, uint32_t sensor_id)
     st->awb_b = 1.0;
     st->awb_initialized = false;
     st->digital_trim = 1.0;
+    st->zoom_factor = 1.0;
+    st->cached_zoom = 0.0;
 }
 
 void elden_rgb10_isp_reset(EldenRgb10IspState *st)
@@ -768,6 +796,12 @@ void elden_rgb10_isp_reset(EldenRgb10IspState *st)
     st->awb_b = 1.0;
     st->awb_initialized = false;
     st->digital_trim = 1.0;
+}
+
+void elden_rgb10_isp_set_zoom(EldenRgb10IspState *st, double zoom_factor)
+{
+    if (!st) return;
+    st->zoom_factor = rgb10_clamp_zoom(zoom_factor);
 }
 
 void elden_rgb10_isp_destroy(EldenRgb10IspState *st)
@@ -783,20 +817,16 @@ void elden_rgb10_isp_destroy(EldenRgb10IspState *st)
     st->rx2_q12_tab = NULL;
     st->cached_dst_w = 0u;
     st->cached_dst_h = 0u;
+    st->cached_zoom = 0.0;
 }
 
-static int rgb10_ensure_tables(EldenRgb10IspState *st, uint32_t src_w, uint32_t src_h,
-                               uint32_t dst_w, uint32_t dst_h, bool flip180)
+void elden_rgb10_compute_crop(uint32_t src_w, uint32_t src_h,
+                              uint32_t dst_w, uint32_t dst_h,
+                              double zoom_factor,
+                              uint32_t *crop_x_out, uint32_t *crop_y_out,
+                              uint32_t *crop_w_out, uint32_t *crop_h_out)
 {
-    if (st->x0_tab && st->cached_src_w == src_w && st->cached_src_h == src_h &&
-        st->cached_dst_w == dst_w && st->cached_dst_h == dst_h &&
-        st->cached_flip180 == flip180) {
-        return 0;
-    }
-
-    elden_rgb10_isp_destroy(st);
-
-    /* Aspect-preserving maximal-FOV center crop. */
+    const double z = rgb10_clamp_zoom(zoom_factor);
     uint32_t crop_w, crop_h, crop_x, crop_y;
     if ((uint64_t)src_w * (uint64_t)dst_h > (uint64_t)src_h * (uint64_t)dst_w) {
         crop_h = src_h;
@@ -813,6 +843,41 @@ static int rgb10_ensure_tables(EldenRgb10IspState *st, uint32_t src_w, uint32_t 
         crop_x = 0u;
         crop_y = (src_h - crop_h) >> 1;
     }
+
+    if (z > 1.0005) {
+        uint32_t zw = (uint32_t)((double)crop_w / z + 0.5) & ~1u;
+        uint32_t zh = (uint32_t)((double)crop_h / z + 0.5) & ~1u;
+        if (zw < 8u) zw = (crop_w < 8u) ? crop_w : 8u;
+        if (zh < 8u) zh = (crop_h < 8u) ? crop_h : 8u;
+        if (zw > crop_w) zw = crop_w;
+        if (zh > crop_h) zh = crop_h;
+        crop_x += (crop_w - zw) >> 1;
+        crop_y += (crop_h - zh) >> 1;
+        crop_w = zw;
+        crop_h = zh;
+    }
+
+    if (crop_x_out) *crop_x_out = crop_x;
+    if (crop_y_out) *crop_y_out = crop_y;
+    if (crop_w_out) *crop_w_out = crop_w;
+    if (crop_h_out) *crop_h_out = crop_h;
+}
+
+static int rgb10_ensure_tables(EldenRgb10IspState *st, uint32_t src_w, uint32_t src_h,
+                               uint32_t dst_w, uint32_t dst_h, bool flip180)
+{
+    const double z = rgb10_clamp_zoom(st->zoom_factor);
+    if (st->x0_tab && st->cached_src_w == src_w && st->cached_src_h == src_h &&
+        st->cached_dst_w == dst_w && st->cached_dst_h == dst_h &&
+        st->cached_flip180 == flip180 && st->cached_zoom == z) {
+        return 0;
+    }
+
+    elden_rgb10_isp_destroy(st);
+
+    uint32_t crop_w = 0u, crop_h = 0u, crop_x = 0u, crop_y = 0u;
+    elden_rgb10_compute_crop(src_w, src_h, dst_w, dst_h, z,
+                             &crop_x, &crop_y, &crop_w, &crop_h);
 
     const size_t pad_w = ((size_t)dst_w + 7u) & ~(size_t)7u;
     st->x0_tab      = (uint16_t *)malloc(pad_w * sizeof(uint16_t));
@@ -859,13 +924,18 @@ static int rgb10_ensure_tables(EldenRgb10IspState *st, uint32_t src_w, uint32_t 
     st->cached_dst_w = dst_w;
     st->cached_dst_h = dst_h;
     st->cached_flip180 = flip180;
+    st->cached_zoom = z;
     return 0;
 }
 
-static void rgb10_update_awb_and_trim(EldenRgb10IspState *st, const uint32_t *src,
-                                      uint32_t src_w, uint32_t src_h, uint16_t black_level,
-                                      uint32_t *samples_out)
+void elden_rgb10_update_awb_and_trim(EldenRgb10IspState *st,
+                                     const uint32_t *src, uint32_t src_w, uint32_t src_h,
+                                     uint16_t black_level, uint32_t *samples_out)
 {
+    if (!st || !src || src_w < 4u || src_h < 4u) {
+        if (samples_out) *samples_out = 0u;
+        return;
+    }
     const int32_t bl = (int32_t)black_level;
     uint64_t sum_r = 0ULL, sum_g = 0ULL, sum_b = 0ULL;
     uint64_t sum_g_all = 0ULL;
@@ -957,6 +1027,13 @@ static inline void rgb10_sample_bilinear(const uint32_t *row0, const uint32_t *r
     *b_out = (b > bl) ? (uint16_t)(b - bl) : 0u;
 }
 
+static inline uint16_t clamp11(int32_t v)
+{
+    if (v < 0) return 0u;
+    if (v > 2047) return 2047u;
+    return (uint16_t)v;
+}
+
 static void rgb10_process_row_scalar(const EldenRgb10IspState *st,
                                      const uint32_t *src_r0, const uint32_t *src_r1,
                                      uint32_t wy, uint16_t ry2_q12, uint16_t bl,
@@ -983,17 +1060,17 @@ static void rgb10_process_row_scalar(const EldenRgb10IspState *st,
         int32_t rw = (int32_t)((rl * gR_q10 + 512u) >> 10);
         int32_t gw = (int32_t)((gl * gG_q10 + 512u) >> 10);
         int32_t bw = (int32_t)((bl_c * gB_q10 + 512u) >> 10);
-        if (rw > 1023) rw = 1023;
-        if (gw > 1023) gw = 1023;
-        if (bw > 1023) bw = 1023;
+        if (rw > 2047) rw = 2047;
+        if (gw > 2047) gw = 2047;
+        if (bw > 2047) bw = 2047;
 
         int32_t rc = (ccm[0][0] * rw + ccm[0][1] * gw + ccm[0][2] * bw + 512) >> 10;
         int32_t gc = (ccm[1][0] * rw + ccm[1][1] * gw + ccm[1][2] * bw + 512) >> 10;
         int32_t bc = (ccm[2][0] * rw + ccm[2][1] * gw + ccm[2][2] * bw + 512) >> 10;
 
-        out_r8[dx] = g_srgb_lut[clamp10(rc)];
-        out_g8[dx] = g_srgb_lut[clamp10(gc)];
-        out_b8[dx] = g_srgb_lut[clamp10(bc)];
+        out_r8[dx] = g_srgb_ext_lut[clamp11(rc)];
+        out_g8[dx] = g_srgb_ext_lut[clamp11(gc)];
+        out_b8[dx] = g_srgb_ext_lut[clamp11(bc)];
     }
 }
 
@@ -1009,7 +1086,7 @@ static void rgb10_process_row_neon(const EldenRgb10IspState *st,
     const uint16x4_t v_k1    = vdup_n_u16(st->profile.lsc_k1_q10);
     const uint16x4_t v_k2    = vdup_n_u16(st->profile.lsc_k2_q10);
     const uint16x8_t v_1024  = vdupq_n_u16(1024u);
-    const uint16x8_t v_1023  = vdupq_n_u16(1023u);
+    const uint16x8_t v_2047  = vdupq_n_u16(2047u);
     const uint32x4_t v_gR    = vdupq_n_u32(gR_q10);
     const uint32x4_t v_gG    = vdupq_n_u32(gG_q10);
     const uint32x4_t v_gB    = vdupq_n_u32(gB_q10);
@@ -1023,9 +1100,9 @@ static void rgb10_process_row_neon(const EldenRgb10IspState *st,
     const int16x4_t c20 = vdup_n_s16((int16_t)ccm[2][0]);
     const int16x4_t c21 = vdup_n_s16((int16_t)ccm[2][1]);
     const int16x4_t c22 = vdup_n_s16((int16_t)ccm[2][2]);
-    const int32x4_t v_zero32 = vdupq_n_s32(0);
-    const int32x4_t v_1023_32 = vdupq_n_s32(1023);
-    const int32x4_t v_512 = vdupq_n_s32(512);
+    const int32x4_t v_zero32  = vdupq_n_s32(0);
+    const int32x4_t v_2047_32 = vdupq_n_s32(2047);
+    const int32x4_t v_512     = vdupq_n_s32(512);
 
     uint32_t dx = 0u;
     for (; dx + 8u <= dst_w; dx += 8u) {
@@ -1053,7 +1130,7 @@ static void rgb10_process_row_neon(const EldenRgb10IspState *st,
                                      vrshrn_n_u32(vmull_u16(v_k2, r4_hi), 12));
         uint16x8_t vlsc = vaddq_u16(v_1024, vcombine_u16(lsc_lo, lsc_hi));
 
-        /* Apply LSC (Q10), then AWB*trim (Q10), clamping to [0..1023] before CCM. */
+        /* Apply LSC (Q10), then AWB*trim (Q10), preserving [0..2047] highlight headroom for shoulder. */
         uint16x4_t l_lo = vget_low_u16(vlsc);
         uint16x4_t l_hi = vget_high_u16(vlsc);
         uint32x4_t r_lo = vrshrq_n_u32(vmull_u16(vget_low_u16(vr), l_lo), 10);
@@ -1064,11 +1141,11 @@ static void rgb10_process_row_neon(const EldenRgb10IspState *st,
         uint32x4_t b_hi = vrshrq_n_u32(vmull_u16(vget_high_u16(vb), l_hi), 10);
 
         uint16x8_t rw16 = vminq_u16(vcombine_u16(vrshrn_n_u32(vmulq_u32(r_lo, v_gR), 10),
-                                                 vrshrn_n_u32(vmulq_u32(r_hi, v_gR), 10)), v_1023);
+                                                 vrshrn_n_u32(vmulq_u32(r_hi, v_gR), 10)), v_2047);
         uint16x8_t gw16 = vminq_u16(vcombine_u16(vrshrn_n_u32(vmulq_u32(g_lo, v_gG), 10),
-                                                 vrshrn_n_u32(vmulq_u32(g_hi, v_gG), 10)), v_1023);
+                                                 vrshrn_n_u32(vmulq_u32(g_hi, v_gG), 10)), v_2047);
         uint16x8_t bw16 = vminq_u16(vcombine_u16(vrshrn_n_u32(vmulq_u32(b_lo, v_gB), 10),
-                                                 vrshrn_n_u32(vmulq_u32(b_hi, v_gB), 10)), v_1023);
+                                                 vrshrn_n_u32(vmulq_u32(b_hi, v_gB), 10)), v_2047);
 
         int16x4_t rs_lo = vreinterpret_s16_u16(vget_low_u16(rw16));
         int16x4_t rs_hi = vreinterpret_s16_u16(vget_high_u16(rw16));
@@ -1085,12 +1162,12 @@ static void rgb10_process_row_neon(const EldenRgb10IspState *st,
         int32x4_t cb_lo = vshrq_n_s32(vaddq_s32(vmlal_s16(vmlal_s16(vmull_s16(c20, rs_lo), c21, gs_lo), c22, bs_lo), v_512), 10);
         int32x4_t cb_hi = vshrq_n_s32(vaddq_s32(vmlal_s16(vmlal_s16(vmull_s16(c20, rs_hi), c21, gs_hi), c22, bs_hi), v_512), 10);
 
-        cr_lo = vminq_s32(vmaxq_s32(cr_lo, v_zero32), v_1023_32);
-        cr_hi = vminq_s32(vmaxq_s32(cr_hi, v_zero32), v_1023_32);
-        cg_lo = vminq_s32(vmaxq_s32(cg_lo, v_zero32), v_1023_32);
-        cg_hi = vminq_s32(vmaxq_s32(cg_hi, v_zero32), v_1023_32);
-        cb_lo = vminq_s32(vmaxq_s32(cb_lo, v_zero32), v_1023_32);
-        cb_hi = vminq_s32(vmaxq_s32(cb_hi, v_zero32), v_1023_32);
+        cr_lo = vminq_s32(vmaxq_s32(cr_lo, v_zero32), v_2047_32);
+        cr_hi = vminq_s32(vmaxq_s32(cr_hi, v_zero32), v_2047_32);
+        cg_lo = vminq_s32(vmaxq_s32(cg_lo, v_zero32), v_2047_32);
+        cg_hi = vminq_s32(vmaxq_s32(cg_hi, v_zero32), v_2047_32);
+        cb_lo = vminq_s32(vmaxq_s32(cb_lo, v_zero32), v_2047_32);
+        cb_hi = vminq_s32(vmaxq_s32(cb_hi, v_zero32), v_2047_32);
 
         uint16_t ri[8], gi[8], bi[8];
         vst1q_u16(ri, vcombine_u16(vmovn_u32(vreinterpretq_u32_s32(cr_lo)),
@@ -1101,9 +1178,9 @@ static void rgb10_process_row_neon(const EldenRgb10IspState *st,
                                    vmovn_u32(vreinterpretq_u32_s32(cb_hi))));
 
         for (uint32_t k = 0u; k < 8u; ++k) {
-            out_r8[dx + k] = g_srgb_lut[ri[k]];
-            out_g8[dx + k] = g_srgb_lut[gi[k]];
-            out_b8[dx + k] = g_srgb_lut[bi[k]];
+            out_r8[dx + k] = g_srgb_ext_lut[ri[k]];
+            out_g8[dx + k] = g_srgb_ext_lut[gi[k]];
+            out_b8[dx + k] = g_srgb_ext_lut[bi[k]];
         }
     }
 
@@ -1121,15 +1198,15 @@ static void rgb10_process_row_neon(const EldenRgb10IspState *st,
             int32_t rw = (int32_t)((((uint32_t)r0 * lsc + 512u) >> 10) * gR_q10 + 512u) >> 10;
             int32_t gw = (int32_t)((((uint32_t)g0 * lsc + 512u) >> 10) * gG_q10 + 512u) >> 10;
             int32_t bw = (int32_t)((((uint32_t)b0 * lsc + 512u) >> 10) * gB_q10 + 512u) >> 10;
-            if (rw > 1023) rw = 1023;
-            if (gw > 1023) gw = 1023;
-            if (bw > 1023) bw = 1023;
+            if (rw > 2047) rw = 2047;
+            if (gw > 2047) gw = 2047;
+            if (bw > 2047) bw = 2047;
             int32_t rc = (ccm[0][0] * rw + ccm[0][1] * gw + ccm[0][2] * bw + 512) >> 10;
             int32_t gc = (ccm[1][0] * rw + ccm[1][1] * gw + ccm[1][2] * bw + 512) >> 10;
             int32_t bc = (ccm[2][0] * rw + ccm[2][1] * gw + ccm[2][2] * bw + 512) >> 10;
-            out_r8[dx] = g_srgb_lut[clamp10(rc)];
-            out_g8[dx] = g_srgb_lut[clamp10(gc)];
-            out_b8[dx] = g_srgb_lut[clamp10(bc)];
+            out_r8[dx] = g_srgb_ext_lut[clamp11(rc)];
+            out_g8[dx] = g_srgb_ext_lut[clamp11(gc)];
+            out_b8[dx] = g_srgb_ext_lut[clamp11(bc)];
         }
     }
 }
@@ -1139,14 +1216,14 @@ static void rgb8_pair_to_bt709_nv12_neon(const uint8_t *r0, const uint8_t *g0, c
                                          uint32_t dst_w,
                                          uint8_t *y0_out, uint8_t *y1_out, uint8_t *uv_out)
 {
-    const uint8x8_t v_54  = vdup_n_u8(54u);
-    const uint8x8_t v_183 = vdup_n_u8(183u);
-    const uint8x8_t v_19  = vdup_n_u8(19u);
-    const int16x4_t v_m29 = vdup_n_s16(-29);
-    const int16x4_t v_m99 = vdup_n_s16(-99);
+    const uint8x8_t v_77  = vdup_n_u8(77u);
+    const uint8x8_t v_150 = vdup_n_u8(150u);
+    const uint8x8_t v_29  = vdup_n_u8(29u);
+    const int16x4_t v_m43 = vdup_n_s16(-43);
+    const int16x4_t v_m85 = vdup_n_s16(-85);
     const int16x4_t v_128 = vdup_n_s16(128);
-    const int16x4_t v_m116 = vdup_n_s16(-116);
-    const int16x4_t v_m12 = vdup_n_s16(-12);
+    const int16x4_t v_m107 = vdup_n_s16(-107);
+    const int16x4_t v_m21 = vdup_n_s16(-21);
     const int32x4_t v_128_32 = vdupq_n_s32(128);
     const int32x4_t v_0_32   = vdupq_n_s32(0);
     const int32x4_t v_255_32 = vdupq_n_s32(255);
@@ -1160,18 +1237,18 @@ static void rgb8_pair_to_bt709_nv12_neon(const uint8_t *r0, const uint8_t *g0, c
         const uint8x8_t vg1 = vld1_u8(g1 + x);
         const uint8x8_t vb1 = vld1_u8(b1 + x);
 
-        uint16x8_t vy0 = vmlal_u8(vmlal_u8(vmull_u8(vr0, v_54), vg0, v_183), vb0, v_19);
-        uint16x8_t vy1 = vmlal_u8(vmlal_u8(vmull_u8(vr1, v_54), vg1, v_183), vb1, v_19);
+        uint16x8_t vy0 = vmlal_u8(vmlal_u8(vmull_u8(vr0, v_77), vg0, v_150), vb0, v_29);
+        uint16x8_t vy1 = vmlal_u8(vmlal_u8(vmull_u8(vr1, v_77), vg1, v_150), vb1, v_29);
         vst1_u8(y0_out + x, vqrshrn_n_u16(vy0, 8));
         vst1_u8(y1_out + x, vqrshrn_n_u16(vy1, 8));
 
-        /* 2x2 box-averaged RGB for BT.709 full-range Cb/Cr (4 chroma pairs). */
+        /* 2x2 box-averaged RGB for BT.601 full-range (JFIF) Cb/Cr (4 chroma pairs). */
         int16x4_t ra = vreinterpret_s16_u16(vrshr_n_u16(vadd_u16(vpaddl_u8(vr0), vpaddl_u8(vr1)), 2));
         int16x4_t ga = vreinterpret_s16_u16(vrshr_n_u16(vadd_u16(vpaddl_u8(vg0), vpaddl_u8(vg1)), 2));
         int16x4_t ba = vreinterpret_s16_u16(vrshr_n_u16(vadd_u16(vpaddl_u8(vb0), vpaddl_u8(vb1)), 2));
 
-        int32x4_t cb32 = vaddq_s32(vshrq_n_s32(vaddq_s32(vmlal_s16(vmlal_s16(vmull_s16(v_m29, ra), v_m99, ga), v_128, ba), v_128_32), 8), v_128_32);
-        int32x4_t cr32 = vaddq_s32(vshrq_n_s32(vaddq_s32(vmlal_s16(vmlal_s16(vmull_s16(v_128, ra), v_m116, ga), v_m12, ba), v_128_32), 8), v_128_32);
+        int32x4_t cb32 = vaddq_s32(vshrq_n_s32(vaddq_s32(vmlal_s16(vmlal_s16(vmull_s16(v_m43, ra), v_m85, ga), v_128, ba), v_128_32), 8), v_128_32);
+        int32x4_t cr32 = vaddq_s32(vshrq_n_s32(vaddq_s32(vmlal_s16(vmlal_s16(vmull_s16(v_128, ra), v_m107, ga), v_m21, ba), v_128_32), 8), v_128_32);
 
         cb32 = vminq_s32(vmaxq_s32(cb32, v_0_32), v_255_32);
         cr32 = vminq_s32(vmaxq_s32(cr32, v_0_32), v_255_32);
@@ -1186,15 +1263,15 @@ static void rgb8_pair_to_bt709_nv12_neon(const uint8_t *r0, const uint8_t *g0, c
     }
 
     for (; x < dst_w; x += 2u) {
-        y0_out[x + 0u] = (uint8_t)((54 * r0[x + 0u] + 183 * g0[x + 0u] + 19 * b0[x + 0u] + 128) >> 8);
-        y0_out[x + 1u] = (uint8_t)((54 * r0[x + 1u] + 183 * g0[x + 1u] + 19 * b0[x + 1u] + 128) >> 8);
-        y1_out[x + 0u] = (uint8_t)((54 * r1[x + 0u] + 183 * g1[x + 0u] + 19 * b1[x + 0u] + 128) >> 8);
-        y1_out[x + 1u] = (uint8_t)((54 * r1[x + 1u] + 183 * g1[x + 1u] + 19 * b1[x + 1u] + 128) >> 8);
+        y0_out[x + 0u] = (uint8_t)((77 * r0[x + 0u] + 150 * g0[x + 0u] + 29 * b0[x + 0u] + 128) >> 8);
+        y0_out[x + 1u] = (uint8_t)((77 * r0[x + 1u] + 150 * g0[x + 1u] + 29 * b0[x + 1u] + 128) >> 8);
+        y1_out[x + 0u] = (uint8_t)((77 * r1[x + 0u] + 150 * g1[x + 0u] + 29 * b1[x + 0u] + 128) >> 8);
+        y1_out[x + 1u] = (uint8_t)((77 * r1[x + 1u] + 150 * g1[x + 1u] + 29 * b1[x + 1u] + 128) >> 8);
         int R = (r0[x] + r0[x + 1u] + r1[x] + r1[x + 1u] + 2) >> 2;
         int G = (g0[x] + g0[x + 1u] + g1[x] + g1[x + 1u] + 2) >> 2;
         int B = (b0[x] + b0[x + 1u] + b1[x] + b1[x + 1u] + 2) >> 2;
-        uv_out[x + 0u] = (uint8_t)clamp8(((-29 * R - 99 * G + 128 * B + 128) >> 8) + 128);
-        uv_out[x + 1u] = (uint8_t)clamp8(((128 * R - 116 * G - 12 * B + 128) >> 8) + 128);
+        uv_out[x + 0u] = (uint8_t)clamp8(((-43 * R - 85 * G + 128 * B + 128) >> 8) + 128);
+        uv_out[x + 1u] = (uint8_t)clamp8(((128 * R - 107 * G - 21 * B + 128) >> 8) + 128);
     }
 }
 #endif
@@ -1205,15 +1282,15 @@ static void rgb8_pair_to_bt709_nv12_scalar(const uint8_t *r0, const uint8_t *g0,
                                            uint8_t *y0_out, uint8_t *y1_out, uint8_t *uv_out)
 {
     for (uint32_t x = 0u; x < dst_w; x += 2u) {
-        y0_out[x + 0u] = (uint8_t)((54 * r0[x + 0u] + 183 * g0[x + 0u] + 19 * b0[x + 0u] + 128) >> 8);
-        y0_out[x + 1u] = (uint8_t)((54 * r0[x + 1u] + 183 * g0[x + 1u] + 19 * b0[x + 1u] + 128) >> 8);
-        y1_out[x + 0u] = (uint8_t)((54 * r1[x + 0u] + 183 * g1[x + 0u] + 19 * b1[x + 0u] + 128) >> 8);
-        y1_out[x + 1u] = (uint8_t)((54 * r1[x + 1u] + 183 * g1[x + 1u] + 19 * b1[x + 1u] + 128) >> 8);
+        y0_out[x + 0u] = (uint8_t)((77 * r0[x + 0u] + 150 * g0[x + 0u] + 29 * b0[x + 0u] + 128) >> 8);
+        y0_out[x + 1u] = (uint8_t)((77 * r0[x + 1u] + 150 * g0[x + 1u] + 29 * b0[x + 1u] + 128) >> 8);
+        y1_out[x + 0u] = (uint8_t)((77 * r1[x + 0u] + 150 * g1[x + 0u] + 29 * b1[x + 0u] + 128) >> 8);
+        y1_out[x + 1u] = (uint8_t)((77 * r1[x + 1u] + 150 * g1[x + 1u] + 29 * b1[x + 1u] + 128) >> 8);
         int R = (r0[x] + r0[x + 1u] + r1[x] + r1[x + 1u] + 2) >> 2;
         int G = (g0[x] + g0[x + 1u] + g1[x] + g1[x + 1u] + 2) >> 2;
         int B = (b0[x] + b0[x + 1u] + b1[x] + b1[x + 1u] + 2) >> 2;
-        uv_out[x + 0u] = (uint8_t)clamp8(((-29 * R - 99 * G + 128 * B + 128) >> 8) + 128);
-        uv_out[x + 1u] = (uint8_t)clamp8(((128 * R - 116 * G - 12 * B + 128) >> 8) + 128);
+        uv_out[x + 0u] = (uint8_t)clamp8(((-43 * R - 85 * G + 128 * B + 128) >> 8) + 128);
+        uv_out[x + 1u] = (uint8_t)clamp8(((128 * R - 107 * G - 21 * B + 128) >> 8) + 128);
     }
 }
 
@@ -1321,7 +1398,7 @@ static int rgb10_isp_to_nv12_impl(EldenRgb10IspState *st,
     if (rc != 0) return rc;
 
     uint32_t awb_samples = 0u;
-    rgb10_update_awb_and_trim(st, src_rgb10, src_w, src_h, black_level, &awb_samples);
+    elden_rgb10_update_awb_and_trim(st, src_rgb10, src_w, src_h, black_level, &awb_samples);
 
     const uint32_t gR_q10 = (uint32_t)(st->awb_r * st->digital_trim * 1024.0 + 0.5);
     const uint32_t gG_q10 = (uint32_t)(1.0 * st->digital_trim * 1024.0 + 0.5);
@@ -1430,6 +1507,123 @@ int elden_rgb10_isp_to_nv12_scalar(EldenRgb10IspState *st,
     return rgb10_isp_to_nv12_impl(st, src_rgb10, src_w, src_h, black_level, flip180,
                                   nv12_y, y_stride, nv12_uv, uv_stride, dst_w, dst_h,
                                   false, compute_cdaf, metrics_out);
+}
+
+static int rgb10_isp_to_rgba_impl(EldenRgb10IspState *st,
+                                  const uint32_t *src_rgb10, uint32_t src_w, uint32_t src_h,
+                                  uint16_t black_level, bool flip180,
+                                  uint8_t *rgba_out, size_t rgba_stride,
+                                  uint32_t dst_w, uint32_t dst_h,
+                                  bool use_neon)
+{
+    if (!st || !src_rgb10 || !rgba_out) return -22;
+    if (src_w < 8u || src_h < 8u || dst_w < 8u || dst_h < 8u ||
+        (dst_w & 1u) != 0u || (dst_h & 1u) != 0u) {
+        return -22;
+    }
+    if (rgba_stride < (size_t)dst_w * 4u) return -22;
+
+    ensure_srgb_lut();
+    int rc = rgb10_ensure_tables(st, src_w, src_h, dst_w, dst_h, flip180);
+    if (rc != 0) return rc;
+
+    if (!st->awb_initialized) {
+        elden_rgb10_update_awb_and_trim(st, src_rgb10, src_w, src_h, black_level, NULL);
+    }
+
+    const uint32_t gR_q10 = (uint32_t)(st->awb_r * st->digital_trim * 1024.0 + 0.5);
+    const uint32_t gG_q10 = (uint32_t)(1.0 * st->digital_trim * 1024.0 + 0.5);
+    const uint32_t gB_q10 = (uint32_t)(st->awb_b * st->digital_trim * 1024.0 + 0.5);
+
+    const size_t pad_w = ((size_t)dst_w + 7u) & ~(size_t)7u;
+    uint8_t *tmp_rgb = (uint8_t *)malloc(3u * pad_w);
+    if (!tmp_rgb) return -12;
+
+    uint8_t *r_row = tmp_rgb + 0u * pad_w;
+    uint8_t *g_row = tmp_rgb + 1u * pad_w;
+    uint8_t *b_row = tmp_rgb + 2u * pad_w;
+
+    const double half_h = (double)src_h * 0.5;
+    const double cy = ((double)src_h - 1.0) * 0.5;
+
+    for (uint32_t oy = 0u; oy < dst_h; ++oy) {
+        double v = ((double)oy + 0.5) * (double)st->crop_h / (double)dst_h - 0.5;
+        double fy = flip180 ? ((double)st->crop_y + (double)(st->crop_h - 1u) - v)
+                            : ((double)st->crop_y + v);
+        if (fy < 0.0) fy = 0.0;
+        if (fy > (double)(src_h - 1u)) fy = (double)(src_h - 1u);
+        uint32_t y0 = (uint32_t)fy;
+        uint32_t y1 = (y0 + 1u < src_h) ? (y0 + 1u) : y0;
+        uint32_t wy = (uint32_t)((fy - (double)y0) * 256.0 + 0.5);
+        if (wy > 256u) wy = 256u;
+
+        double ny = (fy - cy) / half_h;
+        int ry2 = (int)(0.5 * ny * ny * 4096.0 + 0.5);
+        if (ry2 < 0) ry2 = 0;
+        if (ry2 > 2048) ry2 = 2048;
+
+        const uint32_t *src_r0 = src_rgb10 + (size_t)y0 * (size_t)src_w;
+        const uint32_t *src_r1 = src_rgb10 + (size_t)y1 * (size_t)src_w;
+#if ELDEN_ISP_HAS_NEON
+        if (use_neon) {
+            rgb10_process_row_neon(st, src_r0, src_r1, wy, (uint16_t)ry2, black_level,
+                                   gR_q10, gG_q10, gB_q10, dst_w,
+                                   r_row, g_row, b_row);
+        } else
+#endif
+        {
+            (void)use_neon;
+            rgb10_process_row_scalar(st, src_r0, src_r1, wy, (uint16_t)ry2, black_level,
+                                     gR_q10, gG_q10, gB_q10, dst_w,
+                                     r_row, g_row, b_row);
+        }
+
+        uint8_t *dst_row = rgba_out + (size_t)oy * rgba_stride;
+        uint32_t dx = 0u;
+#if ELDEN_ISP_HAS_NEON
+        if (use_neon) {
+            const uint8x8_t v_ff = vdup_n_u8(255u);
+            for (; dx + 8u <= dst_w; dx += 8u) {
+                uint8x8x4_t rgba;
+                rgba.val[0] = vld1_u8(r_row + dx);
+                rgba.val[1] = vld1_u8(g_row + dx);
+                rgba.val[2] = vld1_u8(b_row + dx);
+                rgba.val[3] = v_ff;
+                vst4_u8(dst_row + (size_t)dx * 4u, rgba);
+            }
+        }
+#endif
+        for (; dx < dst_w; ++dx) {
+            uint8_t *p = dst_row + (size_t)dx * 4u;
+            p[0] = r_row[dx];
+            p[1] = g_row[dx];
+            p[2] = b_row[dx];
+            p[3] = 255u;
+        }
+    }
+
+    free(tmp_rgb);
+    return 0;
+}
+
+int elden_rgb10_isp_to_rgba_neon(EldenRgb10IspState *st,
+                                 const uint32_t *src_rgb10, uint32_t src_w, uint32_t src_h,
+                                 uint16_t black_level, bool flip180,
+                                 uint8_t *rgba_out, size_t rgba_stride,
+                                 uint32_t dst_w, uint32_t dst_h)
+{
+    return rgb10_isp_to_rgba_impl(st, src_rgb10, src_w, src_h, black_level, flip180,
+                                  rgba_out, rgba_stride, dst_w, dst_h, true);
+}
+
+int elden_rgb10_isp_to_rgba_scalar(EldenRgb10IspState *st,
+                                   const uint32_t *src_rgb10, uint32_t src_w, uint32_t src_h,
+                                   uint16_t black_level, bool flip180,
+                                   uint8_t *rgba_out, size_t rgba_stride,
+                                   uint32_t dst_w, uint32_t dst_h)
+{
+    return rgb10_isp_to_rgba_impl(st, src_rgb10, src_w, src_h, black_level, flip180,
+                                  rgba_out, rgba_stride, dst_w, dst_h, false);
 }
 
 /* ==================== CDAF Coarse-to-Fine Hill-Climb Controller ==================== */
@@ -1614,4 +1808,425 @@ bool elden_cdaf_step(EldenCdafState *af, uint64_t sharpness, uint8_t roi_luma,
     }
 
     return cdaf_refine_or_lock(af, sharpness, roi_luma, next_dac_out);
+}
+
+/* ==================== Phase C3: Deterministic Bounded Global-Sweep CDAF V2 ==================== */
+
+void elden_isp_cdaf_roi_metrics(const uint8_t *nv12_y, size_t y_stride,
+                                uint32_t width, uint32_t height,
+                                uint32_t gain_code,
+                                EldenCdafRoiMetrics *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!nv12_y || width < 8u || height < 8u || y_stride < width) return;
+
+    /* Central 40% x 40% ROI: x in [30%..70%], y in [30%..70%]. */
+    uint32_t x0 = (width * 30u) / 100u;
+    uint32_t x1 = (width * 70u) / 100u;
+    uint32_t y0 = (height * 30u) / 100u;
+    uint32_t y1 = (height * 70u) / 100u;
+    if (x0 < 1u) x0 = 1u;
+    if (y0 < 1u) y0 = 1u;
+    if (x1 > width - 1u) x1 = width - 1u;
+    if (y1 > height - 1u) y1 = height - 1u;
+    if (x1 <= x0 || y1 <= y0) return;
+
+    /* Gain-scaled Sobel |gx|+|gy| noise-floor deadband so dim high-gain sensor noise
+     * never masquerades as optical focus energy. S5KJNS: gain_code 32=1x, 151=4.7x, 512=16x. */
+    uint32_t g_extra = gain_code / 24u;
+    if (g_extra > 24u) g_extra = 24u;
+    const int32_t deadband = (int32_t)(10u + g_extra);
+    out->noise_thresh = (uint16_t)deadband;
+
+    uint64_t energy = 0ULL;
+    uint64_t luma_sum = 0ULL;
+    uint64_t luma_sq_sum = 0ULL;
+    uint64_t count = 0ULL;
+
+    for (uint32_t y = y0; y < y1; y += 2u) {
+        const uint8_t *rm = nv12_y + (size_t)(y - 1u) * y_stride;
+        const uint8_t *rc = nv12_y + (size_t)y * y_stride;
+        const uint8_t *rp = nv12_y + (size_t)(y + 1u) * y_stride;
+        uint32_t x = x0;
+#if ELDEN_ISP_HAS_NEON
+        const int16x8_t v_dead = vdupq_n_s16((int16_t)deadband);
+        const int16x8_t v_zero = vdupq_n_s16(0);
+        uint64x2_t v_energy = vdupq_n_u64(0ULL);
+        uint32x4_t v_luma = vdupq_n_u32(0u);
+        uint32x4_t v_luma_sq = vdupq_n_u32(0u);
+        for (; x + 8u <= x1; x += 8u) {
+            int16x8_t tl = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(rm + x - 1u)));
+            int16x8_t tc = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(rm + x)));
+            int16x8_t tr = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(rm + x + 1u)));
+            int16x8_t ml = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(rc + x - 1u)));
+            uint8x8_t mc8 = vld1_u8(rc + x);
+            int16x8_t mr = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(rc + x + 1u)));
+            int16x8_t bl = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(rp + x - 1u)));
+            int16x8_t bc = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(rp + x)));
+            int16x8_t br = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(rp + x + 1u)));
+
+            int16x8_t gx = vaddq_s16(vaddq_s16(vsubq_s16(tr, tl), vsubq_s16(br, bl)),
+                                     vshlq_n_s16(vsubq_s16(mr, ml), 1));
+            int16x8_t gy = vaddq_s16(vaddq_s16(vsubq_s16(bl, tl), vsubq_s16(br, tr)),
+                                     vshlq_n_s16(vsubq_s16(bc, tc), 1));
+            int16x8_t gmag = vaddq_s16(vabsq_s16(gx), vabsq_s16(gy));
+            int16x8_t geff = vmaxq_s16(vsubq_s16(gmag, v_dead), v_zero);
+
+            int32x4_t sq_lo = vmull_s16(vget_low_s16(geff), vget_low_s16(geff));
+            int32x4_t sq_hi = vmull_s16(vget_high_s16(geff), vget_high_s16(geff));
+            v_energy = vpadalq_u32(v_energy, vreinterpretq_u32_s32(sq_lo));
+            v_energy = vpadalq_u32(v_energy, vreinterpretq_u32_s32(sq_hi));
+
+            uint16x8_t mc16 = vmovl_u8(mc8);
+            v_luma = vpadalq_u16(v_luma, mc16);
+            uint16x8_t mc_sq = vmull_u8(mc8, mc8);
+            v_luma_sq = vpadalq_u16(v_luma_sq, mc_sq);
+            count += 8ULL;
+        }
+        energy += vgetq_lane_u64(v_energy, 0) + vgetq_lane_u64(v_energy, 1);
+        luma_sum += (uint64_t)vgetq_lane_u32(v_luma, 0) + (uint64_t)vgetq_lane_u32(v_luma, 1) +
+                    (uint64_t)vgetq_lane_u32(v_luma, 2) + (uint64_t)vgetq_lane_u32(v_luma, 3);
+        luma_sq_sum += (uint64_t)vgetq_lane_u32(v_luma_sq, 0) + (uint64_t)vgetq_lane_u32(v_luma_sq, 1) +
+                       (uint64_t)vgetq_lane_u32(v_luma_sq, 2) + (uint64_t)vgetq_lane_u32(v_luma_sq, 3);
+#endif
+        for (; x < x1; ++x) {
+            int32_t gx = (-(int32_t)rm[x - 1u] + (int32_t)rm[x + 1u]) +
+                         2 * (-(int32_t)rc[x - 1u] + (int32_t)rc[x + 1u]) +
+                         (-(int32_t)rp[x - 1u] + (int32_t)rp[x + 1u]);
+            int32_t gy = (-(int32_t)rm[x - 1u] - 2 * (int32_t)rm[x] - (int32_t)rm[x + 1u]) +
+                         ((int32_t)rp[x - 1u] + 2 * (int32_t)rp[x] + (int32_t)rp[x + 1u]);
+            int32_t gmag = (gx < 0 ? -gx : gx) + (gy < 0 ? -gy : gy);
+            if (gmag > deadband) {
+                int32_t geff = gmag - deadband;
+                energy += (uint64_t)geff * (uint64_t)geff;
+            }
+            uint32_t c = rc[x];
+            luma_sum += c;
+            luma_sq_sum += (uint64_t)c * (uint64_t)c;
+            count++;
+        }
+    }
+
+    if (count == 0ULL) return;
+    const uint64_t mean_y = luma_sum / count;
+    const uint64_t mean_sq = luma_sq_sum / count;
+    const uint64_t var_y = (mean_sq > mean_y * mean_y) ? (mean_sq - mean_y * mean_y) : 0ULL;
+    const uint64_t luma_norm = (mean_y >= 24ULL) ? mean_y : 24ULL;
+    const uint64_t denom = luma_norm * luma_norm;
+
+    out->roi_luma = (uint8_t)((mean_y > 255ULL) ? 255ULL : mean_y);
+    double sd = sqrt((double)var_y);
+    out->roi_stddev = (uint8_t)((sd > 255.0) ? 255.0 : (sd + 0.5));
+    out->raw_sharpness = (energy * 16ULL) / count;
+    /* Scale-invariant brightness-normalized sharpness (invariant under exposure/gain ramps). */
+    out->norm_score = (energy * 1024ULL) / (count * denom);
+}
+
+static inline uint16_t cdaf_v2_clamp_dac(int32_t v)
+{
+    if (v < (int32_t)ELDEN_CDAF_V2_MIN_DAC) return (uint16_t)ELDEN_CDAF_V2_MIN_DAC;
+    if (v > (int32_t)ELDEN_CDAF_V2_MAX_DAC) return (uint16_t)ELDEN_CDAF_V2_MAX_DAC;
+    return (uint16_t)v;
+}
+
+static void cdaf_v2_init_coarse_table(EldenCdafV2State *af)
+{
+    for (uint32_t i = 0u; i < ELDEN_CDAF_V2_COARSE_POINTS; ++i) {
+        uint32_t d = ELDEN_CDAF_V2_COARSE_MIN_DAC + i * ELDEN_CDAF_V2_COARSE_STEP;
+        if (d > ELDEN_CDAF_V2_COARSE_MAX_DAC) d = ELDEN_CDAF_V2_COARSE_MAX_DAC;
+        af->coarse_dacs[i] = (uint16_t)d;
+        af->coarse_scores[i] = 0ULL;
+    }
+    af->coarse_idx = 0u;
+    af->coarse_peak_idx = 0u;
+    af->coarse_peak_score = 0ULL;
+    af->coarse_min_score = 0ULL;
+}
+
+static void cdaf_v2_issue_move(EldenCdafV2State *af, uint16_t dac, uint16_t *next_dac_out)
+{
+    dac = cdaf_v2_clamp_dac((int32_t)dac);
+    af->cur_dac = dac;
+    af->target_dac = dac;
+    af->waiting_settle = true;
+    af->settle_frames = 0u;
+    af->moves_issued++;
+    if (next_dac_out) *next_dac_out = dac;
+}
+
+static bool cdaf_v2_is_settled(EldenCdafV2State *af, const EldenCdafV2FrameCtx *ctx)
+{
+    if (!af->waiting_settle) return true;
+    if (!ctx || ctx->focus_in_flight) return false;
+    af->settle_frames++;
+    const int32_t seq_delta = (int32_t)(ctx->frame_seq - ctx->focus_ack_seq);
+    if (af->settle_frames < ELDEN_CDAF_V2_SETTLE_FRAMES) return false;
+    if (seq_delta < (int32_t)ELDEN_CDAF_V2_SETTLE_FRAMES) return false;
+    af->waiting_settle = false;
+    return true;
+}
+
+void elden_cdaf_v2_init(EldenCdafV2State *af, uint16_t init_dac)
+{
+    if (!af) return;
+    memset(af, 0, sizeof(*af));
+    af->phase = EldenCdafV2WaitAe;
+    af->lock_reason = EldenCdafV2LockNone;
+    af->cur_dac = cdaf_v2_clamp_dac((int32_t)init_dac);
+    af->target_dac = af->cur_dac;
+    af->locked_dac = ELDEN_CDAF_V2_HYPERFOCAL_DAC;
+    cdaf_v2_init_coarse_table(af);
+}
+
+void elden_cdaf_v2_trigger(EldenCdafV2State *af)
+{
+    if (!af) return;
+    af->phase = EldenCdafV2WaitAe;
+    af->lock_reason = EldenCdafV2LockNone;
+    af->ae_wait_frames = 0u;
+    af->ae_stable_streak = 0u;
+    af->waiting_settle = false;
+    af->settle_frames = 0u;
+    af->lock_baseline_valid = false;
+    af->change_streak = 0u;
+    cdaf_v2_init_coarse_table(af);
+}
+
+bool elden_cdaf_v2_step(EldenCdafV2State *af,
+                        const EldenCdafRoiMetrics *roi,
+                        const EldenCdafV2FrameCtx *ctx,
+                        uint16_t *next_dac_out,
+                        const char **event_out)
+{
+    if (event_out) *event_out = NULL;
+    if (!af || !roi || !ctx) return false;
+
+    af->stream_frames++;
+
+    /* Track kernel AE stability (EldenCamIfeRdi.c target ~260, tolerance +/-20% -> [208..312]). */
+    bool ae_steady_this_frame = false;
+    if (ctx->bayer_mean == 0u && ctx->exp_lines == 0u && ctx->gain_code == 0u) {
+        ae_steady_this_frame = true;
+    } else {
+        const uint32_t mean_lo = (ELDEN_CDAF_V2_AE_TARGET_MEAN * (100u - ELDEN_CDAF_V2_AE_TOL_PCT)) / 100u;
+        const uint32_t mean_hi = (ELDEN_CDAF_V2_AE_TARGET_MEAN * (100u + ELDEN_CDAF_V2_AE_TOL_PCT)) / 100u;
+        const bool mean_ok = (ctx->bayer_mean >= mean_lo && ctx->bayer_mean <= mean_hi);
+        bool ctrl_ok = false;
+        if (af->has_prev_ae) {
+            const uint32_t mdiff = (ctx->bayer_mean > af->prev_bayer_mean)
+                                       ? (uint32_t)(ctx->bayer_mean - af->prev_bayer_mean)
+                                       : (uint32_t)(af->prev_bayer_mean - ctx->bayer_mean);
+            const uint32_t ediff = (ctx->exp_lines > af->prev_exp_lines)
+                                       ? (ctx->exp_lines - af->prev_exp_lines)
+                                       : (af->prev_exp_lines - ctx->exp_lines);
+            const uint32_t gdiff = (ctx->gain_code > af->prev_gain_code)
+                                       ? (ctx->gain_code - af->prev_gain_code)
+                                       : (af->prev_gain_code - ctx->gain_code);
+            const uint32_t eref = (af->prev_exp_lines > 0u) ? af->prev_exp_lines : 1u;
+            const uint32_t gref = (af->prev_gain_code > 0u) ? af->prev_gain_code : 1u;
+            ctrl_ok = (mdiff <= 6u) &&
+                      (ediff * 100u <= eref * 2u) &&
+                      (gdiff * 100u <= gref * 2u);
+        }
+        ae_steady_this_frame = mean_ok && ctrl_ok;
+    }
+    af->prev_bayer_mean = ctx->bayer_mean;
+    af->prev_exp_lines = ctx->exp_lines;
+    af->prev_gain_code = ctx->gain_code;
+    af->has_prev_ae = true;
+    if (ae_steady_this_frame) {
+        if (af->ae_stable_streak < 1000u) af->ae_stable_streak++;
+    } else {
+        af->ae_stable_streak = 0u;
+    }
+
+    if (af->phase == EldenCdafV2WaitAe) {
+        af->ae_wait_frames++;
+        if (af->stream_frames < ELDEN_CDAF_V2_AE_MIN_FRAMES) return false;
+        if (af->ae_stable_streak < 2u && af->ae_wait_frames < ELDEN_CDAF_V2_AE_MAX_WAIT) {
+            return false;
+        }
+        /* AE settled (or wait timeout reached): launch bounded global coarse sweep. */
+        cdaf_v2_init_coarse_table(af);
+        af->phase = EldenCdafV2CoarseSweep;
+        if (event_out) *event_out = "ae_settled";
+        cdaf_v2_issue_move(af, af->coarse_dacs[0], next_dac_out);
+        return true;
+    }
+
+    if (af->phase == EldenCdafV2CoarseSweep) {
+        if (!cdaf_v2_is_settled(af, ctx)) return false;
+
+        af->coarse_scores[af->coarse_idx] = roi->norm_score;
+        af->coarse_idx++;
+
+        if (af->coarse_idx < ELDEN_CDAF_V2_COARSE_POINTS) {
+            cdaf_v2_issue_move(af, af->coarse_dacs[af->coarse_idx], next_dac_out);
+            return true;
+        }
+
+        /* All 10 coarse points recorded -> locate true global optical peak & contrast floor. */
+        uint32_t peak_i = 0u;
+        uint64_t peak_s = af->coarse_scores[0];
+        uint64_t min_s  = af->coarse_scores[0];
+        for (uint32_t i = 1u; i < ELDEN_CDAF_V2_COARSE_POINTS; ++i) {
+            if (af->coarse_scores[i] > peak_s) {
+                peak_s = af->coarse_scores[i];
+                peak_i = i;
+            }
+            if (af->coarse_scores[i] < min_s) {
+                min_s = af->coarse_scores[i];
+            }
+        }
+        af->coarse_peak_idx = peak_i;
+        af->coarse_peak_score = peak_s;
+        af->coarse_min_score = min_s;
+
+        /* Flat / low-contrast scene guard: lock cleanly at proven hyperfocal sweet spot (~496)
+         * instead of drifting into the macro stop on noise. */
+        const bool flat_ratio = (min_s > 0ULL) &&
+                                (peak_s * 100ULL < min_s * (uint64_t)ELDEN_CDAF_V2_FLAT_RATIO_PCT);
+        if (peak_s < ELDEN_CDAF_V2_MIN_PEAK_SCORE || flat_ratio) {
+            af->locked_dac = ELDEN_CDAF_V2_HYPERFOCAL_DAC;
+            af->lock_reason = EldenCdafV2LockHyperfocalFallback;
+            af->phase = EldenCdafV2Locked;
+            af->lock_baseline_valid = false;
+            af->locked_score = peak_s;
+            af->locked_luma = roi->roi_luma;
+            af->lock_cooldown = ELDEN_CDAF_V2_LOCK_COOLDOWN;
+            af->change_streak = 0u;
+            af->sweeps_completed++;
+            if (event_out) *event_out = "locked_hyperfocal";
+            cdaf_v2_issue_move(af, af->locked_dac, next_dac_out);
+            return true;
+        }
+
+        /* Build deduplicated fine sweep around coarse global peak: peak +/- 48 step 16. */
+        const int32_t peak_dac = (int32_t)af->coarse_dacs[peak_i];
+        af->fine_count = 0u;
+        for (int32_t off = -(int32_t)ELDEN_CDAF_V2_FINE_HALF_SPAN;
+             off <= (int32_t)ELDEN_CDAF_V2_FINE_HALF_SPAN;
+             off += (int32_t)ELDEN_CDAF_V2_FINE_STEP) {
+            uint16_t d = cdaf_v2_clamp_dac(peak_dac + off);
+            if (af->fine_count == 0u || d > af->fine_dacs[af->fine_count - 1u]) {
+                af->fine_dacs[af->fine_count] = d;
+                af->fine_scores[af->fine_count] = 0ULL;
+                af->fine_count++;
+            }
+        }
+        af->fine_idx = 0u;
+        af->phase = EldenCdafV2FineSweep;
+        if (event_out) *event_out = "coarse_peak";
+        cdaf_v2_issue_move(af, af->fine_dacs[0], next_dac_out);
+        return true;
+    }
+
+    if (af->phase == EldenCdafV2FineSweep) {
+        if (!cdaf_v2_is_settled(af, ctx)) return false;
+
+        af->fine_scores[af->fine_idx] = roi->norm_score;
+        af->fine_idx++;
+
+        if (af->fine_idx < af->fine_count) {
+            cdaf_v2_issue_move(af, af->fine_dacs[af->fine_idx], next_dac_out);
+            return true;
+        }
+
+        uint32_t best_i = 0u;
+        uint64_t best_s = af->fine_scores[0];
+        for (uint32_t i = 1u; i < af->fine_count; ++i) {
+            if (af->fine_scores[i] > best_s) {
+                best_s = af->fine_scores[i];
+                best_i = i;
+            }
+        }
+        af->fine_peak_idx = best_i;
+        af->fine_peak_score = best_s;
+
+        /* 3-point parabolic sub-step interpolation when best_i is an interior peak. */
+        int32_t final_dac = (int32_t)af->fine_dacs[best_i];
+        if (best_i > 0u && best_i + 1u < af->fine_count) {
+            const int32_t h_l = (int32_t)af->fine_dacs[best_i] - (int32_t)af->fine_dacs[best_i - 1u];
+            const int32_t h_r = (int32_t)af->fine_dacs[best_i + 1u] - (int32_t)af->fine_dacs[best_i];
+            if (h_l > 0 && h_l == h_r) {
+                const double ym = (double)af->fine_scores[best_i - 1u];
+                const double y0 = (double)af->fine_scores[best_i];
+                const double yp = (double)af->fine_scores[best_i + 1u];
+                const double denom = 2.0 * (ym - 2.0 * y0 + yp);
+                if (denom < -1e-6) {
+                    double delta = (ym - yp) / denom;
+                    if (delta < -0.5) delta = -0.5;
+                    if (delta > 0.5) delta = 0.5;
+                    final_dac = (int32_t)llround((double)af->fine_dacs[best_i] + delta * (double)h_l);
+                }
+            }
+        }
+
+        af->locked_dac = cdaf_v2_clamp_dac(final_dac);
+        af->lock_reason = EldenCdafV2LockOpticalPeak;
+        af->phase = EldenCdafV2Locked;
+        af->locked_score = best_s;
+        af->locked_luma = roi->roi_luma;
+        af->lock_cooldown = ELDEN_CDAF_V2_LOCK_COOLDOWN;
+        af->change_streak = 0u;
+        af->sweeps_completed++;
+        if (event_out) *event_out = "locked_peak";
+
+        if (af->cur_dac != af->locked_dac) {
+            af->lock_baseline_valid = false;
+            cdaf_v2_issue_move(af, af->locked_dac, next_dac_out);
+            return true;
+        }
+        af->lock_baseline_valid = true;
+        af->waiting_settle = false;
+        return false;
+    }
+
+    /* EldenCdafV2Locked */
+    if (!af->lock_baseline_valid) {
+        if (!cdaf_v2_is_settled(af, ctx)) return false;
+        af->locked_score = roi->norm_score;
+        af->locked_luma = roi->roi_luma;
+        af->lock_baseline_valid = true;
+        return false;
+    }
+
+    if (af->lock_cooldown > 0u) {
+        af->lock_cooldown--;
+        return false;
+    }
+
+    /* Require sustained genuine scene change (>= 15 consecutive frames) to re-trigger AF. */
+    bool changed = false;
+    if (af->locked_score >= ELDEN_CDAF_V2_MIN_PEAK_SCORE) {
+        if (roi->norm_score * 100ULL <
+            af->locked_score * (uint64_t)(100u - ELDEN_CDAF_V2_RETRIGGER_DROP_PCT)) {
+            changed = true;
+        }
+    }
+    if (roi->norm_score >= ELDEN_CDAF_V2_MIN_PEAK_SCORE &&
+        roi->norm_score * 100ULL >
+            (af->locked_score > 0ULL ? af->locked_score : ELDEN_CDAF_V2_MIN_PEAK_SCORE) *
+                (uint64_t)(100u + ELDEN_CDAF_V2_RETRIGGER_JUMP_PCT)) {
+        changed = true;
+    }
+    const uint32_t lref = (af->locked_luma >= 24u) ? (uint32_t)af->locked_luma : 24u;
+    const uint32_t ldiff = (roi->roi_luma > af->locked_luma)
+                               ? (uint32_t)(roi->roi_luma - af->locked_luma)
+                               : (uint32_t)(af->locked_luma - roi->roi_luma);
+    if (ldiff >= 12u && ldiff * 100u >= lref * ELDEN_CDAF_V2_RETRIGGER_LUMA_PCT) {
+        changed = true;
+    }
+
+    if (changed) {
+        af->change_streak++;
+        if (af->change_streak >= ELDEN_CDAF_V2_RETRIGGER_FRAMES) {
+            elden_cdaf_v2_trigger(af);
+            if (event_out) *event_out = "retrigger";
+        }
+    } else {
+        af->change_streak = 0u;
+    }
+    return false;
 }

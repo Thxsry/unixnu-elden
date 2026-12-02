@@ -43,6 +43,9 @@ extern void elden_als_set_override(int32_t lux) __attribute__((weak_import));
 extern void elden_accel_set_override(int enable, int32_t x_mg, int32_t y_mg, int32_t z_mg) __attribute__((weak_import));
 extern void elden_bind_ncc0(unsigned core);
 extern IOReturn armcpu_spi_share(uint32_t intid, void (*handler)(void *), void *context) __attribute__((weak_import));
+extern void elden_cpugov_wake_kick(void) __attribute__((weak_import));
+extern void adreno830_dcvs_touch(void) __attribute__((weak_import));
+extern void elden_display_note_touch_wake(void) __attribute__((weak_import));
 }
 
 namespace {
@@ -317,9 +320,58 @@ struct Controller {
     volatile uint32_t resumeInFlight = 0;
     volatile uint32_t resumeDsiMode = 0;
     uint32_t resumeCount = 0;
+    // 4-entry lock-free SPSC IRQ timestamp ring (producer: touchGpioIrq ISR; consumer: pollThread).
+    // Preserves exact GPIO 162 falling-edge timestamps across 240+ Hz NT36536 bursts without coalescing.
+    struct IrqTimestampRing {
+        static constexpr uint32_t kCap = 4u;
+        static constexpr uint32_t kMask = kCap - 1u;
+        uint64_t ts[kCap];
+        uint32_t head;
+        uint32_t tail;
+        uint32_t dropped;
+
+        bool push(uint64_t timestamp) {
+            const uint32_t t = __atomic_load_n(&tail, __ATOMIC_RELAXED);
+            const uint32_t h = __atomic_load_n(&head, __ATOMIC_ACQUIRE);
+            if ((uint32_t)(t - h) >= kCap) {
+                __atomic_fetch_add(&dropped, 1u, __ATOMIC_RELAXED);
+                return false;
+            }
+            ts[t & kMask] = timestamp;
+            __atomic_store_n(&tail, t + 1u, __ATOMIC_RELEASE);
+            return true;
+        }
+
+        bool pop(uint64_t *outTs) {
+            const uint32_t h = __atomic_load_n(&head, __ATOMIC_RELAXED);
+            const uint32_t t = __atomic_load_n(&tail, __ATOMIC_ACQUIRE);
+            if (h == t) return false;
+            if (outTs) *outTs = ts[h & kMask];
+            __atomic_store_n(&head, h + 1u, __ATOMIC_RELEASE);
+            return true;
+        }
+
+        bool pending() const {
+            const uint32_t h = __atomic_load_n(&head, __ATOMIC_RELAXED);
+            const uint32_t t = __atomic_load_n(&tail, __ATOMIC_ACQUIRE);
+            return h != t;
+        }
+
+        // Consumer-side lock-free drain: advances head to tail without writing producer-owned tail.
+        void drain() {
+            const uint32_t t = __atomic_load_n(&tail, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&head, t, __ATOMIC_RELEASE);
+        }
+
+        uint32_t droppedCount() const {
+            return __atomic_load_n(&dropped, __ATOMIC_RELAXED);
+        }
+    };
+
     volatile uint32_t *tlmmRegs = nullptr;
     volatile uint32_t irqEvent = 0;
-    volatile uint64_t pendingIrqTime = 0;   // Latest unconsumed GPIO edge, cleared by the SPI reader.
+    IrqTimestampRing irqRing = {};
+    uint64_t earlyWakeLastTicks = 0;
     volatile uint32_t irqUnconsumed = 0;
     volatile uint32_t irqCount = 0;
     volatile uint32_t irqStorms = 0;
@@ -406,7 +458,7 @@ struct Controller {
             thread_wakeup((event_t)&c->irqEvent);
             return;
         }
-        __atomic_store_n(&c->pendingIrqTime, now, __ATOMIC_RELEASE);
+        (void)c->irqRing.push(now);
         thread_wakeup((event_t)&c->irqEvent);
     }
 
@@ -534,7 +586,7 @@ struct Controller {
             regs[kTouchGpioStatusOff / 4u] = 0u;
             __asm__ volatile("dsb oshst" ::: "memory");
         }
-        __atomic_store_n(&pendingIrqTime, 0u, __ATOMIC_RELEASE);
+        irqRing.drain();
         __atomic_store_n(&irqUnconsumed, 0u, __ATOMIC_RELEASE);
 
         struct elden_touch_firmware_info info = {};
@@ -575,7 +627,7 @@ struct Controller {
             irqWinBadStreak = 0u;
             irqFallbackLogged = false;
             __atomic_store_n(&irqStormMasked, 0u, __ATOMIC_RELEASE);
-            __atomic_store_n(&pendingIrqTime, 0u, __ATOMIC_RELEASE);
+            irqRing.drain();
             __atomic_store_n(&irqUnconsumed, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&irqLastTs, 0ull, __ATOMIC_RELEASE);
             if (regs && bootArg("elden-touch-irq", 1) != 0) {
@@ -595,7 +647,7 @@ struct Controller {
         uint64_t frameTs = 0;
         if (__atomic_load_n(&irqStormMasked, __ATOMIC_ACQUIRE) != 0u) {
             irqMode = false;
-            __atomic_store_n(&pendingIrqTime, 0u, __ATOMIC_RELEASE);
+            irqRing.drain();
             __atomic_store_n(&irqUnconsumed, 0u, __ATOMIC_RELEASE);
             if (!irqFallbackLogged) {
                 irqFallbackLogged = true;
@@ -603,11 +655,10 @@ struct Controller {
                        irqCount, irqStorms);
             }
         } else if (irqMode) {
-            frameTs = __atomic_exchange_n(&pendingIrqTime, 0ull, __ATOMIC_ACQ_REL);
-        }
-        if (frameTs) {
-            __atomic_store_n(&irqUnconsumed, 0u, __ATOMIC_RELEASE);
-            event = 1;
+            if (irqRing.pop(&frameTs)) {
+                __atomic_store_n(&irqUnconsumed, 0u, __ATOMIC_RELEASE);
+                event = 1;
+            }
         }
         if (!event && (!irqMode || __atomic_load_n(&irqCount, __ATOMIC_RELAXED) == 0)) {
             event = elden_touch_spi4_take_event(&bus);
@@ -622,6 +673,18 @@ struct Controller {
         const bool backoffActive = (retryAt != 0u && now < retryAt);
         const bool retryDue = (retryAt != 0u && now >= retryAt);
         if (!backoffActive && (event || retryDue)) {
+            if (event && physicalSlots == 0u) {
+                // Early touch-down wake kick on rising edge from idle, ~100-200 us BEFORE the
+                // 110-byte SPI DMA transfer finishes so CPU, GPU, and Display start ramping immediately.
+                if (&adreno830_dcvs_touch) adreno830_dcvs_touch();
+                if (&elden_display_note_touch_wake) elden_display_note_touch_wake();
+                if (&elden_cpugov_wake_kick) {
+                    if (!earlyWakeLastTicks || now < earlyWakeLastTicks || (now - earlyWakeLastTicks) >= 960000ull) {
+                        earlyWakeLastTicks = now;
+                        elden_cpugov_wake_kick();
+                    }
+                }
+            }
             struct elden_touch_frame frame;
             int result = elden_touch_read_frame(&bus.spi, &frame);
             if (result) {
@@ -686,8 +749,8 @@ struct Controller {
                 absolutetime_to_nanoseconds(minDt, &ns);
                 minDtUs = ns / 1000ull;
             }
-            printf("elden-touch: stats frames=%u events=%u errors=%u(last %d rec=%u) irq=%d(n=%u min_dt_us=%llu storms=%u) %s ok=%u fail=%u begun=%u lifts=%u multi=%u\n",
-                   frames, events, errors, lastError, recoverCount, irqMode ? 1 : 0, irqCount, minDtUs, irqStorms,
+            printf("elden-touch: stats frames=%u events=%u errors=%u(last %d rec=%u) irq=%d(n=%u min_dt_us=%llu storms=%u drop=%u) %s ok=%u fail=%u begun=%u lifts=%u multi=%u\n",
+                   frames, events, errors, lastError, recoverCount, irqMode ? 1 : 0, irqCount, minDtUs, irqStorms, irqRing.droppedCount(),
                    useService ? "svc" : "hid", c[0], c[1], c[2], c[3], c[4]);
         }
         return true;
@@ -914,7 +977,7 @@ void pollThread(void *context, wait_result_t) {
             c->consecutiveProto = 0u;
             c->pendingHidRelease = false;
             c->hidDeliveredSlots = false;
-            __atomic_store_n(&c->pendingIrqTime, 0u, __ATOMIC_RELEASE);
+            c->irqRing.drain();
             __atomic_store_n(&c->suspendAck, 1u, __ATOMIC_RELEASE);
             if (__atomic_load_n(&inputState, __ATOMIC_ACQUIRE) == InputPending) {
                 __atomic_store_n(&inputState, InputRunning, __ATOMIC_RELAXED);
@@ -951,7 +1014,7 @@ void pollThread(void *context, wait_result_t) {
             if (c->stopping || __atomic_load_n(&c->suspendReq, __ATOMIC_ACQUIRE) != 0u) return true;
             if (__atomic_load_n(&inputState, __ATOMIC_ACQUIRE) == InputPending) return true;
             if (c->retryAt != 0u) return ts >= c->retryAt;
-            return c->irqMode && (__atomic_load_n(&c->pendingIrqTime, __ATOMIC_ACQUIRE) != 0u);
+            return c->irqMode && c->irqRing.pending();
         };
         uint64_t now = mach_absolute_time();
         if (workActionableNow(now)) continue;
@@ -1200,7 +1263,7 @@ static void touchResumeWorker(thread_call_param_t p0, thread_call_param_t) {
         regs[Controller::kTouchGpioStatusOff / 4u] = 0u;
         __asm__ volatile("dsb oshst" ::: "memory");
     }
-    __atomic_store_n(&c->pendingIrqTime, 0u, __ATOMIC_RELEASE);
+    c->irqRing.drain();
     __atomic_store_n(&c->irqUnconsumed, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&c->irqLastTs, 0ull, __ATOMIC_RELEASE);
     __atomic_store_n(&c->irqStormMasked, 0u, __ATOMIC_RELEASE);

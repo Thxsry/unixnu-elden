@@ -1,0 +1,613 @@
+diff --git a/bsd/kern/decmpfs.c b/bsd/kern/decmpfs.c
+index 4c4b204..ab0062d 100644
+--- a/bsd/kern/decmpfs.c
++++ b/bsd/kern/decmpfs.c
+@@ -1781,6 +1781,17 @@ decmpfs_read_compressed(struct vnop_read_args *ap, int *is_compressed, decmpfs_c
+ 
+ 		/* clip to max upl size */
+ 		curUplSize = uplRemaining;
++#if defined(BCM2837) || (PAGE_SHIFT == 12)
++		/* On 4K-page systems, 64 MiB UPLs can exhaust kernel map space (ubc_upl_map kr=0x3 KERN_NO_SPACE).
++		 * Cap each chunk to 4 MiB (or alignment_size if larger) so decompression maps reliably. */
++		int64_t decmpfs_4k_cap = (4LL * 1024 * 1024);
++		if ((int64_t)alignment_size > decmpfs_4k_cap) {
++			decmpfs_4k_cap = (int64_t)alignment_size;
++		}
++		if (curUplSize > decmpfs_4k_cap) {
++			curUplSize = decmpfs_4k_cap;
++		}
++#endif
+ 		if (curUplSize > MAX_UPL_SIZE_BYTES) {
+ 			curUplSize = MAX_UPL_SIZE_BYTES;
+ 		}
+diff --git a/config/MASTER b/config/MASTER
+index 9aba5f4..b127ee6 100644
+--- a/config/MASTER
++++ b/config/MASTER
+@@ -182,7 +182,8 @@ options		IF_BRIDGE				# <if_bridge>
+ #
+ #  configurable kernel event related resources
+ #
+-options   CONFIG_KN_HASHSIZE=64		# <medium,large,xlarge>
++options   CONFIG_KN_HASHSIZE=128	# <large,xlarge>
++options   CONFIG_KN_HASHSIZE=64		# <medium>
+ options   CONFIG_KN_HASHSIZE=48		# <small,xsmall>
+ options   CONFIG_KN_HASHSIZE=20		# <bsmall>
+ 
+@@ -657,7 +658,8 @@ options         IOKIT		#				# <iokit>
+ #  configurable kernel related resources (CONFIG_THREAD_MAX needs to stay in
+ #  sync with bsd/conf/MASTER until we fix the config system... todo XXX
+ #
+-options   CONFIG_THREAD_MAX=2560		# <medium,large,xlarge>
++options   CONFIG_THREAD_MAX=4096		# <large,xlarge>
++options   CONFIG_THREAD_MAX=2560		# <medium>
+ options   CONFIG_THREAD_MAX=1536		# <small,xsmall>
+ options   CONFIG_THREAD_MAX=1024		# <bsmall>
+ 
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index fa3d43f..7e5b351 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -17,9 +17,9 @@
+ #  -------- ----- -- ---------------
+ #
+ #  ARM_EXTRAS_BASE = [ config_pmap_ppl nos_arm_asm nos_arm_pmap ]
+-#  KERNEL_BASE =    [ arm64 xsmall msgb_small config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
++#  KERNEL_BASE =    [ arm64 large msgb_small config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE release ]
+-#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits config_ext_paniclog ]
++#  KERNEL_DEV =     [ KERNEL_BASE development config_proc_resource_limits config_ext_paniclog ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
+ #  BSD_EXTRAS_BASE = [ ]
+ #  BSD_EXTRAS_DEV = [ config_coredump config_ucoredump ]
+@@ -47,11 +47,11 @@
+ #  MULTIPATH =      [ multipath mptcp ]
+ #  IOKIT_BASE =     [ iokit iokitcpp no_kernel_hid config_sleep ]
+ #  IOKIT_RELEASE =  [ IOKIT_BASE ]
+-#  IOKIT_DEV =      [ IOKIT_BASE iokitstats iotracking ]
++#  IOKIT_DEV =      [ IOKIT_BASE iokitstats ]
+ #  IOKIT_DEBUG =    [ IOKIT_BASE iokitstats iotracking]
+ #  LIBKERN_BASE =   [ libkerncpp config_blocks config_kec_fips zlib crypto_sha2 config_img4 ]
+ #  LIBKERN_RELEASE =[ LIBKERN_BASE ]
+-#  LIBKERN_DEV =    [ LIBKERN_BASE iotracking ]
++#  LIBKERN_DEV =    [ LIBKERN_BASE ]
+ #  LIBKERN_DEBUG =  [ LIBKERN_BASE iotracking ]
+ 
+ #  CPU_COUNTERS_BASE = [ ]
+@@ -61,7 +61,7 @@
+ 
+ #  PERF_DBG_BASE =  [ mach_kdp config_serial_kdp CPU_COUNTERS_BASE kperf PERF_EXTRAS_BASE ]
+ #  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
+-#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV config_memory_microstackshot ]
++#  PERF_DBG_DEV =   [ PERF_DBG_BASE alternate_debugger PERF_EXTRAS_DEV config_memory_microstackshot ]
+ #  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEBUG config_memory_microstackshot ]
+ #  PERF_DBG_KASAN = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV config_memory_microstackshot ]
+ #if SOC_IS_VIRTUALIZED
+@@ -71,7 +71,7 @@
+ #endif
+ #  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_library_validation config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_io_compression_stats phys_write_acct config_service_port_info PARAVIRT_BASE ]
+ #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
+-#  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace config_task_suspend_stats ]
++#  MACH_DEV =       [ MACH_BASE config_skip_precise_user_kernel_time config_task_suspend_stats ]
+ #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]
+ #  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi config_taskwatch config_preadopt_tg ]
+ #  SCHED_RELEASE =  [ SCHED_BASE ]
+@@ -115,7 +115,7 @@ options		ALTERNATE_DEBUGGER	# <alternate_debugger>
+ 
+ options   CONFIG_VNODES=1024		# <xsmall>
+ 
+-options   CONFIG_FREEZE_SUSPENDED_MIN=4		# <xsmall>
++options   CONFIG_FREEZE_SUSPENDED_MIN=4		# <xsmall,large>
+ 
+ options	  CONFIG_MACH_APPROXIMATE_TIME
+ 
+diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
+index 53ede01..7c4de17 100644
+--- a/iokit/conf/Makefile.template
++++ b/iokit/conf/Makefile.template
+@@ -22,7 +22,11 @@ SFLAGS+= -include meta_features.h
+ #-DIOKITDEBUG=-1
+ 
+ CFLAGS_RELEASE += -DIOASSERT=0
++ifneq ($(CURRENT_MACHINE_CONFIG),BCM2837)
+ CFLAGS_DEVELOPMENT += -DIOASSERT=1
++else
++CFLAGS_DEVELOPMENT += -DIOASSERT=0
++endif
+ CFLAGS_DEBUG += -DIOASSERT=1
+ 
+ #
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index 2496023..61d9776 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -776,6 +776,7 @@ ifeq ($(PLATFORM),iPhoneOS)
+ # sanitizer runtimes.
+ UBSAN_MINIMAL_RUNTIME := DEVELOPMENT DEBUG
+ ifneq ($(filter $(CURRENT_KERNEL_CONFIG), $(UBSAN_MINIMAL_RUNTIME)),)
++ifneq ($(CURRENT_MACHINE_CONFIG),BCM2837)
+ 
+ # This is (unfortunately) intentional. Currently the "kasan" denylist, which folds both
+ # ubsan and kasan specific files, is generated for all builds during the
+@@ -791,6 +792,7 @@ UBSAN_CHECKS_FATAL =
+ UBSAN_DISABLED =
+ endif
+ endif
++endif
+ 
+ endif
+ 
+diff --git a/osfmk/arm/machine_routines_common.c b/osfmk/arm/machine_routines_common.c
+index 693f29a..3cbb958 100644
+--- a/osfmk/arm/machine_routines_common.c
++++ b/osfmk/arm/machine_routines_common.c
+@@ -1002,6 +1002,7 @@ extern volatile uint32_t elden_irq_spike_total;
+ struct elden_irq_cpu_stat elden_irq_stats[8];
+ struct elden_irq_spike elden_irq_spikes[16];
+ volatile uint32_t elden_irq_spike_total;
++TUNABLE(uint32_t, elden_irqstat_enabled, "irqstat", 0);
+ 
+ static inline void
+ elden_irq_capture_callers(uintptr_t *o1, uintptr_t *o2, uintptr_t *o3)
+@@ -1027,6 +1028,9 @@ elden_irq_capture_callers(uintptr_t *o1, uintptr_t *o2, uintptr_t *o3)
+ static inline void
+ elden_irq_record_duration(thread_t thread, uint64_t dur, int_mask_hygiene_flags_t int_flags)
+ {
++	if (__probable(!elden_irqstat_enabled)) {
++		return;
++	}
+ 	const uint32_t cpu = (uint32_t)getCpuDatap()->cpu_number;
+ 	if (cpu >= 8u || dur == 0) {
+ 		return;
+diff --git a/osfmk/arm64/elden/elden_usb_console.c b/osfmk/arm64/elden/elden_usb_console.c
+index 304de59..120afa1 100644
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -29,7 +29,9 @@
+ #include <kern/clock.h>
+ #include <mach/mach_types.h>
+ #include <kern/thread.h>
++#include <kern/sched.h>
+ #include <kern/sched_prim.h>
++#include <kern/thread_group.h>
+ #include <kern/debug.h>
+ #include <kern/misc_protos.h>
+ #include <kern/cpu_number.h>
+@@ -457,6 +459,7 @@ tick(void)
+ 
+ extern boolean_t ml_get_interrupts_enabled(void);
+ static volatile uint32_t elden_putc_irqoff_skipped;
++static volatile uint64_t elden_putc_last_wake_ticks;
+ 
+ void
+ elden_usb_putc(char c)
+@@ -468,8 +471,22 @@ elden_usb_putc(char c)
+ 	if (c != '\n' || panic_once || pmap_in_ppl()) {
+ 		return;
+ 	}
+-	if (thread_running && !ml_get_interrupts_enabled()) {
+-		__atomic_fetch_add(&elden_putc_irqoff_skipped, 1u, __ATOMIC_RELAXED);
++	if (thread_running) {
++		/* Once elden-usb thread is active, never synchronously trylock/poll DWC3 MMIO or
++		 * call SMC tick() from arbitrary kernel printf callers; wake elden-usb asynchronously
++		 * (rate-limited to <=500 Hz) only when interrupts and preemption are enabled. */
++		if (!ml_get_interrupts_enabled() || get_preemption_level() != 0) {
++			__atomic_fetch_add(&elden_putc_irqoff_skipped, 1u, __ATOMIC_RELAXED);
++			return;
++		}
++		const uint64_t now = ticks();
++		const uint64_t min_gap = freq ? (freq / 500ull) : 38400ull;
++		uint64_t prev = __atomic_load_n(&elden_putc_last_wake_ticks, __ATOMIC_RELAXED);
++		if (now >= prev + min_gap &&
++		    __atomic_compare_exchange_n(&elden_putc_last_wake_ticks, &prev, now, false,
++		    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++			thread_wakeup((event_t)(uintptr_t)&thread_running);
++		}
+ 		return;
+ 	}
+ 	if (cpu_number() == ml_get_boot_cpu_number() && trylock(&dev_lock)) {
+@@ -640,16 +657,23 @@ elden_scmi_xfer(uint32_t proto, uint32_t msg, const uint32_t *txw, unsigned txn,
+ 	elden_scmi_tx[0x104 / 4] = elden_scmi_seq;
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	t0 = mach_absolute_time();
++	uint64_t fast_spin_lim = 0;
++	nanoseconds_to_absolutetime(100 * NSEC_PER_USEC, &fast_spin_lim);
+ 	uint32_t st;
+ 	for (;;) {
+ 		st = s[1];
+ 		if ((st & 3) && ((s[6] >> 18) & 0x3ff) == token) {
+ 			break;
+ 		}
+-		if (mach_absolute_time() - t0 > lim) {
++		const uint64_t elapsed = mach_absolute_time() - t0;
++		if (elapsed > lim) {
+ 			return -2;      /* no answer */
+ 		}
+-		delay(5);
++		if (elapsed < fast_spin_lim) {
++			__builtin_arm_yield();
++		} else {
++			delay(10);
++		}
+ 	}
+ 	if (st & 2) {
+ 		return -3;              /* channel error */
+@@ -799,6 +823,12 @@ extern volatile uint32_t native_legacy_direct[14];
+ extern volatile int32_t elden_battery_stats[10] __attribute__((weak_import));
+ extern uint32_t adreno830_cpu_hint(void);
+ extern uint32_t adreno830_screen_off(void);
++extern void native_ufs_set_screen_off(uint32_t off);
++__attribute__((weak)) void
++native_ufs_set_screen_off(uint32_t off)
++{
++	(void)off;
++}
+ 
+ static volatile uint32_t elden_scmi_lock;
+ static volatile uint32_t *elden_tsens0, *elden_tsens1, *elden_tsens2, *elden_tsens3;
+@@ -1010,11 +1040,49 @@ elden_work_interval_notify(perfcontrol_state_t state __unused, perfcontrol_work_
+ 	const uint64_t now_ms = elden_cpugov_now_ms();
+ 	__atomic_store_n(&elden_cpugov_wi_until_ms, now_ms + 120ull, __ATOMIC_RELEASE);
+ 	const uint64_t last_wake = __atomic_load_n(&elden_cpugov_wi_last_wake_ms, __ATOMIC_RELAXED);
+-	if (now_ms >= last_wake + 20ull || elden_cpugov.rec_mask != 0xFFu) {
++	if (now_ms >= last_wake + 4ull || elden_cpugov.rec_mask != 0xFFu) {
+ 		__atomic_store_n(&elden_cpugov_wi_last_wake_ms, now_ms, __ATOMIC_RELAXED);
+ 		thread_wakeup((event_t)(uintptr_t)&elden_cpugov);
+ 	}
+ }
++
++#if CONFIG_SCHED_EDGE && __AMP__
++static void
++elden_perfctl_tg_init(thread_group_data_t tg_data)
++{
++	if (!tg_data || !tg_data->thread_group_data) {
++		return;
++	}
++	const ml_topology_info_t *topo = ml_get_topology_info();
++	if (!topo || topo->num_clusters < 2) {
++		return;
++	}
++	const pset_id_t e_pset = cluster_id_to_pset_id[0];
++	const pset_id_t p_pset = cluster_id_to_pset_id[1];
++	if (e_pset == PSET_ID_INVALID || p_pset == PSET_ID_INVALID ||
++	    e_pset >= MAX_PSETS || p_pset >= MAX_PSETS ||
++	    pset_array[e_pset] == NULL || pset_array[p_pset] == NULL ||
++	    pset_array[p_pset]->cpu_set_count == 0) {
++		return;
++	}
++	uint32_t overrides[PERFCONTROL_CLASS_MAX];
++	for (uint32_t i = 0; i < PERFCONTROL_CLASS_MAX; i++) {
++		overrides[i] = SCHED_PERFCONTROL_PREFERRED_CLUSTER_OVERRIDE_NONE;
++	}
++	const bool eff_only = (tg_data->thread_group_flags & THREAD_GROUP_FLAGS_EFFICIENT) != 0 ||
++	    tg_data->thread_group_id == THREAD_GROUP_BACKGROUND ||
++	    tg_data->thread_group_id == THREAD_GROUP_VM ||
++	    tg_data->thread_group_id == THREAD_GROUP_IO_STORAGE;
++	if (!eff_only) {
++		overrides[PERFCONTROL_CLASS_ABOVEUI] = 1u;
++		overrides[PERFCONTROL_CLASS_UI] = 1u;
++		overrides[PERFCONTROL_CLASS_USER_INITIATED] = 1u;
++	}
++	sched_perfcontrol_thread_group_preferred_clusters_set(
++	    tg_data->thread_group_data, 0u, overrides,
++	    (sched_perfcontrol_preferred_cluster_options_t)0);
++}
++#endif
+ void
+ elden_cpugov_wake_kick(void)
+ {
+@@ -1118,10 +1186,17 @@ elden_cpugov_thread(void *arg, wait_result_t wr __unused)
+ 		static struct sched_perfcontrol_callbacks elden_perfctl_cb = {
+ 			.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_10,
+ 			.work_interval_notify = elden_work_interval_notify,
++#if CONFIG_SCHED_EDGE && __AMP__
++			.thread_group_init = elden_perfctl_tg_init,
++			.thread_group_flags_update = elden_perfctl_tg_init,
++#endif
+ 			.csw = elden_perfctl_csw,
+ 		};
+ 		sched_perfcontrol_register_callbacks(&elden_perfctl_cb, 0);
+ 	}
++	if (native_ufs_set_screen_off != NULL) {
++		native_ufs_set_screen_off(adreno830_screen_off() != 0u ? 1u : 0u);
++	}
+ 	elden_cpugov.mode = mode;
+ 	elden_cpugov.started = 1;
+ 	elden_cpugov_log("started");
+@@ -1150,6 +1225,9 @@ elden_cpugov_thread(void *arg, wait_result_t wr __unused)
+ 		if (wake_kick || (prev_scr_off && !cur_scr_off)) {
+ 			touch_until = (touch_until > now + 500ull) ? touch_until : (now + 500ull);
+ 		}
++		if (cur_scr_off != prev_scr_off && native_ufs_set_screen_off != NULL) {
++			native_ufs_set_screen_off(cur_scr_off ? 1u : 0u);
++		}
+ 		prev_scr_off = cur_scr_off;
+ 		const uint32_t cur_touch = __atomic_load_n(&pagani_input_touch_events, __ATOMIC_RELAXED);
+ 		if (cur_touch != seen_touch) {
+@@ -1413,13 +1491,14 @@ elden_cpugov_thread(void *arg, wait_result_t wr __unused)
+ 
+ 		const uint64_t wi_until = cur_scr_off ? 0ull : __atomic_load_n(&elden_cpugov_wi_until_ms, __ATOMIC_ACQUIRE);
+ 		if (turbo_mode) {
+-			const bool need_prime = !elden_cpugov.emerg && ((now < boot_until) ||
++			const bool prime_hot_park = elden_cpugov.emerg || (elden_cpugov.cpu1_deci >= 820);
++			const bool need_prime = !prime_hot_park && ((now < boot_until) ||
+ 			    (!cur_scr_off && (input_boost || now < flip_until || now < wi_until || now < high0_until ||
+ 			        now < load0_until || now < act1_until || now < high1_until || now < load1_until ||
+ 			        max_pct0 >= 40u || b0 >= 2u || b1 >= 1u)) ||
+ 			    (cur_scr_off && (b0_heavy >= 2u || b1 >= 1u)));
+ 			uint32_t want_rec = cur_rec;
+-			if (elden_cpugov.emerg) {
++			if (prime_hot_park) {
+ 				want_rec = 0x3Fu;
+ 			} else if (need_prime) {
+ 				prime_idle_since = 0ull;
+@@ -1429,13 +1508,18 @@ elden_cpugov_thread(void *arg, wait_result_t wr __unused)
+ 					prime_idle_since = now;
+ 				}
+ 				if (now >= prime_idle_since + 1200ull) {
+-					want_rec = 0x3Fu;
++					/* Wave 1 smoothness: keep >=1 Prime core (cpu6, mask 0x7F) warm & online while
++					 * screen is ON so touch onset has 0 ms Prime unpark latency; park both Prime
++					 * cores (0x3F) ONLY when screen is OFF or Prime hits thermal emergency (>=82 C). */
++					want_rec = cur_scr_off ? 0x3Fu : 0x7Fu;
++				} else if (!cur_scr_off && cur_rec == 0x3Fu) {
++					want_rec = 0x7Fu;
+ 				}
+ 			}
+ 			if (want_rec != cur_rec) {
+-				/* Pre-warm Prime (NCC1 >= 2842 MHz) BEFORE unparking so XNU SMP never dispatches
++				/* Pre-warm Prime (NCC1 >= 2842 MHz) BEFORE unparking so XNU SMP/Edge never dispatches
+ 				 * UI/Spotlight/app-launch threads onto a 1017 MHz core. */
+-				if (want_rec == 0xFFu && !cur_scr_off && elden_cpugov.cur[1] < 8u && cap1 >= 4u) {
++				if (want_rec > cur_rec && !cur_scr_off && elden_cpugov.cur[1] < 8u && cap1 >= 4u) {
+ 					const uint32_t pre1 = (8u <= cap1) ? 8u : cap1;
+ 					if (elden_scmi_lock_take(5)) {
+ 						bool b = false;
+@@ -2325,9 +2409,11 @@ struct elden_irq_spike {
+ 	uint32_t  cpu;
+ 	uint32_t  flags;
+ };
++#if SCHED_HYGIENE_DEBUG
+ extern struct elden_irq_cpu_stat elden_irq_stats[8] __attribute__((weak_import));
+ extern struct elden_irq_spike elden_irq_spikes[16] __attribute__((weak_import));
+ extern volatile uint32_t elden_irq_spike_total __attribute__((weak_import));
++#endif
+ extern unsigned armcpu_stats_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
+ extern void elden_iris_pm_command(const char *args) __attribute__((weak_import));
+ extern void elden_wifi_pm_command(const char *args) __attribute__((weak_import));
+@@ -2666,6 +2752,7 @@ elden_irqstat_command(void)
+ {
+ 	const uint64_t f = freq ? freq : 19200000ull;
+ 	if (!strcmp(elden_irqstat_args, "reset")) {
++#if SCHED_HYGIENE_DEBUG
+ 		if (&elden_irq_stats[0] != NULL) {
+ 			memset(elden_irq_stats, 0, sizeof(struct elden_irq_cpu_stat) * 8u);
+ 		}
+@@ -2675,14 +2762,21 @@ elden_irqstat_command(void)
+ 		if (&elden_irq_spike_total != NULL) {
+ 			__atomic_store_n(&elden_irq_spike_total, 0u, __ATOMIC_RELEASE);
+ 		}
++#endif
+ 		printf("ELDEN-IRQSTAT: reset OK\n");
+ 		return;
+ 	}
++#if SCHED_HYGIENE_DEBUG
+ 	const uint64_t lim = os_atomic_load(&interrupt_masked_timeout, relaxed);
++	const uint32_t spikes_total = (&elden_irq_spike_total != NULL) ? __atomic_load_n(&elden_irq_spike_total, __ATOMIC_RELAXED) : 0u;
++#else
++	const uint64_t lim = 0ull;
++	const uint32_t spikes_total = 0u;
++#endif
+ 	printf("ELDEN-IRQSTAT: timeout=%llu ticks (%llu us) putc_irqoff_skip=%u spikes_total=%u\n",
+ 	    (unsigned long long)lim, (unsigned long long)(lim * 1000000ull / f),
+ 	    __atomic_load_n(&elden_putc_irqoff_skipped, __ATOMIC_RELAXED),
+-	    (&elden_irq_spike_total != NULL) ? __atomic_load_n(&elden_irq_spike_total, __ATOMIC_RELAXED) : 0u);
++	    spikes_total);
+ 	if (armcpu_stats_row) {
+ 		char row[256];
+ 		for (unsigned idx = 0; idx < 20u; idx++) {
+@@ -2692,6 +2786,7 @@ elden_irqstat_command(void)
+ 			printf("ELDEN-IRQSTAT: %s\n", row);
+ 		}
+ 	}
++#if SCHED_HYGIENE_DEBUG
+ 	if (&elden_irq_stats[0] != NULL) {
+ 		for (unsigned c = 0; c < 8u; c++) {
+ 			const struct elden_irq_cpu_stat s = elden_irq_stats[c];
+@@ -2716,6 +2811,7 @@ elden_irqstat_command(void)
+ 			    (unsigned long long)sp.pc1, (unsigned long long)sp.pc2, (unsigned long long)sp.pc3);
+ 		}
+ 	}
++#endif
+ 	printf("ELDEN-IRQSTAT: end\n");
+ }
+ 
+@@ -3368,6 +3464,7 @@ elden_usb_panic(unsigned site, unsigned long ra)
+ 			    (unsigned long long)n->mpidr, ml_get_cpu_number((uint32_t)n->mpidr), (unsigned long long)(n->when - notes[0].when),
+ 			    (unsigned long long)n->caller, (unsigned long long)n->opts, n->dbgcpu, n->text);
+ 		}
++#if SCHED_HYGIENE_DEBUG
+ 		if (&elden_irq_stats[0] != NULL) {
+ 			const uint64_t f = freq ? freq : 19200000ull;
+ 			PLINE("ELDEN PANIC IRQSTAT putc_skip=%u spikes=%u\r\n",
+@@ -3389,6 +3486,7 @@ elden_usb_panic(unsigned site, unsigned long ra)
+ 				    sp.flags & 0xffu, sp.flags >> 8, (unsigned long long)sp.pc1, (unsigned long long)sp.pc2, (unsigned long long)sp.pc3);
+ 			}
+ 		}
++#endif
+ 		if (debug_buf_base && e > p) {
+ 			if (e - p > 32768) {
+ 				p = e - 32768;
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 24c713d..1f8bf50 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1235,6 +1235,12 @@ ml_parse_cpu_topology(void)
+ 			cpu->cluster_type = CLUSTER_TYPE_M;
+ 		} else if (cluster_type == 'P') {
+ 			cpu->cluster_type = CLUSTER_TYPE_P;
++#if defined(BCM2837) && __AMP__
++		} else if (cluster_type == 0) {
++			/* SM8750P (elden): Aff2==0 (cpu0..5, Oryon-M) -> E/default cluster 0,
++			 * Aff2!=0 (cpu6..7, Oryon-L Prime) -> P cluster 1. */
++			cpu->cluster_type = (cpu->phys_id & MPIDR_AFF2_MASK) ? CLUSTER_TYPE_P : CLUSTER_TYPE_E;
++#endif
+ 		}
+ 
+ 		if (ml_readprop(child, "cluster-power-down", 0)) {
+diff --git a/osfmk/ipc/ipc_port.h b/osfmk/ipc/ipc_port.h
+index b4293ab..6aef0aa 100644
+--- a/osfmk/ipc/ipc_port.h
++++ b/osfmk/ipc/ipc_port.h
+@@ -200,11 +200,11 @@ struct ipc_port {
+ 	uint32_t                        ip_made_pid;    /* for debugging */
+ #endif  /* MACH_ASSERT */
+ };
+-#if DEVELOPMENT || DEBUG
++#if MACH_ASSERT
+ xnu_static_assert_struct_size(struct ipc_port, 160);
+-#else /* DEVELOPMENT || DEBUG */
++#else /* MACH_ASSERT */
+ xnu_static_assert_struct_size(struct ipc_port, 144);
+-#endif /* DEVELOPMENT || DEBUG */
++#endif /* MACH_ASSERT */
+ 
+ 
+ static inline bool
+diff --git a/osfmk/kern/lock_mtx.c b/osfmk/kern/lock_mtx.c
+index c8e0d1a..a58ca43 100644
+--- a/osfmk/kern/lock_mtx.c
++++ b/osfmk/kern/lock_mtx.c
+@@ -175,7 +175,7 @@ __lck_mtx_lock_is_sleepable_panic(lck_mtx_t *lck)
+ 	panic("Mutex %p is held as a full-mutex (spin-always lock attempted)", lck);
+ }
+ 
+-#if DEVELOPMENT || DEBUG
++#if MACH_ASSERT
+ __abortlike
+ static void
+ __lck_mtx_preemption_disabled_panic(lck_mtx_t *lck, int expected)
+diff --git a/osfmk/kern/lock_ticket.c b/osfmk/kern/lock_ticket.c
+index 067f5e3..ee0c02a 100644
+--- a/osfmk/kern/lock_ticket.c
++++ b/osfmk/kern/lock_ticket.c
+@@ -180,7 +180,7 @@ lck_ticket_verify(lck_ticket_t *tlock)
+ 	}
+ }
+ 
+-#if DEVELOPMENT || DEBUG
++#if MACH_ASSERT
+ #define HW_LCK_TICKET_VERIFY(lck)      hw_lck_ticket_verify(lck)
+ #define LCK_TICKET_VERIFY(lck)         lck_ticket_verify(lck)
+ #define LCK_TICKET_UNLOCK_VERIFY(l)    ({ \
+@@ -192,7 +192,7 @@ lck_ticket_verify(lck_ticket_t *tlock)
+ #define HW_LCK_TICKET_VERIFY(lck)      ((void)0)
+ #define LCK_TICKET_VERIFY(lck)         ((void)0)
+ #define LCK_TICKET_UNLOCK_VERIFY(l)    ((void)0)
+-#endif /* DEVELOPMENT || DEBUG */
++#endif /* MACH_ASSERT */
+ 
+ MARK_AS_HIBERNATE_TEXT void
+ hw_lck_ticket_init(hw_lck_ticket_t *lck, lck_grp_t *grp)
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+index 768efa7..106b43d 100644
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1379,6 +1379,10 @@ sched_clutch_bucket_init(
+ 	queue_init(&clutch_bucket->scb_thread_timeshare_queue);
+ }
+ 
++#if CONFIG_SCHED_EDGE
++static cpumap_t sched_edge_p_core_map;
++#endif /* CONFIG_SCHED_EDGE */
++
+ /*
+  * sched_clutch_bucket_group_init()
+  *
+@@ -1401,7 +1405,19 @@ sched_clutch_bucket_group_init(
+ 
+ 	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
+ 	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
+-	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_boot_pset->pset_id, relaxed);
++	pset_id_t default_pset = sched_boot_pset->pset_id;
++#if CONFIG_SCHED_EDGE && __AMP__ && defined(BCM2837)
++	/* Without AppleCLPC, route latency-critical / interactive buckets to the P cluster
++	 * (Prime cpu6..7) once all clusters are initialized, while keeping DF/UT/BG on E (cpu0..5). */
++	if (os_atomic_load(&sched_edge_p_core_map, relaxed) != 0ULL &&
++	    (bucket == TH_BUCKET_FIXPRI || bucket == TH_BUCKET_SHARE_FG || bucket == TH_BUCKET_SHARE_IN)) {
++		pset_node_t p_node = pset_node_for_pset_type(PSET_AMP_P);
++		if (p_node != NULL && p_node->psets != NULL) {
++			default_pset = p_node->psets->pset_id;
++		}
++	}
++#endif
++	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, default_pset, relaxed);
+ 	/*
+ 	 * All thread groups should be initialized to be interactive; this allows the newly launched
+ 	 * thread groups to fairly compete with already running thread groups.
+diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
+index 25245be..e405723 100644
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -4294,6 +4294,7 @@ dtrace_get_thread_inprobe(thread_t thread)
+ 		return 0;
+ 	}
+ }
++#endif /* CONFIG_DTRACE */
+ 
+ vm_offset_t
+ thread_get_kernel_stack(thread_t thread)
+@@ -4370,6 +4371,7 @@ kcov_stksz_set_thread_stack(thread_t thread, vm_offset_t stack)
+ }
+ #endif /* CONFIG_STKSZ */
+ 
++#if CONFIG_DTRACE
+ int64_t
+ dtrace_calc_thread_recent_vtime(thread_t thread)
+ {
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+index 1d861bd..53ab91f 100644
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -10319,6 +10319,7 @@ zone_early_mem_init(vm_size_t size)
+  */
+ static bool any_zone_test_running = FALSE;
+ 
++#if IOTRACKING
+ static uintptr_t *
+ zone_copy_allocations(zone_t z, uintptr_t *elems, zone_pva_t page_index)
+ {
+@@ -10438,6 +10439,7 @@ zone_leaks(const char * zoneName, uint32_t nameLen, leak_site_proc proc)
+ 	kfree_type(vm_offset_t, maxElems, array);
+ 	return KERN_SUCCESS;
+ }
++#endif /* IOTRACKING */
+ 
+ static int
+ zone_ro_basic_test_run(__unused int64_t in, int64_t *out)
+diff --git a/osfmk/kern/zalloc_internal.h b/osfmk/kern/zalloc_internal.h
+index 3f37b4b..73b766d 100644
+--- a/osfmk/kern/zalloc_internal.h
++++ b/osfmk/kern/zalloc_internal.h
+@@ -85,7 +85,7 @@
+ 
+ #if KASAN
+ #define ZALLOC_ENABLE_LOGGING           0
+-#elif DEBUG || DEVELOPMENT
++#elif CONFIG_ZLEAKS && (DEBUG || DEVELOPMENT)
+ #define ZALLOC_ENABLE_LOGGING           1
+ #else
+ #define ZALLOC_ENABLE_LOGGING           0
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index ba9aac3..192485c 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -6,7 +6,7 @@
+ #define _PEXPERT_ARM_BCM2837_H
+ 
+ #define NO_MONITOR 1
+-#define NO_ECORE 1
++#define __ARM_AMP__ 1
+ 
+ #define BCM2837
+ #define ARM_ARCH_TIMER

@@ -132,6 +132,13 @@ public:
     /* The pool's first physical byte (0 without a pool): its pages belong to pooled BOs alone. */
     static uint64_t poolPhysical();
     static bool poolWriteCombined();
+    /* Wave 2 async pool pre-zeroing: claims up to max_bytes of dirty free extents under lockFn/unlockFn,
+     * zeroes and barriers them completely outside locks, and marks their clean-bitmap pages ready so
+     * subsequent BoAlloc::finishPooled() returns in O(1) without synchronous bzero. Returns true if a
+     * dirty chunk was processed (caller may loop while true). */
+    static bool prezeroPoolStep(size_t max_bytes,bool skip_clean,void (*lockFn)(void *),void (*unlockFn)(void *),void *cookie);
+    /* Diagnostic counters: [0] pre-zeroed BoAlloc hits, [1] sync-zero BoAlloc misses, [2] bg chunks zeroed, [3] bg pages zeroed. */
+    static void prezeroStats(uint64_t out[4]);
     /* The status page's MEM row (ARCHITECTURE 8.4): pool MiB, pool MiB in use, live imports (task and device). */
     static void usage(uint32_t *pool_mib,uint32_t *used_mib,uint32_t *imports);
     /* The whole pool write-combined once, for good: a pooled BO then takes no page-attribute change on allocation or release.

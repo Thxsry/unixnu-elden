@@ -87,7 +87,25 @@ struct SurfRef {
     uint32_t iosurfaceId;
     uint64_t bufferPtr;
     bool associated;
+    uint32_t pixelFormat = 'BGRA';
+    uint32_t planeCount = 0;
+    uint64_t usage = 0x4u; // RenderTarget
 };
+
+bool isNonDisplaySurface(const SurfRef &s) {
+    const uint32_t f = s.pixelFormat;
+    if (f == '420v' || f == '420f' || f == 'x420' || f == 'x422' || f == 'xf20' ||
+        f == '&8v0' || f == '&8f0' || f == '&xv0' || f == '&xf0' || f == 'sv2f' ||
+        f == 'y420' || f == '2vuy' || f == 'yuvs' || f == '444f' || f == '444v' ||
+        f == '422f' || f == '422v' || f == 'v210')
+        return true;
+    if (s.planeCount >= 2u && f != 0x62336138u)
+        return true;
+    // ShaderWrite (bit 1) without RenderTarget (bit 2)
+    if ((s.usage & 0x2u) && !(s.usage & 0x4u))
+        return true;
+    return false;
+}
 
 bool canPipelineWaitUntilScheduled(bool renderServer,
                                    bool kernelGate,
@@ -102,6 +120,7 @@ bool canPipelineWaitUntilScheduled(bool renderServer,
         return false;
     for (const auto &s : written) {
         if (s.iosurfaceId == 0 || s.bufferPtr == 0 || !s.associated) return false;
+        if (isNonDisplaySurface(s)) return false;
     }
     if (all.size() > 16) {
         std::vector<uint64_t> distinct;
@@ -155,12 +174,12 @@ bool isTiledShadowEligible(const ShadowSurfaceDesc &d, bool noTiledScanout) {
     if (noTiledScanout) return false;
     if (d.rotation != 0 || d.plane != 0) return false;
     if (d.type != 2 || d.samples != 1 || d.levels != 1 || d.arrayLength != 1) return false;
-    if (d.height == 0 || d.width > (UINT64_MAX / d.height) || d.width * d.height < 2000000ull) return false;
+    if (d.height == 0 || d.width > (UINT64_MAX / d.height) || d.width * d.height < 65536ull) return false;
     if ((d.usage & kUsageRenderTarget) == 0) return false;
-    if ((d.usage & (kUsageShaderWrite | kUsagePixelFormatView)) != 0) return false;
+    if ((d.usage & kUsageShaderWrite) != 0) return false;
     if (d.format != kFmtBGRA8Unorm && d.format != kFmtBGRA8Unorm_sRGB &&
         d.format != kFmtRGBA8Unorm && d.format != kFmtRGBA8Unorm_sRGB &&
-        d.format != kFmtBGR10A2Unorm) return false;
+        d.format != kFmtBGR10A2Unorm && d.format != kFmtRGBA16Float) return false;
     return !isYCbCrDestWrapper(d);
 }
 
@@ -311,62 +330,62 @@ int main() {
     for (uint32_t i = 1; i <= 17; ++i) seventeen.push_back({i, 0x1000ull * i, true});
     assert(!canPipelineWaitUntilScheduled(false, true, false, false, false, true, {validSurf}, seventeen));
 
-    // 5. heavySurfaceProducer (<=8.5 ms pipelined, >=2 of 4 >8.5 ms synchronous,
-    //    500 ms idle expiry or 2 consecutive fast frames re-enables pipelining, msaaCapped disables)
+    // 5. heavySurfaceProducer (<=20 ms pipelined so normal 8.5-16.6 ms app frames never stall,
+    //    >=2 of 4 >20 ms synchronous, 500 ms idle expiry or 2 consecutive fast frames re-enables)
     {
         SurfaceSyncPolicy::ProducerWindow win{};
         // Fresh process: pipelined.
         assert(!win.isHeavy(100000));
-        // Light/normal <= 8.5 ms frames stay pipelined (including exact 8500 us boundary).
-        win.record(100000, 4000);
-        win.record(116000, 7500);
-        win.record(132000, 8500);
-        win.record(148000, 8500);
+        // Normal 8.5-16.6 ms app frames AND exact 20000 us boundary stay pipelined!
+        win.record(100000, 8600);
+        win.record(116000, 12500);
+        win.record(132000, 16600);
+        win.record(148000, 20000);
         assert(!win.isHeavy(150000));
         assert(canPipelineWaitUntilScheduled(false, true, false, false, win.isHeavy(150000), true, {validSurf}, {validSurf}));
-        // Single > 8.5 ms spike stays pipelined (1 of 4).
-        win.record(164000, 11500);
+        // Single > 20 ms spike stays pipelined (1 of 4).
+        win.record(164000, 25000);
         assert(!win.isHeavy(166000));
-        // Second > 8.5 ms sample within 500 ms (2 of 4) switches to synchronous _surfaceReady!
-        win.record(180000, 8501);
+        // Second > 20 ms sample within 500 ms (2 of 4) switches to synchronous _surfaceReady!
+        win.record(180000, 20001);
         assert(win.isHeavy(182000));
         assert(!canPipelineWaitUntilScheduled(false, true, false, false, win.isHeavy(182000), true, {validSurf}, {validSurf}));
-        // Fill all 4 slots with heavy frames (13.7 ms).
-        win.record(196000, 13700);
-        win.record(212000, 13700);
+        // Fill all 4 slots with heavy frames (26 ms).
+        win.record(196000, 26000);
+        win.record(212000, 26000);
         assert(win.isHeavy(220000));
         // 1 fast frame does not prematurely re-enable pipelining.
-        win.record(228000, 4000);
+        win.record(228000, 12000);
         assert(win.isHeavy(230000));
-        // 2 consecutive fast frames (<= 8.5 ms) re-enable pipelining immediately!
-        win.record(244000, 8500);
+        // 2 consecutive fast frames (<= 20 ms) re-enable pipelining immediately!
+        win.record(244000, 20000);
         assert(!win.isHeavy(246000));
         assert(canPipelineWaitUntilScheduled(false, true, false, false, win.isHeavy(246000), true, {validSurf}, {validSurf}));
         // Even while !heavyProducer, an msaaCapped pass disables pipelining.
         assert(!canPipelineWaitUntilScheduled(false, true, false, true, win.isHeavy(246000), true, {validSurf}, {validSurf}));
         // Back to heavy (2 recent heavy samples).
-        win.record(300000, 13700);
-        win.record(320000, 13700);
+        win.record(300000, 26000);
+        win.record(320000, 26000);
         assert(win.isHeavy(300000 + 499999));
         // 500 ms expiry of older sample and 500 ms idle expiry re-enable pipelining!
         assert(!win.isHeavy(300000 + 500000));
         assert(!win.isHeavy(320000 + 500000));
         assert(canPipelineWaitUntilScheduled(false, true, false, false, win.isHeavy(820000), true, {validSurf}, {validSurf}));
         // On resume after 500 ms idle, 1 heavy sample stays pipelined; 2nd triggers sync again.
-        win.record(830000, 13700);
+        win.record(830000, 26000);
         assert(!win.isHeavy(831000));
-        win.record(850000, 13700);
+        win.record(850000, 26000);
         assert(win.isHeavy(851000));
         // Per-sample 500 ms expiry while active: old heavy sample (>500 ms) does not combine with 1 fresh heavy sample.
         SurfaceSyncPolicy::ProducerWindow win2{};
-        win2.record(100000, 13700);
-        win2.record(350000, 4000);
-        win2.record(550000, 4000);
-        win2.record(650000, 13700); // t=100000 is 550 ms old -> expired!
+        win2.record(100000, 26000);
+        win2.record(350000, 10000);
+        win2.record(550000, 10000);
+        win2.record(650000, 26000); // t=100000 is 550 ms old -> expired!
         assert(!win2.isHeavy(651000));
     }
 
-    // 6. Track 2A: TILED+UBWC shadow eligibility (backboardd + MercuryPosterExtens + rotation safety)
+    // 6. Track 2A + R39 Wave 1: Widened TILED+UBWC shadow eligibility (>=256x256, PixelFormatView, RGBA16Float)
     {
         // backboardd unrotated 1904x3040 BGRA8 scanout (u=5, fb=1)
         const ShadowSurfaceDesc bbScanout = {2, kFmtBGRA8Unorm, 1904, 3040, 1, 1, 1,
@@ -374,7 +393,7 @@ int main() {
         assert(isTiledShadowEligible(bbScanout, false));
         assert(!isTiledShadowEligible(bbScanout, true)); // NATIVE_METAL_NO_TILED_SCANOUT disables
 
-        // MercuryPosterExtens unrotated 1904x3040 BGRA8 / BGRA8_sRGB (both fb=0 and fb=1, u=4 and u=5)
+        // MercuryPosterExtens / apps: unrotated BGRA8, BGRA8_sRGB, RGBA8, RGBA8_sRGB, BGR10A2, RGBA16Float, PixelFormatView, >= 64 Kpx
         ShadowSurfaceDesc mercuryFb0 = bbScanout;
         mercuryFb0.framebufferOnly = 0;
         assert(isTiledShadowEligible(mercuryFb0, false));
@@ -388,6 +407,12 @@ int main() {
         assert(isTiledShadowEligible(mercuryFb0, false));
         mercuryFb0.format = kFmtBGR10A2Unorm;
         assert(isTiledShadowEligible(mercuryFb0, false));
+        mercuryFb0.format = kFmtRGBA16Float;
+        assert(isTiledShadowEligible(mercuryFb0, false)); // FP16 UBWC enabled on A830
+        mercuryFb0.usage = kUsageRenderTarget | kUsageShaderRead | kUsagePixelFormatView;
+        assert(isTiledShadowEligible(mercuryFb0, false)); // PixelFormatView enabled (mutable UBWC)
+        mercuryFb0.width = 256; mercuryFb0.height = 256;
+        assert(isTiledShadowEligible(mercuryFb0, false)); // Exact 65536 px (256x256) threshold
 
         // CRITICAL: rotation != 0 MUST stay strictly on metal2vulkan's _externalStanding (prevents Landscape clock clip)
         for (uint64_t rot : {1ull, 2ull, 3ull, 4ull}) {
@@ -400,16 +425,12 @@ int main() {
         ShadowSurfaceDesc bad = bbScanout;
         bad.usage = kUsageRenderTarget | kUsageShaderRead | kUsageShaderWrite;
         assert(!isTiledShadowEligible(bad, false)); // ShaderWrite forbidden (compute read-only invariant)
-        bad.usage = kUsageRenderTarget | kUsageShaderRead | kUsagePixelFormatView;
-        assert(!isTiledShadowEligible(bad, false)); // PixelFormatView forbidden
         bad.usage = kUsageShaderRead;
         assert(!isTiledShadowEligible(bad, false)); // Must have RenderTarget
         bad = bbScanout; bad.format = kFmtYCbCr420;
         assert(!isTiledShadowEligible(bad, false)); // YCbCr capture target excluded
-        bad = bbScanout; bad.format = kFmtRGBA16Float;
-        assert(!isTiledShadowEligible(bad, false)); // Unsupported format excluded
-        bad = bbScanout; bad.width = 238; bad.height = 380;
-        assert(!isTiledShadowEligible(bad, false)); // < 2 Mpx thumbnail excluded
+        bad = bbScanout; bad.width = 255; bad.height = 256;
+        assert(!isTiledShadowEligible(bad, false)); // < 64 Kpx (65280 px) excluded
         bad = bbScanout; bad.width = UINT64_MAX; bad.height = 2;
         assert(!isTiledShadowEligible(bad, false)); // overflow safe
         bad = bbScanout; bad.plane = 1;
@@ -473,6 +494,112 @@ int main() {
         assert(evalShadowReclaim(0u, 1000000000ull, 16000000000ull, rsCfg.shadowIdleNs) == ReclaimDecision::Reclaim);
     }
 
-    std::puts("PASS: Track B2 + Track 2A large MSAA cap, heavySurfaceProducer, KMD SubmitSurface, and TILED+UBWC shadow policies");
+    // 9. R39 Wave 1: presentDrawable scheduling vs completion fallback (guaranteed run-once)
+    {
+        auto runPresentModel = [](bool kernelGate, bool kmdSurfaceSync, bool gateDeclined, bool envForceComplete) {
+            bool pending = true;
+            int atSchedule = 0, atFinish = 0;
+            if (kernelGate && kmdSurfaceSync && !gateDeclined && !envForceComplete) {
+                if (pending) { pending = false; ++atSchedule; }
+            }
+            if (pending) { pending = false; ++atFinish; }
+            assert(atSchedule + atFinish == 1);
+            return atSchedule == 1;
+        };
+        assert(runPresentModel(true, true, false, false));   // normal KMD SubmitSurface -> fires on didSchedule
+        assert(!runPresentModel(true, true, false, true));   // ELDEN_PRESENT_ON_COMPLETE=1 -> fires on finish
+        assert(!runPresentModel(true, true, true, false));   // kernelGate declined -> fires on finish
+        assert(!runPresentModel(true, false, false, false)); // no KMD surface sync -> fires on finish
+        assert(!runPresentModel(false, true, false, false)); // no kernelGate -> fires on finish
+    }
+
+    // 10. R39 Wave 1: EncodeBatch inline byte bump arena (16-byte alignment, rollover, reset)
+    {
+        struct BumpArena {
+            struct Chunk { std::vector<uint8_t> bytes; size_t used = 0; };
+            enum : size_t { kAlign = 16, kChunk = 64 };
+            static constexpr size_t rounded(size_t n) { return (n + kAlign - 1) & ~(kAlign - 1); }
+            std::vector<Chunk> chunks;
+            size_t at = 0;
+            const void *copyBytes(const void *src, size_t len) {
+                if (!src || !len) return nullptr;
+                const size_t need = rounded(len);
+                while (at < chunks.size() && chunks[at].used + need > chunks[at].bytes.size()) ++at;
+                if (at == chunks.size()) chunks.push_back({std::vector<uint8_t>(std::max<size_t>(kChunk, need)), 0});
+                uint8_t *dst = chunks[at].bytes.data() + chunks[at].used;
+                chunks[at].used += need;
+                std::memcpy(dst, src, len);
+                return dst;
+            }
+            void reset() { for (auto &c : chunks) c.used = 0; at = 0; }
+        };
+        BumpArena arena;
+        assert(arena.copyBytes(nullptr, 16) == nullptr);
+        const uint8_t a[5] = {1, 2, 3, 4, 5};
+        const uint8_t b[48] = {42};
+        const uint8_t c[80] = {99}; // oversized chunk rollover
+        const void *pa = arena.copyBytes(a, sizeof a);
+        const void *pb = arena.copyBytes(b, sizeof b);
+        const void *pc = arena.copyBytes(c, sizeof c);
+        assert(pa && pb && pc);
+        assert(std::memcmp(pa, a, sizeof a) == 0);
+        assert(std::memcmp(pb, b, sizeof b) == 0);
+        assert(std::memcmp(pc, c, sizeof c) == 0);
+        assert(arena.chunks.size() == 2); // 16 + 48 fits in first 64B chunk; 80B spills to second
+        arena.reset();
+        const void *pa2 = arena.copyBytes(a, sizeof a);
+        assert(pa2 == arena.chunks[0].bytes.data()); // reuses existing chunk with zero realloc
+    }
+
+    // 11. R39 camera/video GPU->CPU safety: planar YCbCr and compute-only surfaces must stay synchronous
+    {
+        SurfRef bgraRt{101u, 0x1000ull, true, 'BGRA', 0u, 0x4u};
+        SurfRef b3a8Rt{102u, 0x2000ull, true, 0x62336138u, 2u, 0x4u};
+        SurfRef yuv420fRt{103u, 0x3000ull, true, '420f', 2u, 0x4u};
+        SurfRef yuv420vRt{104u, 0x4000ull, true, '420v', 2u, 0x4u};
+        SurfRef packedYuv{105u, 0x5000ull, true, '2vuy', 0u, 0x4u};
+        SurfRef multiPlaneOther{106u, 0x6000ull, true, 'p420', 3u, 0x4u};
+        SurfRef computeOnlyBgra{107u, 0x7000ull, true, 'BGRA', 0u, 0x2u};
+        assert(canPipelineWaitUntilScheduled(false, true, false, false, false, true, {bgraRt}, {bgraRt}));
+        assert(canPipelineWaitUntilScheduled(false, true, false, false, false, true, {b3a8Rt}, {b3a8Rt}));
+        assert(!canPipelineWaitUntilScheduled(false, true, false, false, false, true, {yuv420fRt}, {yuv420fRt}));
+        assert(!canPipelineWaitUntilScheduled(false, true, false, false, false, true, {yuv420vRt}, {yuv420vRt}));
+        assert(!canPipelineWaitUntilScheduled(false, true, false, false, false, true, {packedYuv}, {packedYuv}));
+        assert(!canPipelineWaitUntilScheduled(false, true, false, false, false, true, {multiPlaneOther}, {multiPlaneOther}));
+        assert(!canPipelineWaitUntilScheduled(false, true, false, false, false, true, {computeOnlyBgra}, {computeOnlyBgra}));
+    }
+
+    // 12. R39 GLES-on-Metal missing-channel swizzle canonicalization (AppleMetalGLRenderer RG16Float/R*/RG*/RGB1)
+    {
+        auto isNoOpMissingChannelSwizzle = [](uint64_t fmt, uint32_t key) -> bool {
+            switch (fmt) {
+                case 1: return key == 0x05000000u; // A8Unorm -> 000A
+                case 10: case 11: case 12: case 13: case 14:
+                case 20: case 22: case 23: case 24: case 25:
+                case 53: case 54: case 55:
+                    return key == 0x01000002u; // R* -> R001
+                case 30: case 31: case 32: case 33: case 34:
+                case 60: case 62: case 63: case 64: case 65:
+                case 103: case 104: case 105:
+                    return key == 0x01000302u; // RG* -> RG01
+                case 40: case 92: case 93:
+                    return key == 0x01040302u; // 3-channel RGB* -> RGB1
+                default:
+                    return false;
+            }
+        };
+        assert(isNoOpMissingChannelSwizzle(65, 0x01000302u));   // RG16Float RG01 (PowerBlur samplerRecip)
+        assert(isNoOpMissingChannelSwizzle(30, 0x01000302u));   // RG8Unorm RG01
+        assert(isNoOpMissingChannelSwizzle(10, 0x01000002u));   // R8Unorm R001
+        assert(isNoOpMissingChannelSwizzle(25, 0x01000002u));   // R16Float R001
+        assert(isNoOpMissingChannelSwizzle(92, 0x01040302u));   // RG11B10Float RGB1
+        assert(isNoOpMissingChannelSwizzle(1, 0x05000000u));    // A8Unorm 000A
+        assert(!isNoOpMissingChannelSwizzle(70, 0x01040302u));  // RGBA8Unorm RGB1 is NOT a no-op (A exists!)
+        assert(!isNoOpMissingChannelSwizzle(252, 0x01020202u)); // Depth32Float RRR1 is NOT a no-op
+        assert(!isNoOpMissingChannelSwizzle(65, 0x01000203u));  // RG16Float GR01 swaps channels -> NOT a no-op
+        assert(!isNoOpMissingChannelSwizzle(10, 0x01020202u));  // R8Unorm RRR1 (GL_LUMINANCE) -> NOT a no-op
+    }
+
+    std::puts("PASS: Track B2 + Track 2A + R39 Wave 1 Metal frontend policies");
     return 0;
 }

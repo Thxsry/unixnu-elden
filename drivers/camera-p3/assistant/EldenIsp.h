@@ -87,6 +87,10 @@ int elden_isp_output_dims(uint32_t in_w, uint32_t in_h, uint16_t rotation_deg,
 /* Exact sRGB 10-bit linear [0..1023] -> 8-bit sRGB [0..255] LUT lookup. */
 uint8_t elden_isp_srgb_lut_lookup(uint16_t linear10);
 
+/* Extended 11-bit linear [0..2047] (1023 = 1.0) -> 8-bit sRGB with smooth C2 highlight
+ * shoulder roll-off above 0.80 (exact IEC 61966-2-1 sRGB for x <= 0.80). */
+uint8_t elden_isp_srgb_shoulder_lut_lookup(uint16_t linear11);
+
 /* Unpack one MIPI RAW10 line (5 bytes / 4 pixels) and subtract black level + rescale to [0..1023].
  * Uses ARM64 NEON when available; scalar fallback otherwise. */
 int elden_isp_unpack_blc_line_neon(const uint8_t *in_mipi, uint16_t *out_lin10,
@@ -150,6 +154,7 @@ typedef struct {
     double   awb_b;          /* Temporal IIR B gain (alpha = 0.15) */
     bool     awb_initialized;
     double   digital_trim;   /* Gentle [0.90..1.15] trim (1.0 inside AE deadband) */
+    double   zoom_factor;    /* Digital center-crop zoom factor in [1.0..5.0] */
 
     /* Cached horizontal bilinear & LSC tables for zero-overhead per-frame reuse. */
     uint32_t cached_src_w;
@@ -157,6 +162,7 @@ typedef struct {
     uint32_t cached_dst_w;
     uint32_t cached_dst_h;
     bool     cached_flip180;
+    double   cached_zoom;
     uint32_t crop_x;
     uint32_t crop_y;
     uint32_t crop_w;
@@ -206,6 +212,7 @@ EldenRgb10SensorProfile elden_rgb10_sensor_profile(uint32_t sensor_id);
 /* Initialize / reset / destroy packed R10G10B10 ISP state (frees cached resize tables). */
 void elden_rgb10_isp_init(EldenRgb10IspState *st, uint32_t sensor_id);
 void elden_rgb10_isp_reset(EldenRgb10IspState *st);
+void elden_rgb10_isp_set_zoom(EldenRgb10IspState *st, double zoom_factor);
 void elden_rgb10_isp_destroy(EldenRgb10IspState *st);
 
 /* Aspect-preserving center crop + bilinear resize + 0/180 flip + radial LSC + temporal IIR AWB
@@ -227,18 +234,160 @@ int elden_rgb10_isp_to_nv12_scalar(EldenRgb10IspState *st,
                                    uint32_t dst_w, uint32_t dst_h,
                                    bool compute_cdaf, EldenRgb10FrameMetrics *metrics_out);
 
+/* High-resolution still capture ISP path: identical zoom/crop/flip/LSC/AWB/CCM/sRGB pipeline -> RGBA8888.
+ * Preserves converged AWB/trim when st->awb_initialized is already true; runs AWB otherwise. */
+int elden_rgb10_isp_to_rgba_neon(EldenRgb10IspState *st,
+                                 const uint32_t *src_rgb10, uint32_t src_w, uint32_t src_h,
+                                 uint16_t black_level, bool flip180,
+                                 uint8_t *rgba_out, size_t rgba_stride,
+                                 uint32_t dst_w, uint32_t dst_h);
+
+int elden_rgb10_isp_to_rgba_scalar(EldenRgb10IspState *st,
+                                   const uint32_t *src_rgb10, uint32_t src_w, uint32_t src_h,
+                                   uint16_t black_level, bool flip180,
+                                   uint8_t *rgba_out, size_t rgba_stride,
+                                   uint32_t dst_w, uint32_t dst_h);
+
+/* Compute aspect-preserving center crop + digital zoom rectangle (shared by NEON & Metal ISP). */
+void elden_rgb10_compute_crop(uint32_t src_w, uint32_t src_h,
+                              uint32_t dst_w, uint32_t dst_h,
+                              double zoom_factor,
+                              uint32_t *crop_x_out, uint32_t *crop_y_out,
+                              uint32_t *crop_w_out, uint32_t *crop_h_out);
+
+/* Stride-4 damped Grey-World AWB + gentle [0.90..1.15] trim update (shared by NEON & Metal ISP). */
+void elden_rgb10_update_awb_and_trim(EldenRgb10IspState *st,
+                                     const uint32_t *src_rgb10, uint32_t src_w, uint32_t src_h,
+                                     uint16_t black_level, uint32_t *samples_out);
+
 /* Compute Tenengrad/Sobel focus sharpness & mean luma over center 36%x44% ROI of an NV12 Y plane. */
 uint64_t elden_isp_cdaf_roi_sharpness(const uint8_t *nv12_y, size_t y_stride,
                                       uint32_t width, uint32_t height,
                                       uint8_t *roi_luma_out);
 
-/* CDAF coarse-to-fine hill-climb controller (step 64 -> 16 -> 4, bounds [64..960],
- * auto-retrigger on >18% sharpness or luma delta persisting for 6 consecutive frames).
- * Returns true and writes *next_dac_out when the lens actuator should move. */
+/* Legacy CDAF coarse-to-fine hill-climb controller (kept for test_isp_c2 compatibility). */
 void elden_cdaf_init(EldenCdafState *af, uint16_t init_dac);
 void elden_cdaf_trigger(EldenCdafState *af);
 bool elden_cdaf_step(EldenCdafState *af, uint64_t sharpness, uint8_t roi_luma,
                      uint16_t *next_dac_out);
+
+/* ==================== Phase C3: Deterministic Bounded Global-Sweep CDAF V2 ==================== */
+
+#define ELDEN_CDAF_V2_MIN_DAC             240u
+#define ELDEN_CDAF_V2_MAX_DAC             848u
+#define ELDEN_CDAF_V2_COARSE_MIN_DAC      256u
+#define ELDEN_CDAF_V2_COARSE_MAX_DAC      832u
+#define ELDEN_CDAF_V2_COARSE_STEP          64u
+#define ELDEN_CDAF_V2_COARSE_POINTS        10u /* 256, 320, 384, 448, 512, 576, 640, 704, 768, 832 */
+#define ELDEN_CDAF_V2_FINE_HALF_SPAN       48u
+#define ELDEN_CDAF_V2_FINE_STEP            16u
+#define ELDEN_CDAF_V2_FINE_MAX_POINTS       7u /* peak -48..+48 step 16 */
+#define ELDEN_CDAF_V2_HYPERFOCAL_DAC      496u /* Proven razor-sharp 1.5-3m sweet spot (~460-512) */
+#define ELDEN_CDAF_V2_SETTLE_FRAMES         3u /* >= 3 frames after VCM sysctl ack */
+#define ELDEN_CDAF_V2_AE_MIN_FRAMES         5u
+#define ELDEN_CDAF_V2_AE_MAX_WAIT          24u
+#define ELDEN_CDAF_V2_AE_TARGET_MEAN      260u /* Kernel AE target center (EldenCamIfeRdi.c) */
+#define ELDEN_CDAF_V2_AE_TOL_PCT           20u /* [208..312] */
+#define ELDEN_CDAF_V2_FLAT_RATIO_PCT      115u /* peak/min < 1.15 => flat scene hyperfocal lock */
+#define ELDEN_CDAF_V2_MIN_PEAK_SCORE       80ULL
+#define ELDEN_CDAF_V2_RETRIGGER_DROP_PCT   25u
+#define ELDEN_CDAF_V2_RETRIGGER_JUMP_PCT   45u
+#define ELDEN_CDAF_V2_RETRIGGER_LUMA_PCT   22u
+#define ELDEN_CDAF_V2_RETRIGGER_FRAMES     15u
+#define ELDEN_CDAF_V2_LOCK_COOLDOWN        45u
+
+typedef struct {
+    uint64_t norm_score;    /* Brightness-normalized, deadband-filtered Tenengrad energy */
+    uint64_t raw_sharpness; /* Unnormalized deadband-filtered Tenengrad energy */
+    uint8_t  roi_luma;      /* Mean Y in central 40%x40% ROI */
+    uint8_t  roi_stddev;    /* Stddev of Y in central 40%x40% ROI */
+    uint16_t noise_thresh;  /* Effective gradient deadband applied */
+} EldenCdafRoiMetrics;
+
+enum EldenCdafV2Phase {
+    EldenCdafV2WaitAe = 0,
+    EldenCdafV2CoarseSweep,
+    EldenCdafV2FineSweep,
+    EldenCdafV2Locked,
+};
+
+enum EldenCdafV2LockReason {
+    EldenCdafV2LockNone = 0,
+    EldenCdafV2LockOpticalPeak,
+    EldenCdafV2LockHyperfocalFallback,
+};
+
+typedef struct {
+    uint32_t frame_seq;       /* Current sensor frame sequence (hdr->seq) */
+    uint16_t bayer_mean;      /* Kernel AE weighted/bayer 10-bit mean (target ~260) */
+    uint32_t exp_lines;       /* Active sensor exposure lines */
+    uint32_t gain_code;       /* Active sensor gain code (S5KJNS: 32 = 1x) */
+    uint32_t focus_ack_seq;   /* Latest frame_seq when last focus:<dac> sysctl completed */
+    bool     focus_in_flight; /* True while focus:<dac> sysctl is still running async */
+} EldenCdafV2FrameCtx;
+
+typedef struct {
+    enum EldenCdafV2Phase phase;
+    enum EldenCdafV2LockReason lock_reason;
+    uint16_t cur_dac;
+    uint16_t target_dac;
+    uint16_t locked_dac;
+
+    /* AE stability tracking */
+    uint32_t stream_frames;
+    uint32_t ae_wait_frames;
+    uint32_t ae_stable_streak;
+    uint16_t prev_bayer_mean;
+    uint32_t prev_exp_lines;
+    uint32_t prev_gain_code;
+    bool     has_prev_ae;
+
+    /* Pipeline settle tracking */
+    uint32_t settle_frames;
+    bool     waiting_settle;
+
+    /* Bounded global coarse sweep table */
+    uint16_t coarse_dacs[ELDEN_CDAF_V2_COARSE_POINTS];
+    uint64_t coarse_scores[ELDEN_CDAF_V2_COARSE_POINTS];
+    uint32_t coarse_idx;
+    uint32_t coarse_peak_idx;
+    uint64_t coarse_peak_score;
+    uint64_t coarse_min_score;
+
+    /* Fine sweep around coarse peak + parabolic interpolation */
+    uint16_t fine_dacs[ELDEN_CDAF_V2_FINE_MAX_POINTS];
+    uint64_t fine_scores[ELDEN_CDAF_V2_FINE_MAX_POINTS];
+    uint32_t fine_count;
+    uint32_t fine_idx;
+    uint32_t fine_peak_idx;
+    uint64_t fine_peak_score;
+
+    /* Lock state & scene-change hysteresis */
+    bool     lock_baseline_valid;
+    uint64_t locked_score;
+    uint8_t  locked_luma;
+    uint32_t lock_cooldown;
+    uint32_t change_streak;
+    uint32_t sweeps_completed;
+    uint32_t moves_issued;
+} EldenCdafV2State;
+
+/* Brightness-normalized, gain-deadband Tenengrad metric over central 40%x40% ROI. */
+void elden_isp_cdaf_roi_metrics(const uint8_t *nv12_y, size_t y_stride,
+                                uint32_t width, uint32_t height,
+                                uint32_t gain_code,
+                                EldenCdafRoiMetrics *out);
+
+void elden_cdaf_v2_init(EldenCdafV2State *af, uint16_t init_dac);
+void elden_cdaf_v2_trigger(EldenCdafV2State *af);
+/* Step CDAF V2 on each frame. Returns true and writes *next_dac_out when VCM should move.
+ * Writes optional short transition event string (e.g., "ae_settled", "coarse_peak",
+ * "locked_peak", "locked_hyperfocal", "retrigger") into event_out when a phase changes. */
+bool elden_cdaf_v2_step(EldenCdafV2State *af,
+                        const EldenCdafRoiMetrics *roi,
+                        const EldenCdafV2FrameCtx *ctx,
+                        uint16_t *next_dac_out,
+                        const char **event_out);
 
 #ifdef __cplusplus
 }

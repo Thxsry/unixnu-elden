@@ -7,6 +7,7 @@
 #include "EldenBtHost24B156.h"
 #include "BtBridge.h"
 #include "BtTlv.h"
+#include "UartBackend.h"
 
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
@@ -14,6 +15,7 @@
 #include <IOKit/IOService.h>
 #include <libkern/c++/OSData.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
@@ -54,10 +56,18 @@ struct HostState {
     int               clientPid;
     uint64_t          clientUid;
     uint32_t          clientUnit;
-    uint32_t          kick;
     uint32_t          room;
     uint32_t          stopReq;
     uint32_t          withdrawing;
+    volatile uint32_t wakeToken;
+    volatile uint32_t workerWaiting;
+    volatile uint32_t workerActive;
+    volatile uint32_t sleepReq;      /* 0=none, 1=suspend, 2=resume */
+    volatile uint32_t sleepState;    /* 0=awake, 1=suspended */
+    volatile uint32_t sleepBusy;     /* serializes concurrent elden_bt_system_sleep callers */
+    volatile int32_t  sleepRc;
+    uint8_t           rxIrqAttached;
+    uint8_t           clkGated;
     /* Atomic seqlock-protected bootstrap status (zero static BSS). */
     uint32_t          seq;
     EldenBtBootStatus boot;
@@ -122,11 +132,63 @@ static int clientPutCb(void *p, uint32_t unit, const uint8_t *data, uint32_t byt
     return !e ? 0 : (e == ENOBUFS || e == ENOMEM) ? 1 : -1;
 }
 
+static void wakeWorker(HostState *h)
+{
+    __atomic_store_n(&h->wakeToken, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&h->workerWaiting, __ATOMIC_SEQ_CST))
+        thread_wakeup((event_t)&h->wakeToken);
+}
+
+static void rxWakeCb(void *p)
+{
+    if (p) wakeWorker(static_cast<HostState *>(p));
+}
+
+static void waitWorker(HostState *h, unsigned ms, bool armRxIrq)
+{
+    if (!ms) return;
+    if (__atomic_exchange_n(&h->wakeToken, 0u, __ATOMIC_SEQ_CST)) return;
+    if (__atomic_load_n(&h->stopReq, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&h->sleepReq, __ATOMIC_ACQUIRE))
+        return;
+
+    /* Safety (verified against TB322FC android-fdt.dtb qupv3_se14_4uart @ 0x898000):
+     * UART14 has no separate GPIO host-wake pin (only GIC SPI 461 + GPIO27=UART14_RX),
+     * so SE6 clock stays ON during dark-awake while SPI 461 (INTID 493) wakes us on 0xFD. */
+    bool irqArmed = false;
+    if (armRxIrq && h->rxIrqAttached) {
+        const int pend = elden_wcn_uart_backend_irq_arm(h->uart.context, true);
+        if (pend > 0) return;
+        if (pend == 0) irqArmed = true;
+    }
+
+    __atomic_store_n(&h->workerWaiting, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_exchange_n(&h->wakeToken, 0u, __ATOMIC_SEQ_CST) ||
+        __atomic_load_n(&h->stopReq, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&h->sleepReq, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&h->workerWaiting, 0u, __ATOMIC_RELEASE);
+        if (irqArmed) (void)elden_wcn_uart_backend_irq_arm(h->uart.context, false);
+        return;
+    }
+
+    assert_wait_timeout((event_t)&h->wakeToken, THREAD_UNINT, ms, NSEC_PER_MSEC);
+    if (__atomic_exchange_n(&h->wakeToken, 0u, __ATOMIC_SEQ_CST) ||
+        __atomic_load_n(&h->stopReq, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&h->sleepReq, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&h->workerWaiting, 0u, __ATOMIC_RELEASE);
+        clear_wait(current_thread(), THREAD_AWAKENED);
+        if (irqArmed) (void)elden_wcn_uart_backend_irq_arm(h->uart.context, false);
+        return;
+    }
+
+    thread_block(THREAD_CONTINUE_NULL);
+    __atomic_store_n(&h->workerWaiting, 0u, __ATOMIC_RELEASE);
+    if (irqArmed) (void)elden_wcn_uart_backend_irq_arm(h->uart.context, false);
+}
+
 static void kickCb(void *p)
 {
-    auto *h = static_cast<HostState *>(p);
-    h->kick = 1u;
-    IOLockWakeup(h->lock, &h->kick, true);
+    wakeWorker(static_cast<HostState *>(p));
 }
 
 static void waitRoomCb(void *p, unsigned ms)
@@ -445,6 +507,7 @@ extern "C" int elden_bt_p2_publish(const EldenWcnStartupIo *uart, uint64_t epoch
         retractAll(h, -ENODEV);
         return -ENODEV;
     }
+    h->rxIrqAttached = (elden_wcn_uart_backend_irq_attach(h->uart.context, rxWakeCb, h) == 0) ? 1u : 0u;
     bootWrite(h, EldenBtBootReady, epoch, manufacturer, patch_version, 0, written);
     printf("ELDEN-BT-P2: READY ctl=1 svc=1 patch=%04x ibs=%u\n", (unsigned)patch_version, ibsEn ? 1u : 0u);
     return 0;
@@ -454,13 +517,92 @@ extern "C" void elden_bt_p2_run(void)
 {
     HostState *h = __atomic_load_n(&gBtHost, __ATOMIC_ACQUIRE);
     if (!h) return;
+    __atomic_store_n(&h->workerActive, 1u, __ATOMIC_RELEASE);
     bool loggedFirstIbsSleep = false;
     bool loggedFirstIbsWake = false;
     for (;;) {
+        __atomic_store_n(&h->wakeToken, 0u, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&h->stopReq, __ATOMIC_ACQUIRE)) {
             pb_bridge_down(&h->bridge);
             break;
         }
+        const uint32_t sreq = __atomic_load_n(&h->sleepReq, __ATOMIC_ACQUIRE);
+        if (sreq == 1u) {
+            /* Drain in-flight HCI command / queued TX / IBS wake before parking UART14. */
+            const uint64_t drainEnd = nowMs(nullptr) + 500ull;
+            bool dead = false;
+            bool busy = false;
+            for (;;) {
+                IOLockLock(h->lock);
+                dead = (h->bridge.link != PbLinkUp);
+                busy = !dead && (h->bridge.pending != 0u ||
+                                 h->bridge.to_uart.tail != h->bridge.to_uart.head ||
+                                 (h->bridge.ibs.sleep_enabled && h->bridge.ibs.tx == PbIbsWaking));
+                IOLockUnlock(h->lock);
+                if (dead || !busy || nowMs(nullptr) >= drainEnd ||
+                    __atomic_load_n(&h->stopReq, __ATOMIC_ACQUIRE))
+                    break;
+                const int stepRc = pb_bridge_step(&h->bridge);
+                if (stepRc < 0) { dead = true; break; }
+                if (stepRc > 0) IOSleep(1);
+            }
+            if (dead) {
+                __atomic_store_n(&h->sleepRc, -EIO, __ATOMIC_RELEASE);
+                __atomic_store_n(&h->sleepReq, 0u, __ATOMIC_RELEASE);
+                break;
+            }
+            IOLockLock(h->lock);
+            const bool stillPending = (h->bridge.pending != 0u);
+            IOLockUnlock(h->lock);
+            if (stillPending) {
+                __atomic_store_n(&h->sleepRc, -EBUSY, __ATOMIC_RELEASE);
+                __atomic_store_n(&h->sleepReq, 0u, __ATOMIC_RELEASE);
+                continue;
+            }
+            if (pb_bridge_quiesce_ibs(&h->bridge) < 0) {
+                __atomic_store_n(&h->sleepRc, -EIO, __ATOMIC_RELEASE);
+                __atomic_store_n(&h->sleepReq, 0u, __ATOMIC_RELEASE);
+                break;
+            }
+            const int urc = elden_wcn_uart_backend_sleep(h->uart.context, true);
+            if (urc != 0) {
+                __atomic_store_n(&h->sleepRc, urc, __ATOMIC_RELEASE);
+                __atomic_store_n(&h->sleepReq, 0u, __ATOMIC_RELEASE);
+                continue;
+            }
+            h->clkGated = 1u;
+            __atomic_store_n(&h->sleepState, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&h->sleepRc, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&h->sleepReq, 0u, __ATOMIC_RELEASE);
+
+            /* Parked S2Idle loop: zero UART14 MMIO touches until resume or stop. */
+            while (__atomic_load_n(&h->sleepState, __ATOMIC_ACQUIRE) != 0u) {
+                if (__atomic_load_n(&h->stopReq, __ATOMIC_ACQUIRE)) {
+                    (void)elden_wcn_uart_backend_sleep(h->uart.context, false);
+                    h->clkGated = 0u;
+                    __atomic_store_n(&h->sleepState, 0u, __ATOMIC_RELEASE);
+                    break;
+                }
+                if (__atomic_load_n(&h->sleepReq, __ATOMIC_ACQUIRE) == 2u) {
+                    /* Ungate UART14 SE6 clock strictly BEFORE re-enabling TX/RX; IBS stays asleep. */
+                    const int rrc = elden_wcn_uart_backend_sleep(h->uart.context, false);
+                    if (rrc == 0) {
+                        h->clkGated = 0u;
+                        __atomic_store_n(&h->sleepState, 0u, __ATOMIC_RELEASE);
+                    }
+                    __atomic_store_n(&h->sleepRc, rrc, __ATOMIC_RELEASE);
+                    __atomic_store_n(&h->sleepReq, 0u, __ATOMIC_RELEASE);
+                    if (rrc == 0) break;
+                }
+                waitWorker(h, 5000u, false);
+            }
+            continue;
+        }
+        if (sreq == 2u) {
+            __atomic_store_n(&h->sleepRc, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&h->sleepReq, 0u, __ATOMIC_RELEASE);
+        }
+
         const int rawMs = pb_bridge_step(&h->bridge);
         if (rawMs < 0) break;
         if (!loggedFirstIbsSleep && h->bridge.ibs.sleeps_sent > 0u) {
@@ -475,17 +617,32 @@ extern "C" void elden_bt_p2_run(void)
                    h->bridge.ibs.sleeps_sent, h->bridge.ibs.wakes_sent,
                    h->bridge.ibs.acks_seen, h->bridge.ibs.failures);
         }
+        IOLockLock(h->lock);
         const bool ibsAsleep = (h->bridge.ibs.sleep_enabled != 0u &&
                                 h->bridge.ibs.tx == PbIbsAsleep &&
                                 h->bridge.ibs.peer_awake == 0u);
-        const int ms = pb_bridge_effective_sleep_ms(rawMs, (adreno830_screen_off() != 0u || ibsAsleep) ? 1 : 0);
+        const bool txEmpty = (h->bridge.to_uart.tail == h->bridge.to_uart.head &&
+                              h->bridge.pending == 0u);
+        const bool rxRoom = ((PbBridgeRingBytes - (h->bridge.to_client.tail - h->bridge.to_client.head)) >= PbBridgeReadRoom);
+        IOLockUnlock(h->lock);
+        const bool btReady = (__atomic_load_n(&h->boot.state, __ATOMIC_ACQUIRE) == EldenBtBootReady);
+        const int screenOff = (adreno830_screen_off() != 0u) ? 1 : 0;
+        const bool eventWait = (screenOff != 0 && btReady && ibsAsleep && txEmpty && rxRoom && h->rxIrqAttached != 0u);
+        const int ms = pb_bridge_dark_sleep_ms(rawMs, screenOff, (ibsAsleep && txEmpty) ? 1 : 0, eventWait ? 1 : 0);
         if (ms > 0) {
-            IOLockLock(h->lock);
-            if (!h->kick && !__atomic_load_n(&h->stopReq, __ATOMIC_ACQUIRE))
-                IOLockSleepDeadline(h->lock, &h->kick, deadlineMs((unsigned)ms), THREAD_UNINT);
-            h->kick = 0;
-            IOLockUnlock(h->lock);
+            waitWorker(h, (unsigned)ms, eventWait && (ms == PbBridgeDarkEventPollMs));
         }
+    }
+    if (h->rxIrqAttached) (void)elden_wcn_uart_backend_irq_arm(h->uart.context, false);
+    if (h->clkGated) {
+        (void)elden_wcn_uart_backend_sleep(h->uart.context, false);
+        h->clkGated = 0u;
+    }
+    __atomic_store_n(&h->sleepState, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&h->workerActive, 0u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&h->sleepReq, __ATOMIC_ACQUIRE) != 0u) {
+        __atomic_store_n(&h->sleepRc, -EIO, __ATOMIC_RELEASE);
+        __atomic_store_n(&h->sleepReq, 0u, __ATOMIC_RELEASE);
     }
     const int err = h->bridge.guard ? -(int)h->bridge.guard : -EIO;
     retractAll(h, err);
@@ -499,10 +656,7 @@ extern "C" void elden_bt_p2_stop(void)
     HostState *h = __atomic_load_n(&gBtHost, __ATOMIC_ACQUIRE);
     if (!h) return;
     __atomic_store_n(&h->stopReq, 1u, __ATOMIC_RELEASE);
-    IOLockLock(h->lock);
-    h->kick = 1u;
-    IOLockWakeup(h->lock, &h->kick, true);
-    IOLockUnlock(h->lock);
+    wakeWorker(h);
 }
 
 extern "C" void elden_bt_p2_fail(int error)
@@ -517,4 +671,56 @@ extern "C" unsigned elden_bt_p2_state(void)
 {
     HostState *h = __atomic_load_n(&gBtHost, __ATOMIC_ACQUIRE);
     return h ? __atomic_load_n(&h->boot.state, __ATOMIC_ACQUIRE) : EldenBtBootOff;
+}
+
+extern "C" int elden_bt_is_ready(void)
+{
+    const unsigned st = elden_bt_p2_state();
+    return (st == EldenBtBootStarting) ? 0 : 1;
+}
+
+extern "C" int elden_bt_system_sleep(int entering)
+{
+    HostState *h = __atomic_load_n(&gBtHost, __ATOMIC_ACQUIRE);
+    const unsigned st = h ? __atomic_load_n(&h->boot.state, __ATOMIC_ACQUIRE) : EldenBtBootOff;
+    if (st == EldenBtBootStarting) {
+        const int rc = entering ? -EBUSY : 0;
+        if (entering) printf("ELDEN-BT-S2IDLE: %s rc=%d ibs=%u clk=%u\n", "suspend", rc, 0u, 0u);
+        return rc;
+    }
+    if (!h || st != EldenBtBootReady || __atomic_load_n(&h->withdrawing, __ATOMIC_ACQUIRE))
+        return 0;
+
+    uint32_t expect = 0u;
+    if (!__atomic_compare_exchange_n(&h->sleepBusy, &expect, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return -EBUSY;
+
+    int rc = 0;
+    const uint32_t wantState = entering ? 1u : 0u;
+    if (__atomic_load_n(&h->sleepState, __ATOMIC_ACQUIRE) != wantState) {
+        if (!__atomic_load_n(&h->workerActive, __ATOMIC_ACQUIRE)) {
+            rc = entering ? -EBUSY : 0;
+        } else {
+            __atomic_store_n(&h->sleepRc, -ETIMEDOUT, __ATOMIC_RELEASE);
+            __atomic_store_n(&h->sleepReq, entering ? 1u : 2u, __ATOMIC_RELEASE);
+            wakeWorker(h);
+            for (unsigned i = 0; i < 300u; ++i) {
+                if (__atomic_load_n(&h->sleepReq, __ATOMIC_ACQUIRE) == 0u) break;
+                IOSleep(5);
+            }
+            if (__atomic_load_n(&h->sleepReq, __ATOMIC_ACQUIRE) == 0u) {
+                rc = __atomic_load_n(&h->sleepRc, __ATOMIC_ACQUIRE);
+            } else {
+                __atomic_store_n(&h->sleepReq, 0u, __ATOMIC_RELEASE);
+                rc = -ETIMEDOUT;
+            }
+        }
+    }
+
+    const unsigned ibsAsleep = (h->bridge.ibs.tx == PbIbsAsleep) ? 1u : 0u;
+    const unsigned clkGated = h->clkGated ? 1u : 0u;
+    __atomic_store_n(&h->sleepBusy, 0u, __ATOMIC_RELEASE);
+    printf("ELDEN-BT-S2IDLE: %s rc=%d ibs=%u clk=%u\n",
+           entering ? "suspend" : "resume", rc, ibsAsleep, clkGated);
+    return rc;
 }

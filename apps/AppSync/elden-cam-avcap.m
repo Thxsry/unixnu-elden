@@ -150,9 +150,9 @@ static NSData *avcapEncodePixelBufferToJpeg(CVPixelBufferRef pb,
                 size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
                 if (yPlane && uvPlane && yStride >= w && uvStride >= w) {
                     BOOL fullRange = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
-                    // BT.709 inverse matrix (matches EldenCamAssistant's ITU-R BT.709 NV12 output):
-                    // Full-range Q8: R = Y + 403*Cr/256, G = Y - (48*Cb + 120*Cr)/256, B = Y + 475*Cb/256
-                    // Video-range Q8: Ys = max(Y-16,0)*298, R = (Ys+459*Cr)/256, G = (Ys-55*Cb-136*Cr)/256, B = (Ys+541*Cb)/256
+                    // BT.601 full-range (JFIF) inverse matrix (matches EldenCamAssistant's ITU-R BT.601 NV12 output):
+                    // Full-range Q8: R = Y + 359*Cr/256, G = Y - (88*Cb + 183*Cr)/256, B = Y + 454*Cb/256
+                    // Video-range Q8: Ys = max(Y-16,0)*298, R = (Ys+409*Cr)/256, G = (Ys-100*Cb-208*Cr)/256, B = (Ys+516*Cb)/256
                     for (uint32_t y = 0; y < h; ++y) {
                         const uint8_t *yp = yPlane + (size_t)y * yStride;
                         const uint8_t *uvp = uvPlane + (size_t)(y >> 1) * uvStride;
@@ -164,14 +164,14 @@ static NSData *avcapEncodePixelBufferToJpeg(CVPixelBufferRef pb,
                             int r, g, b;
                             if (fullRange) {
                                 int yScaled = Y << 8;
-                                r = (yScaled + 403 * Cr + 128) >> 8;
-                                g = (yScaled - 48 * Cb - 120 * Cr + 128) >> 8;
-                                b = (yScaled + 475 * Cb + 128) >> 8;
+                                r = (yScaled + 359 * Cr + 128) >> 8;
+                                g = (yScaled - 88 * Cb - 183 * Cr + 128) >> 8;
+                                b = (yScaled + 454 * Cb + 128) >> 8;
                             } else {
                                 int yScaled = (Y > 16 ? (Y - 16) : 0) * 298;
-                                r = (yScaled + 459 * Cr + 128) >> 8;
-                                g = (yScaled - 55 * Cb - 136 * Cr + 128) >> 8;
-                                b = (yScaled + 541 * Cb + 128) >> 8;
+                                r = (yScaled + 409 * Cr + 128) >> 8;
+                                g = (yScaled - 100 * Cb - 208 * Cr + 128) >> 8;
+                                b = (yScaled + 516 * Cb + 128) >> 8;
                             }
                             dst[x * 4u + 0u] = (uint8_t)(r < 0 ? 0 : (r > 255 ? 255 : r));
                             dst[x * 4u + 1u] = (uint8_t)(g < 0 ? 0 : (g > 255 ? 255 : g));
@@ -439,6 +439,48 @@ static BOOL avcapWriteFileAtomic(NSString *path, NSData *data, int *outErrno) {
     return YES;
 }
 
+@interface EldenAvCapPhotoDelegate : NSObject <AVCapturePhotoCaptureDelegate> {
+@public
+    _Atomic int _photoDone;
+}
+@property (nonatomic, strong) NSData *photoData;
+@property (nonatomic, copy) NSString *photoError;
+@property (nonatomic, copy) NSString *photoErrorDomain;
+@property (nonatomic, assign) NSInteger photoErrorCode;
+@property (nonatomic, copy) NSString *photoUnderlyingError;
+@property (nonatomic, assign) BOOL didWillCapture;
+@property (nonatomic, assign) BOOL didCapture;
+@end
+
+@implementation EldenAvCapPhotoDelegate
+- (void)captureOutput:(AVCapturePhotoOutput *)output willCapturePhotoForResolvedSettings:(AVCaptureResolvedPhotoSettings *)resolvedSettings {
+    (void)output; (void)resolvedSettings;
+    @synchronized(self) { self.didWillCapture = YES; }
+}
+- (void)captureOutput:(AVCapturePhotoOutput *)output didCapturePhotoForResolvedSettings:(AVCaptureResolvedPhotoSettings *)resolvedSettings {
+    (void)output; (void)resolvedSettings;
+    @synchronized(self) { self.didCapture = YES; }
+}
+- (void)captureOutput:(AVCapturePhotoOutput *)output didFinishProcessingPhoto:(AVCapturePhoto *)photo error:(NSError *)error {
+    (void)output;
+    @synchronized(self) {
+        if (error) {
+            self.photoError = error.localizedDescription ?: @"photo_error";
+            self.photoErrorDomain = error.domain ?: @"";
+            self.photoErrorCode = error.code;
+            NSError *ue = error.userInfo[NSUnderlyingErrorKey];
+            self.photoUnderlyingError = ue ? [NSString stringWithFormat:@"%@:%ld:%@", ue.domain ?: @"", (long)ue.code, ue.localizedDescription ?: @""] : @"";
+        } else {
+            self.photoData = [photo fileDataRepresentation];
+            if (!self.photoData.length) {
+                self.photoError = @"empty_fileDataRepresentation";
+            }
+        }
+    }
+    atomic_store(&_photoDone, 1);
+}
+@end
+
 int main(int argc, char *argv[]) {
     @autoreleasepool {
         uint64_t startNs = avcapNowNs();
@@ -448,6 +490,7 @@ int main(int argc, char *argv[]) {
         NSString *outPath = nil;
         double timeoutSec = 10.0;
         int targetFrame = 4;
+        BOOL photoMode = NO;
 
         for (int i = 1; i < argc; ++i) {
             if (strcmp(argv[i], "--sensor") == 0 && i + 1 < argc) {
@@ -460,6 +503,8 @@ int main(int argc, char *argv[]) {
                 timeoutSec = strtod(argv[++i], NULL);
             } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
                 targetFrame = atoi(argv[++i]);
+            } else if (strcmp(argv[i], "--photo") == 0) {
+                photoMode = YES;
             }
         }
 
@@ -737,6 +782,18 @@ int main(int argc, char *argv[]) {
                 return 1;
             }
             [session addOutput:output];
+            AVCapturePhotoOutput *photoOut = nil;
+            EldenAvCapPhotoDelegate *photoDel = nil;
+            NSArray<NSString *> *availPhotoCodecs = @[];
+            if (photoMode) {
+                photoOut = [[AVCapturePhotoOutput alloc] init];
+                if ([session canAddOutput:photoOut]) {
+                    [session addOutput:photoOut];
+                    availPhotoCodecs = photoOut.availablePhotoCodecTypes ?: @[];
+                } else {
+                    photoOut = nil;
+                }
+            }
             [session commitConfiguration];
 
             // Run startRunning on a dedicated serial session queue while main thread pumps CFRunLoop.
@@ -757,6 +814,18 @@ int main(int argc, char *argv[]) {
                 }
                 if (fatalErr) break;
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+            }
+
+            if (photoMode && photoOut && session.isRunning) {
+                photoDel = [[EldenAvCapPhotoDelegate alloc] init];
+                AVCapturePhotoSettings *ps = [AVCapturePhotoSettings photoSettings];
+                dispatch_async(sessionQueue, ^{
+                    [photoOut capturePhotoWithSettings:ps delegate:photoDel];
+                });
+                uint64_t pDeadline = avcapNowNs() + 8000000000ULL;
+                while (!atomic_load(&photoDel->_photoDone) && avcapNowNs() < pDeadline) {
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+                }
             }
 
             BOOL wasRunning = session.isRunning;
@@ -815,7 +884,45 @@ int main(int argc, char *argv[]) {
             NSString *negFmtStr = avcapFourCCString((OSType)negotiatedNum.unsignedIntValue);
             NSString *capFmtStr = capFmt ? avcapFourCCString(capFmt) : negFmtStr;
 
-            if (jpgData.length > 0) {
+            if (photoMode) {
+                NSData *pData = nil;
+                NSString *pErr = @"", *pDom = @"", *pUErr = @"";
+                NSInteger pCode = 0;
+                BOOL pWill = NO, pDid = NO;
+                if (photoDel) {
+                    @synchronized(photoDel) {
+                        pData = photoDel.photoData;
+                        pErr = photoDel.photoError ?: @"";
+                        pDom = photoDel.photoErrorDomain ?: @"";
+                        pCode = photoDel.photoErrorCode;
+                        pUErr = photoDel.photoUnderlyingError ?: @"";
+                        pWill = photoDel.didWillCapture;
+                        pDid = photoDel.didCapture;
+                    }
+                }
+                if (pData.length > 0) {
+                    int writeErr = 0;
+                    avcapWriteFileAtomic(outPath, pData, &writeErr);
+                }
+                avcapEmitJson(@{
+                    @"ok": @(pData.length > 0),
+                    @"photoMode": @YES,
+                    @"photoAdded": @(photoOut != nil),
+                    @"availablePhotoCodecTypes": availPhotoCodecs,
+                    @"didWillCapture": @(pWill),
+                    @"didCapture": @(pDid),
+                    @"photoBytes": @(pData.length),
+                    @"photoError": pErr,
+                    @"photoErrorDomain": pDom,
+                    @"photoErrorCode": @(pCode),
+                    @"photoUnderlyingError": pUErr,
+                    @"videoFrames": @(frames),
+                    @"sensor": sensor,
+                    @"device": chosen.localizedName ?: @"",
+                    @"elapsedMs": @(avcapElapsedMs(startNs)),
+                });
+                exitCode = (pData.length > 0) ? 0 : 1;
+            } else if (jpgData.length > 0) {
                 int writeErr = 0;
                 if (!avcapWriteFileAtomic(outPath, jpgData, &writeErr)) {
                     avcapEmitJson(@{

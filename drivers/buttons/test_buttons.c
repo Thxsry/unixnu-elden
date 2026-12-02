@@ -277,6 +277,77 @@ static void test_adaptive_poll_interval(void)
     assert(elden_btn_poll_interval_ms(true, 0, 0, elden_btn_filter_pending(&f)) == ELDEN_BTN_SCREEN_OFF_POLL_MS);
 }
 
+static void test_int778_shared_demux(void)
+{
+    /* Non-button SPMI EE0 interrupt (PMK8550 RTC alarm / USB VBUS): both button PIC statuses are 0. */
+    assert(elden_btn_demux_int778(0u, 0u) == EldenBtnWakeNone);
+    assert(elden_btn_demux_int778(0xff00u, 0xfeu) == EldenBtnWakeNone);
+
+    /* Power (KPDPWR_N bit 7) on PON APID. */
+    assert(elden_btn_demux_int778(ELDEN_BTN_PON_POWER_BIT, 0u) == (EldenBtnWakePon | EldenBtnWakePower));
+
+    /* Volume Down (RESIN_N bit 6) on PON APID. */
+    assert(elden_btn_demux_int778(ELDEN_BTN_PON_VOLDOWN_BIT, 0u) == (EldenBtnWakePon | EldenBtnWakeVolDown));
+
+    /* Volume Up (PM8550 GPIO6 bit 0) on VolUp APID. */
+    assert(elden_btn_demux_int778(0u, ELDEN_BTN_GPIO_VOLUP_BIT) == EldenBtnWakeVolUp);
+
+    /* Screenshot chord (Power + VolUp simultaneously). */
+    assert(elden_btn_demux_int778(ELDEN_BTN_PON_POWER_BIT, ELDEN_BTN_GPIO_VOLUP_BIT) ==
+           (EldenBtnWakePon | EldenBtnWakePower | EldenBtnWakeVolUp));
+
+    /* Unrelated PON bit 4 (e.g. CBLPWR_N) must NOT classify as Power or VolDown. */
+    assert(elden_btn_demux_int778(0x10u, 0u) == EldenBtnWakePon);
+}
+
+static void test_s2idle_pon_vs_non_pon_demux(void)
+{
+    /* Timer wake or shared INTID 778 from PMK8550 RTC alarm / USB VBUS -> NEVER tap Power. */
+    assert(elden_btn_s2idle_wake_action(0x00u, 0x00u, 0x10u, 0x00u, true, true) == EldenBtnS2IdleNoAction);
+    assert(elden_btn_s2idle_wake_action(0x10u, 0x00u, 0x10u, 0x10u, true, true) == EldenBtnS2IdleNoAction);
+    assert(elden_btn_s2idle_wake_action(0x40u, 0x00u, 0x50u, 0x40u, true, true) == EldenBtnS2IdleNoAction);
+    assert(elden_btn_s2idle_wake_action(0x00u, 0x00u, 0x00u, 0x00u, false, false) == EldenBtnS2IdleNoAction);
+
+    /* Quick KPDPWR_N tap already released before s2idle_arm(0) -> inject 30 ms tap immediately. */
+    assert(elden_btn_s2idle_wake_action(0x80u, 0x00u, 0x10u, 0x80u, true, true) == EldenBtnS2IdleTapNow);
+    assert(elden_btn_s2idle_wake_action(0x00u, 0x80u, 0x10u, 0x80u, true, true) == EldenBtnS2IdleTapNow);
+    assert(elden_btn_s2idle_wake_action(0x00u, 0x00u, 0x10u, 0x80u, true, true) == EldenBtnS2IdleTapNow);
+    assert(elden_btn_s2idle_wake_action(0x80u, 0x00u, 0x00u, 0x00u, false, false) == EldenBtnS2IdleTapNow);
+
+    /* KPDPWR_N still held at resume (exact TB322FC rt=0x90 lat=0x80) -> defer to poll worker (0 double-toggle!). */
+    assert(elden_btn_s2idle_wake_action(0x80u, 0x00u, 0x90u, 0x80u, true, true) == EldenBtnS2IdleDeferToPoll);
+    assert(elden_btn_s2idle_wake_action(0x00u, 0x00u, 0x90u, 0x00u, true, true) == EldenBtnS2IdleDeferToPoll);
+}
+
+static void test_dark_irq_transitions(void)
+{
+    const uint64_t t0 = 10000ull;
+    const uint64_t t_before = t0 + ELDEN_BTN_DARK_IRQ_GRACE_MS - 1ull;
+    const uint64_t t_ready  = t0 + ELDEN_BTN_DARK_IRQ_GRACE_MS;
+
+    /* Must NEVER arm dark-IRQ when screen ON, IRQ unavailable, key held/debouncing, or power wake pending. */
+    assert(!elden_btn_should_enter_dark_irq(true,  false, 0, 0, false, false, t0, t_ready));
+    assert(!elden_btn_should_enter_dark_irq(false, true,  0, 0, false, false, t0, t_ready));
+    assert(!elden_btn_should_enter_dark_irq(true,  true,  EldenKeyPower, 0, false, false, t0, t_ready));
+    assert(!elden_btn_should_enter_dark_irq(true,  true,  0, EldenKeyVolUp, false, false, t0, t_ready));
+    assert(!elden_btn_should_enter_dark_irq(true,  true,  0, 0, true,  false, t0, t_ready));
+    assert(!elden_btn_should_enter_dark_irq(true,  true,  0, 0, false, true,  t0, t_ready));
+
+    /* Grace period and timestamp sanity checks. */
+    assert(!elden_btn_should_enter_dark_irq(true, true, 0, 0, false, false, 0ull, t_ready));
+    assert(!elden_btn_should_enter_dark_irq(true, true, 0, 0, false, false, t0, t0 - 1ull));
+    assert(!elden_btn_should_enter_dark_irq(true, true, 0, 0, false, false, t0, t_before));
+    assert( elden_btn_should_enter_dark_irq(true, true, 0, 0, false, false, t0, t_ready));
+
+    /* Dark-awake Power latch/ISR check: ONLY bit 7 (KPDPWR_N) arms short-tap fallback. */
+    assert( elden_btn_dark_irq_power_fired(ELDEN_BTN_PON_POWER_BIT, 0x00u, true));
+    assert( elden_btn_dark_irq_power_fired(0x00u, ELDEN_BTN_PON_POWER_BIT, true));
+    assert(!elden_btn_dark_irq_power_fired(0x00u, ELDEN_BTN_PON_POWER_BIT, false));
+    assert(!elden_btn_dark_irq_power_fired(ELDEN_BTN_PON_VOLDOWN_BIT, ELDEN_BTN_PON_VOLDOWN_BIT, true));
+    assert(!elden_btn_dark_irq_power_fired(0x10u, 0x10u, true));
+    assert(!elden_btn_dark_irq_power_fired(0x00u, 0x00u, true));
+}
+
 int main(void)
 {
     test_discovery_and_polarity();
@@ -284,6 +355,9 @@ int main(void)
     test_debounce_relock_and_fault_release();
     test_timeout_poisons_gate();
     test_adaptive_poll_interval();
-    printf("PASS: test_buttons (all 5 suites OK)\n");
+    test_int778_shared_demux();
+    test_s2idle_pon_vs_non_pon_demux();
+    test_dark_irq_transitions();
+    printf("PASS: test_buttons (all 8 suites OK)\n");
     return 0;
 }

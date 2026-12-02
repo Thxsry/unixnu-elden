@@ -1050,6 +1050,71 @@ static void testScreen()
     pagani_screen_state=0;
 }
 
+static void testR39Smoothness()
+{
+    /* Wave 1 Track A DCVS smoothness tuning:
+     * 1) Non-touch wake boost: 734 MHz (g9) + ddr_bus >= 5 for 150 ms, and idleMs = 200 ms. */
+    A830DcvsConfig c;
+    c.windowMs=8;
+    c.teWindowVsyncs=1;
+    c.wakeBoostKhz=734000u;
+    c.wakeBoostMs=150u;
+    c.idleMs=200u;
+    c.acd=true;
+    boot(c);
+    steps(100,0,false);
+    CHECK(gDcvs.level()==1 && gDcvs.ceiling()==11);
+    /* First submit after idle -> 734 MHz (g9) and bus >= 5 held for 150 ms. */
+    gEnv.now+=1000000;
+    gDcvs.noteSubmit();
+    ++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==9 && gDcvs.bus()>=5 && gOps.votes.back().first==9 &&
+          (gOps.votes.back().second & 0xffu)>=5u);
+    /* Still boosted at 120 ms (15 x 8 ms windows). */
+    for(unsigned i=0;i<15;++i)step(100,true,8000000ull);
+    CHECK(gDcvs.level()==9 && gDcvs.bus()>=5);
+    /* Past 150 ms wake boost, drops back to policy level. */
+    for(unsigned i=0;i<6;++i)step(100,true,8000000ull);
+    CHECK(gDcvs.level()==1);
+    /* Idle timeout is 200 ms (NOT 64 ms): climb high, stop submitting, must stay above floor at 160 ms, drop by 208 ms. */
+    for(unsigned i=0;i<8;++i)step(950,true,8000000ull);
+    CHECK(gDcvs.level()>=6);
+    for(unsigned i=0;i<18;++i)step(0,false,8000000ull);   /* 144 ms idle */
+    CHECK(gDcvs.level()>1);
+    for(unsigned i=0;i<10;++i)step(0,false,8000000ull);   /* 224 ms idle */
+    CHECK(gDcvs.level()==1);
+
+    /* 2) Proactive boost on >= 2 consecutive high-priority commits within 16 ms (before any late frame):
+     *    - sub-1 ms pre/post pair on the same commit is debounced as 1 commit;
+     *    - 2nd commit 8 ms later engages proactive boost (top OPP under cool ACD, >= 734 MHz under thermal pressure)
+     *      and enforces ddr_bus >= 5 without any late-frame report. */
+    const uint32_t lateBefore=gDcvs.stats().lateFrames;
+    gEnv.now+=8000000ull;
+    gDcvs.noteHeavySubmit();
+    gEnv.now+=200000ull;   /* 0.2 ms later (same commit post-hook): debounced */
+    gDcvs.noteHeavySubmit();
+    gEnv.now+=8000000ull;  /* 8 ms later (2nd consecutive commit within 16 ms): triggers proactive boost */
+    gDcvs.noteHeavySubmit();
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==11 && gDcvs.bus()>=5 && gDcvs.stats().lateFrames==lateBefore);
+    /* Verify bus >= 5 floor even if a low-bus OPP table is active during wake/proactive boost. */
+    Adreno830Level lowBus[11];
+    for(unsigned i=0;i<11;++i) {lowBus[i]=kLevels[i];lowBus[i].bus=2;lowBus[i].bus_max=3;}
+    A830DcvsTable lowTable{lowBus,11,kDdr,12};
+    resetAll();
+    gTsensReads=0;gQueuePower=&gPower;temperature(450);
+    CHECK(gPower.init(A830PowerConfig{},gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
+    gPower.start(c.initialLevel,c.initialBus);
+    CHECK(gDcvs.init(c,lowTable,gIo,gPowerEnv,gDcvsOps,&gPower,nullptr,&gTsensIo)==kIOReturnSuccess);
+    CHECK(gDcvs.start()==kIOReturnSuccess);
+    steps(100,0,false);
+    gEnv.now+=1000000ull;
+    gDcvs.noteSubmit();++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==9 && gDcvs.bus()==5);   /* kWakeMinBus floor enforced despite table bus=2 */
+}
+
 static void testPark()
 {
     boot();
@@ -1090,6 +1155,7 @@ int main()
     testMaxLevel();
     adreno830_profile_value=A830ProfileDesign;
     testScreen();
+    testR39Smoothness();
     testPark();
     std::printf("PASS: A830 DCVS on busy and temperature traces: up 90 %%/x1.25 and x1.1, down 4/6 windows, idle 64 ms, "
                 "wake/touch/late boosts, ACD ceiling; %u composited-load cases (steady desktops at 75 %% or less, a burst stops at 734 "

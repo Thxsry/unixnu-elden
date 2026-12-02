@@ -1,0 +1,402 @@
+--- a/crates/metal2vulkan-runtime/src/argument_table.rs
++++ b/crates/metal2vulkan-runtime/src/argument_table.rs
+@@ -855,6 +855,18 @@
+     /// The texture currently bound at Metal texture slot `index`, if any.
+     pub(super) fn texture(&self, index: u32) -> Option<&Texture> {
+         self.textures.get(&index)
++    }
++
++    /// Whether any bound compute texture slot with `SHADER_WRITE` usage is absent from `writes`.
++    pub(super) fn has_unlisted_writable_texture(
++        &self,
++        writes: &[metal2vulkan::pipeline::AffineImageWrite],
++    ) -> bool {
++        use metal2vulkan::metal::TextureUsage;
++        self.textures.iter().any(|(&slot, tex)| {
++            tex.usage().contains(TextureUsage::SHADER_WRITE)
++                && !writes.iter().any(|w| w.slot == slot)
++        })
+     }
+ 
+     /// A call that may change the slots of `class` at `indices` (before its checks: a refused one
+--- a/crates/metal2vulkan-runtime/src/buffer_texture.rs
++++ b/crates/metal2vulkan-runtime/src/buffer_texture.rs
+@@ -152,7 +152,7 @@
+     /// caller's token for a texture buffer's range (`Device::new_texture_with_range_token`).
+     pub(super) objects: ObjectsToken,
+     /// The texels lie in an IOSurface's plane (`Buffer::new_texture_with_iosurface_plane`).
+-    surface: bool,
++    pub(crate) surface: bool,
+     /// The tail of a 2D texture, an array or a texture buffer whose texels run past the bytes
+     /// they keep in place (`kept`; `linear_plan.rs`'s **Length**), which holds the texels' bytes
+     /// there: a runtime `Shared` buffer of the bytes from the texels' first to their last, laid
+--- a/crates/metal2vulkan-runtime/src/compute.rs
++++ b/crates/metal2vulkan-runtime/src/compute.rs
+@@ -2734,13 +2734,30 @@
+     let Some(writes) = pipeline.affine_image_writes() else {
+         return dispatch;
+     };
++    // Require strictly 2D-affine writes on all proven slots and reject clamping if any auxiliary
++    // writable storage texture is bound outside `writes` (e.g. packed 1.5x-width multi-plane
++    // VideoToolbox / camera compute dispatches).
++    if writes.iter().any(|w| w.kx == 0 || w.ky == 0) || table.has_unlisted_writable_texture(writes)
++    {
++        return dispatch;
++    }
+     let extent_of = |slot| {
+         let tex = table.texture(slot)?;
++        let pf = tex.pixel_format();
+         if tex.texture_type() != TextureType::Type2D
+             || tex.sample_count() != 1
+             || tex.array_length() != 1
+             || tex.is_rotated()
++            || metal2vulkan::metal::format::writes_dropped(pf)
++            || metal2vulkan::metal::format::ycbcr(pf)
+         {
++            return None;
++        }
++        // Keep QuartzCore render-server rgb_to_420f grid clamping intact while never clamping
++        // non-compositor planar IOSurface compute transfers (such as cameracaptured's
++        // VTMetalTransferSession 1.5x-width / multi-plane 420f dispatches).
++        #[cfg(target_vendor = "apple")]
++        if !crate::memory::is_render_server() && tex.is_iosurface_plane() {
+             return None;
+         }
+         Some((tex.width(), tex.height()))
+--- a/crates/metal2vulkan-runtime/src/device/room.rs
++++ b/crates/metal2vulkan-runtime/src/device/room.rs
+@@ -57,7 +57,7 @@
+         }
+         let shared = Arc::clone(&self.shared);
+         let weak = device.downgrade();
+-        match exit_guard::spawn(
++        match exit_guard::spawn_compositor_worker(
+             std::thread::Builder::new().name("metal2vulkan-room".into()),
+             move || run(&shared, &weak),
+         ) {
+--- a/crates/metal2vulkan-runtime/src/exit_guard.rs
++++ b/crates/metal2vulkan-runtime/src/exit_guard.rs
+@@ -1276,7 +1276,7 @@
+     #[cfg(test)]
+     let on_start = ON_START.with(|on_start| on_start.borrow().clone());
+     spawn(builder, move || {
+-        run_at_user_interactive();
++        let _compositor_sched = register_compositor_worker();
+         #[cfg(test)]
+         if let Some(on_start) = on_start {
+             on_start();
+@@ -1284,7 +1284,242 @@
+         f()
+     })
+ }
++
++/// Spawn a runtime worker at user-interactive QoS + compositor scheduling when running inside
++/// the Apple display compositor (`backboardd` / `WindowServer`), and as a plain [`spawn`] thread
++/// in normal client processes.
++pub(crate) fn spawn_compositor_worker<F, T>(
++    builder: std::thread::Builder,
++    f: F,
++) -> std::io::Result<std::thread::JoinHandle<T>>
++where
++    F: FnOnce() -> T + Send + 'static,
++    T: Send + 'static,
++{
++    #[cfg(target_vendor = "apple")]
++    if crate::memory::is_render_server() {
++        return spawn_user_interactive(builder, f);
++    }
++    spawn(builder, f)
++}
++
++/// Captured real-time / fixed-priority scheduling parameters from the Apple display compositor's
++/// CoreAnimation render thread, propagated to compositor runtime workers (UniXNU/AdrenoMetal PR #84).
++#[doc(hidden)]
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct CompositorSchedPolicy {
++    pub valid: u32,
++    pub pthread_policy: i32,
++    pub pthread_priority: i32,
++    pub has_time_constraint: u32,
++    pub period: u32,
++    pub computation: u32,
++    pub constraint: u32,
++    pub preemptible: u32,
++    pub has_extended: u32,
++    pub timeshare: u32,
++    pub has_precedence: u32,
++    pub importance: i32,
++}
++
++#[cfg(any(target_os = "macos", target_os = "ios"))]
++mod compositor_sched {
++    use super::CompositorSchedPolicy;
++    use std::sync::Mutex;
++
++    const THREAD_EXTENDED_POLICY: u32 = 1;
++    const THREAD_TIME_CONSTRAINT_POLICY: u32 = 2;
++    const THREAD_PRECEDENCE_POLICY: u32 = 3;
++    const KERN_SUCCESS: i32 = 0;
++    const KERN_ABORTED: i32 = 14;
++    const MAX_TRACKED_WORKERS: usize = 64;
++
++    #[repr(C)]
++    struct ThreadExtendedPolicy {
++        timeshare: i32,
++    }
++
++    #[repr(C)]
++    struct ThreadTimeConstraintPolicy {
++        period: u32,
++        computation: u32,
++        constraint: u32,
++        preemptible: i32,
++    }
+ 
++    #[repr(C)]
++    struct ThreadPrecedencePolicy {
++        importance: i32,
++    }
++
++    unsafe extern "C" {
++        fn pthread_mach_thread_np(thread: libc::pthread_t) -> u32;
++        fn thread_policy_set(
++            thread: u32,
++            flavor: u32,
++            policy_info: *const i32,
++            count: u32,
++        ) -> i32;
++    }
++
++    struct State {
++        policy: Option<CompositorSchedPolicy>,
++        threads: Vec<usize>,
++    }
++
++    static STATE: Mutex<State> = Mutex::new(State {
++        policy: None,
++        threads: Vec::new(),
++    });
++
++    pub(super) struct Guard {
++        tid: usize,
++    }
++
++    impl Drop for Guard {
++        fn drop(&mut self) {
++            if self.tid == 0 {
++                return;
++            }
++            if let Ok(mut state) = STATE.lock() {
++                if let Some(pos) = state.threads.iter().position(|&t| t == self.tid) {
++                    state.threads.swap_remove(pos);
++                }
++            }
++        }
++    }
++
++    fn set_mach_policy_retry(port: u32, flavor: u32, data: *const i32, count: u32) -> bool {
++        if port == 0 {
++            return false;
++        }
++        for _ in 0..3 {
++            // SAFETY: `port` is borrowed from `pthread_mach_thread_np` for a live thread (no send
++            // right allocated or leaked); `data` points to `count` `i32`s of the matching flavor.
++            let kr = unsafe { thread_policy_set(port, flavor, data, count) };
++            if kr == KERN_SUCCESS {
++                return true;
++            }
++            if kr != KERN_ABORTED {
++                return false;
++            }
++        }
++        false
++    }
++
++    pub(super) fn apply_to_thread(tid: libc::pthread_t, policy: &CompositorSchedPolicy) {
++        if policy.valid == 0 {
++            return;
++        }
++        // SAFETY: `tid` is guaranteed live (either `pthread_self()` or protected by `STATE` mutex
++        // against `Guard::drop`). `pthread_mach_thread_np` borrows the Mach thread name without
++        // acquiring an extra send right, keeping thread rights strictly bounded.
++        let port = unsafe { pthread_mach_thread_np(tid) };
++        let mut applied = false;
++        if policy.has_time_constraint != 0 {
++            let tc = ThreadTimeConstraintPolicy {
++                period: policy.period,
++                computation: policy.computation,
++                constraint: policy.constraint,
++                preemptible: policy.preemptible as i32,
++            };
++            applied = set_mach_policy_retry(
++                port,
++                THREAD_TIME_CONSTRAINT_POLICY,
++                (&tc as *const ThreadTimeConstraintPolicy).cast::<i32>(),
++                4,
++            );
++        } else {
++            if policy.has_extended != 0 && policy.timeshare == 0 {
++                let ext = ThreadExtendedPolicy { timeshare: 0 };
++                applied |= set_mach_policy_retry(
++                    port,
++                    THREAD_EXTENDED_POLICY,
++                    (&ext as *const ThreadExtendedPolicy).cast::<i32>(),
++                    1,
++                );
++            }
++            if policy.has_precedence != 0 && policy.importance != 0 {
++                let prec = ThreadPrecedencePolicy {
++                    importance: policy.importance,
++                };
++                applied |= set_mach_policy_retry(
++                    port,
++                    THREAD_PRECEDENCE_POLICY,
++                    (&prec as *const ThreadPrecedencePolicy).cast::<i32>(),
++                    1,
++                );
++            }
++        }
++        if !applied && policy.pthread_policy != libc::SCHED_OTHER && policy.pthread_priority > 0 {
++            let mut param: libc::sched_param = unsafe { std::mem::zeroed() };
++            param.sched_priority = policy.pthread_priority;
++            // SAFETY: `tid` is live and `param` is initialized.
++            unsafe {
++                let _ = libc::pthread_setschedparam(tid, policy.pthread_policy, &param);
++            }
++        }
++    }
++
++    pub(super) fn register_worker() -> Guard {
++        super::run_at_user_interactive();
++        if !crate::memory::is_render_server() && !cfg!(test) {
++            return Guard { tid: 0 };
++        }
++        let tid = unsafe { libc::pthread_self() };
++        let raw = tid as usize;
++        let policy = {
++            let Ok(mut state) = STATE.lock() else {
++                return Guard { tid: 0 };
++            };
++            if state.threads.len() < MAX_TRACKED_WORKERS && !state.threads.contains(&raw) {
++                state.threads.push(raw);
++            }
++            state.policy
++        };
++        if let Some(p) = policy {
++            apply_to_thread(tid, &p);
++        }
++        Guard { tid: raw }
++    }
++
++    pub(super) fn publish(policy: CompositorSchedPolicy) {
++        if policy.valid == 0 {
++            return;
++        }
++        let Ok(mut state) = STATE.lock() else {
++            return;
++        };
++        state.policy = Some(policy);
++        // Apply while holding `STATE` so no registered worker can finish `Guard::drop` and exit
++        // while we touch its `pthread_t`.
++        for &raw in &state.threads {
++            apply_to_thread(raw as libc::pthread_t, &policy);
++        }
++    }
++}
++
++#[cfg(any(target_os = "macos", target_os = "ios"))]
++fn register_compositor_worker() -> compositor_sched::Guard {
++    compositor_sched::register_worker()
++}
++
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
++fn register_compositor_worker() {
++    run_at_user_interactive();
++}
++
++/// Publish the Apple display compositor's captured real-time/fixed scheduling policy to all
++/// active and future user-interactive compositor runtime workers.
++#[doc(hidden)]
++pub fn set_compositor_sched_policy(policy: CompositorSchedPolicy) {
++    #[cfg(any(target_os = "macos", target_os = "ios"))]
++    compositor_sched::publish(policy);
++    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
++    let _ = policy;
++}
++
+ /// A test's step between the guard's two counts, run once: between a section's end and its
+ /// making's ([`Busy`]'s drop), or between [`Guard::close`]'s read of the sections and its read of
+ /// the makings, whichever this thread reaches first (`tests::exit_guard`). None once this thread's
+--- a/crates/metal2vulkan-runtime/src/host_residency.rs
++++ b/crates/metal2vulkan-runtime/src/host_residency.rs
+@@ -722,7 +722,7 @@
+         let mut thread = lock(&self.thread);
+         if thread.is_none() {
+             let shared = Arc::clone(&self.shared);
+-            let spawned = exit_guard::spawn(
++            let spawned = exit_guard::spawn_compositor_worker(
+                 std::thread::Builder::new().name("metal2vulkan-residency".into()),
+                 move || run(&shared),
+             );
+--- a/crates/metal2vulkan-runtime/src/idle_sweep.rs
++++ b/crates/metal2vulkan-runtime/src/idle_sweep.rs
+@@ -201,7 +201,7 @@
+         }
+         let (due, swept) = (Arc::clone(&self.due), swept());
+         let builder = std::thread::Builder::new().name("metal2vulkan-idle-sweep".into());
+-        if let Ok(handle) = exit_guard::spawn(builder, move || run(&due, &swept)) {
++        if let Ok(handle) = exit_guard::spawn_compositor_worker(builder, move || run(&due, &swept)) {
+             *thread = Some(handle);
+         }
+     }
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -437,3 +437,5 @@
+ pub use work_counts::{CopySite, DeviceCheckWork, MemoryFrees, WorkCounts};
+ pub use wrapped_buffer::{VkBufferMemory, WrappedBufferProblem};
+ pub use ycbcr::{IoSurfaceYCbCr, SurfaceYCbCrMatrix};
++#[doc(hidden)]
++pub use exit_guard::{set_compositor_sched_policy, CompositorSchedPolicy};
+--- a/crates/metal2vulkan-runtime/src/pipeline/reaper.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/reaper.rs
+@@ -63,7 +63,7 @@
+         let mut thread = lock(&self.thread);
+         if thread.is_none() {
+             let shared = Arc::clone(&self.shared);
+-            let handle = exit_guard::spawn(
++            let handle = exit_guard::spawn_compositor_worker(
+                 std::thread::Builder::new().name("metal2vulkan-reaper".into()),
+                 move || run(&shared),
+             )
+--- a/crates/metal2vulkan-runtime/src/shader_cache/driver.rs
++++ b/crates/metal2vulkan-runtime/src/shader_cache/driver.rs
+@@ -133,12 +133,12 @@
+ /// caches.
+ pub(crate) const LIVE: usize = 2048;
+ 
+-/// Per-process live `VkPipelineCache` cap: 2048 for the Apple render server, 256 for regular
++/// Per-process live `VkPipelineCache` cap: 2048 for the Apple render server, 1024 for regular
+ /// Apple processes.
+ pub(crate) fn live_limit() -> usize {
+     #[cfg(target_vendor = "apple")]
+     if !crate::memory::is_render_server() {
+-        return 256;
++        return 1024;
+     }
+     LIVE
+ }
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -7069,6 +7069,11 @@
+         self.0.record.presented.rotation != 0
+     }
+ 
++    /// Whether this texture wraps an IOSurface plane (`Buffer::new_texture_with_iosurface_plane`).
++    pub(crate) fn is_iosurface_plane(&self) -> bool {
++        self.buffer_texels().is_some_and(|texels| texels.surface)
++    }
++
+     /// `usage`: a texture made with `Unknown` usage reports `ShaderRead | ShaderWrite |
+     /// RenderTarget | PixelFormatView`, as Metal does; a swizzled view keeps only `ShaderRead`
+     /// and `PixelFormatView` of its texture's.

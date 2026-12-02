@@ -123,8 +123,78 @@ struct Pool {
     IOBufferMemoryDescriptor *descriptor=nullptr;
     unsigned char *virt=nullptr;uint64_t physical=0;size_t bytes=0,used=0,peak=0;
     PoolExtent *free=nullptr;unsigned count=0,live=0;
+    uint64_t *clean_bits=nullptr;size_t clean_words=0;uint32_t total_pages=0;
     bool write_combined=false;
 } pool;
+volatile uint64_t poolPrezeroStats[4];
+bool poolRangeClean(uint32_t page,uint32_t pages)
+{
+    if(!pool.clean_bits || !pages || page>=pool.total_pages || pages>pool.total_pages-page)return false;
+    uint32_t cur=page,rem=pages;
+    if(cur&63u) {
+        const uint32_t bit=cur&63u;
+        const uint32_t take=(64u-bit)<rem?(64u-bit):rem;
+        const uint64_t mask=(take==64u?~UINT64_C(0):((UINT64_C(1)<<take)-1u))<<bit;
+        if((pool.clean_bits[cur>>6]&mask)!=mask)return false;
+        cur+=take;rem-=take;
+    }
+    while(rem>=64u) {
+        if(pool.clean_bits[cur>>6]!=~UINT64_C(0))return false;
+        cur+=64u;rem-=64u;
+    }
+    if(rem) {
+        const uint64_t mask=(UINT64_C(1)<<rem)-1u;
+        if((pool.clean_bits[cur>>6]&mask)!=mask)return false;
+    }
+    return true;
+}
+void poolMarkClean(uint32_t page,uint32_t pages,bool clean)
+{
+    if(!pool.clean_bits || !pages || page>=pool.total_pages || pages>pool.total_pages-page)return;
+    uint32_t cur=page,rem=pages;
+    if(cur&63u) {
+        const uint32_t bit=cur&63u;
+        const uint32_t take=(64u-bit)<rem?(64u-bit):rem;
+        const uint64_t mask=(take==64u?~UINT64_C(0):((UINT64_C(1)<<take)-1u))<<bit;
+        if(clean)pool.clean_bits[cur>>6]|=mask;else pool.clean_bits[cur>>6]&=~mask;
+        cur+=take;rem-=take;
+    }
+    while(rem>=64u) {
+        pool.clean_bits[cur>>6]=clean?~UINT64_C(0):0u;
+        cur+=64u;rem-=64u;
+    }
+    if(rem) {
+        const uint64_t mask=(UINT64_C(1)<<rem)-1u;
+        if(clean)pool.clean_bits[cur>>6]|=mask;else pool.clean_bits[cur>>6]&=~mask;
+    }
+}
+bool poolFindDirtyRun(uint32_t start,uint32_t count,uint32_t max_pages,uint32_t *out_page,uint32_t *out_pages)
+{
+    if(!pool.clean_bits || !count || !max_pages || start>=pool.total_pages || count>pool.total_pages-start)return false;
+    const uint32_t end=start+count;
+    uint32_t cur=start;
+    while(cur<end) {
+        const uint64_t w=pool.clean_bits[cur>>6];
+        const uint32_t bit=cur&63u;
+        const uint32_t avail=64u-bit;
+        const uint32_t step=avail<(end-cur)?avail:(end-cur);
+        const uint64_t mask=(step==64u?~UINT64_C(0):((UINT64_C(1)<<step)-1u))<<bit;
+        const uint64_t dirty=(~w)&mask;
+        if(dirty) {
+            const uint32_t first=cur+(uint32_t(__builtin_ctzll(dirty))-bit);
+            uint32_t run_end=first+1u;
+            const uint32_t cap=(end-first)<max_pages?(first+end-first):(first+max_pages);
+            while(run_end<cap) {
+                if((pool.clean_bits[run_end>>6]>>(run_end&63u))&1u)break;
+                ++run_end;
+            }
+            *out_page=first;*out_pages=run_end-first;
+            return true;
+        }
+        cur+=step;
+    }
+    return false;
+}
 void poolShape()
 {
     native_adreno_pool_shape[0]=pool.count;
@@ -136,29 +206,43 @@ void poolRemove(unsigned at)
     memmove(&pool.free[at],&pool.free[at+1],(pool.count-at-1)*sizeof(PoolExtent));
     --pool.count;
 }
-bool poolTake(size_t bytes,size_t *offset) {
+bool poolTake(size_t bytes,size_t *offset,bool *was_clean=nullptr) {
+    if(was_clean)*was_clean=false;
     if(!pool.free)return false;
     if(pool.live>=PoolExtentCapacity-1) {native_adreno_pool_shape[3]=native_adreno_pool_shape[3]+1;return false;}
     const uint32_t pages=uint32_t(bytes>>12);
-    int best=-1;
+    int best=-1,best_clean=-1;
     for(unsigned i=0;i<pool.count;++i) {
-        if(pool.free[i].pages<pages || (best>=0 && pool.free[i].pages>=pool.free[best].pages))continue;
-        best=(int)i;
-        if(pool.free[i].pages==pages)break;   /* an exact fit is the best fit */
+        if(pool.free[i].pages<pages)continue;
+        if(best<0 || pool.free[i].pages<pool.free[best].pages)best=(int)i;
+        if(pool.clean_bits && (best_clean<0 || pool.free[i].pages<pool.free[best_clean].pages) &&
+           poolRangeClean(pool.free[i].page,pages)) {
+            best_clean=(int)i;
+            if(pool.free[i].pages==pages)break;   /* exact clean fit is optimal */
+        }
     }
-    if(best<0)return false;
-    *offset=size_t(pool.free[best].page)<<12;
-    pool.free[best].page+=pages;pool.free[best].pages-=pages;
-    if(!pool.free[best].pages)poolRemove(unsigned(best));
+    /* Prefer the tightest clean extent to avoid synchronous bzero on the hot path (taking from an extent's
+     * head never increases free-extent count; only tighten to dirty best-fit if fragmentation grows high). */
+    const int pick=(best_clean>=0 && (best<0 || pool.count<PoolExtentCapacity/2u ||
+                                      pool.free[best_clean].pages<=pool.free[best].pages*2u))?best_clean:best;
+    if(pick<0)return false;
+    const uint32_t taken_page=pool.free[pick].page;
+    const bool clean=poolRangeClean(taken_page,pages);
+    poolMarkClean(taken_page,pages,false);
+    if(was_clean)*was_clean=clean;
+    *offset=size_t(taken_page)<<12;
+    pool.free[pick].page+=pages;pool.free[pick].pages-=pages;
+    if(!pool.free[pick].pages)poolRemove(unsigned(pick));
     ++pool.live;
     pool.used+=bytes;if(pool.used>pool.peak)pool.peak=pool.used;
     native_adreno_pool_stats[3]=(uint32_t)(pool.used>>20);native_adreno_pool_stats[4]=(uint32_t)(pool.peak>>20);
     poolShape();
     return true;
 }
-void poolGive(size_t offset,size_t bytes) {
+void poolGive(size_t offset,size_t bytes,bool mark_clean=false) {
     if(!pool.free)return;
     const uint32_t page=uint32_t(offset>>12),pages=uint32_t(bytes>>12);
+    poolMarkClean(page,pages,mark_clean);
     /* The first extent at or after page (the extents are sorted by address and never overlap a live BO). */
     unsigned low=0,high=pool.count;
     while(low<high) {const unsigned mid=low+(high-low)/2;if(pool.free[mid].page<page)low=mid+1;else high=mid;}
@@ -180,11 +264,85 @@ void poolGive(size_t offset,size_t bytes) {
     pool.used-=bytes;native_adreno_pool_stats[3]=(uint32_t)(pool.used>>20);
     poolShape();
 }
+bool poolClaimDirty(size_t max_bytes,size_t *out_offset,size_t *out_bytes,unsigned char **out_virt,bool *out_wc)
+{
+    if(!pool.descriptor || !pool.free || !pool.clean_bits || !pool.count || !max_bytes)return false;
+    if(pool.live+1u>=PoolExtentCapacity-1u || pool.count+2u>=PoolExtentCapacity)return false;
+    const size_t free_bytes=pool.bytes>pool.used?pool.bytes-pool.used:0;
+    const size_t min_headroom=pool.bytes>=(128u<<20)?(64u<<20):max_bytes;
+    if(free_bytes<min_headroom)return false;
+    const uint32_t max_pages=uint32_t(max_bytes>>12);
+    if(!max_pages)return false;
+    for(unsigned i=0;i<pool.count;++i) {
+        uint32_t d_page=0,d_pages=0;
+        if(!poolFindDirtyRun(pool.free[i].page,pool.free[i].pages,max_pages,&d_page,&d_pages))continue;
+        const uint32_t ext_page=pool.free[i].page,ext_end=ext_page+pool.free[i].pages;
+        const uint32_t d_end=d_page+d_pages;
+        if(d_page==ext_page && d_end==ext_end) {
+            poolRemove(i);
+        } else if(d_page==ext_page) {
+            pool.free[i].page=d_end;pool.free[i].pages=ext_end-d_end;
+        } else if(d_end==ext_end) {
+            pool.free[i].pages=d_page-ext_page;
+        } else {
+            memmove(&pool.free[i+2],&pool.free[i+1],(pool.count-i-1)*sizeof(PoolExtent));
+            pool.free[i].pages=d_page-ext_page;
+            pool.free[i+1]={d_end,ext_end-d_end};
+            ++pool.count;
+        }
+        ++pool.live;
+        const size_t chunk_bytes=size_t(d_pages)<<12;
+        pool.used+=chunk_bytes;
+        *out_offset=size_t(d_page)<<12;
+        *out_bytes=chunk_bytes;
+        *out_virt=pool.virt+*out_offset;
+        *out_wc=pool.write_combined;
+        return true;
+    }
+    return false;
+}
 }
 size_t NativeAdrenoMemory::poolBytes() {return pool.bytes;}
 size_t NativeAdrenoMemory::poolFreeBytes() {return pool.descriptor && pool.bytes>pool.used?pool.bytes-pool.used:0;}
 uint64_t NativeAdrenoMemory::poolPhysical() {return pool.descriptor?pool.physical:0;}
 bool NativeAdrenoMemory::poolWriteCombined() {return pool.descriptor && pool.write_combined;}
+void NativeAdrenoMemory::prezeroStats(uint64_t out[4])
+{
+    if(!out)return;
+    for(unsigned i=0;i<4;++i)out[i]=__atomic_load_n(&poolPrezeroStats[i],__ATOMIC_RELAXED);
+}
+bool NativeAdrenoMemory::prezeroPoolStep(size_t max_bytes,bool skip_clean,void (*lockFn)(void *),void (*unlockFn)(void *),void *cookie)
+{
+    if(!max_bytes || (max_bytes&4095) || !lockFn || !unlockFn)return false;
+    size_t offset=0,bytes=0;
+    unsigned char *virt=nullptr;
+    bool wc=false;
+    lockFn(cookie);
+    const bool claimed=poolClaimDirty(max_bytes,&offset,&bytes,&virt,&wc);
+    unlockFn(cookie);
+    if(!claimed)return false;
+    bzero(virt,bytes);
+    IOReturn status=kIOReturnSuccess;
+    if(wc) {
+#if defined(__aarch64__)
+        __asm__ volatile("dsb sy":::"memory");
+#else
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+    } else if(skip_clean) {
+        NativeAdrenoStoreBarrier();
+    } else {
+        status=NativeAdrenoMaintainOwnedPages(virt,bytes,NativeAdrenoClean);
+    }
+    lockFn(cookie);
+    poolGive(offset,bytes,status==kIOReturnSuccess);
+    unlockFn(cookie);
+    if(status==kIOReturnSuccess) {
+        __atomic_fetch_add(&poolPrezeroStats[2],1u,__ATOMIC_RELAXED);
+        __atomic_fetch_add(&poolPrezeroStats[3],uint64_t(bytes>>12),__ATOMIC_RELAXED);
+    }
+    return status==kIOReturnSuccess;
+}
 /* Imports alive (importTask and importDevice objects not yet released), for the MEM row. */
 static uint32_t liveImports;
 void NativeAdrenoMemory::usage(uint32_t *pool_mib,uint32_t *used_mib,uint32_t *imports)
@@ -233,8 +391,24 @@ IOReturn NativeAdrenoMemory::reservePool(unsigned bits,size_t bytes)
         pool.free=static_cast<PoolExtent *>(IOMallocZero(PoolExtentCapacity*sizeof(PoolExtent)));
         if(!pool.free) {(void)descriptor->complete();descriptor->release();return kIOReturnNoMemory;}
     }
+    const uint32_t total_pages=uint32_t(bytes>>12);
+    const size_t clean_words=(size_t(total_pages)+63u)/64u;
+    if(pool.clean_bits && pool.clean_words!=clean_words) {
+        IODeleteData(pool.clean_bits,uint64_t,pool.clean_words);
+        pool.clean_bits=nullptr;pool.clean_words=0;
+    }
+    if(!pool.clean_bits && clean_words) {
+        pool.clean_bits=IONewData(uint64_t,clean_words);
+        if(pool.clean_bits) {
+            bzero(pool.clean_bits,clean_words*sizeof(uint64_t));
+            pool.clean_words=clean_words;
+        }
+    } else if(pool.clean_bits) {
+        bzero(pool.clean_bits,pool.clean_words*sizeof(uint64_t));
+    }
     pool.descriptor=descriptor;pool.virt=virt;pool.physical=first;pool.bytes=bytes;pool.used=pool.peak=0;
-    pool.free[0]={0,uint32_t(bytes>>12)};pool.count=1;pool.live=0;
+    pool.total_pages=total_pages;
+    pool.free[0]={0,total_pages};pool.count=1;pool.live=0;
     poolShape();
     native_adreno_pool_stats[0]=(uint32_t)(bytes>>20);
     return kIOReturnSuccess;
@@ -270,14 +444,17 @@ IOReturn NativeAdrenoMemory::takePooled(size_t bytes,uint64_t limit)
 {
     if(!pool.descriptor || bytes>pool.bytes)return kIOReturnNoResources;
     size_t offset=0;
-    if(poolTake(bytes,&offset)) {
+    bool was_clean=false;
+    if(poolTake(bytes,&offset,&was_clean)) {
         const uint64_t physical=pool.physical+offset;
-        if(physical>=limit || bytes>limit-physical) {poolGive(offset,bytes);}
+        if(physical>=limit || bytes>limit-physical) {poolGive(offset,bytes,was_clean);}
         else {
             spans_=IONewData(NativeAdrenoPhysicalSpan,1);
-            if(!spans_) {poolGive(offset,bytes);return kIOReturnNoMemory;}
+            if(!spans_) {poolGive(offset,bytes,was_clean);return kIOReturnNoMemory;}
             span_capacity_=1;span_count_=1;spans_[0]={0,physical,bytes};
-            mapping_=pool.virt+offset;bytes_=bytes;pooled_=true;pool_offset_=offset;prepared_=true;unzeroed_=true;
+            mapping_=pool.virt+offset;bytes_=bytes;pooled_=true;pool_offset_=offset;prepared_=true;
+            unzeroed_=!was_clean;
+            __atomic_fetch_add(&poolPrezeroStats[was_clean?0:1],1u,__ATOMIC_RELAXED);
             native_adreno_pool_stats[1]=native_adreno_pool_stats[1]+1;
             return kIOReturnSuccess;
         }

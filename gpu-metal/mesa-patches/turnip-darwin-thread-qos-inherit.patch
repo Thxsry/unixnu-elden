@@ -1,0 +1,110 @@
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -7,6 +7,7 @@
+ 
+ #include <errno.h>
+ #include <pthread.h>
++#include <pthread/qos.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -2598,7 +2599,26 @@
+    darwin_stats_state = retire;
+    darwin_watch_memory_pressure();
+    retire->pressure_seen = p_atomic_read(&darwin_memory_pressure);
+-   if (pthread_create(&retire->worker, NULL, darwin_reaper_thread, retire) == 0) {
++   /* Inherit the calling thread's Darwin pthread QoS class and relative priority (UniXNU PR #346)
++    * so compositor/high-priority clients do not spawn background Turnip retirement/waiter threads
++    * at default priority 31. */
++   pthread_attr_t worker_attr;
++   const bool have_attr = pthread_attr_init(&worker_attr) == 0;
++   if (have_attr) {
++      qos_class_t qos = QOS_CLASS_UNSPECIFIED;
++      int rel_prio = 0;
++      if (pthread_get_qos_class_np(pthread_self(), &qos, &rel_prio) == 0 &&
++          qos != QOS_CLASS_UNSPECIFIED) {
++         (void)pthread_attr_set_qos_class_np(&worker_attr, qos, rel_prio);
++      }
++   }
++   int worker_rc = pthread_create(&retire->worker, have_attr ? &worker_attr : NULL,
++                                  darwin_reaper_thread, retire);
++   if (worker_rc != 0 && have_attr)
++      worker_rc = pthread_create(&retire->worker, NULL, darwin_reaper_thread, retire);
++   if (have_attr)
++      pthread_attr_destroy(&worker_attr);
++   if (worker_rc == 0) {
+       retire->worker_started = true;
+    } else {
+       darwin_stats_state = NULL;
+--- a/src/vulkan/runtime/vk_queue.c
++++ b/src/vulkan/runtime/vk_queue.c
+@@ -26,6 +26,11 @@
+ #include "util/perf/cpu_trace.h"
+ #include "util/u_debug.h"
+ #include <inttypes.h>
++#if defined(__APPLE__)
++#include <pthread.h>
++#include <pthread/qos.h>
++#include <stdlib.h>
++#endif
+ 
+ #include "vk_alloc.h"
+ #include "vk_command_buffer.h"
+@@ -836,7 +841,28 @@
+ 
+    mtx_unlock(&queue->submit.mutex);
+    return 0;
++}
++
++#if defined(__APPLE__)
++struct vk_queue_apple_submit_arg {
++   struct vk_queue *queue;
++   qos_class_t qos_class;
++   int rel_priority;
++};
++
++static int
++vk_queue_submit_thread_apple(void *_arg)
++{
++   struct vk_queue_apple_submit_arg *arg = _arg;
++   struct vk_queue *queue = arg->queue;
++   const qos_class_t qos_class = arg->qos_class;
++   const int rel_priority = arg->rel_priority;
++   free(arg);
++   if (qos_class != QOS_CLASS_UNSPECIFIED)
++      (void)pthread_set_qos_class_self_np(qos_class, rel_priority);
++   return vk_queue_submit_thread_func(queue);
+ }
++#endif
+ 
+ static VkResult
+ vk_queue_start_submit_thread(struct vk_queue *queue)
+@@ -847,6 +873,28 @@
+    queue->submit.thread_run = true;
+    mtx_unlock(&queue->submit.mutex);
+ 
++#if defined(__APPLE__)
++   qos_class_t qos_class = QOS_CLASS_UNSPECIFIED;
++   int rel_priority = 0;
++   if (pthread_get_qos_class_np(pthread_self(), &qos_class, &rel_priority) == 0 &&
++       qos_class != QOS_CLASS_UNSPECIFIED) {
++      struct vk_queue_apple_submit_arg *arg = malloc(sizeof(*arg));
++      if (arg) {
++         arg->queue = queue;
++         arg->qos_class = qos_class;
++         arg->rel_priority = rel_priority;
++         ret = thrd_create(&queue->submit.thread,
++                           vk_queue_submit_thread_apple,
++                           arg);
++         if (ret == thrd_error) {
++            free(arg);
++            return vk_errorf(queue, VK_ERROR_UNKNOWN, "thrd_create failed");
++         }
++         return VK_SUCCESS;
++      }
++   }
++#endif
++
+    ret = thrd_create(&queue->submit.thread,
+                      vk_queue_submit_thread_func,
+                      queue);

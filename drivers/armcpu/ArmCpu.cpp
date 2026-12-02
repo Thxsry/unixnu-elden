@@ -93,6 +93,11 @@ struct ArmCpuCoreStats {
   uint32_t sent;               // IPIs this core sent
   uint32_t sentDeferred;       // those of them the scheduler asked to defer
   uint32_t cancelled;          // deferred IPIs the scheduler asked this core to take back
+  uint32_t inIdle;             // 1 while core is in WFI/idle (atomic, Dekker-ordered with deferredPending)
+  uint32_t deferredPending;    // pending coalesced deferred IPIs targeting this core (atomic)
+  uint32_t deferredCoalesced;  // deferred IPIs coalesced by this sender without touching GIC
+  uint32_t deferredCancelled;  // deferred IPIs retracted in software before delivery
+  uint32_t deferredDrained;    // coalesced deferred IPIs delivered on existing IRQ/idle entry
   uint32_t sendMost;           // counter ticks of the slowest timed send
   uint32_t sendsTimed;         // sends to another core while the times are kept
   uint64_t sendTicks;          // counter ticks of all timed sends
@@ -111,7 +116,8 @@ static uint64_t gCounterHz = 0;           // CNTFRQ_EL0
 // idle core's timer this much ahead of the deadline and waits out the rest awake (SetIdlePop, rtclock_intr), and does not enter WFI
 // for a deadline closer than this. 0, the default, registers no latency: every delay of a thread blocks and a timer is taken as late
 // as the core takes to leave idle. The rows of armcpu_stats_row measure that time (timer late, in idle).
-static uint32_t gIdleLatencyNs = 0;
+static uint32_t gIdleLatencyNs = 150000;
+static bool gDeferIpi = true;                              // boot-arg armcpu-defer-ipi=0 disables deferred-IPI coalescing
 // Platform sleep (see the functions above ArmCpu::enableCPUTimeBase).
 static bool gSleepEnabled = false;                         // platform-sleep=1
 static bool gSleepHvc = false;                             // the PSCI conduit, from /psci
@@ -588,9 +594,12 @@ bool ArmCpu::start (IOService *provider)
   PE_parse_boot_argn ("diag", &stats, sizeof (stats));
   __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (gCounterHz));
   gStats = stats == 1 && gCounterHz != 0;
-  unsigned idleLatencyUs = 0;
+  unsigned idleLatencyUs = 150;
   PE_parse_boot_argn ("armcpu-idle-latency-us", &idleLatencyUs, sizeof (idleLatencyUs));
   gIdleLatencyNs = idleLatencyUs > 4000000U ? 4000000000U : idleLatencyUs * 1000U;
+  unsigned deferIpi = 1;
+  PE_parse_boot_argn ("armcpu-defer-ipi", &deferIpi, sizeof (deferIpi));
+  gDeferIpi = deferIpi != 0;
   uint32_t physical;
   OSData *reg = OSDynamicCast (OSData, provider->getProperty ("reg"));
   memcpy (&physical, reg->getBytesNoCopy (), sizeof (physical));
@@ -646,7 +655,7 @@ bool ArmCpu::start (IOService *provider)
   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (physical));
   info.cluster_type = clusterType (physical);
   info.powergate_latency = gIdleLatencyNs;
-  if (gStats) { info.processor_idle = &ArmCpu::idleNotify; }
+  info.processor_idle = &ArmCpu::idleNotify;
   __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & 7), __ATOMIC_RELEASE);
   if (logicalId < ARMCPU_SMP_SLOTS) {
     __atomic_store_n (&gCpuByLogical[logicalId], this, __ATOMIC_RELEASE);
@@ -704,7 +713,7 @@ bool ArmCpu::finishSecondary (void)
   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (static_cast<uint32_t> (affinity)));
   info.cluster_type = clusterType (static_cast<uint32_t> (affinity));
   info.powergate_latency = gIdleLatencyNs;
-  if (gStats) { info.processor_idle = &ArmCpu::idleNotify; }
+  info.processor_idle = &ArmCpu::idleNotify;
   __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & 7), __ATOMIC_RELEASE);
   if (logicalId < ARMCPU_SMP_SLOTS) {
     __atomic_store_n (&gCpuByLogical[logicalId], this, __ATOMIC_RELEASE);
@@ -760,9 +769,9 @@ void ArmCpu::startThread (void *argument, wait_result_t)
   processor_start (self->machProcessor);
   // Once every secondary core has started, the scheduler sets up its cluster edges (Edge migration and steal rules).
   static uint32_t started = 0;
-  // Enable ml_cpu_init_completed() by default when platform sleep is armed (required by
-  // sched_override_available_cores_for_sleep() / pcs.pcs_init_completed); armcpu-edge=0 overrides.
-  unsigned edge = gSleepEnabled ? 1U : 0U;
+  // Always enable ml_cpu_init_completed() once all CPUs start (required by CONFIG_SCHED_EDGE
+  // cluster routing and sched_override_available_cores_for_sleep()); armcpu-edge=0 overrides.
+  unsigned edge = 1U;
   PE_parse_boot_argn ("armcpu-edge", &edge, sizeof (edge));
   if (__atomic_add_fetch (&started, 1U, __ATOMIC_ACQ_REL) + 1 == ml_get_topology_info ()->num_cpus && edge != 0) {
     ml_cpu_init_completed ();
@@ -844,19 +853,30 @@ void ArmCpu::dispatch (void *target, void *, void *, int)
   static_cast<ArmCpu *> (target)->interrupt ();
 }
 
-// The kernel's idle callback (registered with diag=1 only): called with interrupts masked right before a core's WFI and right after
-// it. An idle period that follows one with no interrupt taken in between means the earlier WFI returned without an interrupt for
-// this core. The idle timeout is left alone.
+// The kernel's idle callback (registered unconditionally for deferred-IPI Dekker tracking; full
+// histogram timing runs only with diag=1): called with interrupts masked right before a core's WFI
+// and right after it. If a deferred IPI arrived while this core was transitioning into idle, Dekker
+// SEQ_CST ordering guarantees either the sender saw inIdle=1 and issued an SGI or idleNotify(TRUE)
+// sees deferredPending!=0 here and self-signals so WFI exits immediately with zero lost ASTs.
 void ArmCpu::idleNotify (cpu_id_t cpu, boolean_t enter, uint64_t *)
 {
-  ArmCpuCoreStats &core = gCore[static_cast<ArmCpu *> (cpu)->logicalId & 7];
-  const uint64_t now = counter ();
+  ArmCpu *self = static_cast<ArmCpu *> (cpu);
+  ArmCpuCoreStats &core = gCore[self->logicalId & 7];
   if (enter) {
+    __atomic_store_n (&core.inIdle, 1U, __ATOMIC_SEQ_CST);
+    if (__builtin_expect (gDeferIpi && !self->skipGic && __atomic_exchange_n (&core.deferredPending, 0U, __ATOMIC_SEQ_CST) != 0U, 0)) {
+      core.deferredDrained = core.deferredDrained + 1;
+      self->signalCPU (self);
+    }
+    if (!gStats) { return; }
+    const uint64_t now = counter ();
     if (core.wakeOpen != 0) { core.wakeOpen = 0; core.wokenBy[3] = core.wokenBy[3] + 1; }
     core.idleSince = now;
     return;
   }
-  if (core.idleSince == 0) { return; }
+  __atomic_store_n (&core.inIdle, 0U, __ATOMIC_RELEASE);
+  if (!gStats || core.idleSince == 0) { return; }
+  const uint64_t now = counter ();
   const uint64_t ticks = now - core.idleSince;
   const unsigned slot = range (ticks, gCounterHz / 10000, gCounterHz / 1000, gCounterHz / 125);
   core.idlePeriods[slot] = core.idlePeriods[slot] + 1;
@@ -898,6 +918,10 @@ void ArmCpu::interrupt (void)
       timerTaken (core, core.wakeOpen != 0);
       wokenBy (core, 0);
       rtclock_intr (0);
+      if (__builtin_expect (gDeferIpi && __atomic_exchange_n (&core.deferredPending, 0U, __ATOMIC_ACQ_REL) != 0U, 0)) {
+        core.deferredDrained = core.deferredDrained + 1;
+        if (ipi_handler != nullptr) { ipi_handler (); }
+      }
       if (__builtin_expect (diag, 0)) { armcpu_irq_phase = 3; }
     } else if (intid == 0 || (gSpiIpi && intid >= kIpiSpiBase && intid < kIpiSpiBase + 8)) {
       core.ipiCount = core.ipiCount + 1;
@@ -908,6 +932,7 @@ void ArmCpu::interrupt (void)
       }
       wokenBy (core, 1);
       ipiTaken (core, fromIdle);
+      if (gDeferIpi) { __atomic_store_n (&core.deferredPending, 0U, __ATOMIC_RELEASE); }
       if (ipi_handler != nullptr) { ipi_handler (); }
       if (__builtin_expect (diag, 0)) { armcpu_irq_phase = 5; }
     } else {
@@ -915,6 +940,10 @@ void ArmCpu::interrupt (void)
       wokenBy (core, 2);
       if (__builtin_expect (diag, 0)) { armcpu_irq_phase = 7; }
       if (spiDispatch (intid)) {
+        if (__builtin_expect (gDeferIpi && __atomic_exchange_n (&core.deferredPending, 0U, __ATOMIC_ACQ_REL) != 0U, 0)) {
+          core.deferredDrained = core.deferredDrained + 1;
+          if (ipi_handler != nullptr) { ipi_handler (); }
+        }
       } else if (intid >= 32 && gDist != 0) {
         armcpu_spi_unhandled = armcpu_spi_unhandled + 1;
         armcpu_spi_unhandled_id = intid;
@@ -928,20 +957,26 @@ void ArmCpu::interrupt (void)
   }
 }
 
-void ArmCpu::signalCPU (IOCPU *target)
+static inline ArmCpu *resolvePeer (IOCPU *target)
 {
-  ArmCpu *peer = nullptr;
   if (__builtin_expect (target != nullptr, 1)) {
-    const SInt32 n = target->getCPUNumber ();
-    if (__builtin_expect (n >= 0 && n < ARMCPU_SMP_SLOTS && gCpuByLogical[n] == target, 1)) {
-      peer = gCpuByLogical[n];
+    const UInt32 n = target->getCPUNumber ();
+    if (__builtin_expect (n < ARMCPU_SMP_SLOTS && gCpuByLogical[n] == target, 1)) {
+      return gCpuByLogical[n];
     }
   }
-  if (__builtin_expect (peer == nullptr, 0)) {
-    peer = OSDynamicCast (ArmCpu, target);
-  }
+  return OSDynamicCast (ArmCpu, target);
+}
+
+void ArmCpu::signalCPU (IOCPU *target)
+{
+  ArmCpu *peer = resolvePeer (target);
   if (__builtin_expect (peer == nullptr || (peer->signalTarget () & 0xff) >= 16, 0)) {
     panic ("ArmCpu: unsupported CPU signal target");
+  }
+  if (gDeferIpi) {
+    // Immediate SGI drains all pending cpu_signal bits on the target, superseding deferred signals.
+    __atomic_store_n (&gCore[peer->logicalId & 7].deferredPending, 0U, __ATOMIC_RELEASE);
   }
   if (__builtin_expect (diagnosePower, 0)) {
     armcpu_ipi_sent = armcpu_ipi_sent + 1;
@@ -975,20 +1010,50 @@ void ArmCpu::signalCPU (IOCPU *target)
   }
 }
 
-// The scheduler asks for a deferred IPI when it wakes an idle core for a thread that is not realtime, and takes it back when the
-// sending core runs that thread itself first. The GIC has no delayed signal: the IPI goes out at once and a cancel finds nothing to
-// take back, as IOCPU does by default. Both requests are counted, which says how many wakes a delayed signal would have saved.
+// Software deferred-IPI coalescing for GICv3 (which lacks Apple AIC's hardware deferred timer):
+//  - If the target core is in WFI/idle (inIdle == 1), flush immediately via signalCPU() unless
+//    another sender or idleNotify() already drained deferredPending (coalescing duplicates).
+//  - If the target core is actively running or transitioning around idle (inIdle == 0), record
+//    deferredPending without issuing a GIC SGI MMIO trap. Delivery is guaranteed with zero lost
+//    AST wakeups via Dekker SEQ_CST check in idleNotify(enter=TRUE), any timer/device IRQ drain
+//    in ArmCpu::interrupt(), or an immediate signalCPU() — and cleanly retractable by signalCPUCancel().
 void ArmCpu::signalCPUDeferred (IOCPU *target)
 {
   ArmCpuCoreStats &core = gCore[logicalId & 7];
   core.sentDeferred = core.sentDeferred + 1;
-  signalCPU (target);
+  ArmCpu *peer = gDeferIpi ? resolvePeer (target) : nullptr;
+  if (__builtin_expect (peer == nullptr || peer == this, 0)) {
+    signalCPU (target);
+    return;
+  }
+  ArmCpuCoreStats &dst = gCore[peer->logicalId & 7];
+  (void) __atomic_fetch_add (&dst.deferredPending, 1U, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n (&dst.inIdle, __ATOMIC_SEQ_CST) != 0U) {
+    if (__atomic_exchange_n (&dst.deferredPending, 0U, __ATOMIC_ACQ_REL) != 0U) {
+      signalCPU (target);
+    } else {
+      core.deferredCoalesced = core.deferredCoalesced + 1;
+    }
+    return;
+  }
+  core.deferredCoalesced = core.deferredCoalesced + 1;
 }
 
-void ArmCpu::signalCPUCancel (IOCPU *)
+void ArmCpu::signalCPUCancel (IOCPU *target)
 {
   ArmCpuCoreStats &core = gCore[logicalId & 7];
   core.cancelled = core.cancelled + 1;
+  if (!gDeferIpi) { return; }
+  ArmCpu *peer = resolvePeer (target);
+  if (peer == nullptr) { return; }
+  ArmCpuCoreStats &dst = gCore[peer->logicalId & 7];
+  uint32_t cur = __atomic_load_n (&dst.deferredPending, __ATOMIC_ACQUIRE);
+  while (cur != 0U) {
+    if (__atomic_compare_exchange_n (&dst.deferredPending, &cur, cur - 1U, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      core.deferredCancelled = core.deferredCancelled + 1;
+      break;
+    }
+  }
 }
 
 // Diagnostic: sends SGI 0 to the core whose MPIDR affinity is aff (the DT "reg" value, e.g. 0x100 for core 1) exactly as signalCPU
@@ -1464,13 +1529,16 @@ extern "C" unsigned armcpu_stats_row (unsigned index, char *row, unsigned size)
   if (index == 0) {
     // Sums of the per-core counters, each written by its own core only. armcpu_ipi_sent and armcpu_ipi_interrupts are shared by
     // all cores without a lock and lose counts.
-    uint64_t sent = 0, taken = 0, deferred = 0, cancelled = 0;
+    uint64_t sent = 0, taken = 0, deferred = 0, cancelled = 0, coalesced = 0, retracted = 0, drained = 0;
     for (unsigned c = 0; c < ARMCPU_SMP_SLOTS; c++) {
       sent += gCore[c].sent; taken += gCore[c].ipiCount; deferred += gCore[c].sentDeferred; cancelled += gCore[c].cancelled;
+      coalesced += gCore[c].deferredCoalesced; retracted += gCore[c].deferredCancelled; drained += gCore[c].deferredDrained;
     }
-    snprintf (row, size, "[cpu wake] ipi sent=%llu taken=%llu deferred=%llu cancel=%llu | sched init completed=%u | idle latency us=%u | psci ",
+    snprintf (row, size, "[cpu wake] ipi sent=%llu taken=%llu deferred=%llu cancel=%llu coal=%llu retract=%llu drain=%llu | sched init completed=%u | idle latency us=%u | psci ",
               static_cast<unsigned long long> (sent), static_cast<unsigned long long> (taken),
-              static_cast<unsigned long long> (deferred), static_cast<unsigned long long> (cancelled), armcpu_cpu_init_completed,
+              static_cast<unsigned long long> (deferred), static_cast<unsigned long long> (cancelled),
+              static_cast<unsigned long long> (coalesced), static_cast<unsigned long long> (retracted),
+              static_cast<unsigned long long> (drained), armcpu_cpu_init_completed,
               gIdleLatencyNs / 1000U);
     const unsigned n = static_cast<unsigned> (strnlen (row, size));
     if (n + 1 < size) {

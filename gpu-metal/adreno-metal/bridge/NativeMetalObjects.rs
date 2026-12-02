@@ -19,11 +19,12 @@ use metal2vulkan::pipeline::{
     VertexBufferLayoutDescriptor, VertexDescriptor,
 };
 use metal2vulkan_runtime::{
-    ArgumentEncoder, Coordinate2D, DrawPrimitiveType, DynamicLibrary, FunctionDescriptor, FunctionHandle, IndirectCommandBuffer, IndirectCommandBufferDescriptor, RasterizationRateMap, RenderPipelineFunctionsDescriptor, ResourceRef,
+    ArgumentEncoder, CompositorSchedPolicy, Coordinate2D, DrawPrimitiveType, DynamicLibrary, FunctionDescriptor, FunctionHandle, IndirectCommandBuffer, IndirectCommandBufferDescriptor, RasterizationRateMap, RenderPipelineFunctionsDescriptor, ResourceRef,
     BinaryArchive, BinaryArchiveDescriptor, BlitCommandEncoder, FamilyRow, FeatureRow, GpuFamily, RowState, BlitOption, Buffer, ClearColor, CommandBuffer, CommandQueue, ComputeCommandEncoder,
     ComputePipelineState, Deallocator, DebugMessage, DepthStencilState, Device, DeviceOptions, MessageSeverity, MessageSink, Event, EventRef, Fence, Function, Heap, HeapDescriptor, HeapType, HostMemory, IoSurfacePlane, IoSurfaceYCbCr, Library, LoadAction,
     Origin, PipelineOption, PipelineOptions, PurgeableState, PrivateCount, PrivateFlag, PrivateProperties, MAX_COLOR_ATTACHMENTS, Region, RenderCommandEncoder, RenderPassDescriptor, ResolveTarget, RenderPipelineState, ResourceOptions,
-    SamplerState, ScissorRect, SharedEvent, SharedEventListener, Size, StoreAction, Texture, TextureDescriptor, Viewport, VisibilityResultMode, VisibleFunctionTable, VisibleFunctionTableDescriptor,
+    SamplerState, ScissorRect, SharedEvent, SharedEventListener, Size, StoreAction, SurfaceYCbCrMatrix, Texture, TextureDescriptor, Viewport, VisibilityResultMode, VisibleFunctionTable, VisibleFunctionTableDescriptor,
+    set_compositor_sched_policy,
 };
 use crate::purge::{Cause, Purge, Resource};
 use std::cell::RefCell;
@@ -335,13 +336,32 @@ fn is_render_server() -> bool {
     })
 }
 
-/// Whether the current process is a trusted Apple system UI / media compositor daemon running
-/// Apple-signed QuartzCore Liquid Glass / Metal transfer shaders (never third-party or WebKit).
-fn is_trusted_system_ui() -> bool {
-    static TRUSTED_UI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *TRUSTED_UI.get_or_init(|| {
+/// Whether a process name belongs to untrusted web/JIT/WebGL/WebGPU content that should retain
+/// software guest shader bounds-checking (`ContainmentPolicy::Untrusted` + `GuestIsolation::On`).
+/// Native iPadOS apps and daemons are already hardware-isolated by per-process SMMU TTBR0 in
+/// `A830Smmu.cpp` plus Vulkan RobustImageAccess/RobustImageAccess2; unifying them with
+/// `backboardd`'s `UnsafeOff`+`Off` profile unlocks 100% cache hit rate against the 765 MiB
+/// `m2v-sys` system shader cache and eliminates the 2.5-4.0 ms/frame software bounds-check tax.
+fn is_untrusted_web_process_name(name: &[u8]) -> bool {
+    name == b"com.apple.WebKit.WebContent"
+        || name == b"com.apple.WebKit.GPU"
+        || name.starts_with(b"com.apple.WebKit.WebContent.")
+        || name.starts_with(b"com.apple.WebKit.GPU.")
+        || name.windows(b"WebContent".len()).any(|w| w == b"WebContent")
+        || name.windows(b"WebKit.GPU".len()).any(|w| w == b"WebKit.GPU")
+}
+
+/// Whether the current process must keep software guest shader containment enabled.
+fn needs_software_containment() -> bool {
+    if std::env::var("NATIVE_METAL_UNTRUSTED_COMPOSITOR").as_deref() == Ok("1")
+        || std::env::var("NATIVE_METAL_FORCE_UNTRUSTED").as_deref() == Ok("1")
+    {
+        return true;
+    }
+    static UNTRUSTED_WEB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *UNTRUSTED_WEB.get_or_init(|| {
         if is_render_server() {
-            return true;
+            return false;
         }
         unsafe extern "C" {
             fn getprogname() -> *const c_char;
@@ -352,33 +372,25 @@ fn is_trusted_system_ui() -> bool {
             return false;
         }
         let name = unsafe { CStr::from_ptr(ptr) }.to_bytes();
-        matches!(
-            name,
-            b"SpringBoard"
-                | b"PosterBoard"
-                | b"MercuryPosterExtension"
-                | b"mediaplaybackd"
-        )
+        is_untrusted_web_process_name(name)
     })
 }
 
-/// Whether the current process benefits from async worker render-encoder lowering
-/// (display compositor plus SpringBoard, whose Lock Screen clock & transitions drive UI latency).
-fn wants_render_lowering_worker() -> bool {
-    if is_render_server() {
-        return true;
+/// Propagate the Apple display compositor's captured real-time/fixed scheduling policy to all
+/// active and future user-interactive compositor runtime workers (PR #84).
+///
+/// # Safety
+/// `policy` is either null or points to a valid `CompositorSchedPolicy`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_set_compositor_sched_policy(policy: *const CompositorSchedPolicy) {
+    if policy.is_null() {
+        return;
     }
-    static WORKER_CLIENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *WORKER_CLIENT.get_or_init(|| {
-        unsafe extern "C" {
-            fn getprogname() -> *const c_char;
-        }
-        let ptr = unsafe { getprogname() };
-        if ptr.is_null() {
-            return false;
-        }
-        unsafe { CStr::from_ptr(ptr) }.to_bytes() == b"SpringBoard"
-    })
+    // SAFETY: caller passes a valid pointer to `CompositorSchedPolicy`.
+    let captured = unsafe { *policy };
+    if captured.valid != 0 {
+        set_compositor_sched_policy(captured);
+    }
 }
 
 /// # Safety
@@ -406,21 +418,20 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         // Render imported surfaces and padded buffers directly under the board policy.
         options.policy.host_page_textures = metal2vulkan::device::HostPageTexturePolicy::InPlaceWrites;
         options.policy.pipeline_waits = metal2vulkan::device::PipelineWaitPolicy::Exact;
-        // Apple's trusted system UI/media daemons (backboardd, SpringBoard, PosterBoard,
-        // MercuryPosterExtension, mediaplaybackd) run Apple-signed QuartzCore Liquid Glass / Metal
-        // shaders every frame. Under UNTRUSTED policy, metal2vulkan injects software bounds-check CFG
-        // branches around every threadgroup/imageblock/BDA access (+64 SPIR-V words/store), costing
-        // 2.5-4.0+ ms/frame on A830. Disable software guest containment/isolation for these trusted
-        // system daemons while keeping hardware RobustImageAccess/RobustImageAccess2 enabled and
-        // third-party/WebKit apps strictly UNTRUSTED.
-        if is_trusted_system_ui() && std::env::var("NATIVE_METAL_UNTRUSTED_COMPOSITOR").as_deref() != Ok("1") {
+        // Hardware per-process SMMU TTBR0 isolation (A830Smmu.cpp) plus Vulkan RobustImageAccess /
+        // RobustImageAccess2 protects GPU memory across processes. Unify native iPadOS apps with
+        // backboardd (`UnsafeOff` + `Off`) so their `DeviceProfile` fingerprint hits the 765 MiB
+        // shared system shader cache and avoids the 2.5-4.0 ms/frame software bounds-check tax.
+        // Keep `Untrusted` + `GuestIsolation::On` strictly for untrusted WebKit content/WebGL
+        // processes (and explicit env overrides).
+        if !needs_software_containment() {
             options.policy.containment = metal2vulkan::device::ContainmentPolicy::UnsafeOff;
             options.policy.isolation = metal2vulkan::device::GuestIsolation::Off;
         }
-        // Render encoder calls are checked at the call and lowered on the device's lowering thread, so the program's thread does not
-        // pay for them (the render server's main thread spent most of the plugin's CPU time lowering). A refusal only the lowering
-        // finds fails the command buffer, naming the call. `metal-flow=` without bit 1 keeps the lowering at the call.
-        if wants_render_lowering_worker() && flow_bits() & 1 != 0 {
+        // Render encoder calls are checked at the call and lowered on the device's lowering thread,
+        // so both the compositor and regular app main/UI threads avoid inline lowering latency.
+        // `metal-flow=` without bit 1 keeps lowering inline at the call.
+        if flow_bits() & 1 != 0 {
             options.policy.render_lowering = metal2vulkan::device::RenderLoweringPolicy::Worker;
         }
         let records = (flow_bits() & 4 != 0).then(|| PipelineRecords::open(cache.to_string_lossy().as_ref())).flatten();
@@ -2050,23 +2061,51 @@ pub extern "C" fn nmb_texture_new_on_buffer(buffer: *mut NmbBuffer, descriptor: 
     })
 }
 
+/// Whether a Metal pixel format consumes both planes of a two-plane IOSurface (two-plane YCbCr
+/// formats and two-plane extended-range RGB10A8 formats). Single-plane formats such as `R8Unorm`
+/// (plane 0) and `RG8Unorm` (plane 1) over `'420f'` surfaces must remain plain single-plane
+/// IOSurface textures so compute `ShaderWrite` paths write directly to the underlying plane pages.
+fn format_uses_surface_two_planes(pf: PixelFormat) -> bool {
+    metal2vulkan::metal::format::ycbcr(pf)
+        || matches!(
+            pf,
+            PixelFormat::RGB10A82PXR10
+                | PixelFormat::RGB10A82PXR10SRGB
+                | PixelFormat::RGB10A82P
+                | PixelFormat::RGB10A82PSRGB
+                | PixelFormat::RGB10A82PPQ
+                | PixelFormat::RGB10A82PHLG
+        )
+}
+
 /// `newTextureWithDescriptor:iosurface:plane:` over a surface with planes: `offset` and `bytes_per_row` are the asked plane's, and a
-/// two-plane surface also gives its OSType, the asked plane, its size and plane 1's offset and rows (`chroma`, 0 and 0 for one plane),
-/// which a two-plane texture reads its second plane from.
+/// two-plane surface also gives its OSType, the asked plane, its size, plane 1's offset and rows (`chroma`, 0 and 0 for one plane),
+/// and optional `kIOSurfaceYCbCrMatrix` attachment string, which a two-plane texture reads its second plane and color matrix from.
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_texture_new_on_surface(buffer: *mut NmbBuffer, descriptor: *const NmbTextureDescriptor, offset: u64,
                                              bytes_per_row: u64, pixel_format: u32, plane: u64, width: u64, height: u64,
-                                             chroma_offset: u64, chroma_bytes_per_row: u64) -> *mut NmbTexture {
+                                             chroma_offset: u64, chroma_bytes_per_row: u64,
+                                             ycbcr_matrix: *const c_char) -> *mut NmbTexture {
     guard(std::ptr::null_mut(), || {
         let descriptor = texture_descriptor(descriptor)?;
         let (tie, buffer) = (get(buffer)?.0.tie(), get(buffer)?.0.live()?);
         let mut surface = IoSurfacePlane::new(offset, bytes_per_row, true);
-        if chroma_bytes_per_row != 0 {
-            let facts = IoSurfaceYCbCr::new(pixel_format, plane, [width, height], chroma_offset, chroma_bytes_per_row);
+        if chroma_bytes_per_row != 0 && format_uses_surface_two_planes(descriptor.pixel_format) {
+            let mut facts = IoSurfaceYCbCr::new(pixel_format, plane, [width, height], chroma_offset, chroma_bytes_per_row);
+            if !ycbcr_matrix.is_null() {
+                // SAFETY: caller passes a valid NUL-terminated UTF-8/ASCII C string from kIOSurfaceYCbCrMatrix.
+                if let Ok(matrix_str) = unsafe { CStr::from_ptr(ycbcr_matrix) }.to_str() {
+                    if !matrix_str.is_empty() {
+                        facts = facts.with_matrix(SurfaceYCbCrMatrix::from_attachment(matrix_str));
+                    }
+                }
+            }
             // A two-plane YCbCr texture that is only sampled is made over the surface's planes alone where the runtime can
             // (bridge patch 0035): no converted image of the picture's size is made or kept for it. Any call but a slot binding
             // makes the texture with its image, as it was always made, and uses that from then on.
-            if ycbcr_planes_on() {
+            let read_only_ycbcr = metal2vulkan::metal::format::ycbcr(descriptor.pixel_format)
+                && descriptor.usage == TextureUsage::SHADER_READ;
+            if read_only_ycbcr && ycbcr_planes_on() {
                 let light = buffer.new_texture_with_iosurface_plane(&descriptor, surface.with_ycbcr(facts.with_planes_alone()));
                 let light = light.map_err(e("texture over surface"))?;
                 if !light.is_planes_alone() {
@@ -5873,4 +5912,42 @@ pub extern "C" fn nmb_render_draw_mesh_threadgroups_indirect(
             .map_err(e("draw mesh threadgroups indirect"))?;
         Ok(true)
     })
+}
+
+#[cfg(test)]
+mod r39_wave1_tests {
+    use super::*;
+
+    #[test]
+    fn containment_keeps_only_webkit_untrusted() {
+        assert!(is_untrusted_web_process_name(b"com.apple.WebKit.WebContent"));
+        assert!(is_untrusted_web_process_name(b"com.apple.WebKit.GPU"));
+        assert!(is_untrusted_web_process_name(b"com.apple.WebKit.WebContent.CaptivePortal"));
+        assert!(!is_untrusted_web_process_name(b"backboardd"));
+        assert!(!is_untrusted_web_process_name(b"SpringBoard"));
+        assert!(!is_untrusted_web_process_name(b"Preferences"));
+        assert!(!is_untrusted_web_process_name(b"MobileSlideShow"));
+        assert!(!is_untrusted_web_process_name(b"MobileSafari"));
+        assert!(!is_untrusted_web_process_name(b"cameracaptured"));
+        assert!(!is_untrusted_web_process_name(b"iconservicesagent"));
+    }
+
+    #[test]
+    fn two_plane_surface_classification_excludes_single_plane_formats() {
+        assert!(!format_uses_surface_two_planes(PixelFormat::R8Unorm));
+        assert!(!format_uses_surface_two_planes(PixelFormat::RG8Unorm));
+        assert!(!format_uses_surface_two_planes(PixelFormat::BGRA8Unorm));
+        assert!(!format_uses_surface_two_planes(PixelFormat::RGBA16Float));
+        assert!(format_uses_surface_two_planes(PixelFormat::YCBCR84202P));
+        assert!(format_uses_surface_two_planes(PixelFormat::RGB84202P));
+        assert!(format_uses_surface_two_planes(PixelFormat::RGB10A82PXR10));
+    }
+
+    #[test]
+    fn ycbcr_matrix_attachment_mapping() {
+        assert_eq!(SurfaceYCbCrMatrix::from_attachment("ITU_R_709_2"), SurfaceYCbCrMatrix::Itu709);
+        assert_eq!(SurfaceYCbCrMatrix::from_attachment("ITU_R_601_4"), SurfaceYCbCrMatrix::Itu601);
+        assert_eq!(SurfaceYCbCrMatrix::from_attachment("ITU_R_2020"), SurfaceYCbCrMatrix::Itu2020);
+        assert_eq!(SurfaceYCbCrMatrix::from_attachment("SMPTE_240M_1995"), SurfaceYCbCrMatrix::Smpte240M);
+    }
 }

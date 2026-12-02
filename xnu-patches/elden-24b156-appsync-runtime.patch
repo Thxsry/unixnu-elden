@@ -5,14 +5,14 @@ diff --git a/bsd/kern/EldenSystemGpuStart.inc b/bsd/kern/EldenSystemGpuStart.inc
  #if DEVELOPMENT || DEBUG
 -static const char elden_gpu_system_root[] = "/private/var/ngpu/elden24b156-ef353038921e";
 -static const uint8_t elden_gpu_system_sha256[] = { 0xef, 0x35, 0x30, 0x38, 0x92, 0x1e, 0xe7, 0x85, 0xf5, 0xec, 0x5b, 0x20, 0x23, 0x5d, 0x05, 0x68, 0xcb, 0x02, 0x25, 0xa9, 0xb6, 0x59, 0x3c, 0x31, 0x04, 0x54, 0xfa, 0x97, 0x23, 0xbd, 0x7b, 0x99 };
-+static const char elden_gpu_system_root[] = "/private/var/ngpu/elden24b156-e27b5595878a";
-+static const uint8_t elden_gpu_system_sha256[] = { 0xe2, 0x7b, 0x55, 0x95, 0x87, 0x8a, 0x2a, 0x03, 0x77, 0xd9, 0x20, 0x4d, 0xe8, 0xea, 0xbf, 0x98, 0x63, 0x0a, 0xb7, 0x60, 0x88, 0x94, 0xa8, 0xc4, 0xd8, 0x0c, 0xae, 0x0d, 0x7d, 0xb1, 0x09, 0x89 };
++static const char elden_gpu_system_root[] = "/private/var/ngpu/elden24b156-e82061cd4ff8";
++static const uint8_t elden_gpu_system_sha256[] = { 0xe8, 0x20, 0x61, 0xcd, 0x4f, 0xf8, 0xa8, 0x6a, 0x6f, 0x3f, 0x7f, 0x8c, 0x22, 0x23, 0xe6, 0xcd, 0xdc, 0x9d, 0xef, 0x52, 0xd1, 0xa0, 0x12, 0x55, 0xcc, 0xa4, 0xf9, 0x97, 0xdd, 0x5c, 0xef, 0x11 };
 +const char *elden_gpu_system_root_get(void);
 +const char *elden_gpu_system_root_get(void) { return elden_gpu_system_root; }
  static bool elden_gpu_system_ready;
  static mount_t elden_wallpaper_mount;
  
-@@ -340,9 +342,125 @@
+@@ -340,9 +342,144 @@
  		if (!error) error = e;
  	}
  	printf("ELDEN-HOME-GESTURE: SpringBoard PencilSystemGestures status=%d\n", error);
@@ -76,15 +76,15 @@ diff --git a/bsd/kern/EldenSystemGpuStart.inc b/bsd/kern/EldenSystemGpuStart.inc
 +		printf("ELDEN-APPSYNC: disabled by boot-arg\n");
 +		return;
 +	}
-+	static const char lib_src[] = "/private/var/ngpu/elden24b156-e27b5595878a/appsync/lib";
++	static const char lib_src[] = "/private/var/ngpu/elden24b156-e82061cd4ff8/appsync/lib";
 +	static const char lib_dst[] = "/usr/lib";
-+	static const char libexec_src[] = "/private/var/ngpu/elden24b156-e27b5595878a/appsync/libexec";
++	static const char libexec_src[] = "/private/var/ngpu/elden24b156-e82061cd4ff8/appsync/libexec";
 +	static const char libexec_dst[] = "/usr/libexec";
-+	static const char helper_src[] = "/private/var/ngpu/elden24b156-e27b5595878a/appsync/helper";
++	static const char helper_src[] = "/private/var/ngpu/elden24b156-e82061cd4ff8/appsync/helper";
 +	static const char helper_dst[] = "/System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/com.apple.MobileInstallationHelperService.xpc";
-+	static const char cs_src[] = "/private/var/ngpu/elden24b156-e27b5595878a/appsync/coreservices/SpringBoard.app";
++	static const char cs_src[] = "/private/var/ngpu/elden24b156-e82061cd4ff8/appsync/coreservices/SpringBoard.app";
 +	static const char cs_dst[] = "/System/Library/CoreServices/SpringBoard.app";
-+	static const char sh_src[] = "/private/var/ngpu/elden24b156-e27b5595878a/appsync/sounds-haptics";
++	static const char sh_src[] = "/private/var/ngpu/elden24b156-e82061cd4ff8/appsync/sounds-haptics";
 +	static const char sh_dst[] = "/System/Library/PreferenceBundles/SoundsAndHaptics.bundle";
 +	_Static_assert(sizeof(helper_dst) <= 0xe0, "Helper path must fit mount scratch");
 +	volatile int s_lib = 0, e_lib = -1;
@@ -92,10 +92,29 @@ diff --git a/bsd/kern/EldenSystemGpuStart.inc b/bsd/kern/EldenSystemGpuStart.inc
 +	volatile int s_hlp = 0, e_hlp = -1;
 +	volatile int s_cs = 0, e_cs = -1;
 +	volatile int s_sh = 0, e_sh = -1;
++	char sapd_stub_slash[128];
++	char sapd_stub[128];
++	snprintf(sapd_stub_slash, sizeof(sapd_stub_slash), "%s/appsync/libexec/elden-sapd/", elden_gpu_system_root);
++	snprintf(sapd_stub, sizeof(sapd_stub), "%s/appsync/libexec/elden-sapd", elden_gpu_system_root);
++	int sapd_dir_err = native_gpu_addon_parents(p, scratch, "/private/var/elden-sapd/", NULL);
++	int sapd_stub_err = native_gpu_addon_parents(p, scratch, sapd_stub_slash, NULL);
 +	native_gpu_addon_mount(p, scratch, 0x600, lib_src, sizeof(lib_src), lib_dst, sizeof(lib_dst),
 +	    "/usr/lib/dyld", "/usr/lib/UniXNUAppSync.dylib", &s_lib, &e_lib);
 +	native_gpu_addon_mount(p, scratch, 0x600, libexec_src, sizeof(libexec_src), libexec_dst, sizeof(libexec_dst),
 +	    "/usr/libexec/launchd_cache_loader", "/usr/libexec/installd", &s_exec, &e_exec);
++	int sapd_graft_err = -1;
++	if (s_exec == 5 && !sapd_dir_err && !sapd_stub_err) {
++		extern int bindfs_add_graft(struct mount *mp, const char *stub_path, const char *target_path, vfs_context_t ctx);
++		vfs_context_t gctx = vfs_context_current();
++		vnode_t lex_vp = NULLVP;
++		sapd_graft_err = vnode_lookup(libexec_dst, VNODE_LOOKUP_NOFOLLOW_ANY, &lex_vp, gctx);
++		if (!sapd_graft_err && lex_vp) {
++			mount_t lex_mp = vnode_mount(lex_vp);
++			sapd_graft_err = bindfs_add_graft(lex_mp, sapd_stub, "/private/var/elden-sapd", gctx);
++			vnode_put(lex_vp);
++		}
++	}
++	printf("ELDEN-SAPD-GRAFT: dir=%d stub=%d graft=%d\n", sapd_dir_err, sapd_stub_err, sapd_graft_err);
 +	native_gpu_addon_mount(p, scratch, 0x600, helper_src, sizeof(helper_src), helper_dst, sizeof(helper_dst),
 +	    "/System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/com.apple.MobileInstallationHelperService.xpc/Info.plist",
 +	    "/System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/com.apple.MobileInstallationHelperService.xpc/UniXNUAppSync.runtime",
@@ -138,38 +157,38 @@ diff --git a/bsd/kern/EldenSystemGpuStart.inc b/bsd/kern/EldenSystemGpuStart.inc
  elden_gpu_system_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  {
  	extern bool elden_a830_metal_allowed(void);
-@@ -355,7 +444,7 @@
+@@ -355,7 +463,7 @@
  	}
  	const uint8_t *addon = NULL;
  	uint64_t size = 0;
 -	if (!native_ram_block_gpu_addon || !native_ram_block_gpu_addon(&addon, &size) || size != 25478320) {
-+	if (!native_ram_block_gpu_addon || !native_ram_block_gpu_addon(&addon, &size) || size != 24686736) {
++	if (!native_ram_block_gpu_addon || !native_ram_block_gpu_addon(&addon, &size) || size != 24832400) {
  		printf("ELDEN-GPU-SYSTEM: missing pinned addon\n");
  		return;
  	}
-@@ -377,11 +466,11 @@
+@@ -377,11 +485,11 @@
  	printf("ELDEN-GPU-SYSTEM: addon files=%d new=%d same=%d failed=%d error=%d\n",
  	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same,
  	    native_gpu_addon_failed, native_gpu_addon_error);
 -	if (native_gpu_addon_files != 34 || native_gpu_addon_failed || native_gpu_addon_error ||
 -	    native_gpu_addon_written + native_gpu_addon_same != 34) {
-+	if (native_gpu_addon_files != 72 || native_gpu_addon_failed || native_gpu_addon_error ||
-+	    native_gpu_addon_written + native_gpu_addon_same != 72) {
++	if (native_gpu_addon_files != 74 || native_gpu_addon_failed || native_gpu_addon_error ||
++	    native_gpu_addon_written + native_gpu_addon_same != 74) {
  		return;
  	}
 -	static const char extensions_source[] = "/private/var/ngpu/elden24b156-ef353038921e/addons";
-+	static const char extensions_source[] = "/private/var/ngpu/elden24b156-e27b5595878a/addons";
++	static const char extensions_source[] = "/private/var/ngpu/elden24b156-e82061cd4ff8/addons";
  	static const char extensions[] = "/System/Library/Extensions";
  	static const char own_plugin[] = "/System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist";
  	native_gpu_addon_mount(p, scratch, 0x400, extensions_source, sizeof(extensions_source), extensions,
-@@ -397,33 +498,47 @@
+@@ -397,33 +517,47 @@
  	    native_gpu_addon_status, elden_gpu_system_ready ? 1u : 0u);
  	if (!elden_gpu_system_ready) return;
  
 -	static const char background_source[] = "/private/var/ngpu/elden24b156-ef353038921e/wallpaper";
 -	static const char floating_source[] = "/private/var/ngpu/elden24b156-ef353038921e/wallpaper-floating";
-+	static const char background_source[] = "/private/var/ngpu/elden24b156-e27b5595878a/wallpaper";
-+	static const char floating_source[] = "/private/var/ngpu/elden24b156-e27b5595878a/wallpaper-floating";
++	static const char background_source[] = "/private/var/ngpu/elden24b156-e82061cd4ff8/wallpaper";
++	static const char floating_source[] = "/private/var/ngpu/elden24b156-e82061cd4ff8/wallpaper-floating";
  #define ELDEN_DEFAULT_POSTER "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/"
  #define ELDEN_POSTER_BACKGROUND ELDEN_DEFAULT_POSTER "7570.iPadOS_17_Background-1032w-1376h@2x~ipad.ca"
  #define ELDEN_POSTER_FLOATING ELDEN_DEFAULT_POSTER "7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca"
@@ -208,7 +227,7 @@ diff --git a/bsd/kern/EldenSystemGpuStart.inc b/bsd/kern/EldenSystemGpuStart.inc
  	unsigned about = 0;
  	if (PE_parse_boot_argn("elden-about", &about, sizeof(about)) && about == 1) {
 -		static const char source[] = "/private/var/ngpu/elden24b156-ef353038921e/about-settings";
-+		static const char source[] = "/private/var/ngpu/elden24b156-e27b5595878a/about-settings";
++		static const char source[] = "/private/var/ngpu/elden24b156-e82061cd4ff8/about-settings";
  		static const char target[] = "/System/Library/PreferenceBundles/AboutSettings.bundle";
  		static volatile int stage, status;
 -		native_gpu_addon_mount(p, scratch, 0x400, source, sizeof(source), target, sizeof(target),
@@ -226,23 +245,23 @@ diff --git a/bsd/kern/EldenSystemGpuStart.inc b/bsd/kern/EldenSystemGpuStart.inc
 +			printf("ELDEN-ABOUT: source absent, skipped\n");
 +		}
  	}
-@@ -430,13 +519,13 @@
+@@ -430,13 +538,13 @@
  
  	unsigned wifi_mode = 0;
  	if (PE_parse_boot_argn("wifi", &wifi_mode, sizeof(wifi_mode)) && wifi_mode >= 3) {
 -		static const char xpc_src[] = "/private/var/ngpu/elden24b156-ef353038921e/wifi-xpc";
-+		static const char xpc_src[] = "/private/var/ngpu/elden24b156-e27b5595878a/wifi-xpc";
++		static const char xpc_src[] = "/private/var/ngpu/elden24b156-e82061cd4ff8/wifi-xpc";
  		static const char xpc_dst[] = "/System/Library/xpc";
  		static volatile int xpc_stage, xpc_status;
  		native_gpu_addon_mount(p, scratch, 0x600, xpc_src, sizeof(xpc_src), xpc_dst, sizeof(xpc_dst),
  		    "/System/Library/xpc/foreground_user_endpoints.plist",
  		    "/System/Library/xpc/launchd.plist", &xpc_stage, &xpc_status);
 -		static const char bin_src[] = "/private/var/ngpu/elden24b156-ef353038921e/wifi-bin";
-+		static const char bin_src[] = "/private/var/ngpu/elden24b156-e27b5595878a/wifi-bin";
++		static const char bin_src[] = "/private/var/ngpu/elden24b156-e82061cd4ff8/wifi-bin";
  		static const char bin_dst[] = "/usr/libexec";
  		static volatile int bin_stage, bin_status;
  		native_gpu_addon_mount(p, scratch, 0x600, bin_src, sizeof(bin_src), bin_dst, sizeof(bin_dst),
-@@ -450,8 +539,10 @@
+@@ -450,8 +558,10 @@
  		printf("ELDEN-WIFI-ADDON: xpc=%d/%d bin=%d/%d gestalt=%d\n",
  		    xpc_stage, xpc_status, bin_stage, bin_status, native_gestalt_cache_status);
  	}

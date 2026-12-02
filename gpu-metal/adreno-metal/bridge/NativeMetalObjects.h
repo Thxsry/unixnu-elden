@@ -38,6 +38,23 @@ const void *nmb_fixture_air(size_t *length);
 const void *nmb_scanout_convert_air(size_t *length);
 const void *nmb_function_constant_air(size_t *length);
 
+/* Captured CoreAnimation real-time/fixed scheduling parameters propagated to compositor runtime workers (PR #84). */
+struct NmbCompositorSchedPolicy {
+    uint32_t valid;
+    int32_t pthread_policy;
+    int32_t pthread_priority;
+    uint32_t has_time_constraint;
+    uint32_t period;
+    uint32_t computation;
+    uint32_t constraint;
+    uint32_t preemptible;
+    uint32_t has_extended;
+    uint32_t timeshare;
+    uint32_t has_precedence;
+    int32_t importance;
+};
+void nmb_set_compositor_sched_policy(const struct NmbCompositorSchedPolicy *policy);
+
 /* loader: a library exporting vkGetInstanceProcAddr (Turnip on the tablet). cache: a writable directory for translated shaders. */
 NmbDevice *nmb_device_open(const char *loader, const char *cache);
 void nmb_device_release(NmbDevice *);
@@ -192,10 +209,11 @@ bool nmb_device_heap_buffer_size_and_align(const NmbDevice *, uint64_t length, u
 NmbTexture *nmb_texture_new(NmbDevice *, const struct NmbTextureDescriptor *);
 /* A linear texture over a buffer's bytes; iosurface marks the buffer as standing for a surface without planes (Metal's IOSurface rules). */
 NmbTexture *nmb_texture_new_on_buffer(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row, bool iosurface);
-// A texture over a surface with planes; a two-plane surface gives its OSType, the asked plane, its size and plane 1's offset and rows.
+// A texture over a surface with planes; a two-plane surface gives its OSType, the asked plane, its size, plane 1's offset and rows,
+// and optional kIOSurfaceYCbCrMatrix attachment string (NULL if unset).
 NmbTexture *nmb_texture_new_on_surface(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row,
                                        uint32_t pixel_format, uint64_t plane, uint64_t width, uint64_t height, uint64_t chroma_offset,
-                                       uint64_t chroma_bytes_per_row);
+                                       uint64_t chroma_bytes_per_row, const char *ycbcr_matrix);
 /* Two-plane YCbCr surface textures: made over their planes alone, made with their converted image, images made later at a slot
    binding, textures over their planes another call made whole, converted images alive and their bytes; then textures whose planes
    are read in place and those that keep their image alone by reason (device, layout, swizzle, offset, elements, reach, view). */

@@ -40,6 +40,7 @@
 #include <mach-o/loader.h>
 #include <execinfo.h>
 #include <mach/mach.h>
+#include <mach/thread_policy.h>
 #include <thread>
 #include <fcntl.h>
 #include <unistd.h>
@@ -675,12 +676,19 @@ static void noteWaitCaller(uint64_t lr,uint64_t lr2,uint64_t us) {
  }
 }
 static std::mutex gCommitLock;
+static std::atomic<uint64_t> gLastCommitUs{0};
 // Command buffers committed in the last windowUs microseconds (at most the ring's 32): shader priming waits while the render server animates.
 extern "C" unsigned native_bridge_metal_recent_commits(uint64_t windowUs) {
  const uint64_t now=nowUs();unsigned n=0;
  std::lock_guard<std::mutex> lock(gCommitLock);
  for(const CommitRecord &r: gCommitRing)if(r.index && r.committedUs<=now && now-r.committedUs<=windowUs)n++;
  return n;
+}
+extern "C" uint64_t native_bridge_metal_last_commit_age_us(void) {
+ const uint64_t last=gLastCommitUs.load(std::memory_order_acquire);
+ if(!last)return UINT64_MAX;
+ const uint64_t now=nowUs();
+ return now>=last?(now-last):0;
 }
 static std::mutex gProblemLock;
 static char gLastProblems[2][200];
@@ -1340,6 +1348,8 @@ static void waitForResource(id resource);
 - (NmbTexture *)fullSampleHandle;
 - (NmbTexture *)privateSingleHandle;
 - (NmbTexture *)tiledShadowHandle;
+- (NmbTexture *)tiledShadowViewHandleForParentShadow:(NmbTexture *)parentShadow;
+- (BOOL)isWholeUnswizzledView;
 @property(nonatomic,strong) NBBuffer *buffer;
 @property(nonatomic) IOSurfaceRef surface;
 @property(nonatomic) NSUInteger surfacePlane;
@@ -2046,6 +2056,55 @@ static bool isGiantMemoryless4xDescriptor(const NmbTextureDescriptor &d) {
 static uint64_t packedSwizzle(MTLTextureSwizzleChannels s) {
  return (1ull<<32)|(uint64_t)s.red|((uint64_t)s.green<<8)|((uint64_t)s.blue<<16)|((uint64_t)s.alpha<<24);
 }
+// AppleMetalGLRenderer sets private swizzleKey to explicit missing-channel constants
+// (R001 for R*, RG01 for RG*, RGB1 for 3-channel RGB*, 000A for A8Unorm) alongside
+// MTLTextureUsageRenderTarget and writeSwizzleEnabled=YES. In both Metal and Vulkan,
+// reading missing channels with the identity swizzle (R, G, B, A) already yields
+// G=0, B=0, A=1, and writes only store existing channels. Canonicalize these exact
+// no-op swizzles to identity (0x05040302) before handing the descriptor to
+// metal2vulkan-runtime (which rejects non-identity swizzle + RenderTarget/ShaderWrite
+// with SwizzleWithWrites), while preserving the caller's requested swizzleKey on
+// NBTexture so GLDTextureRec::getMetalSwizzleKey() comparisons stay exact.
+static bool nbIsNoOpMissingChannelSwizzle(uint64_t format,uint32_t key) {
+ switch((MTLPixelFormat)format) {
+  case MTLPixelFormatA8Unorm:
+   return key==0x05000000u;   // (Zero, Zero, Zero, Alpha)
+  case MTLPixelFormatR8Unorm:
+  case MTLPixelFormatR8Unorm_sRGB:
+  case MTLPixelFormatR8Snorm:
+  case MTLPixelFormatR8Uint:
+  case MTLPixelFormatR8Sint:
+  case MTLPixelFormatR16Unorm:
+  case MTLPixelFormatR16Snorm:
+  case MTLPixelFormatR16Uint:
+  case MTLPixelFormatR16Sint:
+  case MTLPixelFormatR16Float:
+  case MTLPixelFormatR32Uint:
+  case MTLPixelFormatR32Sint:
+  case MTLPixelFormatR32Float:
+   return key==0x01000002u;   // (Red, Zero, Zero, One)
+  case MTLPixelFormatRG8Unorm:
+  case MTLPixelFormatRG8Unorm_sRGB:
+  case MTLPixelFormatRG8Snorm:
+  case MTLPixelFormatRG8Uint:
+  case MTLPixelFormatRG8Sint:
+  case MTLPixelFormatRG16Unorm:
+  case MTLPixelFormatRG16Snorm:
+  case MTLPixelFormatRG16Uint:
+  case MTLPixelFormatRG16Sint:
+  case MTLPixelFormatRG16Float:
+  case MTLPixelFormatRG32Uint:
+  case MTLPixelFormatRG32Sint:
+  case MTLPixelFormatRG32Float:
+   return key==0x01000302u;   // (Red, Green, Zero, One)
+  case MTLPixelFormatB5G6R5Unorm:
+  case MTLPixelFormatRG11B10Float:
+  case MTLPixelFormatRGB9E5Float:
+   return key==0x01040302u;   // (Red, Green, Blue, One)
+  default:
+   return false;
+ }
+}
 static uint64_t sanitizeTextureOptions(MTLResourceOptions options) {
  // Keep defined CPU cache (0..3), storage (4..7), and hazard tracking (8..9) fields; strip Apple private SPI hint bits (e.g. 0x600000).
  return (uint64_t)options&0x3FFull;
@@ -2054,14 +2113,22 @@ static uint64_t sanitizeBufferOptions(MTLResourceOptions options,bool allowPriva
  // Keep defined fields + BIT_20 (0x100000) and optionally PRIVATE_BIT (1<<24); strip unknown Apple private SPI hint bits (e.g. 0x600000).
  return (uint64_t)options&(allowPrivateBit?0x11003FFull:0x1003FFull);
 }
-static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out) {
+static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out,uint32_t *requestedSwizzleKeyOut=nullptr) {
  if(!d)return false;
+ if(requestedSwizzleKeyOut)*requestedSwizzleKeyOut=0;
  *out={(uint64_t)d.textureType,(uint64_t)d.pixelFormat,d.width,d.height,d.depth,d.mipmapLevelCount,d.sampleCount,d.arrayLength,(uint64_t)d.usage,sanitizeTextureOptions(d.resourceOptions),
        textureRotation(d),textureFlag(d,"framebufferOnly"),textureFlag(d,"isDrawable"),packedSwizzle(d.swizzle),(uint64_t)d.allowGPUOptimizedContents};
  // The OpenGL ES renderer sets the swizzle through the descriptor's private swizzleKey (same byte layout as the public swizzle).
  if([d respondsToSelector:@selector(swizzleKey)]) {
   const uint32_t key=((uint32_t (*)(id,SEL))objc_msgSend)(d,@selector(swizzleKey));
   if(key)out->swizzle=(1ull<<32)|key;
+ }
+ if((out->swizzle>>32)!=0) {
+  const uint32_t effKey=(uint32_t)(out->swizzle&0xffffffffu);
+  if(nbIsNoOpMissingChannelSwizzle(out->format,effKey)) {
+   if(requestedSwizzleKeyOut)*requestedSwizzleKeyOut=effKey;
+   out->swizzle=(1ull<<32)|0x05040302u;
+  }
  }
  if(singleSample() && out->samples>1) {
   out->samples=1;
@@ -2084,6 +2151,15 @@ static std::mutex gStandingSeedLock;
 // unregisters under gTiledShadowListLock before tearing down ivars or handles.
 static std::mutex gTiledShadowListLock;
 static std::vector<void *> gTiledShadowTextures;
+static std::atomic<uint64_t> gTiledShadowBytes{0};
+static uint64_t tiledShadowBudgetBytes() {
+ return isRenderServer()?(64ull<<20):(32ull<<20);
+}
+static uint64_t tiledShadowEstimateBytes(const NmbTextureDescriptor &d) {
+ const uint64_t bpp=(d.format==MTLPixelFormatRGBA16Float)?8ull:4ull;
+ return d.width*d.height*bpp;
+}
+static uint64_t reclaimIdleTiledShadows(uint64_t nowNsVal,uint64_t maxIdleNs,uint64_t *pendingIdleOut);
 static bool dvmBlockFormat(MTLPixelFormat format, NSUInteger &bytes, NSUInteger &width, NSUInteger &height);
 static std::optional<TextureTransferLayout> hostTransfer(MTLPixelFormat format, MTLSize size, NSUInteger row,
                                                         const NSUInteger *image) {
@@ -2098,15 +2174,23 @@ static std::optional<TextureTransferLayout> hostTransfer(MTLPixelFormat format, 
  NmbTexture *_fullHandle;   // lazily created 4x fallback handle if a capped memoryless texture joins an uncapped pass
  NmbTexture *_privateSingleHandle; // lazily created 1x Private handle for rotated resolve targets (avoids rotated-color/unrotated-depth mismatch)
  NmbTextureDescriptor _requestedDescriptor;
+ // Cached view-creation parameters so a PixelFormatView child of a _tiledShadowEligible parent
+ // can lazily create a matching zero-copy Vulkan view over parent->_tiledShadowHandle.
+ uint64_t _viewFormat,_viewType,_viewLevels[2],_viewSlices[2],_viewSwizzle;
+ bool _viewWhole,_viewHasSwizzle;
+ NmbTexture *_tiledShadowViewHandle;
+ NmbTexture *_tiledShadowViewSource;
 @public
  std::atomic<uint32_t> _gpuHolds;   // command buffers that name the texture and have not completed (purgeHold: pairs)
  std::mutex _fullHandleLock;
- NmbTexture *_tiledShadowHandle;   // lazily created Private TILED+UBWC shadow for unrotated large RenderTarget IOSurfaces
+ NmbTexture *_tiledShadowHandle;   // lazily created Private TILED+UBWC shadow for unrotated RenderTarget IOSurfaces
+ uint64_t _tiledShadowBytes;       // tracked bytes accounted in gTiledShadowBytes while _tiledShadowHandle is live
  std::atomic<uint64_t> _standingState;   // (1ull << 32) | last verified IOSurface seed, or 0 when unverified
  std::atomic<uint64_t> _tiledShadowLastUseNs;   // CLOCK_UPTIME_RAW ns when _tiledShadowHandle was last used/completed
  std::atomic<bool> _tiledShadowRegistered;      // present in gTiledShadowTextures
  bool _externalStanding;   // rotated framebufferOnly IOSurface texture opted into seed-verified shadow standing
- bool _tiledShadowEligible; // unrotated large RenderTarget IOSurface using TILED+UBWC Private shadow
+ bool _tiledShadowEligible; // unrotated RenderTarget IOSurface using TILED+UBWC Private shadow
+ uint32_t _requestedSwizzleKey; // preserved caller swizzleKey when canonicalized from a no-op missing-channel swizzle
 }
 - (void)configureCappedMsaa:(const NmbTextureDescriptor &)requested {
  _msaaCapped=YES;
@@ -2144,20 +2228,44 @@ static std::optional<TextureTransferLayout> hostTransfer(MTLPixelFormat format, 
 }
 - (NmbTexture *)tiledShadowHandle {
  if(!_tiledShadowEligible)return nullptr;
+ const uint64_t estBytes=tiledShadowEstimateBytes(_descriptor);
+ const uint64_t budget=tiledShadowBudgetBytes();
+ bool needReclaim=false;
+ {
+  std::lock_guard<std::mutex> guard(_fullHandleLock);
+  if(_tiledShadowHandle) {
+   _tiledShadowLastUseNs.store(nowNs(),std::memory_order_release);
+   return _tiledShadowHandle;
+  }
+  needReclaim=(gTiledShadowBytes.load(std::memory_order_acquire)+estBytes>budget);
+ }
+ // Reclaim idle tiled shadows outside _fullHandleLock to preserve strict lock order
+ // (gTiledShadowListLock -> NBTexture::_fullHandleLock).
+ if(needReclaim)reclaimIdleTiledShadows(nowNs(),0,nullptr);
  NmbTexture *sh=nullptr;
  {
   std::lock_guard<std::mutex> guard(_fullHandleLock);
   if(!_tiledShadowHandle) {
-   NmbTextureDescriptor d=_descriptor;
-   d.options=(d.options&~MTLResourceStorageModeMask)|MTLResourceStorageModePrivate;
-   d.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
-   d.framebuffer_only=0;
-   d.is_drawable=0;
-   d.rotation=0;
-   _tiledShadowHandle=nmb_texture_new(gDevice,&d);
-   if(!_tiledShadowHandle)NBLOG(@"native-metal: tiled scanout shadow (%llux%llu fmt %llu) refused: %@",
-                                (unsigned long long)d.width,(unsigned long long)d.height,
-                                (unsigned long long)d.format,lastError());
+   const uint64_t curBytes=gTiledShadowBytes.load(std::memory_order_acquire);
+   if(curBytes+estBytes<=budget) {
+    NmbTextureDescriptor d=_descriptor;
+    d.options=(d.options&~MTLResourceStorageModeMask)|MTLResourceStorageModePrivate;
+    d.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead|
+            (_descriptor.usage&MTLTextureUsagePixelFormatView);
+    d.framebuffer_only=0;
+    d.is_drawable=0;
+    d.rotation=0;
+    _tiledShadowHandle=nmb_texture_new(gDevice,&d);
+    if(_tiledShadowHandle) {
+     const uint64_t allocBytes=nmb_texture_allocated_size(_tiledShadowHandle);
+     _tiledShadowBytes=allocBytes?allocBytes:estBytes;
+     gTiledShadowBytes.fetch_add(_tiledShadowBytes,std::memory_order_acq_rel);
+    } else {
+     NBLOG(@"native-metal: tiled scanout shadow (%llux%llu fmt %llu) refused: %@",
+           (unsigned long long)d.width,(unsigned long long)d.height,
+           (unsigned long long)d.format,lastError());
+    }
+   }
   }
   sh=_tiledShadowHandle;
   if(sh)_tiledShadowLastUseNs.store(nowNs(),std::memory_order_release);
@@ -2171,6 +2279,38 @@ static std::optional<TextureTransferLayout> hostTransfer(MTLPixelFormat format, 
  }
  return sh;
 }
+- (NmbTexture *)tiledShadowViewHandleForParentShadow:(NmbTexture *)parentShadow {
+ if(!parentShadow || !_parent)return nullptr;
+ NmbTexture *stale=nullptr;
+ NmbTexture *result=nullptr;
+ {
+  std::lock_guard<std::mutex> guard(_fullHandleLock);
+  if(_tiledShadowViewHandle && _tiledShadowViewSource==parentShadow) {
+   return _tiledShadowViewHandle;
+  }
+  stale=_tiledShadowViewHandle;
+  _tiledShadowViewHandle=nullptr;
+  _tiledShadowViewSource=nullptr;
+  NmbTexture *made=nullptr;
+  if(_viewHasSwizzle) {
+   made=nmb_texture_new_view_swizzle(parentShadow,_viewFormat,_viewType,_viewLevels,_viewSlices,_viewSwizzle);
+  } else if(_viewWhole) {
+   made=nmb_texture_new_view(parentShadow,_viewFormat,0,nullptr,nullptr,true);
+  } else {
+   made=nmb_texture_new_view(parentShadow,_viewFormat,_viewType,_viewLevels,_viewSlices,false);
+  }
+  if(made) {
+   _tiledShadowViewHandle=made;
+   _tiledShadowViewSource=parentShadow;
+   result=made;
+  }
+ }
+ if(stale)nmb_texture_release(stale);
+ return result;
+}
+- (BOOL)isWholeUnswizzledView {
+ return _viewWhole && !_viewHasSwizzle;
+}
 - (BOOL)purgeHold:(BOOL)hold {
  if(hold){_gpuHolds.fetch_add(1);return nmb_texture_hold(_handle);}
  if(_tiledShadowEligible)_tiledShadowLastUseNs.store(nowNs(),std::memory_order_release);
@@ -2182,12 +2322,12 @@ static std::optional<TextureTransferLayout> hostTransfer(MTLPixelFormat format, 
 // MTLTexture SPI swizzleKey: the swizzle as four MTLTextureSwizzle bytes, red lowest (GLDTextureRec::getMetalSwizzleKey builds the
 // same key and recreates a texture whose key differs; unanswered it was 0, every channel zero, and every GL framebuffer was
 // GL_FRAMEBUFFER_UNSUPPORTED).
-- (uint32_t)swizzleKey {const uint64_t s=_descriptor.swizzle;return (s>>32)?(uint32_t)s:0x05040302u;}
+- (uint32_t)swizzleKey {if(_requestedSwizzleKey)return _requestedSwizzleKey;const uint64_t s=_descriptor.swizzle;return (s>>32)?(uint32_t)s:0x05040302u;}
 - (NSUInteger)allocatedSize {return nmb_texture_allocated_size(_handle);}
 - (BOOL)isAliasable {return nmb_texture_is_aliasable(_handle);}
 - (void)makeAliasable {if(!nmb_texture_make_aliasable(_handle))NBLOG(@"native-metal: texture makeAliasable: %@",lastError());}
 - (MTLTextureSwizzleChannels)swizzle {
- const uint64_t s=_descriptor.swizzle;
+ const uint64_t s=_requestedSwizzleKey?((1ull<<32)|_requestedSwizzleKey):_descriptor.swizzle;
  return MTLTextureSwizzleChannelsMake((MTLTextureSwizzle)(s&255),(MTLTextureSwizzle)((s>>8)&255),(MTLTextureSwizzle)((s>>16)&255),(MTLTextureSwizzle)((s>>24)&255));
 }
 - (void)dealloc {
@@ -2201,7 +2341,12 @@ static std::optional<TextureTransferLayout> hostTransfer(MTLPixelFormat format, 
  if(_purgeCounted)countPurgeable(_purgeCounted,0,nmb_texture_allocated_size(_handle));
  if(_fullHandle)nmb_texture_release(_fullHandle);
  if(_privateSingleHandle)nmb_texture_release(_privateSingleHandle);
- if(_tiledShadowHandle)nmb_texture_release(_tiledShadowHandle);
+ if(_tiledShadowViewHandle)nmb_texture_release(_tiledShadowViewHandle);
+ if(_tiledShadowHandle) {
+  if(_tiledShadowBytes)gTiledShadowBytes.fetch_sub(_tiledShadowBytes,std::memory_order_acq_rel);
+  _tiledShadowBytes=0;
+  nmb_texture_release(_tiledShadowHandle);
+ }
  nmb_texture_release(_handle);if(_surface){if(_counted)IOSurfaceDecrementUseCount(_surface);CFRelease(_surface);armImportIdleTrim();}
  // What it was made of (a viewed texture, a buffer, a heap) may be discarded now: the age timer runs again if that waits for it.
  if(_parent || _parentHeap || _buffer)armPurgeAge();
@@ -2234,26 +2379,33 @@ static std::optional<TextureTransferLayout> hostTransfer(MTLPixelFormat format, 
  return notePurgeable(1,nmb_texture_set_purgeable_state(_handle,state),state,[self allocatedSize],_purgeCounted,"texture");
 }
 NB_RESOURCE_SPI
-- (id<MTLTexture>)view:(NmbTexture *)handle {
+- (id<MTLTexture>)view:(NmbTexture *)handle format:(uint64_t)format type:(uint64_t)type levels:(const uint64_t *)levels slices:(const uint64_t *)slices swizzle:(uint64_t)swizzle whole:(bool)whole hasSwizzle:(bool)hasSwizzle {
  if(!handle){NBLOG(@"native-metal: texture view refused: %@",lastError());return nil;}
  NBTexture *view=[NBTexture new];view.handle=handle;NmbTextureDescriptor descriptor;nmb_texture_describe(handle,&descriptor);view.descriptor=descriptor;
  view.parent=(id<MTLTexture>)self;view.buffer=_buffer;view.offset=_offset;view.rowBytes=_rowBytes;
+ view->_viewFormat=format;view->_viewType=type;view->_viewWhole=whole;view->_viewHasSwizzle=hasSwizzle;view->_viewSwizzle=swizzle;
+ if(levels){view->_viewLevels[0]=levels[0];view->_viewLevels[1]=levels[1];}
+ if(slices){view->_viewSlices[0]=slices[0];view->_viewSlices[1]=slices[1];}
  if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);view.surfacePlane=_surfacePlane;}
  return (id<MTLTexture>)view;
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {
  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
- return [self view:nmb_texture_new_view(_handle,format,0,nullptr,nullptr,true)];
+ return [self view:nmb_texture_new_view(_handle,format,0,nullptr,nullptr,true)
+            format:format type:0 levels:nullptr slices:nullptr swizzle:0 whole:true hasSwizzle:false];
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices {
  const uint64_t l[2]={levels.location,levels.length},s[2]={slices.location,slices.length};
  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
- return [self view:nmb_texture_new_view(_handle,format,type,l,s,false)];
+ return [self view:nmb_texture_new_view(_handle,format,type,l,s,false)
+            format:format type:type levels:l slices:s swizzle:0 whole:false hasSwizzle:false];
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)swizzle {
  const uint64_t l[2]={levels.location,levels.length},r[2]={slices.location,slices.length};
  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
- return [self view:nmb_texture_new_view_swizzle(_handle,format,type,l,r,packedSwizzle(swizzle))];
+ const uint64_t packed=packedSwizzle(swizzle);
+ return [self view:nmb_texture_new_view_swizzle(_handle,format,type,l,r,packed)
+            format:format type:type levels:l slices:r swizzle:packed whole:false hasSwizzle:true];
 }
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row imagePitch:(const NSUInteger *)image {
  const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
@@ -2331,6 +2483,10 @@ static uint64_t reclaimIdleTiledShadows(uint64_t nowNsVal,uint64_t maxIdleNs,uin
        if(tex->_tiledShadowHandle) {
         toRelease.push_back(tex->_tiledShadowHandle);
         tex->_tiledShadowHandle=nullptr;
+        if(tex->_tiledShadowBytes) {
+         gTiledShadowBytes.fetch_sub(tex->_tiledShadowBytes,std::memory_order_acq_rel);
+         tex->_tiledShadowBytes=0;
+        }
        }
        tex->_standingState.store(0,std::memory_order_release);
        tex->_tiledShadowRegistered.store(false,std::memory_order_release);
@@ -2387,10 +2543,11 @@ static uint64_t flushSurfaces(NSMutableSet *surfaces) {
  return flushed;
 }
 static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) {
- NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
+ NmbTextureDescriptor descriptor;uint32_t reqSwizzleKey=0;if(!buffer || !textureDescriptor(d,&descriptor,&reqSwizzleKey))return nil;
  NmbTexture *handle=nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,row,surface);
  if(!handle){NBLOG(@"native-metal: texture over buffer refused: %@",lastError());return nil;}
  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+ texture->_requestedSwizzleKey=reqSwizzleKey;
  texture.buffer=buffer;texture.offset=offset;texture.rowBytes=row;return texture;
 }
 // myron: a two-plane extended-range surface ('b3a8', RGB10A8_2P_XR10) whose planes report no row bytes. IOSurfaceGetBytesPerRowOfPlane
@@ -2424,7 +2581,7 @@ static bool isYCbCrDestWrapper(const NmbTextureDescriptor &d,NSUInteger plane) {
 }
 // A texture over a two-plane surface: the runtime reads plane 1 from the surface's own layout (two-plane RGB and YCbCr formats).
 static NBTexture *textureOnSurface(NBBuffer *buffer,MTLTextureDescriptor *d,IOSurfaceRef surface,NSUInteger plane,NSUInteger offset,NSUInteger row) {
- NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
+ NmbTextureDescriptor descriptor;uint32_t reqSwizzleKey=0;if(!buffer || !textureDescriptor(d,&descriptor,&reqSwizzleKey))return nil;
  const bool ycbcrDest=isYCbCrDestWrapper(descriptor,plane);
  const uint64_t askedWidth=descriptor.width,askedHeight=descriptor.height,
                 askedRotation=descriptor.rotation,askedUsage=descriptor.usage;
@@ -2442,8 +2599,14 @@ static NBTexture *textureOnSurface(NBBuffer *buffer,MTLTextureDescriptor *d,IOSu
  uint64_t chromaOffset=chroma>=base?chroma-base:0,chromaRow=IOSurfaceGetBytesPerRowOfPlane(surface,1);
  size_t computed[4];   // myron: a 'b3a8' surface without plane rows
  if(!chromaRow && b3a8Planes(surface,IOSurfaceGetAllocSize(surface),computed)){chromaOffset=computed[2];chromaRow=computed[3];}
+ char ycbcrMatrixBuf[64]={};
+ if(CFTypeRef matrixVal=IOSurfaceCopyValue(surface,CFSTR("IOSurfaceYCbCrMatrix"))) {
+  if(CFGetTypeID(matrixVal)==CFStringGetTypeID())
+   (void)CFStringGetCString((CFStringRef)matrixVal,ycbcrMatrixBuf,sizeof ycbcrMatrixBuf,kCFStringEncodingUTF8);
+  CFRelease(matrixVal);
+ }
  NmbTexture *handle=nmb_texture_new_on_surface(buffer.handle,&descriptor,offset,row,IOSurfaceGetPixelFormat(surface),plane,
-  IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),chromaOffset,chromaRow);
+  IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),chromaOffset,chromaRow,ycbcrMatrixBuf[0]?ycbcrMatrixBuf:nullptr);
  if(!handle){NBLOG(@"native-metal: texture over surface refused: %@",lastError());return nil;}
  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);
  if(ycbcrDest) {
@@ -2451,6 +2614,7 @@ static NBTexture *textureOnSurface(NBBuffer *buffer,MTLTextureDescriptor *d,IOSu
   descriptor.rotation=askedRotation;descriptor.usage=askedUsage;
  }
  texture.descriptor=descriptor;
+ texture->_requestedSwizzleKey=reqSwizzleKey;
  texture.buffer=buffer;texture.offset=offset;texture.rowBytes=row;return texture;
 }
 // Textures over host pages whose rows or offset are not whole 64-byte steps, which no linear image of this GPU lays out (fd6_layout: a
@@ -2484,10 +2648,11 @@ static void nbHeapTrack(id heap,id resource);
  return (id<MTLTexture>)texture;
 }
 - (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
- NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
+ NmbTextureDescriptor descriptor;uint32_t reqSwizzleKey=0;if(!textureDescriptor(d,&descriptor,&reqSwizzleKey))return nil;
  NmbTexture *handle=nmb_texture_new_linear(self.handle,&descriptor,offset,row,image);
  if(!handle){NBLOG(@"native-metal: linear texture refused: %@",lastError());return nil;}
  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+ texture->_requestedSwizzleKey=reqSwizzleKey;
  texture.buffer=self;texture.offset=offset;texture.rowBytes=row;
  if(self.parentHeap)nbHeapTrack(self.parentHeap,texture);
  return (id<MTLTexture>)texture;
@@ -2530,9 +2695,11 @@ static void nbHeapTrack(id heap,id resource);
 @property(nonatomic,copy) NSString *name;
 @property(nonatomic) MTLDataType type;
 @property(nonatomic) NSUInteger index;
-@property(nonatomic,getter=isRequired) BOOL required;
+@property(nonatomic) BOOL required;
+- (BOOL)isRequired;
 @end
 @implementation NBFunctionConstant
+- (BOOL)isRequired {return _required;}
 @end
 @interface NBFunctionAttribute : NSObject
 @property(nonatomic,copy) NSString *name;
@@ -3634,6 +3801,8 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  BOOL _kmdSurfaceSync; // KMD SubmitSurface enforces cross-ring ordering; waitUntilScheduled pipelines
  BOOL _hasRateMap;     // render pass attached a rasterizationRateMap (pieces>0 omits SubmitSurface)
  BOOL _hasMsaaCappedPass; // render pass attached an msaaCapped texture (forces synchronous _surfaceReady)
+ BOOL _hasWaitEvent;   // command buffer encoded waitForEvent (never block synchronously inside -commit)
+ BOOL _hasNoCopyWrite; // command buffer wrote a CPU no-copy buffer (must complete+invalidate before CPU reads)
  uint32_t _writtenSurfaceCount;   // snapshot at submit for lock-free rotDiag logging
  std::atomic<uint64_t> _scheduledAtUs; // post-waitKernelAccepted timestamp (excludes KMD pacing wait)
  uint32_t rotKGatePubUs,rotKGatePendUs;
@@ -3660,7 +3829,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
 @property(atomic) BOOL submitted;   // the runtime has been given the commit (the encoding thread's half of it, -submit)
 @property(nonatomic) uint64_t committedUs;
 @property(nonatomic) uint32_t commitIndex;
-@property(nonatomic,strong) NSMutableArray *scheduledHandlers,*completedHandlers;
+@property(nonatomic,strong) NSMutableArray *scheduledHandlers,*completedHandlers,*presentHandlers;
 @property(nonatomic,strong) NSMutableSet *surfaces,*writtenSurfaces;
 // Runtime handles retain GPU storage, but only the Objective-C owner retains
 // a no-copy deallocator, its memory owner and texture/heap ancestry.
@@ -3917,10 +4086,25 @@ class EncodeBatch {
  static constexpr size_t kAlign=16,kChunk=16384;
  static constexpr size_t rounded(size_t n) {return (n+kAlign-1)&~(kAlign-1);}
  std::vector<Chunk> chunks;
- size_t at=0;
+ std::vector<Chunk> dataChunks;
+ size_t at=0,dataAt=0;
 public:
  uint64_t serial=0,enqueuedUs=0;
  size_t count=0;
+ // Per-batch bump arena for inline setVertexBytes/setFragmentBytes/setBytes payloads (zero per-draw heap churn).
+ const void *copyBytes(const void *src,size_t length) {
+  if(!src || !length)return nullptr;
+  const size_t need=rounded(length);
+  while(dataAt<dataChunks.size() && dataChunks[dataAt].used+need>dataChunks[dataAt].capacity)dataAt++;
+  if(dataAt==dataChunks.size()) {
+   Chunk chunk;chunk.capacity=std::max(kChunk,need);chunk.bytes.reset(new uint8_t[chunk.capacity]);
+   dataChunks.push_back(std::move(chunk));
+  }
+  Chunk &chunk=dataChunks[dataAt];
+  uint8_t *dst=chunk.bytes.get()+chunk.used;chunk.used+=need;
+  memcpy(dst,src,length);
+  return dst;
+ }
  template<class F> void add(F &&work) {
   using Closure=std::decay_t<F>;
   static_assert(alignof(Closure)<=kAlign,"an encoder call's closure is aligned beyond its batch's slots");
@@ -3946,7 +4130,8 @@ public:
    }
    chunk.used=0;
   }
-  at=0;count=0;
+  for(Chunk &chunk:dataChunks)chunk.used=0;
+  at=0;dataAt=0;count=0;
  }
 };
 struct EncodeDrainWaiter {
@@ -3972,15 +4157,96 @@ static std::atomic<uint64_t> gEncodeBatches{0},gEncodeWakes{0},gEncodeDrains{0},
 static Timed gEncodeDrainWait;
 static thread_local bool tOnEncodeThread;
 static thread_local EncodeBatch *tBatch;
-// The encoding thread does the render server's frame work for CoreAnimation's render thread, so it runs at that thread's scheduling
-// policy and priority, as the work would on the render thread itself. Created at user-interactive QoS, it is a timeshare thread whose
-// priority decayed under its own load (47 to 37 in untagged-102cb4a069) and then waited runnable behind other P-core work: 53 of 78
-// samples during encoding calls of 30 ms or more were on a run queue. The first CoreAnimation thread that makes a command buffer is the
-// reference; a timeshare reference leaves the encoding thread as it is.
+// The encoding thread and compositor runtime workers do the render server's frame work for CoreAnimation's render thread, so they
+// adopt that thread's real-time / fixed-priority Mach scheduling policy and priority (UniXNU/AdrenoMetal PR #84).
+// Captured directly on CoreAnimation's render thread using pthread_mach_thread_np (borrowing the Mach port name with zero send-right
+// allocation/leak) and published both to native-metal-encode and to metal2vulkan-runtime's compositor workers.
 static std::atomic<pthread_t> gEncodeReference{nullptr};
+static std::atomic<bool> gCompositorSchedReady{false};
+static NmbCompositorSchedPolicy gCompositorSched{};
+static bool setMachPolicyRetry(mach_port_t port,thread_policy_flavor_t flavor,thread_policy_t info,mach_msg_type_number_t count) {
+ if(port==MACH_PORT_NULL)return false;
+ for(int attempt=0;attempt<3;++attempt) {
+  const kern_return_t kr=thread_policy_set(port,flavor,info,count);
+  if(kr==KERN_SUCCESS)return true;
+  if(kr!=KERN_ABORTED)return false;
+ }
+ return false;
+}
+static void applyCompositorSchedToSelf(const NmbCompositorSchedPolicy &p) {
+ (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
+ if(!p.valid)return;
+ // pthread_mach_thread_np borrows the thread's Mach port without taking an extra send right.
+ const mach_port_t selfPort=pthread_mach_thread_np(pthread_self());
+ bool applied=false;
+ if(p.has_time_constraint) {
+  thread_time_constraint_policy_data_t tc={p.period,p.computation,p.constraint,(boolean_t)p.preemptible};
+  applied=setMachPolicyRetry(selfPort,THREAD_TIME_CONSTRAINT_POLICY,(thread_policy_t)&tc,THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+ } else {
+  if(p.has_extended && !p.timeshare) {
+   thread_extended_policy_data_t ext={FALSE};
+   applied|=setMachPolicyRetry(selfPort,THREAD_EXTENDED_POLICY,(thread_policy_t)&ext,THREAD_EXTENDED_POLICY_COUNT);
+  }
+  if(p.has_precedence && p.importance!=0) {
+   thread_precedence_policy_data_t prec={p.importance};
+   applied|=setMachPolicyRetry(selfPort,THREAD_PRECEDENCE_POLICY,(thread_policy_t)&prec,THREAD_PRECEDENCE_POLICY_COUNT);
+  }
+ }
+ if(!applied && p.pthread_policy!=SCHED_OTHER && p.pthread_priority>0) {
+  sched_param param{};param.sched_priority=p.pthread_priority;
+  (void)pthread_setschedparam(pthread_self(),p.pthread_policy,&param);
+ }
+}
+static void captureCompositorSchedReference() {
+ pthread_t none=nullptr;
+ if(!gEncodeReference.compare_exchange_strong(none,pthread_self(),std::memory_order_acq_rel))return;
+ NmbCompositorSchedPolicy p{};
+ int policy=SCHED_OTHER;sched_param param{};
+ if(pthread_getschedparam(pthread_self(),&policy,&param)==0) {
+  p.pthread_policy=policy;
+  p.pthread_priority=param.sched_priority;
+ }
+ const mach_port_t selfPort=pthread_mach_thread_np(pthread_self());
+ if(selfPort!=MACH_PORT_NULL) {
+  thread_time_constraint_policy_data_t tc{};
+  mach_msg_type_number_t tcCount=THREAD_TIME_CONSTRAINT_POLICY_COUNT;
+  boolean_t getDefault=FALSE;
+  if(thread_policy_get(selfPort,THREAD_TIME_CONSTRAINT_POLICY,(thread_policy_t)&tc,&tcCount,&getDefault)==KERN_SUCCESS &&
+     !getDefault && tc.computation>0 && tc.constraint>0) {
+   p.has_time_constraint=1;
+   p.period=tc.period;p.computation=tc.computation;p.constraint=tc.constraint;p.preemptible=tc.preemptible?1u:0u;
+  }
+  thread_extended_policy_data_t ext{};
+  mach_msg_type_number_t extCount=THREAD_EXTENDED_POLICY_COUNT;
+  getDefault=FALSE;
+  if(thread_policy_get(selfPort,THREAD_EXTENDED_POLICY,(thread_policy_t)&ext,&extCount,&getDefault)==KERN_SUCCESS &&
+     !getDefault) {
+   p.has_extended=1;p.timeshare=ext.timeshare?1u:0u;
+  }
+  thread_precedence_policy_data_t prec{};
+  mach_msg_type_number_t precCount=THREAD_PRECEDENCE_POLICY_COUNT;
+  getDefault=FALSE;
+  if(thread_policy_get(selfPort,THREAD_PRECEDENCE_POLICY,(thread_policy_t)&prec,&precCount,&getDefault)==KERN_SUCCESS &&
+     !getDefault) {
+   p.has_precedence=1;p.importance=prec.importance;
+  }
+ }
+ if(p.has_time_constraint || (p.has_extended && !p.timeshare) || (p.has_precedence && p.importance!=0) ||
+    (p.pthread_policy!=SCHED_OTHER && p.pthread_priority>0)) {
+  p.valid=1;
+  gCompositorSched=p;
+  gCompositorSchedReady.store(true,std::memory_order_release);
+  nmb_set_compositor_sched_policy(&p);
+ }
+}
 static void encodeAdoptReference() {
  static bool adopted=false;
  if(adopted)return;
+ if(gCompositorSchedReady.load(std::memory_order_acquire)) {
+  adopted=true;
+  applyCompositorSchedToSelf(gCompositorSched);
+  return;
+ }
  const pthread_t reference=gEncodeReference.load(std::memory_order_acquire);
  if(!reference)return;
  adopted=true;
@@ -4049,16 +4315,20 @@ static void encodeFlush() {
  batchStage(serial,1,queuedUs,tasks,depth);
  if(wake){gEncodeWakes++;dispatch_semaphore_signal(t.work);}
 }
-// A closure takes what it uses by value (C arrays as std::array) or strongly (the objects whose handles it passes), as the call made it.
-template<class F> static void encodeLaterRaw(F &&work) {
- if(!gEncodeThread || onEncodeQueue()){work();return;}
+static EncodeBatch *encodeCurrentBatch() {
  if(!tBatch) {
   EncodeThread &t=encodeThread();
   {std::lock_guard<std::mutex> lock(t.lock);if(!t.spare.empty()){tBatch=t.spare.back();t.spare.pop_back();}}
   if(!tBatch)tBatch=new EncodeBatch;
  }
- tBatch->add(std::forward<F>(work));
- if(tBatch->count>=64)encodeFlush();
+ return tBatch;
+}
+// A closure takes what it uses by value (C arrays as std::array) or strongly (the objects whose handles it passes), as the call made it.
+template<class F> static void encodeLaterRaw(F &&work) {
+ if(!gEncodeThread || onEncodeQueue()){work();return;}
+ EncodeBatch *batch=encodeCurrentBatch();
+ batch->add(std::forward<F>(work));
+ if(batch->count>=64)encodeFlush();
 }
 static void encodeDrain() {
  if(!gEncodeThread || onEncodeQueue())return;
@@ -4095,6 +4365,20 @@ template<class F> static void encodeLater(F &&work,const char *label,uint32_t li
  using Closure=std::decay_t<F>;
  encodeLaterRaw(TracedEncodeCall<Closure>{std::optional<Closure>(std::forward<F>(work)),label,line,
                 ++gDetailSequence,command,0,nowUs()});
+}
+// Copy inline bytes into the active EncodeBatch's bump arena and enqueue `make(staged)` into that same batch (zero per-draw heap churn).
+template<class Make> static void encodeLaterWithBytes(const void *bytes,size_t length,Make &&make,const char *label,uint32_t line,uint64_t command) {
+ if(!gEncodeThread || onEncodeQueue()){make(bytes)();return;}
+ EncodeBatch *batch=encodeCurrentBatch();
+ const void *staged=batch->copyBytes(bytes,length);
+ auto work=make(staged);
+ if(!diagOn()) {
+  batch->add(std::move(work));
+ } else {
+  using Closure=std::decay_t<decltype(work)>;
+  batch->add(TracedEncodeCall<Closure>{std::optional<Closure>(std::move(work)),label,line,++gDetailSequence,command,0,nowUs()});
+ }
+ if(batch->count>=64)encodeFlush();
 }
 #define ENCODE(...) encodeLater([=]{__VA_ARGS__;},__func__,__LINE__,diagOn()?encodeCommandOf(self):0)
 // Held while a resource wait reads an in-flight command buffer's runtime handle and while a locally refused command buffer frees it.
@@ -4290,7 +4574,10 @@ static uint64_t encodeCommandOf(id object) {
 // Stage 0 compute, 1 vertex, 2 fragment (the bridge's numbering).
 - (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
  if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}
- if(buffer)[_commandBuffer own:buffer];
+ if(buffer) {
+  [_commandBuffer own:buffer];
+  if(stage==0 && [(NBBuffer *)buffer wrapped])_commandBuffer->_hasNoCopyWrite=YES;
+ }
  if(NBDrawTrace *t=[self trace])t->bind(stage,index,buffer,offset,nullptr,0);
  if(gDrawStats)[self noteState:kDSBuffer key:stage<<8|(uint32_t)index object:(__bridge const void *)buffer value:offset];
  if(dumpMaybe(_commandBuffer))[self dumpBind:buffer?@[buffer,@(offset)]:nil index:index stage:stage];
@@ -4315,7 +4602,8 @@ static uint64_t encodeCommandOf(id object) {
  [self dumpBind:texture index:index stage:stage+4];
  if(texture && [(NBTexture *)texture surface]) {
   [_commandBuffer.surfaces addObject:texture];
-  if(stage==0 && (texture.usage&MTLTextureUsageShaderWrite))[_commandBuffer.writtenSurfaces addObject:texture];
+  const MTLTextureUsage u=texture.usage;
+  if((u&MTLTextureUsageShaderWrite) || u==MTLTextureUsageUnknown)[_commandBuffer.writtenSurfaces addObject:texture];
  }
  if(texture && gWatchSources)[_commandBuffer watchTexture:(NBTexture *)texture];
  NmbTexture *texHandle=texture?[(NBTexture *)texture handle]:nullptr;
@@ -4324,8 +4612,21 @@ static uint64_t encodeCommandOf(id object) {
   // Zero-copy shadow read redirect for both NBRenderEncoder (stages 1..5) and NBComputeEncoder
   // (setTexture:atIndex:/setTextures:withRange:, stage 0; _tiledShadowEligible forbids ShaderWrite
   // and shadow handle has ShaderRead, avoiding any compute-encoder flush stall).
+  // For PixelFormatView child views of a dirty tiled-shadow parent, lazily create a matching
+  // view over parent->_tiledShadowHandle so sRGB/linear reinterpretation reads up-to-date pixels.
   if(nbTex->_tiledShadowEligible && [_commandBuffer hasDirtyTiledShadow:nbTex]) {
    if(NmbTexture *sh=[nbTex tiledShadowHandle]){texHandle=sh;_commandBuffer->_tshShadowReads++;}
+  } else if(nbTex.parent && [(id)nbTex.parent isKindOfClass:[NBTexture class]]) {
+   NBTexture *parent=(NBTexture *)nbTex.parent;
+   if(parent->_tiledShadowEligible && [_commandBuffer hasDirtyTiledShadow:parent]) {
+    [_commandBuffer own:parent];
+    if(NmbTexture *sh=[parent tiledShadowHandle]) {
+     if(NmbTexture *vh=[nbTex tiledShadowViewHandleForParentShadow:sh]) {
+      texHandle=vh;
+      _commandBuffer->_tshShadowReads++;
+     }
+    }
+   }
   }
  }
  ENCODE([self check:nmb_encoder_set_texture(self->_handle,stage,texHandle,(uint32_t)index) what:"setTexture"]);
@@ -4346,9 +4647,10 @@ static uint64_t encodeCommandOf(id object) {
  if(NBDrawTrace *t=[self trace])t->bind(stage,index,nil,0,bytes,length);
  if(dumpMaybe(_commandBuffer))[self dumpBind:[NSData dataWithBytes:bytes length:length] index:index stage:stage];
  if(gDrawStats)[self noteState:kDSBytes key:stage<<8|(uint32_t)index object:nullptr value:hashBytes(bytes,length)];
- if(!gEncodeThread){[self check:nmb_encoder_set_bytes(_handle,stage,bytes,length,(uint32_t)index) what:"setBytes"];return;}
- const std::vector<uint8_t> copy((const uint8_t *)bytes,(const uint8_t *)bytes+(bytes?length:0));   // the caller's bytes are its own again
- ENCODE([self check:nmb_encoder_set_bytes(self->_handle,stage,copy.empty()?nullptr:copy.data(),length,(uint32_t)index) what:"setBytes"]);
+ if(!gEncodeThread || onEncodeQueue()){[self check:nmb_encoder_set_bytes(_handle,stage,bytes,length,(uint32_t)index) what:"setBytes"];return;}
+ encodeLaterWithBytes(bytes,length,[=](const void *staged){
+  return [=]{[self check:nmb_encoder_set_bytes(self->_handle,stage,staged,length,(uint32_t)index) what:"setBytes"];};
+ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
 }
 - (void)fence:(id<MTLFence>)fence stages:(uint64_t)stages update:(bool)update {
  if(![(id)fence isKindOfClass:[NBFence class]]){[_commandBuffer refuse:@"foreign fence"];return;}
@@ -4372,6 +4674,17 @@ static uint64_t encodeCommandOf(id object) {
 }
 @end
 
+static void nbNoteUsedResource(NBCommandBuffer *cb,id<MTLResource> r,MTLResourceUsage u) {
+ if(!cb || !r)return;
+ [cb own:r];
+ if([(id)r isKindOfClass:[NBTexture class]]) {
+  NBTexture *tex=(NBTexture *)r;
+  if(tex.surface) {
+   [cb.surfaces addObject:tex];
+   if(u&MTLResourceUsageWrite)[cb.writtenSurfaces addObject:tex];
+  }
+ }
+}
 // useResource, useHeap and executeCommandsInBuffer for both encoders (defined with the heaps, argument encoders and ICBs below).
 static bool nbUseResource(NBEncoder *encoder,id resource,MTLResourceUsage usage,uint64_t stages);
 static bool nbUseHeap(NBEncoder *encoder,id<MTLHeap> heap,uint64_t stages);
@@ -4443,7 +4756,7 @@ static void nbComputeMemoryBarrierResources(NBEncoder *encoder,const id<MTLResou
  const std::array<uint64_t,3> g={group.width,group.height,group.depth};
  ENCODE([self check:nmb_compute_dispatch_indirect(self.handle,[(NBBuffer *)buffer handle],offset,g.data()) what:"indirect dispatch"]);
 }
-- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {if(r){[self.commandBuffer own:r];id held=r;ENCODE([self check:nbUseResource(self,held,u,0) what:"useResource"]);}}
+- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {if(r){nbNoteUsedResource(self.commandBuffer,r,u);id held=r;ENCODE([self check:nbUseResource(self,held,u,0) what:"useResource"]);}}
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])rs count:(NSUInteger)n usage:(MTLResourceUsage)u {if(!rs)return;for(NSUInteger k=0;k<n;k++)[self useResource:rs[k] usage:u];}
 - (void)useHeap:(id<MTLHeap>)heap {
  if(!heap)return;
@@ -5288,7 +5601,7 @@ static std::vector<uint32_t> nbFanLoopIndices(bool fan,const uint8_t *source,uns
  if(!ci || !ib){[self.commandBuffer refuse:@"nil control point index or indirect buffer"];return;}
  [self patches:n start:0 count:0 patchIndex:pi offset:po points:ci offset:co instances:0 base:0 indirect:ib offset:io];
 }
-- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)st {if(r){[self.commandBuffer own:r];id held=r;ENCODE([self check:nbUseResource(self,held,u,st) what:"useResource"]);}}
+- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)st {if(r){nbNoteUsedResource(self.commandBuffer,r,u);id held=r;ENCODE([self check:nbUseResource(self,held,u,st) what:"useResource"]);}}
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])rs count:(NSUInteger)n usage:(MTLResourceUsage)u stages:(MTLRenderStages)st {if(!rs)return;for(NSUInteger k=0;k<n;k++)[self useResource:rs[k] usage:u stages:st];}
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {[self useResource:r usage:u stages:MTLRenderStageVertex|MTLRenderStageFragment];}
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])rs count:(NSUInteger)n usage:(MTLResourceUsage)u {[self useResources:rs count:n usage:u stages:MTLRenderStageVertex|MTLRenderStageFragment];}
@@ -5344,11 +5657,13 @@ static std::vector<uint32_t> nbFanLoopIndices(bool fan,const uint8_t *source,uns
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)s sourceOffset:(NSUInteger)so toBuffer:(id<MTLBuffer>)d destinationOffset:(NSUInteger)dO size:(NSUInteger)n {
  if(![self buffers:NB_OBJECTS(s,d) count:2])return;
+ if([(NBBuffer *)d wrapped])self.commandBuffer->_hasNoCopyWrite=YES;
  self.commandBuffer->_totalWorkOps++;
  ENCODE([self check:nmb_blit_copy_buffer(self.handle,[(NBBuffer *)s handle],so,[(NBBuffer *)d handle],dO,n) what:"copyFromBuffer:toBuffer:"]);
 }
 - (void)fillBuffer:(id<MTLBuffer>)b range:(NSRange)r value:(uint8_t)v {
  if(![self buffers:NB_OBJECTS(b) count:1])return;
+ if([(NBBuffer *)b wrapped])self.commandBuffer->_hasNoCopyWrite=YES;
  self.commandBuffer->_totalWorkOps++;
  ENCODE([self check:nmb_blit_fill_buffer(self.handle,[(NBBuffer *)b handle],r.location,r.location+r.length,v) what:"fillBuffer"]);
 }
@@ -5441,6 +5756,7 @@ static bool nbIsCombinedDepthStencilFormat(MTLPixelFormat f) {
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
                toBuffer:(id<MTLBuffer>)d destinationOffset:(NSUInteger)o destinationBytesPerRow:(NSUInteger)row destinationBytesPerImage:(NSUInteger)image {
  if(![self textures:NB_OBJECTS(s) count:1] || ![self buffers:NB_OBJECTS(d) count:1])return;
+ if([(NBBuffer *)d wrapped])self.commandBuffer->_hasNoCopyWrite=YES;
  const std::array<uint64_t,3> a={so.x,so.y,so.z},size={z.width,z.height,z.depth};
  self.commandBuffer->_totalWorkOps++;
  ENCODE([self check:nmb_blit_texture_to_buffer(self.handle,[(NBTexture *)s handle],slice,level,a.data(),size.data(),[(NBBuffer *)d handle],o,row,image)
@@ -5530,14 +5846,35 @@ static bool renderPassQualifiesForLargeMsaaCap(MTLRenderPassDescriptor *d) {
  return true;
 }
 // KMD SubmitSurface (ABI 26/27) carries up to 16 distinct surface BOs per batch
-// (VK_ELDEN_SURFACE_ACCESS_MAX). Pipelined waitUntilScheduled is safe iff every
-// written IOSurface has a non-zero global ID verified via BoAssociateSurface and
-// the batch does not exceed the 16-surface access table limit.
+// (VK_ELDEN_SURFACE_ACCESS_MAX) and enforces GPU-to-GPU cross-ring (RB1->RB0)
+// write-before-read ordering only. Stock IOSurface.kext CPU IOSurfaceLock() does
+// NOT wait on NativeAdreno fences or trigger NativeAdrenoVm::acquireImported()
+// cache invalidation. Pipelined waitUntilScheduled (_kmdSurfaceSync) is therefore
+// safe only for displayable GPU->GPU render-target surfaces (single-plane RGB/XR
+// or 'b3a8'), NEVER for planar/YCbCr video surfaces (420f/420v/x420/...) or
+// compute-only ShaderWrite surfaces that CPU encoders (AppleJPEG/CMPhoto/
+// VideoToolbox/CoreImage) read immediately after waitUntilScheduled.
+static bool nbNonDisplaySurface(IOSurfaceRef surface,MTLTextureUsage usage) {
+ const uint32_t fmt=IOSurfaceGetPixelFormat(surface);
+ if(nbVideoFormat(fmt) || fmt=='2vuy' || fmt=='yuvs' || fmt=='444f' || fmt=='444v' ||
+    fmt=='422f' || fmt=='422v' || fmt=='v210')return true;
+ if(IOSurfaceGetPlaneCount(surface)>=2 && fmt!=0x62336138)return true;
+ if((usage&MTLTextureUsageShaderWrite) && !(usage&MTLTextureUsageRenderTarget))return true;
+ return false;
+}
+static bool writtenSurfacesNeedSyncOnCommit(NSSet *writtenSurfaces) {
+ for(NBTexture *texture in writtenSurfaces) {
+  IOSurfaceRef surface=texture.surface;
+  if(surface && nbNonDisplaySurface(surface,texture.usage))return true;
+ }
+ return false;
+}
 static bool writtenSurfacesKmdSynced(NSSet *writtenSurfaces,NSSet *allSurfaces) {
  if(!writtenSurfaces.count)return false;
  for(NBTexture *texture in writtenSurfaces) {
   IOSurfaceRef surface=texture.surface;
   if(!surface || IOSurfaceGetID(surface)==0)return false;
+  if(nbNonDisplaySurface(surface,texture.usage))return false;
   NBBuffer *buf=texture.buffer;
   if(!buf || !buf.surfaceAssociated)return false;
  }
@@ -5870,6 +6207,7 @@ static char kUserDictionaryKey;
 - (instancetype)init {
  if((self=[super init])) {
   _scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];
+  _presentHandlers=[NSMutableArray array];
   _surfaces=[NSMutableSet set];_writtenSurfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];
   _dirtyTiledShadows=[NSMutableSet set];
   _residencySets=[NSMutableSet set];_residencyMutation.store(0,std::memory_order_relaxed);
@@ -5881,7 +6219,7 @@ static char kUserDictionaryKey;
   traceNumber=++gFrameNumber;createdUs=nowUs();
   if(traceWanted()){createCpu=threadCpuUs();createTid=threadIdLow();}
   earlyEligible=isRenderServer();
-  if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}
+  if(earlyEligible){captureCompositorSchedReference();traceThread(1);}
   frontStage(traceNumber,0,1);
  }
  return self;
@@ -6331,7 +6669,7 @@ static char kUserDictionaryKey;
   const unsigned attachmentIndex=traceAttachment++;
   if(!a.texture)return true;
   if(![(id)a.texture isKindOfClass:[NBTexture class]])return false;
-  NBTexture *texture=(NBTexture *)a.texture;if(texture.surface){[_surfaces addObject:texture];if(a.storeAction!=MTLStoreActionDontCare)[_writtenSurfaces addObject:texture];nbVerifyStanding(texture);}
+  NBTexture *texture=(NBTexture *)a.texture;if(texture.surface){[_surfaces addObject:texture];if(a.storeAction!=MTLStoreActionDontCare)[_writtenSurfaces addObject:texture];nbVerifyStanding(texture);}else if(texture.buffer && texture.buffer.wrapped && a.storeAction!=MTLStoreActionDontCare){_hasNoCopyWrite=YES;}
   [self own:texture];
   const size_t copiesBefore=resolveCopies.size();
   NmbTexture *texHandle=texture.handle;
@@ -6343,9 +6681,57 @@ static char kUserDictionaryKey;
    texSamples=texture.requestedSamples;
   }
   if(!actualPassSamples && texSamples)actualPassSamples=texSamples;
-  if(texture.parent && [(id)texture.parent isKindOfClass:[NBTexture class]] &&
-     ((NBTexture *)texture.parent)->_tiledShadowEligible && a.storeAction!=MTLStoreActionDontCare) {
-   ((NBTexture *)texture.parent)->_standingState.store(0,std::memory_order_release);
+  bool usedParentShadowView=false;
+  if(texture.parent && [(id)texture.parent isKindOfClass:[NBTexture class]]) {
+   NBTexture *parent=(NBTexture *)texture.parent;
+   if(parent->_tiledShadowEligible) {
+    // Wave 2: keep whole, unswizzled PixelFormatView color targets (e.g. sRGB<->linear views of
+    // App Switcher / CoreAnimation IOSurface backing stores) on parent's Private TILED+UBWC shadow
+    // instead of triggering a mid-frame 23-46 MiB shadow->linear flush and falling back to linear.
+    NmbTexture *vh=nullptr;
+    if(attachmentIndex<8 && !a.resolveTexture && a.level==0 && a.slice==0 &&
+       [texture isWholeUnswizzledView] &&
+       (a.storeAction!=MTLStoreActionDontCare || [_dirtyTiledShadows containsObject:parent])) {
+     [self own:parent];
+     if(NmbTexture *sh=[parent tiledShadowHandle]) {
+      vh=[texture tiledShadowViewHandleForParentShadow:sh];
+      if(vh) {
+       if(parent.surface) {
+        [_surfaces addObject:parent];
+        if(a.storeAction!=MTLStoreActionDontCare)[_writtenSurfaces addObject:parent];
+        nbVerifyStanding(parent);
+       }
+       if(![_dirtyTiledShadows containsObject:parent]) {
+        std::lock_guard<std::mutex> guard(gStandingSeedLock);
+        const uint32_t seed=parent.surface?IOSurfaceGetSeed(parent.surface):0u;
+        const uint64_t want=(1ull<<32)|seed;
+        const bool valid=parent->_standingState.load(std::memory_order_acquire)==want;
+        if(!valid && a.loadAction==MTLLoadActionLoad) {
+         preShadowCopies.push_back({parent.handle,sh,0,0,0,0,{0,0,0},{0,0,0},
+                                    {parent.descriptor.width,parent.descriptor.height,1}});
+         _tshPreCopies++;
+        }
+        parent->_standingState.store(want,std::memory_order_release);
+       }
+       texHandle=vh;
+       usedParentShadowView=true;
+       if(a.storeAction!=MTLStoreActionDontCare)[_dirtyTiledShadows addObject:parent];
+      }
+     }
+    }
+    if(!usedParentShadowView) {
+     if([_dirtyTiledShadows containsObject:parent]) {
+      if(NmbTexture *sh=[parent tiledShadowHandle]) {
+       preShadowCopies.push_back({sh,parent.handle,0,0,0,0,{0,0,0},{0,0,0},
+                                  {parent.descriptor.width,parent.descriptor.height,1}});
+       _tshFlushes++;
+      }
+      [_dirtyTiledShadows removeObject:parent];
+     }
+     if(a.storeAction!=MTLStoreActionDontCare)
+      parent->_standingState.store(0,std::memory_order_release);
+    }
+   }
   }
   out.texture=texHandle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
   if(attachmentIndex<8 && !a.resolveTexture && texture->_tiledShadowEligible && a.level==0 && a.slice==0 &&
@@ -6563,12 +6949,20 @@ static char kUserDictionaryKey;
  }
  return made;
 }
+static bool presentOnCompleteEnv() {
+ static const bool on=[]{const char *v=getenv("ELDEN_PRESENT_ON_COMPLETE");return v && v[0]=='1' && v[1]=='\0';}();
+ return on;
+}
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
-// A drawable (RenderBox's CAMetalLayer path) is presented once the GPU has written it: this runtime's scheduling comes before completion.
-- (void)presentDrawable:(id<MTLDrawable>)drawable {[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable present];}];}
-- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time {[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAtTime:time];}];}
-- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAfterMinimumDuration:duration];}];}
+- (void)addPresentHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_presentHandlers addObject:[block copy]];}}
+// When KMD SubmitSurface (ABI 26/27) enforces cross-ring write-before-read fences (_kmdSurfaceSync),
+// drawable presentation triggers from -didSchedule (strictly after waitKernelAccepted + bumpWrittenSurfaceSeeds)
+// so CAMetalLayer apps pipeline without an unconditional GPU-completion barrier. Fallback to -finish when
+// _kmdSurfaceSync is inactive, kernelGate declines, or ELDEN_PRESENT_ON_COMPLETE=1 is set.
+- (void)presentDrawable:(id<MTLDrawable>)drawable {[self addPresentHandler:^(id<MTLCommandBuffer>){[drawable present];}];}
+- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time {[self addPresentHandler:^(id<MTLCommandBuffer>){[drawable presentAtTime:time];}];}
+- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {[self addPresentHandler:^(id<MTLCommandBuffer>){[drawable presentAfterMinimumDuration:duration];}];}
 - (void)enqueue {}
 - (void)event:(id<MTLEvent>)event value:(uint64_t)value signal:(bool)signal {
  if(![(id)event isKindOfClass:[NBEvent class]]){[self refuse:@"foreign event"];return;}
@@ -6578,7 +6972,7 @@ static char kUserDictionaryKey;
          [self refuse:[NSString stringWithFormat:@"%s: %@",signal?"encodeSignalEvent":"encodeWaitForEvent",lastError()]]);
 }
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {[self event:event value:value signal:true];}
-- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {[self event:event value:value signal:false];}
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {_hasWaitEvent=YES;[self event:event value:value signal:false];}
 // Atomically bump IOSurface seeds at most once (either in didSchedule when KMD SubmitSurface
 // enforces cross-ring RB1->RB0 write-before-read ordering, or in finish on GPU completion).
 - (void)bumpWrittenSurfaceSeeds {
@@ -6611,16 +7005,24 @@ static char kUserDictionaryKey;
  };
  // Run on the runtime's scheduled-handler thread, preserving its ordering and own-wait
  // deadlock checks. The queue's completionQueue routes completed handlers only.
+ NSArray *scheduledPresents=nil;
  if(kernelGate) {
   [self waitKernelAccepted];
   if(!rotKGateDeclined)_scheduledAtUs.store(nowUs(),std::memory_order_release);
   if(_kmdSurfaceSync && !rotKGateDeclined) {
    /* KMD SubmitSurface (ABI 26/27) already registered the RB1 write hazard fence in the kernel
     * FIFO. kIOSurfaceLockAvoidSync only increments the seed counter without touching pixels, so
-    * bumping here lets waitUntilScheduled return without blocking on GPU completion. */
+    * bumping here lets waitUntilScheduled return and presentDrawable: fire without blocking on
+    * GPU completion. */
    [self bumpWrittenSurfaceSeeds];
+   if(!presentOnCompleteEnv()) {
+    @synchronized(self){
+     if(_presentHandlers.count){scheduledPresents=[_presentHandlers copy];[_presentHandlers removeAllObjects];}
+    }
+   }
   }
  }
+ for(MTLCommandBufferHandler block in scheduledPresents)block((id<MTLCommandBuffer>)self);
  run();
 }
 // Bounded (50 ms): the group holding the batch is sent at once (the signal query wakes the scheduler as a completion wait does).
@@ -6629,11 +7031,11 @@ static char kUserDictionaryKey;
  const auto probe=nativeScanoutPending();
  uint64_t signal[3]={};bool installed=false;uint64_t published=0;bool first=true,waited=false;unsigned spins=0;
  while(probe && nowUs()-began<50000) {
-  if(!signal[2] && !nmb_command_buffer_scanout_submission_signal(_handle,signal)){signal[2]=0;first=false;waited=true;if(spins++<4)sched_yield();else usleep(10);continue;}
+  if(!signal[2] && !nmb_command_buffer_scanout_submission_signal(_handle,signal)){signal[2]=0;first=false;waited=true;if(spins++<8)sched_yield();else usleep(10);continue;}
   if(first && !published)gGateFirstHit++;else if(waited && !published)gGateWaited++;
   if(!published)published=nowUs();
   if(probe(signal[0],signal[1],signal[2])){installed=true;break;}
-  if(spins++<4)sched_yield();else usleep(15);
+  if(spins++<8)sched_yield();else usleep(15);
  }
  // The two phases: until the runtime published the batch's Vulkan submission, then until Turnip installed it in the native FIFO.
  const uint64_t end=nowUs(),pub=(published?published:end)-began,pend=published?end-published:0;
@@ -6769,10 +7171,11 @@ static char kUserDictionaryKey;
   NmbCommandBuffer *handle=_handle;_handle=nullptr;
   nmb_command_buffer_release(handle);
  }
- NSArray *completedHandlers,*lateScheduled=nil;
+ NSArray *completedHandlers,*lateScheduled=nil,*fallbackPresents=nil;
  @synchronized(self){
   // A frontend refusal, a failed submission or a runtime completion without its scheduled callback (device loss) never scheduled.
   if(!_schedulingDelivered){_schedulingDelivered=YES;lateScheduled=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];}
+  if(_presentHandlers.count){fallbackPresents=[_presentHandlers copy];[_presentHandlers removeAllObjects];}
   completedHandlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];
  }
  if(lateScheduled) {
@@ -6805,6 +7208,7 @@ static char kUserDictionaryKey;
  void (^run)(void)=^{
   frontStage(self->traceNumber,self.commitIndex,12);
   DetailCommandScope commandScope(self->traceNumber);
+  for(MTLCommandBufferHandler block in fallbackPresents){DetailSpan timing(3,(uintptr_t)(__bridge void *)block,blockInvoke(block),true);block((id<MTLCommandBuffer>)self);}
   for(MTLCommandBufferHandler block in completedHandlers){DetailSpan timing(3,(uintptr_t)(__bridge void *)block,blockInvoke(block),true);block((id<MTLCommandBuffer>)self);}
   frontStage(self->traceNumber,self.commitIndex,13);
   dispatch_group_leave(self->_handlers);
@@ -6830,6 +7234,7 @@ static char kUserDictionaryKey;
  [self flushTiledShadows];
  self.committed=YES;
  self.committedUs=nowUs();
+ gLastCommitUs.store(self.committedUs,std::memory_order_release);
  noteIdleCacheActivity();
  if(traceWanted()){commitCpu=threadCpuUs();commitTid=threadIdLow();}
  if(encodedWork.pixels>=2000000)noteFrameGap(self.committedUs,createdUs);   // a frame's (the FG rows)
@@ -6845,8 +7250,19 @@ static char kUserDictionaryKey;
  @synchronized(gInFlight){[gInFlight addObject:self];}
  startScheduleWatchdog();
  frontStage(traceNumber,self.commitIndex,2);
+ const bool syncNonDisplay=!isRenderServer() && !_hasWaitEvent &&
+  (_hasNoCopyWrite || writtenSurfacesNeedSyncOnCommit(_writtenSurfaces));
  ENCODE([self submit]);
  encodeFlush();
+ // Stock IOSurface.kext IOSurfaceLock() does not wait on NativeAdreno fences or run
+ // NativeAdrenoVm::acquireImported() CPU cache invalidation. Media/camera pipelines
+ // (VTMetalTransfer/BWPixelTransfer/CMPhoto/AppleJPEG) may commit planar YCbCr or
+ // no-copy GPU work and read it on CPU without calling waitUntilCompleted. Wait
+ // synchronously on commit for non-display/no-copy writes (never UI render targets,
+ // never if waitForEvent is encoded).
+ if(syncNonDisplay && self.submitted && !self.failedLocally) {
+  [self waitUntilCompleted];
+ }
 }
 // The runtime's half of a commit, on the encoding thread after the command buffer's encoders.
 - (void)submit {
@@ -7897,7 +8313,7 @@ static char dvmMemoryReleaseKey;
  return [self bufferWithLength:length options:options offset:offset];
 }
 - (id<MTLTexture>)textureWithDescriptor:(MTLTextureDescriptor *)d offset:(uint64_t)offset {
- NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
+ NmbTextureDescriptor descriptor;uint32_t reqSwizzleKey=0;if(!textureDescriptor(d,&descriptor,&reqSwizzleKey))return nil;
  NmbTexture *handle=nmb_heap_new_texture(_handle,&descriptor,offset);
  // An automatic heap promises its textures no shared memory, only a place: one the heap cannot take is made on its own, so the caller
  // (Core Image's intermediate images, iconservicesagent, i-33765e1ad) gets a texture instead of nil, which it dereferenced. A placement
@@ -7918,6 +8334,7 @@ static char dvmMemoryReleaseKey;
   if(!handle){NBLOG(@"native-metal: texture (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());return nil;}
  }
  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+ texture->_requestedSwizzleKey=reqSwizzleKey;
  if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
  texture.parentHeap=(id<MTLHeap>)self;texture.heapOffset=offset==UINT64_MAX?0:offset;[self trackResource:(id<MTLResource>)texture];return (id<MTLTexture>)texture;
 }
@@ -8422,7 +8839,7 @@ static uint64_t sandboxSafePhysicalMemory() {
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
  TimedScope timing{gTimeAlloc,"newTex",d?(uint64_t)d.width*d.height:0};   // the FG rows
- NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
+ NmbTextureDescriptor descriptor;uint32_t reqSwizzleKey=0;if(!textureDescriptor(d,&descriptor,&reqSwizzleKey))return nil;
  const NmbTextureDescriptor requestedDescriptor=descriptor;
  const bool msaaCapped=isGiantMemoryless4xDescriptor(descriptor);
  if(msaaCapped) {
@@ -8441,6 +8858,7 @@ static uint64_t sandboxSafePhysicalMemory() {
         (unsigned long long)descriptor.usage,(unsigned long long)descriptor.options,handle?"made":"REFUSED");
  if(!handle){NBLOG(@"native-metal: texture (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());return nil;}
  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+ texture->_requestedSwizzleKey=reqSwizzleKey;
  if(msaaCapped)[texture configureCappedMsaa:requestedDescriptor];
  if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
  return (id<MTLTexture>)texture;
@@ -8450,12 +8868,12 @@ static bool isTiledShadowEligible(const NmbTextureDescriptor &d,NSUInteger plane
  if(tiledScanoutDisabled())return false;
  if(d.rotation!=0 || plane!=0)return false;
  if(d.type!=MTLTextureType2D || d.samples!=1 || d.levels!=1 || d.array_length!=1)return false;
- if(d.height==0 || d.width>(UINT64_MAX/d.height) || d.width*d.height<2000000ull)return false;
+ if(d.height==0 || d.width>(UINT64_MAX/d.height) || d.width*d.height<65536ull)return false;
  if((d.usage&MTLTextureUsageRenderTarget)==0)return false;
- if((d.usage&(MTLTextureUsageShaderWrite|MTLTextureUsagePixelFormatView))!=0)return false;
+ if((d.usage&MTLTextureUsageShaderWrite)!=0)return false;
  if(d.format!=MTLPixelFormatBGRA8Unorm && d.format!=MTLPixelFormatBGRA8Unorm_sRGB &&
     d.format!=MTLPixelFormatRGBA8Unorm && d.format!=MTLPixelFormatRGBA8Unorm_sRGB &&
-    d.format!=MTLPixelFormatBGR10A2Unorm)return false;
+    d.format!=MTLPixelFormatBGR10A2Unorm && d.format!=MTLPixelFormatRGBA16Float)return false;
  return !isYCbCrDestWrapper(d,plane);
 }
 // The surface's pages are the texels: its mapping in this process is imported without a copy (pinned by the kernel, mapped into the GPU's
@@ -9117,6 +9535,20 @@ static NSData *stitchBitcode(NBFunction *function,NSString **why) {
 }
 - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)error {
  if(d.url && !d.url.isFileURL){if(error)*error=nbError(@"a file URL is required");return nil;}
+ // SPI (QuartzCore MetalContext): private descriptor option 0x20 probes an Apple AGX precompiled binary
+ // archive embedded in a system .metallib (e.g. QuartzCore.framework/default.metallib). Like
+ // newPipelineLibraryWithFilePath: above, refuse it so QuartzCore does not mistake an empty archive for
+ // precompiled AGX machine code and blast unsupported Apple4+ RasterOrderGroups shaders in warmup_shaders().
+ if(d.url && [d.url.pathExtension.lowercaseString isEqualToString:@"metallib"]){
+  SEL optSel=sel_registerName("options");
+  if([d respondsToSelector:optSel]){
+   const NSUInteger opts=((NSUInteger (*)(id,SEL))objc_msgSend)(d,optSel);
+   if((opts & 0x20u)!=0){
+    if(error)*error=nbError([NSString stringWithFormat:@"no precompiled binary archive in metallib on this GPU: %@",d.url.lastPathComponent]);
+    return nil;
+   }
+  }
+ }
  NmbBinaryArchive *handle=nmb_binary_archive_new(gDevice,d.url?d.url.fileSystemRepresentation:nullptr);
  if(!handle)return failWith<id<MTLBinaryArchive>>(error,@"binary archive",nil);
  NBBinaryArchive *archive=[NBBinaryArchive new];archive.handle=handle;if(error)*error=nil;return (id<MTLBinaryArchive>)archive;

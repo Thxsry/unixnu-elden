@@ -83,6 +83,63 @@ bool NativeAdrenoSyncObj::isAvailable(uint64_t target, uint64_t completed_pair, 
     return avail;
 }
 
+bool NativeAdrenoSyncObj::isOrderedForRing(uint64_t target, uint32_t target_ring, uint64_t completed_pair,
+                                           uint64_t *out_current,
+                                           uint32_t *out_same_ring_fence,
+                                           uint32_t *out_cross_ring_fence)
+{
+    if (out_same_ring_fence) *out_same_ring_fence = 0u;
+    if (out_cross_ring_fence) *out_cross_ring_fence = 0u;
+    IOLockLock(lock_);
+    foldLocked(completed_pair);
+    const uint64_t cur = host_value_;
+    if (target <= cur) {
+        IOLockUnlock(lock_);
+        if (out_current) *out_current = cur;
+        return true;
+    }
+    if (target > promised_) {
+        IOLockUnlock(lock_);
+        if (out_current) *out_current = cur;
+        return false;
+    }
+    /* Find the smallest attached point value that satisfies >= target. */
+    bool have_cover = false;
+    uint64_t min_cover = 0;
+    for (unsigned i = 0; i < count_; ++i) {
+        if (points_[i].value >= target && (!have_cover || points_[i].value < min_cover)) {
+            have_cover = true;
+            min_cover = points_[i].value;
+        }
+    }
+    if (!have_cover) {
+        IOLockUnlock(lock_);
+        if (out_current) *out_current = cur;
+        return false;
+    }
+    const uint32_t want_ring = target_ring & 1u;
+    uint32_t same_fence = 0u;
+    uint32_t cross_fence = 0u;
+    for (unsigned i = 0; i < count_; ++i) {
+        if (points_[i].value > min_cover) continue;
+        const uint32_t f = points_[i].fence;
+        const uint32_t r = (f >> 31) & 1u;
+        if (r != want_ring) {
+            if (!cross_fence || syncSeqNewer(f, cross_fence)) cross_fence = f;
+        } else {
+            if (!same_fence || syncSeqNewer(f, same_fence)) same_fence = f;
+        }
+    }
+    IOLockUnlock(lock_);
+    if (out_current) *out_current = cur;
+    if (cross_fence) {
+        if (out_cross_ring_fence) *out_cross_ring_fence = cross_fence;
+        return false;
+    }
+    if (out_same_ring_fence) *out_same_ring_fence = same_fence;
+    return true;
+}
+
 IOReturn NativeAdrenoSyncObj::signalHost(uint64_t value, uint64_t completed_pair)
 {
     IOLockLock(lock_);

@@ -58,7 +58,9 @@ enum {
     NativeAdrenoParamsMemoryPressure = 4,  /* now: the system could not give the last user BO its memory; give cached BOs back */
     NativeAdrenoParamsSurfaceAssociation = 8, /* BoAssociateSurface verifies and records the imported BO's IOSurfaceID */
     NativeAdrenoParamsSurfaceSubmit = 16,     /* SubmitSurface tracks KMD-internal IOSurfaceID fences */
-    NativeAdrenoParamsSurfaceBatch = 32       /* SubmitSurface accepts up to 16 IOSurface accesses per submit */
+    NativeAdrenoParamsSurfaceBatch = 32,      /* SubmitSurface accepts up to 16 IOSurface accesses per submit */
+    NativeAdrenoParamsAsyncTimeline = 64,     /* SyncWait supports NativeAdrenoSyncWaitRingOrdered + RB1 priority inheritance */
+    NativeAdrenoParamsStatusPage = 128        /* clientMemoryForType(NativeAdrenoStatusPageType) maps RO fence/status page */
 };
 struct NativeAdrenoAbiBoAlloc {
     uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
@@ -150,6 +152,7 @@ struct NativeAdrenoAbiNote {
 enum {
     NativeAdrenoSyncWaitAny = 1,
     NativeAdrenoSyncWaitAvailable = 2,
+    NativeAdrenoSyncWaitRingOrdered = 4,      /* met once completed OR promised on caller's target ring (no cross-ring hazard) */
     NativeAdrenoSubmitSyncNoWork = 1
 };
 struct NativeAdrenoAbiSyncCreate {
@@ -217,6 +220,23 @@ struct NativeAdrenoAbiStatus {
     uint64_t faults;              /* monotonic; change means context lost */
     uint64_t suspends;            /* monotonic suspend/reset count */
 };
+/* Shared read-only 4 KiB status & dual-ring fence page mapped via clientMemoryForType(NativeAdrenoStatusPageType).
+ * Allows userspace lock-free fence completion polls and zero-trap status checks when no fault/recovery occurred. */
+enum {
+    NativeAdrenoStatusPageMagic = 0x41383353u, /* 'A83S' */
+    NativeAdrenoStatusPageVersion = 1,
+    NativeAdrenoStatusPageType = 0x53544154u   /* 'STAT' */
+};
+struct NativeAdrenoAbiStatusPage {
+    uint32_t magic;               /* NativeAdrenoStatusPageMagic */
+    uint32_t version;             /* NativeAdrenoStatusPageVersion */
+    uint32_t rb0_completed;       /* latest completed RB0 31-bit seqno */
+    uint32_t rb1_completed;       /* latest completed RB1 31-bit seqno */
+    uint32_t fault_seq;           /* monotonic global fault sequence (triggers per-client GetStatus check) */
+    uint32_t suspend_seq;         /* monotonic global suspend/recovery sequence */
+    uint32_t device_lost;         /* 0 live, non-zero permanently lost */
+    uint32_t flags;               /* reserved (0) */
+};
 /* Fixed facts of the mounted GPU that the Vulkan driver needs and cannot derive: all come from the board code, which takes
  * them from the pinned sources (a6xx catalog, UBWC config, the programmed UCHE ranges), never from a guess. */
 enum {
@@ -255,6 +275,7 @@ static_assert(sizeof(NativeAdrenoAbiMetadata) == 80, "ABI metadata layout");
 static_assert(sizeof(NativeAdrenoAbiWaitFence) == 16, "ABI wait layout");
 static_assert(sizeof(NativeAdrenoAbiTimestamp) == 8, "ABI timestamp layout");
 static_assert(sizeof(NativeAdrenoAbiStatus) == 16, "ABI status layout");
+static_assert(sizeof(NativeAdrenoAbiStatusPage) == 32, "ABI status page layout");
 static_assert(sizeof(NativeAdrenoAbiPriority) == 8, "ABI priority layout");
 static_assert(sizeof(NativeAdrenoAbiNote) == 128, "ABI note layout");
 static_assert(sizeof(NativeAdrenoAbiSyncCreate) == 16, "ABI sync create layout");

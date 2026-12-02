@@ -1,0 +1,176 @@
+diff --git a/bsd/kern/elden_mescal_inject.inc b/bsd/kern/elden_mescal_inject.inc
+new file mode 100644
+--- /dev/null
++++ b/bsd/kern/elden_mescal_inject.inc
+@@ -0,0 +1,65 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++/*
++ * Strict allowlist check for on-device EldenMescalHook.dylib injection into
++ * Apple Weather, App Store, and Stocks processes/daemons.
++ * Gated by boot-args appsync (default 1) and elden-mescal (default 1).
++ */
++bool
++elden_mescal_should_inject_vnode(vnode_t vp)
++{
++	if (vp == NULLVP) {
++		return false;
++	}
++	uint32_t appsync_on = 1, mescal_on = 1;
++	(void)PE_parse_boot_argn("appsync", &appsync_on, sizeof(appsync_on));
++	(void)PE_parse_boot_argn("elden-mescal", &mescal_on, sizeof(mescal_on));
++	if (!appsync_on || !mescal_on) {
++		return false;
++	}
++	char *path = zalloc(ZV_NAMEI);
++	if (path == NULL) {
++		return false;
++	}
++	int len = MAXPATHLEN;
++	bool match = false;
++	if (vn_getpath(vp, path, &len) == 0 && len > 1) {
++		bool trusted_root =
++		    (strncmp(path, "/System/", 8) == 0) ||
++		    (strncmp(path, "/usr/", 5) == 0) ||
++		    (strncmp(path, "/Applications/", 14) == 0) ||
++		    (strncmp(path, "/private/preboot/Cryptexes/", 27) == 0) ||
++		    (strncmp(path, "/private/var/containers/Bundle/Application/", 43) == 0) ||
++		    (strncmp(path, "/private/var/staged_system_apps/", 32) == 0) ||
++		    (strncmp(path, "/var/containers/Bundle/Application/", 35) == 0);
++		if (trusted_root) {
++			const char *slash = strrchr(path, '/');
++			const char *base = (slash != NULL) ? (slash + 1) : path;
++			static const char *const kTargets[] = {
++				"Weather",
++				"WeatherWidget",
++				"weatherd",
++				"com.apple.weatherkit.authservice",
++				"AppStore",
++				"appstored",
++				"itunesstored",
++				"Stocks",
++				"StocksKitService",
++				"amsaccountsd",
++				"amsengagementd",
++				"appstorecomponentsd",
++				"storekitd",
++				"storekitagent",
++				"MobileStore",
++			};
++			for (size_t i = 0; i < sizeof(kTargets) / sizeof(kTargets[0]); ++i) {
++				if (strcmp(base, kTargets[i]) == 0) {
++					match = true;
++					printf("ELDEN-MESCAL-INJ: %s\n", path);
++					break;
++				}
++			}
++		}
++	}
++	zfree(ZV_NAMEI, path);
++	return match;
++}
+
+diff --git a/bsd/sys/trust_caches.h b/bsd/sys/trust_caches.h
+--- a/bsd/sys/trust_caches.h
++++ b/bsd/sys/trust_caches.h
+@@ -92,6 +92,10 @@
+ bool
+ appsync_should_clear_platform_cdhash(const char *path, const uint8_t *cdhash);
+ 
++struct vnode;
++bool
++elden_mescal_should_inject_vnode(struct vnode *vp);
++
+ #endif /* XNU_KERNEL_PRIVATE */
+ 
+ /**
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6752,6 +6752,8 @@
+  *		to arrays of user space pointers.
+  */
++#include "elden_mescal_inject.inc"
++
+ __attribute__((noinline))
+ static int
+ exec_extract_strings(struct image_params *imgp)
+ {
+@@ -6922,6 +6924,18 @@
+ 		}
+ 		imgp->ip_argspace -= new_ptr_size; /* to hold envv[] entry */
+ 		imgp->ip_envc++;
++	}
++
++	if (imgp->ip_vp != NULLVP && elden_mescal_should_inject_vnode(imgp->ip_vp)) {
++		static const char elden_mescal_env[] = "DYLD_INSERT_LIBRARIES=/usr/lib/EldenMescalHook.dylib";
++		if (imgp->ip_argspace >= new_ptr_size + (int)sizeof(elden_mescal_env)) {
++			int inj_err = exec_add_user_string(imgp, CAST_USER_ADDR_T(elden_mescal_env),
++			    UIO_SYSSPACE, TRUE);
++			if (inj_err == 0) {
++				imgp->ip_argspace -= new_ptr_size;
++				imgp->ip_envc++;
++			}
++		}
+ 	}
+ 
+ 	/* Save space for envv[] NULL terminator */
+
+diff --git a/security/mac_base.c b/security/mac_base.c
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -89,6 +89,7 @@
+ #include <pexpert/pexpert.h>
+ #include <sys/kauth.h>
+ #include <sys/sysproto.h>
++#include <sys/trust_caches.h>
+ 
+ #include <mach/exception_types.h>
+ #include <mach/vm_types.h>
+@@ -1629,6 +1630,38 @@
+ 	}
+ }
+ 
++static void
++elden_amfi_mescal_dyld_policy(proc_t p, const char *target, int call, user_addr_t arg, int error)
++{
++	/* AMFI syscall 90 (0x5a) = amfi_check_dyld_policy_self(input_flags, &output_flags):
++	 * arg -> { uint64_t input_flags; uint64_t *output_flags_ptr; } (verified in 24B156 dyld). */
++	if (error != 0 || call != 90 || strcmp(target, "AMFI") != 0 || p == NULL || arg == 0) {
++		return;
++	}
++	vnode_t tvp = proc_getexecutablevnode(p);
++	if (tvp == NULLVP) {
++		return;
++	}
++	bool allow = elden_mescal_should_inject_vnode(tvp);
++	vnode_put(tvp);
++	if (!allow) {
++		return;
++	}
++	uint64_t params[2] = {0, 0};
++	if (copyin(arg, params, sizeof(params)) != 0 || params[1] == 0) {
++		return;
++	}
++	uint64_t out_flags = 0;
++	if (copyin((user_addr_t)params[1], &out_flags, sizeof(out_flags)) != 0) {
++		return;
++	}
++	/* 24B156 dyld ProcessConfig::Security shift vector (-4,-1,-2,-3) maps:
++	 * bit 0 (0x01) = allowAtPaths, bit 1 (0x02) = allowEnvVarsPath ([x2+0x23] -> DYLD_INSERT_LIBRARIES!),
++	 * bit 2 (0x04) = allowEnvVarsPrint, bit 5 (0x20) = allowInsertFailures, bit 6 (0x40) = allowInterposing. */
++	out_flags |= 0x67ULL;
++	(void)copyout(&out_flags, (user_addr_t)params[1], sizeof(out_flags));
++}
++
+ int
+ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ {
+@@ -1683,6 +1716,7 @@
+ 	}
+ 
+ done:
++	elden_amfi_mescal_dyld_policy(p, target, uap->call, uap->arg, error);
+ 	elden_amfi_lwcr_trace(p, target, uap->call, uap->arg, error);
+ 	return error;
+ }

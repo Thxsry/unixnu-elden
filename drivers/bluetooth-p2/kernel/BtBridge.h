@@ -62,6 +62,7 @@ enum {
     PbBridgeIdlePollMs     = 16,
     PbBridgeScreenOffPollMs = 120,
     PbBridgeNoClientPollMs = 100,
+    PbBridgeDarkEventPollMs = 2000,
     PbBridgeVscMax         = 64,
     PbBridgeRecent         = 16,
     PbBridgeNotes          = 32,
@@ -177,6 +178,7 @@ void pb_bridge_up(PbBridge *b, const PbH4Rx *rx, const uint8_t *rest, uint32_t r
 void pb_bridge_down(PbBridge *b);
 void pb_bridge_fail(PbBridge *b);
 void pb_bridge_mark_ready(PbBridge *b);
+int  pb_bridge_quiesce_ibs(PbBridge *b);
 int  pb_bridge_step(PbBridge *b);
 
 static inline int pb_bridge_effective_sleep_ms(int step_ms, int screen_off)
@@ -185,6 +187,15 @@ static inline int pb_bridge_effective_sleep_ms(int step_ms, int screen_off)
         return PbBridgeScreenOffPollMs;
     }
     return step_ms;
+}
+
+static inline int pb_bridge_dark_sleep_ms(int step_ms, int screen_off, int ibs_asleep, int irq_ready)
+{
+    if ((step_ms == PbBridgeIdlePollMs || step_ms == PbBridgeNoClientPollMs) &&
+        screen_off && ibs_asleep && irq_ready) {
+        return PbBridgeDarkEventPollMs;
+    }
+    return pb_bridge_effective_sleep_ms(step_ms, (screen_off || ibs_asleep) ? 1 : 0);
 }
 
 #ifdef __cplusplus

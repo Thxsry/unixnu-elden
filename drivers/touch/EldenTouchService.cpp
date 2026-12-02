@@ -100,13 +100,8 @@ class EldenTouchService : public IOHIDEventService {
         uint32_t edgeFlags;
     };
 
-    struct Job {
-        const struct elden_touch_frame *frame;
-        uint64_t timestamp;
-        IOReturn result;
-    };
-
     IOWorkLoop *inputLoop = nullptr;
+    IOLock *deliverLock = nullptr;
     OSString *transportStr = nullptr;
     OSString *productStr = nullptr;
     OSArray *usagePairs = nullptr;
@@ -120,17 +115,9 @@ class EldenTouchService : public IOHIDEventService {
     uint32_t edgeMarginUm = 4500u;   // 4.5 mm physical edge zone (works in all 4 orientations)
     uint32_t cornerMarginUm = 0u;    // 0 = classify corners as FromEdgeTip so landscape Control Center always passes
     uint32_t edgeLock = 0u;          // 0 = keep FromEdgeTip latched (orientation-independent); 1 = also promote to SwipeLocked
-    uint32_t reportIntervalUs = 8333u;
+    uint32_t reportIntervalUs = 4167u; // 240 Hz NT36536 hardware scan rate (measured min_dt_us=2311 us; matches 120 Hz ProMotion digitizer)
 
     volatile uint32_t okEvents = 0, failedEvents = 0, begun = 0, lifts = 0, multi = 0;
-
-    static IOReturn action(OSObject *owner, void *arg0, void *, void *, void *) {
-        auto *self = OSDynamicCast(EldenTouchService, owner);
-        auto *job = static_cast<Job *>(arg0);
-        if (!self || !job || !job->frame) return kIOReturnBadArgument;
-        job->result = self->send(*job->frame, job->timestamp);
-        return kIOReturnSuccess;
-    }
 
     uint32_t computeEdgeFlags(unsigned slot, bool isDown, bool wasDown, uint32_t xUm, uint32_t yUm) {
         SlotState &st = slotState[slot];
@@ -172,8 +159,12 @@ class EldenTouchService : public IOHIDEventService {
     }
 
     IOReturn send(const struct elden_touch_frame &frame, uint64_t ts) {
+        IOLockLock(deliverLock);
         const unsigned affected = delivered.active_slots | frame.active_slots;
-        if (!affected) return kIOReturnSuccess;
+        if (!affected) {
+            IOLockUnlock(deliverLock);
+            return kIOReturnSuccess;
+        }
         if (!ts) ts = mach_absolute_time();
 
         if (delivered.active_slots != frame.active_slots) {
@@ -184,6 +175,7 @@ class EldenTouchService : public IOHIDEventService {
             ts, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0, 0, 0, 0, 0, 0);
         if (!parent) {
             failedEvents = failedEvents + 1;
+            IOLockUnlock(deliverLock);
             return kIOReturnNoMemory;
         }
         parent->setIntegerValue(kIOHIDEventFieldDigitizerCollection, 1);
@@ -225,6 +217,7 @@ class EldenTouchService : public IOHIDEventService {
             if (!child) {
                 parent->release();
                 failedEvents = failedEvents + 1;
+                IOLockUnlock(deliverLock);
                 return kIOReturnNoMemory;
             }
             child->setIntegerValue(kIOHIDEventFieldDigitizerIndex, (SInt32)(slot + 1u));
@@ -276,23 +269,27 @@ class EldenTouchService : public IOHIDEventService {
         parent->setIntegerValue(kIOHIDEventFieldDigitizerEventMask, (SInt32)parentMask);
         parent->setIntegerValue(kIOHIDEventFieldDigitizerChildEventMask, (SInt32)childMaskUnion);
 
-        dispatchEvent(parent, 0);
-        parent->release();
-
         delivered = frame;
-        prevAnyTouch = anyTouch;
+        __atomic_store_n(&prevAnyTouch, anyTouch, __ATOMIC_RELEASE);
         prevAnyRange = anyRange;
         okEvents = okEvents + 1;
         if (touchCount >= 2u) multi = multi + 1;
+        // Release deliverLock before dispatchEvent(): IOHIDEventService::dispatchEvent() is thread-safe
+        // (acquires its own _clientDictLock and UserClient::_commandGate directly on the calling NCC0
+        // core-3 pollThread), avoiding nested inputLoop->runAction() double-gating and lock-order hazards.
+        IOLockUnlock(deliverLock);
+
+        dispatchEvent(parent, 0);
+        parent->release();
         return kIOReturnSuccess;
     }
 
 public:
+    bool isIdle() const { return !__atomic_load_n(&prevAnyTouch, __ATOMIC_ACQUIRE); }
+
     int deliver(const struct elden_touch_frame *frame, uint64_t timestamp) {
-        if (!inputLoop || !frame) return kIOReturnNotReady;
-        Job job = {frame, timestamp, kIOReturnError};
-        IOReturn status = inputLoop->runAction(&EldenTouchService::action, this, &job);
-        return status != kIOReturnSuccess ? status : job.result;
+        if (!deliverLock || !frame) return kIOReturnNotReady;
+        return send(*frame, timestamp);
     }
 
     void counters(uint32_t out[5]) const {
@@ -310,6 +307,8 @@ protected:
         if (!IOHIDEventService::handleStart(provider)) return false;
         inputLoop = IOWorkLoop::workLoop();
         if (!inputLoop) return false;
+        deliverLock = IOLockAlloc();
+        if (!deliverLock) return false;
 
         transportStr = OSString::withCString("SPI");
         productStr = OSString::withCString("Elden Touch Screen");
@@ -333,7 +332,7 @@ protected:
         edgeMarginUm     = svcBootArg("touch-edge-um", 4500u);
         cornerMarginUm   = svcBootArg("touch-corner-um", 0u);
         edgeLock         = svcBootArg("touch-edge-lock", 0u);
-        reportIntervalUs = svcBootArg("touch-interval-us", 8333u);
+        reportIntervalUs = svcBootArg("touch-interval-us", 4167u);
         const bool publishSurface = svcBootArg("touch-surface", 1u) != 0;
 
         if (!setProperty("Built-In", kOSBooleanTrue)) return false;
@@ -366,6 +365,7 @@ protected:
         OSSafeReleaseNULL(usagePairs);
         OSSafeReleaseNULL(productStr);
         OSSafeReleaseNULL(transportStr);
+        if (deliverLock) { IOLockFree(deliverLock); deliverLock = nullptr; }
         OSSafeReleaseNULL(inputLoop);
         IOHIDEventService::free();
     }
@@ -399,12 +399,17 @@ extern "C" IOService *elden_touch_service_create(void) {
 }
 
 extern "C" void elden_cpugov_wake_kick(void) __attribute__((weak_import));
+extern "C" void elden_display_note_touch_wake(void) __attribute__((weak_import));
 
 extern "C" int elden_touch_service_deliver(IOService *service, const struct elden_touch_frame *frame, uint64_t timestamp) {
+    auto *self = OSDynamicCast(EldenTouchService, service);
     if (frame && frame->active_slots) {
         __atomic_fetch_add(&pagani_input_touch_events, 1u, __ATOMIC_RELAXED);
         adreno830_dcvs_touch();
-        if (elden_cpugov_wake_kick) {
+        if (self && self->isIdle() && &elden_display_note_touch_wake) {
+            elden_display_note_touch_wake();
+        }
+        if (&elden_cpugov_wake_kick) {
             static uint64_t lastKickTicks = 0;
             const uint64_t now = mach_absolute_time();
             const uint64_t prev = __atomic_load_n(&lastKickTicks, __ATOMIC_RELAXED);
@@ -414,7 +419,6 @@ extern "C" int elden_touch_service_deliver(IOService *service, const struct elde
             }
         }
     }
-    auto *self = OSDynamicCast(EldenTouchService, service);
     return self ? self->deliver(frame, timestamp) : (int)kIOReturnBadArgument;
 }
 

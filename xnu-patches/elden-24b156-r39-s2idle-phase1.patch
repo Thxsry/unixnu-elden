@@ -1,0 +1,404 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Round 39 Track 4: Deep Sleep Phase 1/2 foundation:
+# - Lazily map sys-pm-vx@0x0c320000 (0x400 B, VM_PROT_READ) on pmstats / pmstats viol|vx|deep
+#   and /pm diagnostics to dump AOP hardware violators blocking CXSD/AOSD;
+# - Wire weak_import elden_bt_system_sleep(1/0) into IOPMrootDomain sleepKernel() wrapper
+#   (suspend right after Wi-Fi, resume in strict reverse order right before Wi-Fi);
+# - Add guarded runtime-configurable `s2idle auto <sec>` governor (default 0=off, 10..600s)
+#   gated on enabled PM sleep, continuous screenOff, BT readiness, audio idle, wake778 armed,
+#   and 10s post-wake cooldown, plus live status telemetry.
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -577,6 +577,7 @@
+ static volatile uint32_t gEldenPmSnapBooting = 1;
+ static volatile uint32_t gEldenPmSnapAc = 0;
+ extern "C" int elden_wifi_system_sleep(uint32_t suspend) __attribute__((weak_import));
++extern "C" int elden_bt_system_sleep(int entering) __attribute__((weak_import));
+ extern "C" int elden_ufs_system_sleep(uint32_t suspend) __attribute__((weak_import));
+ extern "C" int elden_adsp_system_sleep(uint32_t suspend) __attribute__((weak_import));
+ extern "C" void elden_buttons_s2idle_arm(uint32_t enable) __attribute__((weak_import));
+@@ -3239,6 +3240,12 @@
+ 				IOLog("ELDEN-S2IDLE-PM: wifi suspend rc=%d\n", wrc);
+ 			}
+ 		}
++		if (&elden_bt_system_sleep != NULL) {
++			int brc = elden_bt_system_sleep(1);
++			if (brc != 0) {
++				IOLog("ELDEN-S2IDLE-PM: bt suspend rc=%d\n", brc);
++			}
++		}
+ 		if (elden_ufs_system_sleep != NULL) {
+ 			int urc = elden_ufs_system_sleep(1u);
+ 			if (urc != 0) {
+@@ -3272,6 +3279,12 @@
+ 			int urc = elden_ufs_system_sleep(0u);
+ 			if (urc != 0) {
+ 				IOLog("ELDEN-S2IDLE-PM: ufs resume rc=%d\n", urc);
++			}
++		}
++		if (&elden_bt_system_sleep != NULL) {
++			int brc = elden_bt_system_sleep(0);
++			if (brc != 0) {
++				IOLog("ELDEN-S2IDLE-PM: bt resume rc=%d\n", brc);
+ 			}
+ 		}
+ 		if (elden_wifi_system_sleep != NULL) {
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -104,7 +104,7 @@
+ extern volatile uint32_t elden_usb_vbus_state __attribute__((weak_import));
+ extern int elden_battery_format_diag(char *out, size_t cap) __attribute__((weak_import));
+ extern void elden_adsp_dump_sleep_stats(void) __attribute__((weak_import));
+-static volatile uint32_t *elden_syspm_viol_va;
++static const volatile uint32_t *elden_syspm_viol_va;
+ static volatile uint32_t usb_vbus_parked, usb_vbus_auto = 1u, usb_reinit_req;
+ static uint32_t usb_park_count, usb_unpark_count, usb_recover_count, usb_recover_streak;
+ static uint64_t usb_vbus_low_since_ms, usb_last_recover_ms;
+@@ -1920,6 +1920,9 @@
+ extern void elden_pm_sleep_set_disabled(uint32_t disabled) __attribute__((weak_import));
+ extern int elden_pm_demand_sleep(uint32_t force) __attribute__((weak_import));
+ extern void elden_pm_dump_state(void) __attribute__((weak_import));
++extern int elden_bt_is_ready(void) __attribute__((weak_import));
++extern int elden_audio_is_active(void) __attribute__((weak_import));
++extern void elden_buttons_s2idle_arm(uint32_t enable) __attribute__((weak_import));
+ extern volatile uint32_t elden_ufs_s2idle_clk_gate __attribute__((weak_import));
+ static volatile uint32_t *elden_ufs_gcc_va;
+ static volatile uint32_t *elden_spmi_intr_va;
+@@ -1955,9 +1958,34 @@
+ extern volatile int32_t armcpu_sleep_psci_last_rc __attribute__((weak_import));
+ extern volatile uint64_t armcpu_sleep_psci_ticks __attribute__((weak_import));
+ 
++#define ELDEN_SYSPM_VX_PA          0x0c320000ULL /* android-fdt.dtb sys-pm-vx@c320000 */
++#define ELDEN_SYSPM_VX_SIZE        0x400u        /* reg = <0xc320000 0x400> (256 u32 words) */
++#define ELDEN_S2IDLE_AUTO_MIN_S    10u
++#define ELDEN_S2IDLE_AUTO_MAX_S    600u
++#define ELDEN_S2IDLE_COOLDOWN_MS   10000ull
++#define ELDEN_S2IDLE_BLK_OFF       (1u << 0)
++#define ELDEN_S2IDLE_BLK_DISABLED  (1u << 1)
++#define ELDEN_S2IDLE_BLK_HOOK      (1u << 2)
++#define ELDEN_S2IDLE_BLK_SCREEN    (1u << 3)
++#define ELDEN_S2IDLE_BLK_BT        (1u << 4)
++#define ELDEN_S2IDLE_BLK_AUDIO     (1u << 5)
++#define ELDEN_S2IDLE_BLK_WAKE778   (1u << 6)
++#define ELDEN_S2IDLE_BLK_COOLDOWN  (1u << 7)
++#define ELDEN_S2IDLE_BLK_INFLIGHT  (1u << 8)
++#define ELDEN_S2IDLE_BLK_DWELL     (1u << 9)
++
+ static uint32_t elden_s2idle_wake_spis[4];
+ static volatile uint32_t elden_s2idle_wakeflags = 0u;
+ static volatile uint32_t elden_s2idle_board_reg = 0u;
++static volatile uint32_t elden_s2idle_auto_sec = 0u;      /* default 0 (disabled until validated) */
++static volatile uint32_t elden_s2idle_auto_inflight = 0u;
++static volatile uint32_t elden_s2idle_auto_triggers = 0u;
++static volatile uint32_t elden_s2idle_auto_blocked = ELDEN_S2IDLE_BLK_OFF;
++static volatile uint32_t elden_s2idle_wake_epoch = 0u;
++static volatile uint64_t elden_s2idle_scr_off_since_ms = 0ull;
++static volatile uint64_t elden_s2idle_cooldown_until_ms = 0ull;
++static uint32_t elden_s2idle_seen_wake_epoch = 0u;
++static uint32_t elden_s2idle_seen_entries = 0u;
+ 
+ static void
+ elden_s2idle_vdog_tick(void)
+@@ -1988,6 +2016,7 @@
+ static void
+ elden_s2idle_restore(void)
+ {
++	__atomic_fetch_add(&elden_s2idle_wake_epoch, 1u, __ATOMIC_RELEASE);
+ 	elden_s2idle_vdog_tick();
+ 	next_pet = ticks() + 5 * freq;
+ }
+@@ -2030,6 +2059,175 @@
+ 		__atomic_store_n(&elden_s2idle_board_reg, 1u, __ATOMIC_RELEASE);
+ 		printf("ELDEN-S2IDLE: board registered tick_s=%u wakeflags=0x%x\n",
+ 		    elden_s2idle_board.tick_s, __atomic_load_n(&elden_s2idle_wakeflags, __ATOMIC_ACQUIRE));
++	}
++}
++
++static inline uint32_t
++elden_syspm_vx_rd32(const volatile uint32_t *base, uint32_t off)
++{
++	uint32_t val = 0u;
++	__asm__ volatile ("ldr %w0, [%1]" : "=r"(val) : "r"((uintptr_t)base + off) : "memory");
++	return val;
++}
++
++static const volatile uint32_t *
++elden_syspm_vx_map(void)
++{
++	if (!elden_syspm_viol_va) {
++		elden_syspm_viol_va = (const volatile uint32_t *)ml_io_map_with_prot(
++		    ELDEN_SYSPM_VX_PA, ELDEN_SYSPM_VX_SIZE, VM_PROT_READ);
++	}
++	return elden_syspm_viol_va;
++}
++
++static void
++elden_syspm_vx_dump(void)
++{
++	const volatile uint32_t *vx = elden_syspm_vx_map();
++	if (!vx) {
++		printf("ELDEN-PMSTATS: sys-pm-vx map failed\n");
++		return;
++	}
++	uint32_t nz_words = 0u, nz_rows = 0u;
++	uint32_t h0 = 0u, h1 = 0u, h2 = 0u, h3 = 0u;
++	for (uint32_t off = 0u; off + 16u <= ELDEN_SYSPM_VX_SIZE; off += 16u) {
++		const uint32_t v0 = elden_syspm_vx_rd32(vx, off + 0u);
++		const uint32_t v1 = elden_syspm_vx_rd32(vx, off + 4u);
++		const uint32_t v2 = elden_syspm_vx_rd32(vx, off + 8u);
++		const uint32_t v3 = elden_syspm_vx_rd32(vx, off + 12u);
++		if (off == 0u) {
++			h0 = v0; h1 = v1; h2 = v2; h3 = v3;
++		}
++		if (v0 | v1 | v2 | v3) {
++			nz_rows++;
++			if (v0) nz_words++;
++			if (v1) nz_words++;
++			if (v2) nz_words++;
++			if (v3) nz_words++;
++		}
++	}
++	printf("ELDEN-PMSTATS: sys-pm-vx base=0x0c320000 size=0x%x nz_words=%u/256 nz_rows=%u/64 hdr=%08x %08x %08x %08x\n",
++	    ELDEN_SYSPM_VX_SIZE, nz_words, nz_rows, h0, h1, h2, h3);
++	for (uint32_t off = 0u; off + 16u <= ELDEN_SYSPM_VX_SIZE; off += 16u) {
++		const uint32_t v0 = elden_syspm_vx_rd32(vx, off + 0u);
++		const uint32_t v1 = elden_syspm_vx_rd32(vx, off + 4u);
++		const uint32_t v2 = elden_syspm_vx_rd32(vx, off + 8u);
++		const uint32_t v3 = elden_syspm_vx_rd32(vx, off + 12u);
++		if (v0 | v1 | v2 | v3) {
++			printf("ELDEN-PMSTATS: sys-pm-vx +0x%03x %08x %08x %08x %08x\n",
++			    off, v0, v1, v2, v3);
++		}
++	}
++}
++
++static bool
++elden_s2idle_wake778_armed(void)
++{
++	return (&elden_buttons_s2idle_arm != NULL) &&
++	    (__atomic_load_n(&elden_s2idle_board_reg, __ATOMIC_ACQUIRE) != 0u) &&
++	    ((__atomic_load_n(&elden_s2idle_wakeflags, __ATOMIC_ACQUIRE) & 1u) != 0u) &&
++	    (elden_s2idle_board.wake_spi_count > 0u);
++}
++
++static void __attribute__((noreturn))
++elden_s2idle_auto_worker(void *arg __unused, wait_result_t wr __unused)
++{
++	thread_set_thread_name(current_thread(), "elden-s2idle-auto");
++	const uint32_t auto_sec = __atomic_load_n(&elden_s2idle_auto_sec, __ATOMIC_ACQUIRE);
++	const bool pm_en = (elden_pm_sleep_get_disabled != NULL && elden_pm_demand_sleep != NULL &&
++	    elden_pm_sleep_get_disabled() == 0u);
++	const bool scr_off = (adreno830_screen_off() != 0u);
++	const bool bt_ok = (&elden_bt_is_ready == NULL || elden_bt_is_ready() != 0);
++	const bool aud_ok = (&elden_audio_is_active == NULL || elden_audio_is_active() == 0);
++	const bool wake778_ok = elden_s2idle_wake778_armed();
++	if (auto_sec > 0u && pm_en && scr_off && bt_ok && aud_ok && wake778_ok &&
++	    !panic_once && !in_reset && !sync_reboot_requested && !sync_reboot_in_flight) {
++		const uint32_t trig = __atomic_fetch_add(&elden_s2idle_auto_triggers, 1u, __ATOMIC_RELAXED) + 1u;
++		printf("ELDEN-S2IDLE: auto trigger #%u (auto=%us wakeflags=0x%x)\n",
++		    trig, auto_sec, __atomic_load_n(&elden_s2idle_wakeflags, __ATOMIC_ACQUIRE));
++		int rc = elden_pm_demand_sleep(0u);
++		printf("ELDEN-S2IDLE: auto demand_sleep rc=0x%x\n", (unsigned)rc);
++	}
++	__atomic_store_n(&elden_s2idle_cooldown_until_ms, elden_cpugov_now_ms() + ELDEN_S2IDLE_COOLDOWN_MS, __ATOMIC_RELEASE);
++	__atomic_store_n(&elden_s2idle_scr_off_since_ms, 0ull, __ATOMIC_RELEASE);
++	__atomic_store_n(&elden_s2idle_auto_inflight, 0u, __ATOMIC_RELEASE);
++	thread_terminate(current_thread());
++	__builtin_unreachable();
++}
++
++static void
++elden_s2idle_auto_tick(uint64_t now_ms)
++{
++	const uint32_t cur_epoch = __atomic_load_n(&elden_s2idle_wake_epoch, __ATOMIC_ACQUIRE);
++	const uint32_t cur_entries = (&armcpu_sleep_stats != NULL) ? armcpu_sleep_stats.entries : 0u;
++	if (cur_epoch != elden_s2idle_seen_wake_epoch || cur_entries != elden_s2idle_seen_entries) {
++		elden_s2idle_seen_wake_epoch = cur_epoch;
++		elden_s2idle_seen_entries = cur_entries;
++		__atomic_store_n(&elden_s2idle_cooldown_until_ms, now_ms + ELDEN_S2IDLE_COOLDOWN_MS, __ATOMIC_RELEASE);
++		__atomic_store_n(&elden_s2idle_scr_off_since_ms, 0ull, __ATOMIC_RELEASE);
++	}
++
++	const uint32_t auto_sec = __atomic_load_n(&elden_s2idle_auto_sec, __ATOMIC_ACQUIRE);
++	if (auto_sec == 0u) {
++		__atomic_store_n(&elden_s2idle_scr_off_since_ms, 0ull, __ATOMIC_RELEASE);
++		__atomic_store_n(&elden_s2idle_auto_blocked, ELDEN_S2IDLE_BLK_OFF, __ATOMIC_RELEASE);
++		return;
++	}
++	if (panic_once || in_reset || sync_reboot_requested || sync_reboot_in_flight) {
++		__atomic_store_n(&elden_s2idle_scr_off_since_ms, 0ull, __ATOMIC_RELEASE);
++		__atomic_store_n(&elden_s2idle_auto_blocked, ELDEN_S2IDLE_BLK_DISABLED, __ATOMIC_RELEASE);
++		return;
++	}
++
++	uint32_t blk = 0u;
++	const bool pm_en = (elden_pm_sleep_get_disabled != NULL && elden_pm_demand_sleep != NULL &&
++	    elden_pm_sleep_get_disabled() == 0u);
++	if (!pm_en) { blk |= ELDEN_S2IDLE_BLK_DISABLED; }
++	const bool hook_ok = (&armcpu_sleep_enabled != NULL &&
++	    __atomic_load_n(&armcpu_sleep_enabled, __ATOMIC_ACQUIRE) != 0u &&
++	    __atomic_load_n(&elden_s2idle_board_reg, __ATOMIC_ACQUIRE) != 0u);
++	if (!hook_ok) { blk |= ELDEN_S2IDLE_BLK_HOOK; }
++	const bool scr_off = (adreno830_screen_off() != 0u);
++	if (!scr_off) { blk |= ELDEN_S2IDLE_BLK_SCREEN; }
++	const bool bt_ok = (&elden_bt_is_ready == NULL || elden_bt_is_ready() != 0);
++	if (!bt_ok) { blk |= ELDEN_S2IDLE_BLK_BT; }
++	const bool aud_ok = (&elden_audio_is_active == NULL || elden_audio_is_active() == 0);
++	if (!aud_ok) { blk |= ELDEN_S2IDLE_BLK_AUDIO; }
++	const bool wake778_ok = elden_s2idle_wake778_armed();
++	if (!wake778_ok) { blk |= ELDEN_S2IDLE_BLK_WAKE778; }
++	const uint64_t cd_until = __atomic_load_n(&elden_s2idle_cooldown_until_ms, __ATOMIC_ACQUIRE);
++	if (now_ms < cd_until) { blk |= ELDEN_S2IDLE_BLK_COOLDOWN; }
++	if (__atomic_load_n(&elden_s2idle_auto_inflight, __ATOMIC_ACQUIRE) != 0u) {
++		blk |= ELDEN_S2IDLE_BLK_INFLIGHT;
++	}
++
++	if (!scr_off || !pm_en || !hook_ok || !bt_ok || !aud_ok || !wake778_ok) {
++		__atomic_store_n(&elden_s2idle_scr_off_since_ms, 0ull, __ATOMIC_RELEASE);
++	} else {
++		uint64_t since = __atomic_load_n(&elden_s2idle_scr_off_since_ms, __ATOMIC_ACQUIRE);
++		if (since == 0ull) {
++			since = now_ms ? now_ms : 1ull;
++			__atomic_store_n(&elden_s2idle_scr_off_since_ms, since, __ATOMIC_RELEASE);
++		}
++		if (now_ms < since + (uint64_t)auto_sec * 1000ull) {
++			blk |= ELDEN_S2IDLE_BLK_DWELL;
++		}
++	}
++
++	__atomic_store_n(&elden_s2idle_auto_blocked, blk, __ATOMIC_RELEASE);
++	if (blk != 0u) {
++		return;
++	}
++	if (__atomic_exchange_n(&elden_s2idle_auto_inflight, 1u, __ATOMIC_ACQ_REL) != 0u) {
++		return;
++	}
++	__atomic_store_n(&elden_s2idle_scr_off_since_ms, 0ull, __ATOMIC_RELEASE);
++	__atomic_store_n(&elden_s2idle_cooldown_until_ms, now_ms + ELDEN_S2IDLE_COOLDOWN_MS, __ATOMIC_RELEASE);
++	thread_t thr = THREAD_NULL;
++	if (kernel_thread_start(elden_s2idle_auto_worker, NULL, &thr) == KERN_SUCCESS) {
++		thread_deallocate(thr);
++	} else {
++		__atomic_store_n(&elden_s2idle_auto_inflight, 0u, __ATOMIC_RELEASE);
+ 	}
+ }
+ 
+@@ -2104,21 +2302,9 @@
+ 			elden_adsp_dump_sleep_stats();
+ 		}
+ 	}
+-	if (!strcmp(elden_pmstats_args, "viol")) {
+-		if (!elden_syspm_viol_va) {
+-			elden_syspm_viol_va = (volatile uint32_t *)ml_io_map(0x0c320000ULL, 0x400);
+-		}
+-		if (elden_syspm_viol_va) {
+-			for (unsigned off = 0; off + 16u <= 0x200u; off += 16u) {
+-				const uint32_t v0 = elden_syspm_viol_va[off / 4u + 0u];
+-				const uint32_t v1 = elden_syspm_viol_va[off / 4u + 1u];
+-				const uint32_t v2 = elden_syspm_viol_va[off / 4u + 2u];
+-				const uint32_t v3 = elden_syspm_viol_va[off / 4u + 3u];
+-				if (v0 | v1 | v2 | v3) {
+-					printf("ELDEN-SYSPM-VIOL: +0x%03x %08x %08x %08x %08x\n", off, v0, v1, v2, v3);
+-				}
+-			}
+-		}
++	if (elden_pmstats_args[0] == '\0' || !strcmp(elden_pmstats_args, "viol") ||
++	    !strcmp(elden_pmstats_args, "vx") || !strcmp(elden_pmstats_args, "deep")) {
++		elden_syspm_vx_dump();
+ 	}
+ 	printf("ELDEN-PMSTATS: end\n");
+ }
+@@ -2283,6 +2469,20 @@
+ 		    elden_pm_sleep_get_disabled ? elden_pm_sleep_get_disabled() : 99u);
+ 		return;
+ 	}
++	if (!strncmp(a, "auto ", 5)) {
++		uint32_t sec = elden_parse_u32(a + 5);
++		if (sec != 0u && (sec < ELDEN_S2IDLE_AUTO_MIN_S || sec > ELDEN_S2IDLE_AUTO_MAX_S)) {
++			printf("ELDEN-S2IDLE: auto=%us invalid (use 0 or %u..%u)\n",
++			    sec, ELDEN_S2IDLE_AUTO_MIN_S, ELDEN_S2IDLE_AUTO_MAX_S);
++			return;
++		}
++		__atomic_store_n(&elden_s2idle_auto_sec, sec, __ATOMIC_RELEASE);
++		__atomic_store_n(&elden_s2idle_scr_off_since_ms, 0ull, __ATOMIC_RELEASE);
++		const uint32_t dis = elden_pm_sleep_get_disabled ? elden_pm_sleep_get_disabled() : 1u;
++		printf("ELDEN-S2IDLE: auto=%us disabled=%u%s\n", sec, dis,
++		    (sec > 0u && dis != 0u) ? " (gated: run 's2idle enable 1' to arm)" : "");
++		return;
++	}
+ 	if (!strncmp(a, "wake ", 5)) {
+ 		uint32_t sec = elden_parse_u32(a + 5);
+ 		if (&armcpu_sleep_wake_after_s != NULL) {
+@@ -2418,15 +2618,29 @@
+ 
+ 	const uint64_t abs_ms = mach_absolute_time() * 1000ULL / f;
+ 	const uint64_t cont_ms = mach_continuous_time() * 1000ULL / f;
+-	printf("ELDEN-S2IDLE: hook=%u board=%u wake_after=%us psci=0x%x wakeflags=0x%x(n=%u) abs=%llums cont=%llums diff=%llums\n",
++	const uint32_t auto_sec = __atomic_load_n(&elden_s2idle_auto_sec, __ATOMIC_ACQUIRE);
++	const uint64_t scr_since = __atomic_load_n(&elden_s2idle_scr_off_since_ms, __ATOMIC_ACQUIRE);
++	const uint64_t now_ms = elden_cpugov_now_ms();
++	const uint64_t dwell_ms = (scr_since != 0ull && now_ms >= scr_since) ? (now_ms - scr_since) : 0ull;
++	printf("ELDEN-S2IDLE: hook=%u board=%u wake_after=%us auto=%us psci=0x%x wakeflags=0x%x(n=%u) abs=%llums cont=%llums diff=%llums\n",
+ 	    (&armcpu_sleep_enabled != NULL) ? __atomic_load_n(&armcpu_sleep_enabled, __ATOMIC_ACQUIRE) : 0u,
+ 	    __atomic_load_n(&elden_s2idle_board_reg, __ATOMIC_ACQUIRE),
+ 	    (&armcpu_sleep_wake_after_s != NULL) ? __atomic_load_n(&armcpu_sleep_wake_after_s, __ATOMIC_ACQUIRE) : 0u,
++	    auto_sec,
+ 	    (&armcpu_sleep_psci_state != NULL) ? __atomic_load_n(&armcpu_sleep_psci_state, __ATOMIC_ACQUIRE) : 0u,
+ 	    __atomic_load_n(&elden_s2idle_wakeflags, __ATOMIC_ACQUIRE),
+ 	    elden_s2idle_board.wake_spi_count,
+ 	    (unsigned long long)abs_ms, (unsigned long long)cont_ms,
+ 	    (unsigned long long)(cont_ms >= abs_ms ? cont_ms - abs_ms : 0ULL));
++	printf("ELDEN-S2IDLE: auto=%us triggers=%u blk=0x%x dwell=%llums scrOff=%u btReady=%d audAct=%d wake778=%u\n",
++	    auto_sec,
++	    __atomic_load_n(&elden_s2idle_auto_triggers, __ATOMIC_ACQUIRE),
++	    __atomic_load_n(&elden_s2idle_auto_blocked, __ATOMIC_ACQUIRE),
++	    (unsigned long long)dwell_ms,
++	    adreno830_screen_off() ? 1u : 0u,
++	    (&elden_bt_is_ready != NULL) ? (elden_bt_is_ready() ? 1 : 0) : -1,
++	    (&elden_audio_is_active != NULL) ? (elden_audio_is_active() ? 1 : 0) : -1,
++	    elden_s2idle_wake778_armed() ? 1u : 0u);
+ 	if (&armcpu_sleep_stats != NULL) {
+ 		printf("ELDEN-S2IDLE: stats phase=%u entries=%u asleep=%llums last_id=%u reason=%u cpu_off_fail=%u(rc=%d) ticks=%u spur=%u mask=%u unarm=%u\n",
+ 		    armcpu_sleep_stats.phase, armcpu_sleep_stats.entries,
+@@ -2909,6 +3123,7 @@
+ 			(void)elden_request_reboot_action(2, "usb-reboot-sync");
+ 		}
+ 		tick();
++		elden_s2idle_auto_tick(usb_now);
+ 		if (usb_busy) { usb_active_until = usb_now + 100ull; }
+ 		uint32_t usb_sleep = (usb_now < usb_active_until) ? 1u : 6u;
+ 		if (usb_vbus_parked) {
+@@ -3334,16 +3549,32 @@
+ 
+ 	if (&armcpu_sleep_stats != NULL) {
+ 		n = snprintf(out + pos, cap - pos,
+-		    "s2idle: entries=%u phase=%u asleep=%llums last_id=%u reason=%u cpu_off_fail=%u spur=%u wakeflags=0x%x abs=%llums cont=%llums diff=%llums scrOff=%u\n",
++		    "s2idle: entries=%u phase=%u asleep=%llums last_id=%u reason=%u cpu_off_fail=%u spur=%u wakeflags=0x%x auto=%us blk=0x%x abs=%llums cont=%llums diff=%llums scrOff=%u\n",
+ 		    armcpu_sleep_stats.entries, armcpu_sleep_stats.phase,
+ 		    (unsigned long long)(armcpu_sleep_stats.asleep_ticks * 1000ULL / f),
+ 		    armcpu_sleep_stats.last_intid, armcpu_sleep_stats.last_reason,
+ 		    armcpu_sleep_stats.cpu_off_failures, armcpu_sleep_stats.spurious,
+ 		    __atomic_load_n(&elden_s2idle_wakeflags, __ATOMIC_ACQUIRE),
++		    __atomic_load_n(&elden_s2idle_auto_sec, __ATOMIC_ACQUIRE),
++		    __atomic_load_n(&elden_s2idle_auto_blocked, __ATOMIC_ACQUIRE),
+ 		    (unsigned long long)abs_ms, (unsigned long long)cont_ms,
+ 		    (unsigned long long)(cont_ms >= abs_ms ? cont_ms - abs_ms : 0ULL),
+ 		    adreno830_screen_off());
+ 		if (n > 0) pos += ((size_t)n < cap - pos) ? (size_t)n : (cap - pos - 1u);
++	}
++	{
++		const volatile uint32_t *vx = elden_syspm_vx_map();
++		if (vx) {
++			uint32_t nz = 0u;
++			for (uint32_t off = 0u; off < ELDEN_SYSPM_VX_SIZE; off += 4u) {
++				if (elden_syspm_vx_rd32(vx, off) != 0u) nz++;
++			}
++			n = snprintf(out + pos, cap - pos,
++			    "sys-pm-vx: nz=%u/256 hdr=%08x %08x %08x %08x\n",
++			    nz, elden_syspm_vx_rd32(vx, 0u), elden_syspm_vx_rd32(vx, 4u),
++			    elden_syspm_vx_rd32(vx, 8u), elden_syspm_vx_rd32(vx, 12u));
++			if (n > 0) pos += ((size_t)n < cap - pos) ? (size_t)n : (cap - pos - 1u);
++		}
+ 	}
+ 	if (&armcpu_sleep_psci_ok != NULL) {
+ 		n = snprintf(out + pos, cap - pos,

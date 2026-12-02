@@ -4,10 +4,12 @@
 #include "A830Preempt.h"
 #include "A830Regs.h"
 #include "Adreno830Status.h"
+#include "NativeAdrenoABI.h"
 #include "NativeAdrenoRing.h"
 
 namespace {
 A830Fence *gInstance;
+volatile NativeAdrenoAbiStatusPage *gStatusPage;
 constexpr uint32_t kWatchdogPeriodMs=500,kHangMs=2000;   /* ARCHITECTURE 4.13.4 */
 constexpr uint32_t kSliceUs=A830_FENCE_WAIT_SLICE_US;   /* 16 ms, ARCHITECTURE 4.13.3 */
 /* Queue meter stamps (4.13.5): the low 40 bits of mach time (about 15 h at 19.2 MHz: differences stay exact across the
@@ -44,6 +46,47 @@ void (*a830FencePassHook)(A830Fence *);
 
 A830Fence *A830Fence::instance() {return __atomic_load_n(&gInstance,__ATOMIC_ACQUIRE);}
 
+void A830Fence::setStatusPage(volatile NativeAdrenoAbiStatusPage *page)
+{
+    __atomic_store_n(&gStatusPage,page,__ATOMIC_RELEASE);
+    if(A830Fence *f=instance()) {
+        f->publishStatusCompleted();
+        if(f->lost())noteStatusLost(true);
+    }
+}
+
+void A830Fence::publishStatusCompleted() const
+{
+    volatile NativeAdrenoAbiStatusPage *page=__atomic_load_n(&gStatusPage,__ATOMIC_ACQUIRE);
+    if(!page)return;
+    const uint32_t c0=completedRing(0);
+    const uint32_t c1=completedRing(1);
+    __atomic_store_n(&page->rb0_completed,c0,__ATOMIC_RELEASE);
+    __atomic_store_n(&page->rb1_completed,c1,__ATOMIC_RELEASE);
+}
+
+void A830Fence::noteStatusFault()
+{
+    volatile NativeAdrenoAbiStatusPage *page=__atomic_load_n(&gStatusPage,__ATOMIC_ACQUIRE);
+    if(!page)return;
+    __atomic_fetch_add(&page->fault_seq,1u,__ATOMIC_RELEASE);
+}
+
+void A830Fence::noteStatusSuspend()
+{
+    volatile NativeAdrenoAbiStatusPage *page=__atomic_load_n(&gStatusPage,__ATOMIC_ACQUIRE);
+    if(!page)return;
+    __atomic_fetch_add(&page->suspend_seq,1u,__ATOMIC_RELEASE);
+}
+
+void A830Fence::noteStatusLost(bool isLost)
+{
+    volatile NativeAdrenoAbiStatusPage *page=__atomic_load_n(&gStatusPage,__ATOMIC_ACQUIRE);
+    if(!page)return;
+    __atomic_store_n(&page->device_lost,isLost?1u:0u,__ATOMIC_RELEASE);
+    if(isLost)__atomic_fetch_add(&page->fault_seq,1u,__ATOMIC_RELEASE);
+}
+
 IOReturn A830Fence::start(const A830FenceConfig &config)
 {
     if(started_)return kIOReturnBusy;
@@ -62,6 +105,7 @@ IOReturn A830Fence::start(const A830FenceConfig &config)
     __atomic_store_n(&q_seen_,completed(),__ATOMIC_RELEASE);
     started_=true;
     __atomic_store_n(&gInstance,this,__ATOMIC_RELEASE);
+    publishStatusCompleted();
     return kIOReturnSuccess;
 }
 
@@ -134,7 +178,10 @@ IOReturn A830Fence::wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats
     s.returned=a830Now();
     /* A waiter that saw its fence pass before the interrupt's top half measures those completions itself (while polling, the
      * only ones measured before the DCVS thread's take). */
-    if(result==kIOReturnSuccess)queueCompleted(s.returned,polling());
+    if(result==kIOReturnSuccess) {
+        publishStatusCompleted();
+        queueCompleted(s.returned,polling());
+    }
     return result;
 }
 
@@ -195,6 +242,7 @@ IOReturn A830Fence::ring1Waiter(void *cookie,uint32_t seq,uint32_t timeout_us,ui
 void A830Fence::signal()
 {
     __atomic_fetch_add(&irq_seq_,1u,__ATOMIC_RELAXED);
+    publishStatusCompleted();
     queueCompleted(a830Now(),false);
     a830Wakeup(&event_);
 }
@@ -202,6 +250,7 @@ void A830Fence::signal()
 void A830Fence::markLost()
 {
     __atomic_store_n(&lost_,true,__ATOMIC_RELEASE);
+    noteStatusLost(true);
     stopWatchdog();
     wakeAll();
 }
@@ -209,6 +258,7 @@ void A830Fence::markLost()
 void A830Fence::clearLost()
 {
     __atomic_store_n(&lost_,false,__ATOMIC_RELEASE);
+    noteStatusLost(false);
     startWatchdog();
 }
 
@@ -237,6 +287,7 @@ void A830Fence::forceComplete(uint32_t seq)
     __atomic_store_n(&config_.memptrs[0],0u,__ATOMIC_RELAXED);
     __atomic_store_n(&config_.memptrs[1],s,__ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    publishStatusCompleted();
     wakeAll();
 }
 

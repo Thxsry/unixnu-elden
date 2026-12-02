@@ -14,12 +14,31 @@ extern "C" {
 __attribute__((weak)) volatile uint32_t sm8750_gcc_vote_owner;
 __attribute__((weak)) int elden_wcn_power_lease_check(uint64_t, unsigned) { return EldenWcnUartAgain; }
 __attribute__((weak)) uint32_t elden_wcn_power_parent_hz(uint64_t, unsigned) { return 0; }
+__attribute__((weak_import)) IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *ctx, uint32_t *flags, uint64_t *router);
+__attribute__((weak_import)) IOReturn armcpu_spi_mask(uint32_t intid, bool mask);
 }
 
 namespace {
 
 volatile uint32_t gUartLease;
+volatile uint32_t gIrqAttached;
+volatile uint32_t gRxIrqCount;
+void (*volatile gWakeCb)(void *);
+void *volatile gWakeCtx;
 constexpr uint32_t kGccOwner = 0x42545541u; /* "BTUA" */
+constexpr uint32_t kBtSeIntid = ELDEN_BT_SE_SPI + 32u; /* GIC SPI 461 -> INTID 493 (level-high) */
+
+void uartRxIsr(void *)
+{
+    /* Level-high GIC SPI 461 (INTID 493): mask immediately in primary IRQ context
+     * (zero locks, zero SE MMIO). Worker thread clears PB_SE_S_IRQ_STATUS + drains FIFO
+     * before re-arming. */
+    if (armcpu_spi_mask) (void)armcpu_spi_mask(kBtSeIntid, true);
+    __atomic_add_fetch(&gRxIrqCount, 1u, __ATOMIC_RELAXED);
+    void (*cb)(void *) = __atomic_load_n(&gWakeCb, __ATOMIC_ACQUIRE);
+    void *ctx = __atomic_load_n(&gWakeCtx, __ATOMIC_ACQUIRE);
+    if (cb) cb(ctx);
+}
 
 struct Region {
     IOMemoryMap *keep;
@@ -220,10 +239,77 @@ extern "C" int elden_wcn_uart_backend_open(uint64_t epoch, EldenWcnStartupIo *ou
     return 0;
 }
 
+extern "C" int elden_wcn_uart_backend_irq_attach(void *handle, void (*wake_cb)(void *), void *wake_ctx)
+{
+    if (!handle || handle != gActiveContext || !wake_cb) return EldenWcnUartArgument;
+    if (!armcpu_spi_attach || !armcpu_spi_mask) return -95;
+    __atomic_store_n(&gWakeCtx, wake_ctx, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWakeCb, wake_cb, __ATOMIC_RELEASE);
+    if (!__atomic_load_n(&gIrqAttached, __ATOMIC_ACQUIRE)) {
+        uint32_t rb = 0;
+        const IOReturn kr = armcpu_spi_attach(kBtSeIntid, false, uartRxIsr, nullptr, &rb, nullptr);
+        if (kr != kIOReturnSuccess) {
+            __atomic_store_n(&gWakeCb, nullptr, __ATOMIC_RELEASE);
+            return (int)kr;
+        }
+        (void)armcpu_spi_mask(kBtSeIntid, true);
+        if ((rb & 0xff07u) != 0xa003u) {
+            printf("ELDEN-BT-UART: irq intid=%u bad rb=0x%x\n", kBtSeIntid, rb);
+            __atomic_store_n(&gWakeCb, nullptr, __ATOMIC_RELEASE);
+            return -5;
+        }
+        __atomic_store_n(&gIrqAttached, 1u, __ATOMIC_RELEASE);
+        printf("ELDEN-BT-UART: irq intid=%u rb=0x%x\n", kBtSeIntid, rb);
+    }
+    return 0;
+}
+
+extern "C" int elden_wcn_uart_backend_irq_arm(void *handle, bool enable)
+{
+    if (!handle || handle != gActiveContext) return EldenWcnUartArgument;
+    auto *c = static_cast<UartContext *>(handle);
+    if (!__atomic_load_n(&gIrqAttached, __ATOMIC_ACQUIRE) || !armcpu_spi_mask)
+        return enable ? -95 : 0;
+    if (!enable) {
+        (void)armcpu_spi_mask(kBtSeIntid, true);
+        if (!c->uart.suspended) (void)elden_wcn_uart_rx_irq_enable(&c->uart, false);
+        return 0;
+    }
+    const int rc = elden_wcn_uart_rx_irq_enable(&c->uart, true);
+    if (rc != 0) return rc;
+    const IOReturn mr = armcpu_spi_mask(kBtSeIntid, false);
+    if (mr != kIOReturnSuccess) {
+        (void)elden_wcn_uart_rx_irq_enable(&c->uart, false);
+        return (int)mr;
+    }
+    const int pend = elden_wcn_uart_rx_pending(&c->uart);
+    if (pend != 0) {
+        (void)armcpu_spi_mask(kBtSeIntid, true);
+        (void)elden_wcn_uart_rx_irq_enable(&c->uart, false);
+        return pend;
+    }
+    return 0;
+}
+
+extern "C" int elden_wcn_uart_backend_sleep(void *handle, bool entering)
+{
+    if (!handle || handle != gActiveContext) return EldenWcnUartArgument;
+    auto *c = static_cast<UartContext *>(handle);
+    if (entering) {
+        if (__atomic_load_n(&gIrqAttached, __ATOMIC_ACQUIRE) && armcpu_spi_mask)
+            (void)armcpu_spi_mask(kBtSeIntid, true);
+        return elden_wcn_uart_suspend(&c->uart);
+    }
+    return elden_wcn_uart_resume(&c->uart);
+}
+
 extern "C" int elden_wcn_uart_backend_close(void *handle)
 {
     if (!handle || handle != gActiveContext) return EldenWcnUartArgument;
     auto *c = static_cast<UartContext *>(handle);
+    if (__atomic_load_n(&gIrqAttached, __ATOMIC_ACQUIRE) && armcpu_spi_mask)
+        (void)armcpu_spi_mask(kBtSeIntid, true);
+    __atomic_store_n(&gWakeCb, nullptr, __ATOMIC_RELEASE);
     int rc = elden_wcn_uart_release(&c->uart);
     printf("ELDEN-BT-UART: release rc=%d tx=%u rx=%u drop=%u q=%u\n",
            rc, c->uart.tx_bytes, c->uart.rx_bytes, c->uart.discarded_rx, (unsigned)c->uart.quarantined);

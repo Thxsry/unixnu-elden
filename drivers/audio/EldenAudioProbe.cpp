@@ -126,6 +126,7 @@ struct AudioState {
 
 static volatile uint32_t gStarted;
 static volatile uint32_t gMicProbePending;
+static volatile uint32_t gAudioActiveMask; /* bit0: RX active, bit1: TX active, bit2: RX want, bit3: TX want */
 
 static unsigned readConfigU32(const char *key, unsigned fallback)
 {
@@ -1043,6 +1044,7 @@ static int devOnRxStartIO(void *ctx)
     IOLockLock(st->lock);
     __atomic_add_fetch(&st->rxGen, 1u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&st->wantRx, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&gAudioActiveMask, 4u, __ATOMIC_RELEASE);
     IOLockWakeup(st->lock, const_cast<uint32_t *>(&st->wantRx), false);
     IOLockUnlock(st->lock);
     return 0;
@@ -1053,6 +1055,7 @@ static void devOnRxStopIO(void *ctx)
     auto *st = static_cast<AudioState *>(ctx);
     IOLockLock(st->lock);
     __atomic_store_n(&st->wantRx, 0u, __ATOMIC_RELEASE);
+    __atomic_fetch_and(&gAudioActiveMask, ~4u, __ATOMIC_RELEASE);
     IOLockWakeup(st->lock, const_cast<uint32_t *>(&st->wantRx), false);
     IOLockUnlock(st->lock);
 }
@@ -1063,6 +1066,7 @@ static int devOnTxStartIO(void *ctx)
     IOLockLock(st->lock);
     __atomic_add_fetch(&st->txGen, 1u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&st->wantTx, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&gAudioActiveMask, 8u, __ATOMIC_RELEASE);
     IOLockWakeup(st->lock, const_cast<uint32_t *>(&st->wantRx), false);
     IOLockUnlock(st->lock);
     return 0;
@@ -1073,6 +1077,7 @@ static void devOnTxStopIO(void *ctx)
     auto *st = static_cast<AudioState *>(ctx);
     IOLockLock(st->lock);
     __atomic_store_n(&st->wantTx, 0u, __ATOMIC_RELEASE);
+    __atomic_fetch_and(&gAudioActiveMask, ~8u, __ATOMIC_RELEASE);
     IOLockWakeup(st->lock, const_cast<uint32_t *>(&st->wantRx), false);
     IOLockUnlock(st->lock);
 }
@@ -1162,6 +1167,7 @@ static bool startRxPath(AudioState *st, RxSession &rx, uint32_t session)
     }
     elden_audio_device_update_status(0u, mach_absolute_time(), true);
     rx.active = true;
+    __atomic_fetch_or(&gAudioActiveMask, 1u, __ATOMIC_RELEASE);
     return true;
 }
 
@@ -1203,6 +1209,7 @@ static void stopRxPath(AudioState *st, RxSession &rx)
         rx.clkOn = false;
     }
     rx.active = false;
+    __atomic_fetch_and(&gAudioActiveMask, ~1u, __ATOMIC_RELEASE);
 }
 
 struct TxSession {
@@ -1238,6 +1245,7 @@ static bool startTxPath(AudioState *st, TxSession &tx, uint32_t session)
     }
     elden_audio_device_update_in_status(0u, mach_absolute_time(), true);
     tx.active = true;
+    __atomic_fetch_or(&gAudioActiveMask, 2u, __ATOMIC_RELEASE);
     return true;
 }
 
@@ -1251,6 +1259,7 @@ static void stopTxPath(AudioState *st, TxSession &tx)
     suspendMicHw(st);
     tx.active = false;
     tx.inFlight = 0u;
+    __atomic_fetch_and(&gAudioActiveMask, ~2u, __ATOMIC_RELEASE);
 }
 
 static void advanceZts(uint64_t hwSampleTime, uint64_t &ztsSampleTime, uint32_t ringFrames, bool isInput)
@@ -1591,6 +1600,11 @@ out:
 extern "C" bool elden_audio_mic_probe_pending(void)
 {
     return __atomic_load_n(&gMicProbePending, __ATOMIC_ACQUIRE) != 0u;
+}
+
+extern "C" int elden_audio_is_active(void)
+{
+    return (__atomic_load_n(&gAudioActiveMask, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
 }
 
 extern "C" void elden_audio_probe(void)

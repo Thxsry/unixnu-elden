@@ -43,12 +43,50 @@ def digest(file):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def apply_cam_adt(adt, adt_child_fn):
+    """Populate /arm-io/isp (non-Apple compatible) and /product/camera (real TB322FC HW caps only).
+
+    Omits camera-flash, jasper, pearl, and aggregate-camera so stock Camera.app and Photo Booth.app
+    unhide cleanly via MobileGestalt without probing non-existent LiDAR/TrueDepth/Flash hardware.
+    """
+    arm_io = adt_child_fn(adt, 'arm-io')
+    if not any(c.name == 'isp' for c in arm_io.children):
+        arm_io.children.append(type(arm_io)(
+            name='isp',
+            properties={
+                'name': b'isp\x00',
+                'device_type': b'isp\x00',
+                'compatible': b'qcom,sm8750-camss\x00',
+                'status': b'okay\x00',
+                'camera-rear': struct.pack('<I', 1),
+                'camera-front': struct.pack('<I', 1),
+            },
+            children=[],
+        ))
+    product = adt_child_fn(adt, 'product')
+    if not any(c.name == 'camera' for c in product.children):
+        product.children.append(type(product)(
+            name='camera',
+            properties={
+                'name': b'camera\x00',
+                'auto-focus': struct.pack('<I', 1),
+                'video-cap': struct.pack('<I', 2),
+                'rear-max-video-fps-1080p': struct.pack('<I', 30),
+                'front-max-video-fps-1080p': struct.pack('<I', 30),
+                'rear-max-video-fps-720p': struct.pack('<I', 30),
+                'front-max-video-fps-720p': struct.pack('<I', 30),
+                'camera-app-ui-version': struct.pack('<I', 1),
+            },
+            children=[],
+        ))
+
+
 def pack(candidate, kernel_dir, wallpaper_class_d=False, gallery_diagnostics=False, wide_gpu=False,
          gallery_addon=None, display_profile=None, gpu_opp=None, about_overlay=None, reserve_dpu_buffer=False,
          bonded_plugin=None, turnip_sha256=None, extra_args=(), text_fixups=(), wifi_overlay=None, product_p3=False,
          appsync_overlay=None, iris_fw=None, chosen_u32=(), product_u32=(), product_str=(), chosen_str=(), chosen_hex=(),
          reserve_audio_dma=False, sensors_pack=None, bt_adt=False, no_wallpaper_png=False,
-         base_payload=None, unique_chip_id=None, memory_class=None):
+         base_payload=None, unique_chip_id=None, memory_class=None, cam_adt=True):
     audit = _load_audit()
     if base_payload is not None:
         base = Path(base_payload)
@@ -195,6 +233,8 @@ def pack(candidate, kernel_dir, wallpaper_class_d=False, gallery_diagnostics=Fal
             ))
         product = audit.adt_child(adt, 'product')
         product.properties.setdefault('bluetooth-le', struct.pack('<I', 1))
+    if cam_adt:
+        apply_cam_adt(adt, audit.adt_child)
     if product_p3:
         product = audit.adt_child(adt, 'product')
         product.properties['artwork-scale-factor'] = struct.pack('<I', 2)
@@ -265,7 +305,7 @@ def pack(candidate, kernel_dir, wallpaper_class_d=False, gallery_diagnostics=Fal
         name, value = item.split('=', 1)
         data = value.encode('ascii') + b'\0'
         assert name and len(name) < 32 and name not in chosen.properties, item
-        assert 1 < len(data) <= 128 and b'\0' not in data[:-1], item
+        assert 1 < len(data) <= 255 and b'\0' not in data[:-1], item
         chosen.properties[name] = data
     # Raw hex bytes for /chosen (e.g. 16-byte syscfg/CLHS housing-color). Never overwrites.
     for item in chosen_hex:
@@ -286,7 +326,7 @@ def pack(candidate, kernel_dir, wallpaper_class_d=False, gallery_diagnostics=Fal
         product = audit.adt_child(adt, 'product')
         data = value.encode('ascii') + b'\0'
         assert name and len(name) < 32 and name not in product.properties, item
-        assert 1 < len(data) <= 128 and b'\0' not in data[:-1], item
+        assert 1 < len(data) <= 255 and b'\0' not in data[:-1], item
         product.properties[name] = data
     chip_id_val = None
     if unique_chip_id is not None:
@@ -413,6 +453,8 @@ def pack(candidate, kernel_dir, wallpaper_class_d=False, gallery_diagnostics=Fal
         manifest['product_str'] = list(product_str)
     if no_wallpaper_png:
         manifest['no_wallpaper_png'] = True
+    if cam_adt:
+        manifest['cam_adt'] = True
     if reserve_dpu_buffer:
         manifest['scanout_test_reservation'] = {'pa': hex(scanout_pa), 'bytes': scanout_size}
     if bonded_plugin:
@@ -459,6 +501,10 @@ if __name__ == '__main__':
     parser.add_argument('--sensors-pack', type=Path, help='stock SSCPACK1 pack.bin staged into sensors/pack.bin')
     parser.add_argument('--reserve-audio-dma', action='store_true', help='reserve 64 KiB <4GiB audio DMA carveout at 0xbcc30000')
     parser.add_argument('--bt-adt', action='store_true', help='populate /arm-io/bluetooth + /product/bluetooth-le in ADT for WCN7861 Phase 2')
+    parser.add_argument('--cam-adt', action='store_true', default=True,
+                        help='populate /arm-io/isp + /product/camera in ADT for Camera.app & Photo Booth.app (default: enabled)')
+    parser.add_argument('--no-cam-adt', action='store_false', dest='cam_adt',
+                        help='omit /arm-io/isp + /product/camera from ADT')
     parser.add_argument('--base-payload', type=Path, default=None,
                         help='base FAT32 payload.img template (default: $ELDEN_BASE_PAYLOAD or workspace reference path)')
     parser.add_argument('--unique-chip-id', type=str, default=None, metavar='HEX64',
@@ -474,4 +520,4 @@ if __name__ == '__main__':
          product_str=tuple(options.product_str), chosen_str=tuple(options.chosen_str), chosen_hex=tuple(options.chosen_hex),
          reserve_audio_dma=options.reserve_audio_dma, sensors_pack=options.sensors_pack, bt_adt=options.bt_adt,
          no_wallpaper_png=options.no_wallpaper_png, base_payload=options.base_payload,
-         unique_chip_id=options.unique_chip_id, memory_class=options.memory_class)
+         unique_chip_id=options.unique_chip_id, memory_class=options.memory_class, cam_adt=options.cam_adt)

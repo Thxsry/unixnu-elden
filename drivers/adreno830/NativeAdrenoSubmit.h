@@ -229,6 +229,8 @@ public:
     };
     ClientPolicy clientPolicySnapshot(uint32_t range,uint64_t now_us=0) const;
     bool clientIsSuperHeavy(uint32_t range) const {return clientPolicySnapshot(range).super_heavy;}
+    /* Ring index (0 = RB0 high-prio/proven-light, 1 = RB1 normal) that submit() would choose for this client right now. */
+    uint32_t targetRingForClient(uint32_t range,bool high_prio,uint32_t source,uint64_t now_us=0) const;
 
     IOReturn submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitBuffer *,size_t,uint32_t queue,uint32_t *fence,
         uint32_t *retry_fence=nullptr,uint32_t context=0,uint32_t source=NativeAdrenoRingSourceExternal,

@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>ELDEN_SAPD_HOME</key>
+		<string>/private/var/elden-sapd/sapd-home</string>
+		<key>SAPD_ADDR</key>
+		<string>127.0.0.1:8099</string>
+	</dict>
+	<key>KeepAlive</key>
+	<dict>
+		<key>PathState</key>
+		<dict>
+			<key>/usr/libexec/elden-sapd/sapd-ios</key>
+			<true/>
+		</dict>
+	</dict>
+	<key>Label</key>
+	<string>org.unixnu.elden.sapd</string>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/libexec/elden-sapd/sapd-ios</string>
+	</array>
+	<key>StandardErrorPath</key>
+	<string>/private/var/elden-sapd/sapd.log</string>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>Umask</key>
+	<integer>18</integer>
+	<key>UserName</key>
+	<string>root</string>
+</dict>
+</plist>

@@ -3,14 +3,16 @@
 #include <stdint.h>
 
 // Process-local surface-producer GPU execution tracker for gating pipelined
-// waitUntilScheduled (_kmdSurfaceSync) to light/normal (<= 8.5 ms) producers.
-// Heavy surface producers (> 8.5 ms GPU execution on >= 2 of last 4 surface CBs
+// waitUntilScheduled (_kmdSurfaceSync) to light/normal (<= 20 ms) producers.
+// Heavy surface producers (> 20 ms GPU execution on >= 2 of last 4 surface CBs
 // within 500 ms, or passes attaching an msaaCapped texture) stay synchronous
 // via _surfaceReady so RB1 heavy producers cannot pipeline extra frames ahead
-// of GPU completion during rotation or gestures.
+// of GPU completion during rotation or gestures, while normal 8.5-16.6 ms app
+// frames remain pipelined without degrading waitUntilScheduled into a full
+// synchronous CPU nmb_command_buffer_wait() stall.
 namespace SurfaceSyncPolicy {
 constexpr uint32_t kWindowSamples = 4u;
-constexpr uint64_t kHeavyExecUs = 8500ull;
+constexpr uint64_t kHeavyExecUs = 20000ull;
 constexpr uint64_t kIdleExpiryUs = 500000ull;
 
 struct ProducerWindow {

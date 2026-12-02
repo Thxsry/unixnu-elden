@@ -12,7 +12,7 @@ index fb0b67c..345c810 100644
  
  /* Translate hypercall error code to syscall error code */
  static int
-@@ -132,7 +135,61 @@ sysctl_get_bootsessionuuid(__unused struct sysctl_oid *oidp,
+@@ -132,7 +135,65 @@ sysctl_get_bootsessionuuid(__unused struct sysctl_oid *oidp,
  	return SYSCTL_OUT(req, &uuid, sizeof(uuid));
  }
  
@@ -22,7 +22,8 @@ index fb0b67c..345c810 100644
 +
 +/*
 + * Upstream UniXNU#324 process-name matcher for vmm-hide=<comma-list>.
-+ * Matches exact 32-byte proc_best_name(); "0" or "none" explicitly disables hiding.
++ * Supports "all-except:<comma-list>" denylist mode (hides from every userspace proc except
++ * listed exact proc_best_name()s). "0" or "none" explicitly disables hiding.
 + */
 +static __attribute__((minsize)) bool
 +native_vmm_present_hidden_in_list(const char *list, const char *pname)
@@ -30,6 +31,9 @@ index fb0b67c..345c810 100644
 +	if (list == NULL || pname == NULL || pname[0] == '\0' ||
 +	    list[0] == '\0' || strcmp(list, "0") == 0 || strcmp(list, "none") == 0) {
 +		return false;
++	}
++	if (strncmp(list, "all-except:", 11) == 0) {
++		return !native_vmm_present_hidden_in_list(list + 11, pname);
 +	}
 +	size_t plen = strlen(pname);
 +	for (const char *item = list; *item != '\0';) {
@@ -75,7 +79,7 @@ index fb0b67c..345c810 100644
  sysctl_vmm_present(__unused struct sysctl_oid *oidp,
      __unused void *arg1, __unused int arg2, struct sysctl_req *req)
  {
-@@ -147,9 +204,107 @@ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+@@ -147,9 +208,107 @@ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
  #endif
  
  	vmm_present = !!vmm_present;
@@ -94,11 +98,11 @@ index fb0b67c..345c810 100644
 +	 * 1/unset=defaults: SpringBoard, bluetoothd, com.apple.WebKit.GPU*).
 +	 */
 +	if (vmm_present != 0 && req != NULL && req->p != NULL && req->p != kernproc) {
-+		static char vmm_hide[256];
++		static char vmm_hide[1024];
 +		static int vmm_hide_state; /* 0 unread, 1 reading, 2 absent, 3 present */
 +		int state = __atomic_load_n(&vmm_hide_state, __ATOMIC_ACQUIRE);
 +		const char *active_list = NULL;
-+		char fallback[256];
++		char fallback[1024];
 +		if (state < 2) {
 +			int expected = 0;
 +			if (__atomic_compare_exchange_n(&vmm_hide_state, &expected, 1, false,
@@ -158,8 +162,8 @@ index fb0b67c..345c810 100644
 +sysctl_unixnu_fairplay_diag(__unused struct sysctl_oid *oidp,
 +    __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 +{
-+	char hide[256];
-+	char text[768];
++	char hide[1024];
++	char text[1536];
 +	if (!native_vmm_hide_load(hide, sizeof(hide))) {
 +		hide[0] = '\0';
 +	}

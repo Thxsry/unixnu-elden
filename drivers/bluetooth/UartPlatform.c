@@ -11,6 +11,7 @@
 #define RATE_MASK 0x371fu
 #define PIN_MASK (3u|(15u<<2)|(7u<<6)|(1u<<9))
 #define GLOBAL_IRQ 0xe1cu
+#define GENI_IRQ_S (1u<<3)
 #define PACK_1X8 0x0fu
 #define OTHER_SE_VOTES ((0xffu<<4)&~(1u<<10))
 static const uint32_t halts[]={ELDEN_BT_HALT_M_AHB,ELDEN_BT_HALT_S_AHB,
@@ -38,6 +39,7 @@ static int fail(EldenWcnUart *u,int error,bool uncertain){
 }
 static int live(EldenWcnUart *u){
     if(!u||!u->acquired||u->quarantined)return EldenWcnUartProtocol;
+    if(u->suspended)return EldenWcnUartBusy;
     int rc=u->io.admit(u->io.context,EldenWcnUartLive);
     return rc?fail(u,rc,true):0;
 }
@@ -222,9 +224,105 @@ int elden_wcn_uart_read(EldenWcnUart *u,uint8_t *out,size_t capacity,size_t *byt
     wr(u,EldenWcnUartSe,PB_SE_S_IRQ_CLEAR,irq);
     *bytes=words;u->rx_bytes+=words;return 0;
 }
+static int gate_clocks(EldenWcnUart *u,bool gate){
+    if(gate){
+        int rc=u->io.gcc_lock(u->io.context,true);if(rc)return rc;
+        uint32_t current=rd(u,EldenWcnUartGcc,ELDEN_BT_GCC_VOTE),mask=ELDEN_BT_GCC_VOTE_MASK;
+        if(current&OTHER_SE_VOTES)mask&=~0xfu; /* keep live Wrap2 sibling (backlight/audio/cam) */
+        uint32_t value=current&~mask;
+        wr(u,EldenWcnUartGcc,ELDEN_BT_GCC_VOTE,value);
+        bool good=(rd(u,EldenWcnUartGcc,ELDEN_BT_GCC_VOTE)&mask)==0u;
+        int unlocked=u->io.gcc_lock(u->io.context,false);
+        if(!good||unlocked)return unlocked?unlocked:EldenWcnUartClock;
+        uint32_t rcg=rd(u,EldenWcnUartGcc,ELDEN_BT_RCG);
+        wr(u,EldenWcnUartGcc,ELDEN_BT_RCG,rcg&~ROOT_EN);
+        return 0;
+    }
+    /* Ungate root -> branch vote -> halt-poll strictly BEFORE any SE6 MMIO access. */
+    uint32_t rcg=rd(u,EldenWcnUartGcc,ELDEN_BT_RCG);
+    wr(u,EldenWcnUartGcc,ELDEN_BT_RCG,rcg|ROOT_EN);
+    if(wait_bits(u,EldenWcnUartGcc,ELDEN_BT_RCG,ROOT_OFF,false)||vote(u,false))return u->error;
+    for(unsigned i=0;i<5;i++){
+        uint32_t value=rd(u,EldenWcnUartGcc,halts[i]);
+        if((value&ROOT_OFF)&&!(value&2u)&&wait_bits(u,EldenWcnUartGcc,halts[i],ROOT_OFF,false))
+            return u->error;
+    }
+    return 0;
+}
+int elden_wcn_uart_rx_pending(EldenWcnUart *u){
+    int rc=live(u);if(rc)return rc;
+    if(!u->engine.rx_running)return 0;
+    uint32_t words=rd(u,EldenWcnUartSe,PB_SE_RX_FIFO_STATUS)&PB_RX_FIFO_WC;
+    if(words)return 1;
+    uint32_t irq=rd(u,EldenWcnUartSe,PB_SE_S_IRQ_STATUS);
+    return (irq&(PB_IRQ_RX_WATERMARK|PB_IRQ_RX_LAST|PB_S_IRQ_ERRORS|PB_S_IRQ_GP))?1:0;
+}
+int elden_wcn_uart_rx_irq_enable(EldenWcnUart *u,bool enable){
+    int rc=live(u);if(rc)return rc;
+    if(!enable){
+        wr(u,EldenWcnUartSe,GLOBAL_IRQ,0);
+        return 0;
+    }
+    if(!u->engine.rx_running)return EldenWcnUartBusy;
+    uint32_t irq=rd(u,EldenWcnUartSe,PB_SE_S_IRQ_STATUS);
+    if(irq&(PB_IRQ_CANCEL|PB_IRQ_ABORT))
+        wr(u,EldenWcnUartSe,PB_SE_S_IRQ_CLEAR,irq&(PB_IRQ_CANCEL|PB_IRQ_ABORT));
+    if((rd(u,EldenWcnUartSe,PB_SE_RX_FIFO_STATUS)&PB_RX_FIFO_WC)||
+       (irq&(PB_IRQ_RX_WATERMARK|PB_IRQ_RX_LAST|PB_S_IRQ_ERRORS|PB_S_IRQ_GP)))
+        return 1;
+    wr(u,EldenWcnUartSe,GLOBAL_IRQ,GENI_IRQ_S);
+    return 0;
+}
+int elden_wcn_uart_suspend(EldenWcnUart *u){
+    if(!u||!u->acquired||u->quarantined)return EldenWcnUartProtocol;
+    if(u->suspended)return 0;
+    int rc=u->io.admit(u->io.context,EldenWcnUartLive);
+    if(rc)return fail(u,rc,true);
+    wr(u,EldenWcnUartSe,GLOBAL_IRQ,0);
+    pb_geni_flow(&u->engine,1,0);u->rfr_ready=false;
+    for(unsigned n=0;n<200u&&(rd(u,EldenWcnUartSe,PB_SE_STATUS)&PB_STATUS_M_ACTIVE);++n)
+        delay(u,10);
+    if(rd(u,EldenWcnUartSe,PB_SE_STATUS)&PB_STATUS_M_ACTIVE){
+        pb_geni_flow(&u->engine,1,1);u->rfr_ready=true;
+        return EldenWcnUartBusy;
+    }
+    /* Let any in-flight RX byte finish shifting before stopping the secondary sequencer. */
+    delay(u,100);
+    if(stop_rx(u))return u->error;
+    wr(u,EldenWcnUartSe,PB_SE_M_IRQ_CLEAR,0xffffffffu);
+    wr(u,EldenWcnUartSe,PB_SE_S_IRQ_CLEAR,0xffffffffu);
+    rc=gate_clocks(u,true);
+    if(rc){
+        if(rc!=EldenWcnUartBusy&&gate_clocks(u,false))return rc;
+        (void)pb_geni_rx_start(&u->engine);
+        pb_geni_flow(&u->engine,1,1);u->rfr_ready=true;
+        return rc;
+    }
+    u->suspended=true;
+    return 0;
+}
+int elden_wcn_uart_resume(EldenWcnUart *u){
+    if(!u||!u->acquired||u->quarantined)return EldenWcnUartProtocol;
+    if(!u->suspended)return 0;
+    int rc=u->io.admit(u->io.context,EldenWcnUartLive);
+    if(rc)return fail(u,rc,true);
+    rc=gate_clocks(u,false);
+    if(rc)return rc;
+    wr(u,EldenWcnUartSe,GLOBAL_IRQ,0);
+    wr(u,EldenWcnUartSe,PB_SE_M_IRQ_CLEAR,0xffffffffu);
+    wr(u,EldenWcnUartSe,PB_SE_S_IRQ_CLEAR,0xffffffffu);
+    if(pb_geni_rx_start(&u->engine))return fail(u,EldenWcnUartProtocol,true);
+    pb_geni_flow(&u->engine,1,1);u->rfr_ready=true;
+    u->suspended=false;
+    return 0;
+}
 int elden_wcn_uart_release(EldenWcnUart *u){
     if(!u||!u->io.admit||!u->io.read||!u->io.write)return EldenWcnUartArgument;
     int rc=u->io.admit(u->io.context,EldenWcnUartRadioStopped);if(rc)return rc;
+    if(u->suspended){
+        if(gate_clocks(u,false))return u->error;
+        u->suspended=false;
+    }
     /* Quarantine clears only after this physical owner proves radio reset and
      * every sequencer/FIFO is actually stopped. It is not software retry. */
     if(u->engine_changed){

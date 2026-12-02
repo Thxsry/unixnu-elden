@@ -42,6 +42,7 @@ extern "C" {
 __attribute__((weak)) volatile uint32_t sm8750_gcc_vote_owner;
 __attribute__((weak_import)) int elden_disp_mm0_set(int active);
 __attribute__((weak_import)) extern volatile uint32_t pagani_screen_state;
+extern uint32_t elden_psci_ss3_inhibit __attribute__((weak_import));
 void elden_bind_ncc0(unsigned core);
 }
 
@@ -294,6 +295,7 @@ struct P2ProbeState {
     bool rootChanged;
     bool votesChanged;
     bool engineChanged;
+    bool ss3Inhibited;
 
     EldenCamP2ProbeStatus status;
 };
@@ -1797,13 +1799,32 @@ static void runBoundedCaptureTest(P2ProbeState *st, EldenCamSensor *sensor, Elde
     res->passed = (rc == 0) ? 1u : 0u;
 }
 
+static void camSs3InhibitSet(P2ProbeState *st, bool hold)
+{
+    if (&elden_psci_ss3_inhibit == nullptr) return;
+    if (hold && !st->ss3Inhibited) {
+        __atomic_fetch_add(&elden_psci_ss3_inhibit, 1u, __ATOMIC_ACQ_REL);
+        st->ss3Inhibited = true;
+    } else if (!hold && st->ss3Inhibited) {
+        __atomic_fetch_sub(&elden_psci_ss3_inhibit, 1u, __ATOMIC_RELEASE);
+        st->ss3Inhibited = false;
+    }
+}
+
 static int camHwPowerUp(P2ProbeState *st, enum EldenCciClkProfile *clkProfOut)
 {
-    if (!mapWindows(st)) return -12;
+    /* Hold APSS SS3 inhibit across the entire camera hardware-on window so SLEEP_TCS
+     * (armed when scrOff==1) cannot drop MM0/mxc mid-IOSleep(15) during sensor power-on. */
+    camSs3InhibitSet(st, true);
+    if (!mapWindows(st)) {
+        camSs3InhibitSet(st, false);
+        return -12;
+    }
     const EldenWl2868cIo pmicIo = { st, pmicI2cRead8, pmicI2cWrite8, pmicSetReset, delayUs };
     int rc = elden_wl2868c_init(&st->pmic, &pmicIo, ELDEN_WL2868C_I2C_ADDR, false);
     if (rc != 0) {
         unmapWindows(st);
+        camSs3InhibitSet(st, false);
         return rc;
     }
     elden_wl2868c_apply_tb322fc_limits(&st->pmic);
@@ -1812,6 +1833,7 @@ static int camHwPowerUp(P2ProbeState *st, enum EldenCciClkProfile *clkProfOut)
         (void)elden_wl2868c_shutdown_all(&st->pmic, false);
         camssClocksTearDown(st);
         unmapWindows(st);
+        camSs3InhibitSet(st, false);
         return rc;
     }
     rc = camssSmmuSetup(st);
@@ -1819,6 +1841,7 @@ static int camHwPowerUp(P2ProbeState *st, enum EldenCciClkProfile *clkProfOut)
         (void)elden_wl2868c_shutdown_all(&st->pmic, false);
         camssClocksTearDown(st);
         unmapWindows(st);
+        camSs3InhibitSet(st, false);
         return rc;
     }
     st->cci0Ctx = { st, P2WinCci0 };
@@ -1833,6 +1856,7 @@ static void camHwPowerDown(P2ProbeState *st)
     (void)elden_wl2868c_shutdown_all(&st->pmic, false);
     camssClocksTearDown(st);
     unmapWindows(st);
+    camSs3InhibitSet(st, false);
 }
 
 static void cameraP2ProbeThread(void *arg, wait_result_t)
@@ -1901,11 +1925,14 @@ done:
 
 /* ==================== Phase 3: On-Demand Dual Camera Sysctl & Streaming Engine ==================== */
 
-constexpr uint64_t kCamP3IdleTimeoutNs    = 30ULL * 1000000000ULL;
-constexpr uint32_t kCamP3SnapFrames       = 10u;
-constexpr uint32_t kCamP3PubSlots         = 3u;
-constexpr uint64_t kCamP3VcmCooldownNs    = 100000000ULL; /* AN971 100 ms */
-constexpr uint64_t kCamP3FrameWaitNs      = 40000000ULL;  /* 40 ms max wait-on-frame */
+constexpr uint64_t kCamP3IdleTimeoutNs       = 30ULL * 1000000000ULL;
+constexpr uint32_t kCamP3SnapFrames          = 10u;
+constexpr uint32_t kCamP3PubSlots            = 3u;
+constexpr uint64_t kCamP3VcmCooldownNs       = 100000000ULL; /* AN971 100 ms */
+constexpr uint64_t kCamP3FrameWaitNs         = 40000000ULL;  /* 40 ms max wait-on-frame */
+constexpr uint64_t kCamP3StallRecoverNs      = 350ULL * 1000000ULL;
+constexpr uint64_t kCamP3HardTimeoutNs       = 1800ULL * 1000000ULL;
+constexpr uint32_t kCamP3MaxStallRecoveries  = 3u;
 
 struct CamP3PubSlot {
     uint8_t *buf;
@@ -2514,7 +2541,8 @@ static void camP3WorkerThread(void *arg, wait_result_t)
         uint32_t appliedExpGen = __atomic_load_n(&rt->reqExpGen, __ATOMIC_ACQUIRE);
         uint32_t appliedFocusGen = __atomic_load_n(&rt->reqFocusGen, __ATOMIC_ACQUIRE);
         uint32_t localFrames = 0u;
-        uint32_t stallMs = 0u;
+        uint64_t lastFrameNs = camP3NowNs();
+        uint32_t stallRecoveries = 0u;
         rt->activeSensor = sensorId;
         rt->curExp = curExp;
         rt->curGain = curGain;
@@ -2577,8 +2605,18 @@ static void camP3WorkerThread(void *arg, wait_result_t)
 
             EldenCamIfeIrqEvent ev;
             if (elden_cam_ife_poll_irq(&st->ife, &ev) == -5 && ev.overflow) {
+                EldenCamFrameDone flushDone;
+                while (elden_cam_ife_dequeue_frame(&st->ife, &flushDone) == 0) {
+                    (void)elden_cam_ife_queue_buf(&st->ife, &flushDone.buf);
+                }
                 rt->errCount++;
-                (void)elden_cam_ife_recover_overflow(&st->ife);
+                const int recRc = elden_cam_ife_recover_overflow(&st->ife);
+                if (recRc != 0 || !st->ife.streaming) {
+                    printf("ELDEN-CAM-P3: overflow recovery failed sensor=%s rc=%d seq=%u\n",
+                           isRear ? "rear" : "front", recRc, rt->seq);
+                    rc = recRc ? recRc : -5;
+                    break;
+                }
             }
 
             bool gotAny = false;
@@ -2586,7 +2624,8 @@ static void camP3WorkerThread(void *arg, wait_result_t)
             while (elden_cam_ife_dequeue_frame(&st->ife, &done) == 0) {
                 if (!done.error && done.buf.cookie < ELDEN_CAM_DMA_POOL_SLOTS) {
                     gotAny = true;
-                    stallMs = 0u;
+                    lastFrameNs = camP3NowNs();
+                    stallRecoveries = 0u;
                     localFrames++;
                     const uint32_t idx = done.buf.cookie;
                     cleanInvalidateDcacheRange(act.dmaVirt[idx], act.frameBytes);
@@ -2674,9 +2713,30 @@ static void camP3WorkerThread(void *arg, wait_result_t)
             if (rt->targetFrames > 0u && localFrames >= rt->targetFrames) {
                 break;
             }
-            if (!gotAny && ++stallMs > 1800u) {
-                rc = -110;
-                break;
+            if (!gotAny) {
+                const uint64_t stallNow = camP3NowNs();
+                const uint64_t stallNs = (stallNow > lastFrameNs) ? (stallNow - lastFrameNs) : 0ULL;
+                if (stallRecoveries < kCamP3MaxStallRecoveries &&
+                    stallNs >= kCamP3StallRecoverNs * static_cast<uint64_t>(stallRecoveries + 1u) &&
+                    st->ife.streaming) {
+                    EldenCamFrameDone flushDone;
+                    while (elden_cam_ife_dequeue_frame(&st->ife, &flushDone) == 0) {
+                        (void)elden_cam_ife_queue_buf(&st->ife, &flushDone.buf);
+                    }
+                    stallRecoveries++;
+                    rt->errCount++;
+                    printf("ELDEN-CAM-P3: RDI stall %llu ms sensor=%s seq=%u sof=%u -> inline CSID/WM recovery #%u\n",
+                           static_cast<unsigned long long>(stallNs / 1000000ULL),
+                           isRear ? "rear" : "front", rt->seq, st->ife.sof_count, stallRecoveries);
+                    const int recRc = elden_cam_ife_recover_overflow(&st->ife);
+                    if (recRc != 0 || !st->ife.streaming) {
+                        rc = recRc ? recRc : -110;
+                        break;
+                    }
+                } else if (stallNs >= kCamP3HardTimeoutNs) {
+                    rc = -110;
+                    break;
+                }
             }
             IOSleep(1);
         }
@@ -2739,7 +2799,7 @@ static int camP3StartLocked(CamP3Runtime *rt, uint32_t sensorId, uint32_t target
         }
         const bool ok = rt->frameValid;
         IOLockUnlock(rt->frameLock);
-        return ok ? 0 : EAGAIN;
+        return ok ? 0 : ETIMEDOUT;
     }
 
     camP3StopLocked(rt);
@@ -2914,8 +2974,10 @@ static int sysctlCamFrame SYSCTL_HANDLER_ARGS
     if (!kauth_cred_issuser(kauth_cred_get())) {
         return EPERM;
     }
+    /* Return ETIMEDOUT (never EAGAIN) when no fresh frame is ready: XNU userland_sysctl()
+     * transparently retries EAGAIN up to 8x, which turned a 40 ms wait into a 320 ms stall! */
     CamP3Runtime *rt = camP3GetRuntime(false);
-    if (!rt) return EAGAIN;
+    if (!rt) return ETIMEDOUT;
 
     bool wantWait = false;
     uint32_t reqSeq = 0u;
@@ -2939,18 +3001,18 @@ static int sysctlCamFrame SYSCTL_HANDLER_ARGS
         }
         if (!rt->frameValid || rt->pubIdx < 0 || (reqSeq != 0u && rt->seq == reqSeq)) {
             IOLockUnlock(rt->frameLock);
-            return EAGAIN;
+            return ETIMEDOUT;
         }
     } else if (!rt->frameValid || rt->pubIdx < 0) {
         IOLockUnlock(rt->frameLock);
-        return EAGAIN;
+        return ETIMEDOUT;
     }
 
     const int8_t idx = rt->pubIdx;
     if (idx < 0 || idx >= static_cast<int8_t>(kCamP3PubSlots) ||
         !rt->pubSlots[idx].buf || rt->pubSlots[idx].bytes < sizeof(EldenCamFrameHdr)) {
         IOLockUnlock(rt->frameLock);
-        return EAGAIN;
+        return ETIMEDOUT;
     }
     rt->lastReadNs = camP3NowNs();
     const uint8_t *buf = rt->pubSlots[idx].buf;

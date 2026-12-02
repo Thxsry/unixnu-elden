@@ -12,6 +12,23 @@
 namespace {
 A830Preempt *gPreempt;
 
+/* Ring-1 aging / anti-starvation fairness (kept in file-static state so A830Preempt ABI is unchanged):
+ * Ring 0 retains normal priority, but a pending Ring-1 submit that waits >= 8 ms (1 VSync @ 120 Hz)
+ * while Ring 0 runs is granted a fairness turn for 1 retired Ring-1 submit (bounded by a 16 ms safety cap
+ * so a stalled Ring-1 job can never lock out Ring 0). Level-0 (mode=1) yield-between-submits stability
+ * is completely preserved. */
+constexpr uint64_t kRb1StarveNs = 8000000ull;
+constexpr uint64_t kRb1FairMaxHoldNs = 16000000ull;
+struct FairnessState {
+    uint64_t rb1_wait_since_ns;
+    uint64_t rb1_fair_start_ns;
+    uint32_t rb1_fair_target_seq;
+    bool rb1_fair_active;
+    uint64_t rb1_fair_grants;
+    uint64_t rb1_pi_boosts;
+};
+FairnessState gFair{};
+
 struct IrqSpinGuard {
     uint32_t *lock_;
     uintptr_t irq_;
@@ -59,6 +76,11 @@ extern "C" uint32_t a830_preempt_level(void)
     return p ? p->level() : 0u;
 }
 
+extern "C" void a830_preempt_boost_ring1(uint32_t seq31)
+{
+    if (A830Preempt *p = A830Preempt::instance()) p->boostRing1ForFence(seq31);
+}
+
 extern "C" void elden_a830_preempt_report(void)
 {
     if (A830Preempt *p = A830Preempt::instance()) p->report();
@@ -102,6 +124,7 @@ IOReturn A830Preempt::init(const A830PreemptIo &io, NativeAdrenoRing *ring0, Nat
     __atomic_store_n(&enabled_, false, __ATOMIC_RELEASE);
     trigger_ns_ = 0;
     stats_ = {};
+    gFair = {};
     initialized_ = true;
 
     const bool ib1_markers = (mode_ >= A830PreemptLevel1SkipSR);
@@ -140,6 +163,7 @@ void A830Preempt::hwInit(uint64_t kernel_ttbr0)
         submitted_seq_[1] = rings_[1]->lastSubmitted();
         restore_wptr_[0] = restore_wptr_[1] = false;
         trigger_ns_ = 0;
+        gFair = {};
     }
     rings_[0]->setPreemptEnabled(false);
     rings_[1]->setPreemptEnabled(false);
@@ -255,6 +279,10 @@ IOReturn A830Preempt::start(A830Cp *cp, uint32_t timeout_us)
         __atomic_store_n(&cur_ring_, 0u, __ATOMIC_RELEASE);
         next_ring_ = 0xFFu;
         __atomic_store_n(&state_, uint32_t(A830PreemptNone), __ATOMIC_RELEASE);
+        gFair.rb1_wait_since_ns = 0;
+        gFair.rb1_fair_start_ns = 0;
+        gFair.rb1_fair_target_seq = 0;
+        gFair.rb1_fair_active = false;
         io_.barrier(io_.cookie);
         __atomic_store_n(&enabled_, true, __ATOMIC_RELEASE);
     }
@@ -273,6 +301,10 @@ void A830Preempt::disable()
         next_ring_ = 0xFFu;
         restore_wptr_[0] = restore_wptr_[1] = false;
         trigger_ns_ = 0;
+        gFair.rb1_wait_since_ns = 0;
+        gFair.rb1_fair_start_ns = 0;
+        gFair.rb1_fair_target_seq = 0;
+        gFair.rb1_fair_active = false;
     }
     rings_[0]->setPreemptEnabled(false);
     rings_[1]->setPreemptEnabled(false);
@@ -363,9 +395,20 @@ IOReturn A830Preempt::flushRing(uint32_t ring_id, uint32_t wptr, uint32_t seqno)
         }
         const uint32_t st = __atomic_load_n(&state_, __ATOMIC_ACQUIRE);
         const uint32_t cur = __atomic_load_n(&cur_ring_, __ATOMIC_ACQUIRE);
+        const uint64_t now = io_.now_ns ? io_.now_ns(io_.cookie) : 0ull;
+        if (ring_id == 1 && cur == 0 && now != 0 && gFair.rb1_wait_since_ns == 0) {
+            gFair.rb1_wait_since_ns = now;
+        }
         if (st == A830PreemptNone && cur == ring_id) {
             restore_wptr_[ring_id] = false;
             result = fencedWrite(A8XX_CP_RB_WPTR, wptr, A830_AHB_FENCE_STATUS_WRITEDROPPED0);
+            /* If Ring 0 keeps submitting back-to-back while Ring 1 has aged past kRb1StarveNs,
+             * re-evaluate preemption immediately so Ring 1 cannot starve past one VSync. */
+            if (ring_id == 0 && result == kIOReturnSuccess && ringHasPendingWorkLocked(1) &&
+                now != 0 && gFair.rb1_wait_since_ns != 0 && now >= gFair.rb1_wait_since_ns &&
+                (now - gFair.rb1_wait_since_ns) >= kRb1StarveNs) {
+                need_trigger = true;
+            }
         } else {
             restore_wptr_[ring_id] = true;
             if (st == A830PreemptNone) need_trigger = true;
@@ -387,12 +430,60 @@ void A830Preempt::trigger()
         if (!__atomic_load_n(&enabled_, __ATOMIC_ACQUIRE)) return;
         if (__atomic_load_n(&state_, __ATOMIC_ACQUIRE) != A830PreemptNone) return;
         cur = __atomic_load_n(&cur_ring_, __ATOMIC_ACQUIRE);
-        for (uint32_t r = 0; r < kRings; ++r) {
-            if (ringHasPendingWorkLocked(r)) {
-                target = r;
-                break;
+        const uint64_t now = io_.now_ns ? io_.now_ns(io_.cookie) : 0ull;
+        const bool r0_pending = ringHasPendingWorkLocked(0);
+        const bool r1_pending = ringHasPendingWorkLocked(1);
+
+        /* Release an active Ring-1 fairness grant once Ring 1 retires its granted submit,
+         * drains all pending work, or hits the bounded 16 ms safety cap. */
+        if (gFair.rb1_fair_active) {
+            if (!r1_pending) {
+                gFair.rb1_fair_active = false;
+                gFair.rb1_fair_start_ns = 0;
+            } else if (cur == 1) {
+                const uint32_t done1 = __atomic_load_n(&memptrs_[1][A830_MEMPTRS_FENCE / 4], __ATOMIC_ACQUIRE);
+                const bool retired = NativeAdrenoSeqAtOrAfter(done1, gFair.rb1_fair_target_seq);
+                const bool expired = (now != 0 && gFair.rb1_fair_start_ns != 0 &&
+                                      now >= gFair.rb1_fair_start_ns &&
+                                      (now - gFair.rb1_fair_start_ns) >= kRb1FairMaxHoldNs);
+                if (retired || expired) {
+                    gFair.rb1_fair_active = false;
+                    gFair.rb1_fair_start_ns = 0;
+                }
             }
         }
+
+        /* Track how long Ring 1 has been waiting behind Ring 0. */
+        if (!r1_pending || cur == 1) {
+            gFair.rb1_wait_since_ns = 0;
+        } else if (cur == 0 && gFair.rb1_wait_since_ns == 0 && now != 0) {
+            gFair.rb1_wait_since_ns = now;
+        }
+
+        if (cur == 1 && gFair.rb1_fair_active && r1_pending) {
+            /* Keep Ring 1 running until it retires its granted submit (prevents onSwIrq ping-pong). */
+            target = 1u;
+        } else if (cur == 0 && gFair.rb1_fair_active && r1_pending) {
+            /* Priority inheritance boost requested while Ring 0 is active: switch to Ring 1 now. */
+            target = 1u;
+            gFair.rb1_wait_since_ns = 0;
+        } else if (cur == 0 && r0_pending && r1_pending && now != 0 &&
+                   gFair.rb1_wait_since_ns != 0 && now >= gFair.rb1_wait_since_ns &&
+                   (now - gFair.rb1_wait_since_ns) >= kRb1StarveNs) {
+            /* Anti-starvation grant: Ring 1 waited >= 8 ms (1 VSync) behind Ring 0. */
+            const uint32_t done1 = __atomic_load_n(&memptrs_[1][A830_MEMPTRS_FENCE / 4], __ATOMIC_ACQUIRE);
+            target = 1u;
+            gFair.rb1_wait_since_ns = 0;
+            gFair.rb1_fair_active = true;
+            gFair.rb1_fair_start_ns = now;
+            gFair.rb1_fair_target_seq = NativeAdrenoNextSeq31(done1);
+            __atomic_fetch_add(&gFair.rb1_fair_grants, 1u, __ATOMIC_RELAXED);
+        } else if (r0_pending) {
+            target = 0u;
+        } else if (r1_pending) {
+            target = 1u;
+        }
+
         if (target == 0xFFu || target == cur) {
             if (cur < kRings && restore_wptr_[cur]) {
                 restore_wptr_[cur] = false;
@@ -489,6 +580,10 @@ void A830Preempt::onSwIrq()
         IrqSpinGuard guard(&spin_lock_);
         const uint32_t switched = next_ring_;
         if (switched < kRings) __atomic_store_n(&cur_ring_, switched, __ATOMIC_RELEASE);
+        if (switched == 1u) {
+            gFair.rb1_wait_since_ns = 0;
+            if (gFair.rb1_fair_active && io_.now_ns) gFair.rb1_fair_start_ns = io_.now_ns(io_.cookie);
+        }
         next_ring_ = 0xFFu;
         __atomic_store_n(&trigger_ns_, 0ull, __ATOMIC_RELEASE);
         __atomic_store_n(&state_, uint32_t(A830PreemptFinish), __ATOMIC_RELEASE);
@@ -510,6 +605,40 @@ void A830Preempt::onRetire()
 {
     if (!initialized_ || !__atomic_load_n(&enabled_, __ATOMIC_ACQUIRE)) return;
     trigger();
+}
+
+void A830Preempt::boostRing1ForFence(uint32_t seq31)
+{
+    if (!initialized_ || !seq31) return;
+    const uint32_t target_seq = seq31 & NativeAdrenoFenceSeqMask;
+    if (!target_seq) return;
+    bool need_trigger = false;
+    {
+        IrqSpinGuard guard(&spin_lock_);
+        if (!__atomic_load_n(&enabled_, __ATOMIC_ACQUIRE)) return;
+        if (!memptrs_[1] || !ringHasPendingWorkLocked(1)) return;
+        const uint32_t done1 = __atomic_load_n(&memptrs_[1][A830_MEMPTRS_FENCE / 4], __ATOMIC_ACQUIRE);
+        if (NativeAdrenoSeqAtOrAfter(done1, target_seq)) return;
+        /* Clamp target_seq to Ring 1's latest submitted seqno so a bogus/future seq can never pin RB1. */
+        const uint32_t issued1 = submitted_seq_[1];
+        const uint32_t clamped = NativeAdrenoSeqAtOrAfter(issued1, target_seq) ? target_seq : issued1;
+        const uint64_t now = io_.now_ns ? io_.now_ns(io_.cookie) : 0ull;
+        if (!gFair.rb1_fair_active) {
+            gFair.rb1_fair_active = true;
+            gFair.rb1_fair_start_ns = now;
+            gFair.rb1_fair_target_seq = clamped;
+            gFair.rb1_wait_since_ns = 0;
+            __atomic_fetch_add(&gFair.rb1_pi_boosts, 1u, __ATOMIC_RELAXED);
+        } else if (!NativeAdrenoSeqAtOrAfter(gFair.rb1_fair_target_seq, clamped)) {
+            gFair.rb1_fair_target_seq = clamped;
+            __atomic_fetch_add(&gFair.rb1_pi_boosts, 1u, __ATOMIC_RELAXED);
+        }
+        if (__atomic_load_n(&state_, __ATOMIC_ACQUIRE) == A830PreemptNone &&
+            __atomic_load_n(&cur_ring_, __ATOMIC_ACQUIRE) == 0u) {
+            need_trigger = true;
+        }
+    }
+    if (need_trigger) trigger();
 }
 
 void A830Preempt::resetRingTable(uint32_t ring_id, uint64_t kernel_ttbr0)
@@ -539,6 +668,7 @@ bool A830Preempt::checkTimeout(uint64_t now_ns)
     const uint64_t began = __atomic_load_n(&trigger_ns_, __ATOMIC_ACQUIRE);
     if (!began || now_ns <= began || (now_ns - began) < kTimeoutNs) return false;
     const uint32_t tos = __atomic_fetch_add(&stats_.timeouts, 1u, __ATOMIC_RELAXED) + 1u;
+    (void)tos;
     uint32_t rpmh = 0, ahb_ctrl = 0, ahb_st = 0, cntl = 0, lvl = 0, rbbm = 0, rptr = 0, wptr = 0, bv_rptr = 0, int_st = 0, unm = 0;
     uint32_t gfx_br = 0, gfx_bv = 0, cp_glob = 0, rl_err = 0;
     uint32_t br_pc = 0, bv_pc = 0, br_sqe = 0, bv_sqe = 0, br_pipe = 0, bv_pipe = 0;
@@ -605,13 +735,15 @@ bool A830Preempt::checkTimeout(uint64_t now_ns)
 void A830Preempt::report() const
 {
 #if defined(KERNEL)
-    printf("ELDEN-A830-PREEMPT: mode=%u active=%u cur=%u state=%u trig=%llu sw=%llu l1=%llu r1to0=%llu r0to1=%llu drop0=%u drop1=%u faults=%u to=%u spur=%u\n",
+    printf("ELDEN-A830-PREEMPT: mode=%u active=%u cur=%u state=%u trig=%llu sw=%llu l1=%llu r1to0=%llu r0to1=%llu fair=%llu pi=%llu drop0=%u drop1=%u faults=%u to=%u spur=%u\n",
            mode_, active() ? 1u : 0u, curRing(), state(),
            static_cast<unsigned long long>(__atomic_load_n(&stats_.triggers, __ATOMIC_RELAXED)),
            static_cast<unsigned long long>(__atomic_load_n(&stats_.sw_irqs, __ATOMIC_RELAXED)),
            static_cast<unsigned long long>(__atomic_load_n(&stats_.l1_switches, __ATOMIC_RELAXED)),
            static_cast<unsigned long long>(__atomic_load_n(&stats_.rb1_to_rb0, __ATOMIC_RELAXED)),
            static_cast<unsigned long long>(__atomic_load_n(&stats_.rb0_to_rb1, __ATOMIC_RELAXED)),
+           static_cast<unsigned long long>(__atomic_load_n(&gFair.rb1_fair_grants, __ATOMIC_RELAXED)),
+           static_cast<unsigned long long>(__atomic_load_n(&gFair.rb1_pi_boosts, __ATOMIC_RELAXED)),
            __atomic_load_n(&stats_.drop0_retries, __ATOMIC_RELAXED),
            __atomic_load_n(&stats_.drop1_retries, __ATOMIC_RELAXED),
            __atomic_load_n(&stats_.faults, __ATOMIC_RELAXED),

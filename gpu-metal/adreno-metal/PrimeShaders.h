@@ -23,6 +23,7 @@
 #include <functional>
 
 extern "C" unsigned native_bridge_metal_recent_commits(uint64_t windowUs);
+extern "C" uint64_t native_bridge_metal_last_commit_age_us(void);
 
 @interface NSObject (NBPrimeZeroConstants)
 - (id<MTLFunction>)nb_newFunctionWithZeroConstants:(NSString *)name;
@@ -153,7 +154,24 @@ static std::vector<std::string> libraries(const std::string &listPath, std::stri
 // compiled through it (in four runs' process samples the priming thread was compiling or writing its progress in 88 to 94 % of the
 // samples, in two of them beside the encoding thread's draws). There any command buffer in the window is the render server at work.
 #if !TARGET_OS_OSX
-static constexpr unsigned kQuietCommits = 2;
+static constexpr unsigned kQuietCommits = 0;
+static constexpr uint64_t kActiveCommitWindowUs = 500000ull;
+static constexpr useconds_t kActivePauseSleepUs = 250000u;
+
+// Yield immediately whenever the display compositor committed within the last 500 ms
+// so native-metal-prime never burns CPU or contends on device locks during interaction.
+static uint64_t waitIfCompositorActive() {
+    const uint64_t began = nowMs();
+    while (!stopping()) {
+        const uint64_t ageUs = native_bridge_metal_last_commit_age_us();
+        const unsigned commits = native_bridge_metal_recent_commits(kActiveCommitWindowUs);
+        if (commits > native_prime_rate) native_prime_rate = commits;
+        if (ageUs >= kActiveCommitWindowUs && commits == 0) break;
+        native_prime_compiling = 2;
+        usleep(kActivePauseSleepUs);
+    }
+    return nowMs() - began;
+}
 #endif
 static uint64_t waitForQuiet() {
 #if TARGET_OS_OSX
@@ -166,15 +184,22 @@ static uint64_t waitForQuiet() {
     for (;;) {
         if (stopping()) return nowMs() - began;
         const uint64_t now = nowMs();
-        const unsigned commits = native_bridge_metal_recent_commits(250000);
+        const uint64_t lastAgeUs = native_bridge_metal_last_commit_age_us();
+        const unsigned commits = native_bridge_metal_recent_commits(kActiveCommitWindowUs);
         if (commits > native_prime_rate) native_prime_rate = commits;
-        if (commits > kQuietCommits) {busy = true; quietSince = 0; native_prime_compiling = 2;}
-        else if (!busy) return 0;
-        else if (!quietSince) quietSince = now;
+        if (lastAgeUs < kActiveCommitWindowUs || commits > kQuietCommits) {
+            busy = true;
+            quietSince = 0;
+            native_prime_compiling = 2;
+            usleep(kActivePauseSleepUs);
+            continue;
+        }
+        if (!busy) return now - began;
+        if (!quietSince) quietSince = now;
         // Require 15 s of true UI idle before resuming background shader priming so interactive
-        // sessions and inter-gesture pauses never suffer 100-565 ms CPU/thermal spikes.
+        // sessions and inter-gesture pauses never suffer CPU/thermal spikes or scheduled-wait stalls.
         else if (now - quietSince >= 15000) return now - began;
-        usleep(100000);
+        usleep(kActivePauseSleepUs);
     }
 #endif
 }
@@ -450,11 +475,16 @@ static std::string library(id<MTLDevice> device, const std::string &path, const 
                 native_prime_functions_refused = earlierRefusals + refused;
                 report(path, name.UTF8String);
                 error = nil;
-                // Low priority already; pause while the render server is actively committing frames
-                // so background shader priming never competes for device pipeline locks during UI gestures.
+                // Low priority already; pause 250 ms whenever the render server committed within
+                // the last 500 ms so background priming never competes during user interaction.
+#if !TARGET_OS_OSX
+                waited += waitIfCompositorActive();
+                if (stopping()) break;
+#else
                 while (native_bridge_metal_recent_commits(500000) > 0) {
-                    usleep(100000);
+                    usleep(250000);
                 }
+#endif
                 usleep(20000);
             }
         }

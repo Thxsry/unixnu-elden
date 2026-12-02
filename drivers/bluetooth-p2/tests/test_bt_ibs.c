@@ -102,6 +102,40 @@ int main(void)
         CHECK(pb_ibs_tick(&s, 10) == PbIbsFailed);
     }
 
+    /* 5. S2Idle force-sleep: awake->0xFE, waking->0xFE, asleep->0, disabled->0, post-resume wake */
+    {
+        PbIbs s;
+        pb_ibs_init(&s, 4, 1);
+        CHECK(pb_ibs_force_sleep(NULL) == 0);
+        CHECK(pb_ibs_force_sleep(&s) == 0 && s.sleeps_sent == 0); /* already asleep -> no duplicate 0xFE */
+
+        /* Wake -> Awake -> force_sleep sends 0xFE once */
+        CHECK(pb_ibs_want_tx(&s, 10) == PbIbsSendWake);
+        CHECK(pb_ibs_rx(&s, PbIbsWakeAck, 12) == PbIbsTxReady);
+        CHECK(s.tx == PbIbsAwake);
+        CHECK(pb_ibs_force_sleep(&s) == PbIbsSendSleep);
+        CHECK(s.tx == PbIbsAsleep && s.idle_at == 0 && s.sleeps_sent == 1);
+        CHECK(pb_ibs_force_sleep(&s) == 0 && s.sleeps_sent == 1); /* idempotent */
+
+        /* Waking -> force_sleep cancels retries and sends 0xFE */
+        CHECK(pb_ibs_want_tx(&s, 50) == PbIbsSendWake);
+        CHECK(s.tx == PbIbsWaking && s.tries == 1);
+        CHECK(pb_ibs_force_sleep(&s) == PbIbsSendSleep);
+        CHECK(s.tx == PbIbsAsleep && s.tries == 0 && s.retry_at == 0 && s.sleeps_sent == 2);
+
+        /* Post-resume natural wake works cleanly */
+        CHECK(pb_ibs_want_tx(&s, 200) == PbIbsSendWake);
+        CHECK(pb_ibs_rx(&s, PbIbsWakeAck, 205) == PbIbsTxReady);
+        CHECK(s.tx == PbIbsAwake);
+
+        /* Disabled IBS -> force_sleep is a no-op */
+        PbIbs dis;
+        pb_ibs_init(&dis, 4, 0);
+        CHECK(pb_ibs_want_tx(&dis, 0) == PbIbsSendWake);
+        CHECK(pb_ibs_rx(&dis, PbIbsWakeAck, 1) == PbIbsTxReady);
+        CHECK(pb_ibs_force_sleep(&dis) == 0 && dis.tx == PbIbsAwake && dis.sleeps_sent == 0);
+    }
+
     printf("PASS BtIbs state machine tests (%u assertions)\n", checks);
     return 0;
 }

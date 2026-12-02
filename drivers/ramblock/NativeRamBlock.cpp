@@ -112,9 +112,13 @@ class NativeRamBlock : public IOBlockStorageDevice {
   };
   static bool fuaRequested() {
     uint32_t v = 0;
-    if (!PE_parse_boot_argn("data-fua", &v, sizeof v) || v != 1) return false;
-    /* /chosen u32 elden-data-wb=1 enables crash-consistent write-back (with APFS SYNCHRONIZE_CACHE + 5s flush)
+    if (!PE_parse_boot_argn("data-fua", &v, sizeof v) || v == 0) return false;
+    if (v >= 2u) return true;
+    /* elden-data-wb=1 (via boot-arg or /chosen u32 property) enables crash-consistent write-back
+     * (non-FUA WRITE(10) + deferred bitmap flush on APFS SYNCHRONIZE_CACHE & 5s timer)
      * without changing the pinned boot-args string. */
+    uint32_t wbArg = 0;
+    if (PE_parse_boot_argn("elden-data-wb", &wbArg, sizeof wbArg) && wbArg == 1u) return false;
     if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
       uint32_t wb = 0;
       if (OSData *d = OSDynamicCast(OSData, chosen->getProperty("elden-data-wb"))) {
@@ -320,6 +324,9 @@ public:
         }
         native_data_persist_present = overlay.present;
         native_data_persist_gpt_after = native_ufs_store_gpt_check();
+        IOLog("NativeRamBlock: persistent store mode=%u state=%u direct=%u writeBack=%u\n",
+              mode, static_cast<unsigned>(native_data_persist_state),
+              direct ? 1u : 0u, writeBack ? 1u : 0u);
       }
     }
     IOLockUnlock(gate);

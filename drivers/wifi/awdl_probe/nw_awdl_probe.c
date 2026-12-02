@@ -30,6 +30,10 @@
 #endif
 
 #define AWDL_SETTLE_MS       4000u
+#define AWDL_DARK_DELAY_MS   1500u  /* screenOff >= 1.5s before dark-suspend */
+#define AWDL_XFER_GRACE_MS  10000u  /* defer dark-suspend if rx_data/tx_ok within 10s */
+#define AWDL_RETRY_DELAY_MS  2000u  /* backoff between transient vdev open retries */
+#define AWDL_OPEN_RETRY_MAX     3u
 #define AWDL_MIF_GAP_MS        80u
 #define AWDL_MCAST_REPS        18u  /* 18 * 15ms = 270ms > 262ms Mac superframe */
 #define AWDL_MCAST_GAP_MS      15u
@@ -460,9 +464,176 @@ static int awdl_should_log_stat(uint64_t now, uint64_t up_ms, uint64_t last_stat
 	return (now - last_stat_ms) >= AWDL_STAT_SLOW_MS ? 1 : 0;
 }
 
-#ifndef NW_AWDL_HOST_TEST
+/* ---------------- Pure-C AWDL Dark-Suspend & S2Idle PM State Machine ---------------- */
 
 enum { AS_OFF = 0, AS_SETTLE, AS_OPEN, AS_ACTIVE, AS_SUSPENDED, AS_ERR };
+
+/* Suspend hold reason bitmask (awdl0 resumes only when susp_mask == 0). */
+#define AWDL_SUSP_DARK  (1u << 0) /* display is off (screenOff == 1) */
+#define AWDL_SUSP_PM    (1u << 1) /* S2Idle WoW/M3 system sleep */
+
+/* Allocated FW/DP resource bitmask in awdl_pm_state.vfl (exact reverse teardown). */
+#define VFL_CREATED     (1u << 0)
+#define VFL_TX_ATTACHED (1u << 1)
+#define VFL_BSSID_DP    (1u << 2)
+#define VFL_BSSID_PEER  (1u << 3)
+#define VFL_STARTED     (1u << 4)
+#define VFL_UP          (1u << 5)
+
+enum {
+	AWDL_ACT_NONE = 0,
+	AWDL_ACT_TEARDOWN_DARK,
+	AWDL_ACT_TEARDOWN_PM,
+	AWDL_ACT_RESUME_OPEN
+};
+
+struct awdl_pm_state {
+	uint8_t  st;            /* AS_OFF .. AS_ERR */
+	uint8_t  vfl;           /* VFL_* bitmask of allocated FW/DP resources */
+	uint8_t  dark_screen;   /* 1 while display is off (screenOff == 1) */
+	uint8_t  susp_mask;     /* AWDL_SUSP_DARK | AWDL_SUSP_PM */
+	uint8_t  has_xfer;      /* 1 once AirDrop rx_data or tx_ok observed while active */
+	uint8_t  pm_pending;    /* 1 when pre-WoW PM suspend requested teardown */
+	uint8_t  open_retries;  /* consecutive transient vdev_up_one failures */
+	uint8_t  busy;          /* mirrors nw_awdl_probe_busy */
+	uint64_t dark_since;    /* ms timestamp when dark_screen transitioned 0->1 */
+	uint64_t last_xfer_ms;  /* ms timestamp of most recent rx_data / tx_ok */
+};
+
+static int awdl_should_dark_suspend(const struct awdl_pm_state *pm, uint64_t now)
+{
+	if (!pm || !pm->dark_screen)
+		return 0;
+	if (now < pm->dark_since || (now - pm->dark_since) < AWDL_DARK_DELAY_MS)
+		return 0;
+	if (pm->has_xfer) {
+		if (now < pm->last_xfer_ms || (now - pm->last_xfer_ms) < AWDL_XFER_GRACE_MS)
+			return 0;
+	}
+	return 1;
+}
+
+static void awdl_pm_enable(struct awdl_pm_state *pm)
+{
+	if (!pm || pm->st != AS_OFF)
+		return;
+	pm->st = AS_SETTLE;
+	pm->busy = 1u;
+}
+
+static void awdl_pm_note_xfer(struct awdl_pm_state *pm, uint64_t now)
+{
+	if (!pm || pm->st != AS_ACTIVE)
+		return;
+	pm->has_xfer = 1u;
+	pm->last_xfer_ms = now;
+}
+
+static void awdl_pm_on_screen_off(struct awdl_pm_state *pm, uint64_t now)
+{
+	if (!pm || pm->st == AS_OFF || pm->st == AS_ERR)
+		return;
+	if (!pm->dark_screen) {
+		pm->dark_screen = 1u;
+		pm->dark_since = now;
+	}
+	if (pm->st == AS_SUSPENDED) {
+		pm->susp_mask |= AWDL_SUSP_DARK;
+		pm->busy = 0u;
+	}
+}
+
+static int awdl_pm_on_screen_on(struct awdl_pm_state *pm)
+{
+	if (!pm || pm->st == AS_OFF || pm->st == AS_ERR)
+		return AWDL_ACT_NONE;
+	pm->dark_screen = 0u;
+	pm->dark_since = 0u;
+	pm->susp_mask &= (uint8_t)~AWDL_SUSP_DARK;
+	if (pm->st == AS_SUSPENDED && pm->susp_mask == 0u) {
+		pm->st = AS_OPEN;
+		pm->open_retries = 0u;
+		pm->busy = 1u;
+		return AWDL_ACT_RESUME_OPEN;
+	}
+	return AWDL_ACT_NONE;
+}
+
+static void awdl_pm_request_pm_suspend(struct awdl_pm_state *pm)
+{
+	if (!pm || pm->st == AS_OFF || pm->st == AS_ERR)
+		return;
+	pm->susp_mask |= AWDL_SUSP_PM;
+	if (pm->dark_screen)
+		pm->susp_mask |= AWDL_SUSP_DARK;
+	if (pm->st == AS_SUSPENDED && !pm->vfl) {
+		pm->pm_pending = 0u;
+		pm->busy = 0u;
+		return;
+	}
+	pm->pm_pending = 1u;
+}
+
+static int awdl_pm_commit_suspend(struct awdl_pm_state *pm, uint8_t reason)
+{
+	int was_suspended, need_teardown;
+
+	if (!pm || pm->st == AS_OFF || pm->st == AS_ERR)
+		return AWDL_ACT_NONE;
+	pm->susp_mask |= reason;
+	if (reason & AWDL_SUSP_PM)
+		pm->pm_pending = 0u;
+	if (pm->dark_screen)
+		pm->susp_mask |= AWDL_SUSP_DARK;
+	was_suspended = (pm->st == AS_SUSPENDED);
+	need_teardown = (pm->vfl != 0u);
+	pm->st = AS_SUSPENDED;
+	pm->busy = 0u;
+	if (was_suspended && !need_teardown)
+		return AWDL_ACT_NONE;
+	return (reason & AWDL_SUSP_PM) ? AWDL_ACT_TEARDOWN_PM : AWDL_ACT_TEARDOWN_DARK;
+}
+
+static int awdl_pm_on_pm_resume(struct awdl_pm_state *pm)
+{
+	if (!pm || pm->st == AS_OFF || pm->st == AS_ERR)
+		return AWDL_ACT_NONE;
+	pm->pm_pending = 0u;
+	pm->susp_mask &= (uint8_t)~AWDL_SUSP_PM;
+	if (pm->st != AS_SUSPENDED)
+		return AWDL_ACT_NONE;
+	if (pm->dark_screen) {
+		/* Keep awdl0 suspended across dark/watchdog S2Idle wakes until screenOff == 0. */
+		pm->susp_mask |= AWDL_SUSP_DARK;
+		pm->busy = 0u;
+		return AWDL_ACT_NONE;
+	}
+	if (pm->susp_mask == 0u) {
+		pm->st = AS_OPEN;
+		pm->open_retries = 0u;
+		pm->busy = 1u;
+		return AWDL_ACT_RESUME_OPEN;
+	}
+	return AWDL_ACT_NONE;
+}
+
+static int awdl_pm_step_check(const struct awdl_pm_state *pm, uint64_t now)
+{
+	if (!pm || pm->st == AS_OFF || pm->st == AS_ERR || pm->st == AS_SUSPENDED)
+		return AWDL_ACT_NONE;
+	if (pm->pm_pending)
+		return AWDL_ACT_TEARDOWN_PM;
+	if (pm->st == AS_ACTIVE) {
+		if (awdl_should_dark_suspend(pm, now))
+			return AWDL_ACT_TEARDOWN_DARK;
+	} else if (pm->dark_screen) {
+		if (pm->st == AS_OPEN || awdl_should_dark_suspend(pm, now))
+			return AWDL_ACT_TEARDOWN_DARK;
+	}
+	return AWDL_ACT_NONE;
+}
+
+#ifndef NW_AWDL_HOST_TEST
 
 struct u16p { u16 v; } __packed;
 struct u32p { u32 v; } __packed;
@@ -559,7 +730,8 @@ struct awdl_heap {
 u8 nw_awdl_probe_busy;
 
 struct awdl_ctx {
-	u8 st, vfl, vdev_type, mgmt_cnt, peer_cnt, peer_dirty, peer_ast_pending, peer_ast_added, dedup_idx, last_peers, sreq_logged;
+	struct awdl_pm_state pm;
+	u8 vdev_type, mgmt_cnt, peer_cnt, peer_dirty, peer_ast_pending, peer_ast_added, dedup_idx, last_peers, sreq_logged;
 	u16 seq, svc_update_ind;
 	int vdev_id;
 	u64 deadline, next_mif, next_stat, last_act_fwd, up_ms, last_stat_ms;
@@ -596,9 +768,36 @@ static struct awdl_ctx g_a;
 
 void nw_wifi_awdl_probe_set(int enabled)
 {
-	if (enabled && !g_a.st) {
-		g_a.st = AS_SETTLE;
-		nw_awdl_probe_busy = 1;
+	struct awdl_ctx *p = &g_a;
+
+	asm("" : "+r"(p));
+	if (enabled == NW_AWDL_CMD_SCREEN_OFF) {
+		awdl_pm_on_screen_off(&p->pm, lx_plat ? lx_now_ms() : 0u);
+		nw_awdl_probe_busy = p->pm.busy;
+		return;
+	}
+	if (enabled == NW_AWDL_CMD_SCREEN_ON) {
+		int act = awdl_pm_on_screen_on(&p->pm);
+		nw_awdl_probe_busy = p->pm.busy;
+		if (act == AWDL_ACT_RESUME_OPEN)
+			lx_log(6, "ELDEN-AWDL-PROBE: dark-resume");
+		return;
+	}
+	if (enabled == NW_AWDL_CMD_PM_SUSPEND) {
+		awdl_pm_request_pm_suspend(&p->pm);
+		nw_awdl_probe_busy = p->pm.busy;
+		return;
+	}
+	if (enabled == NW_AWDL_CMD_PM_RESUME) {
+		int act = awdl_pm_on_pm_resume(&p->pm);
+		nw_awdl_probe_busy = p->pm.busy;
+		if (act == AWDL_ACT_RESUME_OPEN)
+			lx_log(6, "ELDEN-AWDL-PROBE: dark-resume");
+		return;
+	}
+	if (enabled > 0) {
+		awdl_pm_enable(&p->pm);
+		nw_awdl_probe_busy = p->pm.busy;
 	}
 }
 
@@ -629,7 +828,7 @@ int nw_wifi_awdl_service_req(uint8_t is_remove, const uint8_t *data, uint32_t da
 			p->svc_update_ind++;
 		}
 		lx_shared_spin_unlock(&p->svc_lock);
-		if (p->st == AS_ACTIVE)
+		if (p->pm.st == AS_ACTIVE)
 			p->next_mif = 0;
 		return 0;
 	}
@@ -685,7 +884,7 @@ int nw_wifi_awdl_service_req(uint8_t is_remove, const uint8_t *data, uint32_t da
 	lx_shared_spin_unlock(&p->svc_lock);
 	if (fresh)
 		kfree(fresh);
-	if (p->st == AS_ACTIVE)
+	if (p->pm.st == AS_ACTIVE)
 		p->next_mif = 0;
 	return 0;
 }
@@ -700,7 +899,7 @@ bool nw_awdl_probe_owns_vdev(u32 vdev_id)
 	struct awdl_ctx *p = &g_a;
 
 	asm("" : "+r"(p));
-	return p->vfl && p->vdev_id >= 0 && vdev_id == (u32)p->vdev_id;
+	return p->pm.vfl && p->vdev_id >= 0 && vdev_id == (u32)p->vdev_id;
 }
 
 static void note_peer(struct awdl_ctx *p, const u8 *mac)
@@ -789,12 +988,12 @@ bool nw_awdl_probe_rx(u8 src, const u8 *d, u32 len, u32 freq, s32 sig)
 	(void)freq;
 	(void)sig;
 	asm("" : "+r"(p));
-	if (!p->vfl || !d || len < 24) return false;
+	if (!p->pm.vfl || !d || len < 24) return false;
 	fc = rd16(d);
 
 	if (len >= 32 && (fc & 0xfc) == 0xd0 && d[24] == 0x7f && rd32(d + 25) == OUI_AWDL_LE) {
 		int has_svc = 0;
-		if (eq6(d + 10, p->mac)) return true;
+		if (p->pm.st != AS_ACTIVE || eq6(d + 10, p->mac)) return true;
 		if (src == 0) p->rx_s0++;
 		else if (src == 2) p->rx_s2++;
 		else if (src == 3) p->rx_s3++;
@@ -816,7 +1015,7 @@ bool nw_awdl_probe_rx(u8 src, const u8 *d, u32 len, u32 freq, s32 sig)
 	}
 
 	if ((fc & 0x0c) == 0x08 && len >= 42 && eq6(d + 16, k_bssid)) {
-		if (eq6(d + 10, p->mac)) return true;
+		if (p->pm.st != AS_ACTIVE || eq6(d + 10, p->mac)) return true;
 		if (src == 0) p->rx_s0++;
 		else if (src == 2) p->rx_s2++;
 		else if (src == 3) p->rx_s3++;
@@ -834,6 +1033,7 @@ bool nw_awdl_probe_rx(u8 src, const u8 *d, u32 len, u32 freq, s32 sig)
 					u32 ip_len = 40u + (((u32)ip[4] << 8) | ip[5]);
 					if ((ip[0] >> 4) == 6 && ip_len <= 1480u && off + 16 + ip_len <= len) {
 						p->rx_data++;
+						awdl_pm_note_xfer(&p->pm, lx_now_ms());
 						note_peer(p, d + 10);
 						if (p->ops && p->ops->on_rx)
 							p->ops->on_rx(d + 4, d + 10, ip, ip_len);
@@ -859,7 +1059,14 @@ bool nw_awdl_probe_mgmt_compl(u32 desc_id, u32 status, u32 ack_rssi)
 		if (p->mgmt_used[i] && p->mgmt_id[i] == desc_id) {
 			u8 k = p->mgmt_used[i];
 			p->mgmt_used[i] = 0; p->mgmt_cnt--;
-			if (k == 2) { if (!status) p->tx_ok++; else p->tx_err++; }
+			if (k == 2) {
+				if (!status) {
+					p->tx_ok++;
+					awdl_pm_note_xfer(&p->pm, lx_now_ms());
+				} else {
+					p->tx_err++;
+				}
+			}
 			return true;
 		}
 	}
@@ -906,7 +1113,7 @@ static noinline int vdev_up_try(struct ath12k *ar, u32 vtype)
 	p->u.carg.type = vtype;
 	p->u.carg.pdev_id = ar->pdev->pdev_id;
 	if ((rc = ath12k_wmi_vdev_create(ar, p->mac, &p->u.carg))) goto out;
-	p->vfl = 1;
+	p->pm.vfl = VFL_CREATED;
 	ar->allocated_vdev_map |= 1ULL << vid; ab->free_vdev_map &= ~(1ULL << vid);
 	ar->num_created_vdevs++;
 
@@ -923,11 +1130,14 @@ static noinline int vdev_up_try(struct ath12k *ar, u32 vtype)
 	(void)ath12k_wmi_vdev_set_param_cmd(ar, vid, WMI_VDEV_PARAM_BMISS_FIRST_BCNT, 0xffffffffu);
 	(void)ath12k_wmi_vdev_set_param_cmd(ar, vid, WMI_VDEV_PARAM_BMISS_FINAL_BCNT, 0xffffffffu);
 	ath12k_dp_vdev_tx_attach(ar, arvif);
+	p->pm.vfl |= VFL_TX_ATTACHED;
 	memset(&p->u, 0, sizeof(p->u.dpp));
 	if ((rc = ath12k_dp_peer_create(&ar->ah->dp_hw, (u8 *)k_bssid, &p->u.dpp))) goto out;
+	p->pm.vfl |= VFL_BSSID_DP;
 	memset(&p->u, 0, sizeof(p->u.pc));
 	p->u.pc.vdev_id = vid; p->u.pc.peer_addr = k_bssid;
 	if ((rc = ath12k_peer_create(ar, arvif, NULL, &p->u.pc))) goto out;
+	p->pm.vfl |= VFL_BSSID_PEER;
 
 	p->u.sarg = k_sarg;
 	p->u.sarg.vdev_id = vid; p->u.sarg.freq = p->u.sarg.band_center_freq1 = AWDL_FREQ;
@@ -935,6 +1145,7 @@ static noinline int vdev_up_try(struct ath12k *ar, u32 vtype)
 	reinit_completion(&ar->vdev_setup_done);
 	if ((rc = ath12k_wmi_vdev_start(ar, &p->u.sarg, false))) goto out;
 	if (!wait_c(&ar->vdev_setup_done) || ar->last_wmi_vdev_start_status) { rc = -EIO; goto out; }
+	p->pm.vfl |= VFL_STARTED;
 
 	p->u.pa = k_pa;
 	p->u.pa.vdev_id = vid; p->u.pa.peer_phymode = MODE_11G;
@@ -945,6 +1156,7 @@ static noinline int vdev_up_try(struct ath12k *ar, u32 vtype)
 	memset(&p->u, 0, sizeof(p->u.up));
 	p->u.up.vdev_id = vid; p->u.up.bssid = k_bssid; p->u.up.aid = (vtype == WMI_VDEV_TYPE_IBSS) ? 0 : 1;
 	if ((rc = ath12k_wmi_vdev_up(ar, &p->u.up))) goto out;
+	p->pm.vfl |= VFL_UP;
 out:
 	lx_log(6, "ELDEN-AWDL-PROBE: OPEN id=%d type=%u rc=%d", vid, vtype, rc);
 	return rc;
@@ -960,19 +1172,26 @@ static noinline void reap_slot(struct awdl_ctx *p, int slot)
 {
 	struct ath12k *ar = p->ar;
 	struct sk_buff *skb;
+	int num_mgmt;
 
 	spin_lock_bh(&ar->txmgmt_idr_lock);
 	skb = idr_remove(&ar->txmgmt_idr, p->mgmt_id[slot]);
 	spin_unlock_bh(&ar->txmgmt_idr_lock);
-	p->mgmt_used[slot] = 0; p->mgmt_cnt--;
+	p->mgmt_used[slot] = 0;
+	if (p->mgmt_cnt > 0)
+		p->mgmt_cnt--;
 	if (skb) {
 		dma_unmap_single(ar->ab->dev, ATH12K_SKB_CB(skb)->paddr, skb->len, DMA_TO_DEVICE);
 		dev_kfree_skb_any(skb);
-		atomic_dec_if_positive(&ar->num_pending_mgmt_tx);
+		num_mgmt = atomic_dec_if_positive(&ar->num_pending_mgmt_tx);
+		if (num_mgmt == 0)
+			wake_up(&ar->txmgmt_empty_waitq);
 	}
 }
 
-/* Symmetric teardown of AWDL STA VDEV + TDLS peer ASTs (caller holds wiphy_lock). */
+/* Symmetric teardown of AWDL STA VDEV + TDLS peer ASTs (caller holds wiphy_lock).
+ * Tears down vdev1 FIRST so firmware flushes in-flight WMI_MGMT_TX frames cleanly
+ * before any uncompleted mgmt_id slots are reaped (zero DMA UAF, zero pending leaks). */
 static noinline void vdev_down_all(struct awdl_ctx *p)
 {
 	struct ath12k *ar = p->ar;
@@ -981,23 +1200,35 @@ static noinline void vdev_down_all(struct awdl_ctx *p)
 
 	if (!ar || !ar->ab) return;
 	ab = ar->ab;
-	for (i = 0; i < AWDL_TX_SLOTS; i++)
-		if (p->mgmt_used[i]) reap_slot(p, i);
 	if (p->heap) {
-		p->heap->mcast[0].rem = 0;
-		p->heap->mcast[1].rem = 0;
+		for (i = 0; i < (int)AWDL_MCAST_SLOTS; i++) {
+			p->heap->mcast[i].rem = 0;
+			p->heap->mcast[i].len = 0;
+			p->heap->mcast[i].is_mdns_resp = 0;
+			p->heap->mcast[i].next_ms = 0;
+		}
 		memset(p->heap->sreq_rl, 0, sizeof(p->heap->sreq_rl));
 		p->heap->sreq_rl_idx = 0;
 	}
+	memset(p->dedup_sa, 0, sizeof(p->dedup_sa));
+	memset(p->dedup_sc, 0, sizeof(p->dedup_sc));
+	p->dedup_idx = 0;
+	p->pm.has_xfer = 0;
+	p->pm.last_xfer_ms = 0;
 
-	if (p->vfl) {
+	if (p->pm.vfl) {
 		int vid = p->vdev_id;
+		u8 vfl = p->pm.vfl;
 		struct ath12k_vif *ahvif = ath12k_vif_to_ahvif(&p->v.vif);
 		struct ath12k_dp_link_vif *dlv = ath12k_dp_vif_to_dp_link_vif(&ahvif->dp_vif, 0);
 		if (vid >= 0) {
-			(void)ath12k_wmi_vdev_down(ar, vid);
-			reinit_completion(&ar->vdev_setup_done);
-			if (!ath12k_wmi_vdev_stop(ar, vid)) (void)wait_c(&ar->vdev_setup_done);
+			if (vfl & VFL_UP)
+				(void)ath12k_wmi_vdev_down(ar, vid);
+			if (vfl & VFL_STARTED) {
+				reinit_completion(&ar->vdev_setup_done);
+				if (!ath12k_wmi_vdev_stop(ar, vid))
+					(void)wait_c(&ar->vdev_setup_done);
+			}
 			for (i = 0; i < AWDL_MAX_PEERS; i++) {
 				if (p->peer_ast_added & (1u << i)) {
 					(void)ath12k_peer_delete(ar, vid, p->peers[i]);
@@ -1008,23 +1239,42 @@ static noinline void vdev_down_all(struct awdl_ctx *p)
 			p->peer_ast_pending = 0;
 			p->peer_cnt = 0;
 			p->peer_dirty = 0;
-			(void)ath12k_peer_delete(ar, vid, (u8 *)k_bssid);
-			ath12k_dp_peer_delete(&ar->ah->dp_hw, (u8 *)k_bssid, NULL);
-			if (dlv->bank_id != DP_INVALID_BANK_ID) {
+			if (vfl & VFL_BSSID_PEER)
+				(void)ath12k_peer_delete(ar, vid, (u8 *)k_bssid);
+			if (vfl & VFL_BSSID_DP)
+				ath12k_dp_peer_delete(&ar->ah->dp_hw, (u8 *)k_bssid, NULL);
+			if ((vfl & VFL_TX_ATTACHED) && dlv->bank_id != DP_INVALID_BANK_ID) {
 				ath12k_dp_tx_put_bank_profile(ath12k_ab_to_dp(ab), dlv->bank_id);
 				dlv->bank_id = DP_INVALID_BANK_ID;
 			}
-			reinit_completion(&ar->vdev_delete_done);
-			if (!ath12k_wmi_vdev_delete(ar, vid)) (void)wait_c(&ar->vdev_delete_done);
-			ar->allocated_vdev_map &= ~(1ULL << vid);
-			ab->free_vdev_map |= 1ULL << vid;
-			if (ar->num_created_vdevs > 0) ar->num_created_vdevs--;
+			if (vfl & VFL_CREATED) {
+				reinit_completion(&ar->vdev_delete_done);
+				if (!ath12k_wmi_vdev_delete(ar, vid))
+					(void)wait_c(&ar->vdev_delete_done);
+				ar->allocated_vdev_map &= ~(1ULL << vid);
+				ab->free_vdev_map |= 1ULL << vid;
+				if (ar->num_created_vdevs > 0) ar->num_created_vdevs--;
+			}
 			p->vdev_id = -1;
 		}
-		p->vfl = 0;
+		p->pm.vfl = 0;
 	}
 	p->peer_ast_added = 0;
 	p->peer_ast_pending = 0;
+
+	/* Drain in-flight WMI_MGMT_TX completions flushed by vdev_stop/vdev_delete, then
+	 * reap any remaining slots so ar->num_pending_mgmt_tx never leaks into WoW suspend. */
+	if (p->mgmt_cnt) {
+		u64 drain_end = lx_now_ms() + 20u;
+		while (p->mgmt_cnt && lx_now_ms() < drain_end) {
+			if (!lx_pump())
+				lx_idle(1);
+		}
+		for (i = 0; i < AWDL_TX_SLOTS; i++)
+			if (p->mgmt_used[i])
+				reap_slot(p, i);
+	}
+	(void)lx_pump();
 	lx_log(6, "ELDEN-AWDL-PROBE: AWDL-DOWN map=%llx v=%u",
 	       (unsigned long long)ab->free_vdev_map, ar->num_created_vdevs);
 }
@@ -1032,23 +1282,28 @@ static noinline void vdev_down_all(struct awdl_ctx *p)
 void nw_awdl_probe_suspend(struct ieee80211_hw *hw)
 {
 	struct awdl_ctx *p = &g_a;
+	int act;
 
 	asm("" : "+r"(p));
-	if (p->st == AS_OFF || p->st == AS_ERR || p->st == AS_SUSPENDED) return;
-	if (p->st == AS_ACTIVE && hw) vdev_down_all(p);
-	p->st = AS_SUSPENDED;
-	nw_awdl_probe_busy = 0;
+	act = awdl_pm_commit_suspend(&p->pm, AWDL_SUSP_PM);
+	nw_awdl_probe_busy = p->pm.busy;
+	if (act == AWDL_ACT_NONE)
+		return;
+	if (p->pm.vfl && hw)
+		vdev_down_all(p);
+	lx_log(6, "ELDEN-AWDL-PROBE: dark-suspend reason=pm rx=%u tx=%u", p->rx_data, p->tx_ok);
 }
 
 void nw_awdl_probe_resume(void)
 {
 	struct awdl_ctx *p = &g_a;
+	int act;
 
 	asm("" : "+r"(p));
-	if (p->st != AS_SUSPENDED) return;
-	p->st = AS_SETTLE;
-	p->deadline = 0;
-	nw_awdl_probe_busy = 1;
+	act = awdl_pm_on_pm_resume(&p->pm);
+	nw_awdl_probe_busy = p->pm.busy;
+	if (act == AWDL_ACT_RESUME_OPEN)
+		lx_log(6, "ELDEN-AWDL-PROBE: dark-resume");
 }
 
 static int wmi_tx_frame(struct awdl_ctx *p, u8 kind, struct sk_buff *skb)
@@ -1148,7 +1403,7 @@ int nw_wifi_awdl_tx_eth(const u8 *eth, u32 eth_len)
 	int rc, is_mdns_resp;
 
 	asm("" : "+r"(p));
-	if (p->st != AS_ACTIVE || !p->ar || !eth || eth_len < 54u || eth_len > 1414u)
+	if (p->pm.st != AS_ACTIVE || !p->ar || !eth || eth_len < 54u || eth_len > 1414u)
 		return -EINVAL;
 	if (eth[12] != 0x86 || eth[13] != 0xdd)
 		return 0;
@@ -1183,22 +1438,53 @@ void nw_awdl_probe_step(struct ieee80211_hw *hw)
 	struct awdl_ctx *p = &g_a;
 	struct ath12k *ar;
 	u64 now;
+	int pm_act;
 
 	asm("" : "+r"(p));
-	if (!nw_awdl_probe_busy || !hw || !hw->priv || nw_wifi_stats.stage < 4) return;
+	if (p->pm.st == AS_OFF || p->pm.st == AS_ERR || p->pm.st == AS_SUSPENDED ||
+	    !hw || !hw->priv || nw_wifi_stats.stage < 4)
+		return;
 	ar = ath12k_ah_to_ar(hw->priv, 0);
 	if (!ar || !ar->ab || !ar->wmi || !ar->wmi->wmi_ab) return;
 	now = lx_now_ms();
 
-	if (p->st == AS_ACTIVE) {
+	/* Check screen-off dark-suspend (>= 1.5s & >= 10s AirDrop xfer idle) and pre-WoW PM teardown. */
+	pm_act = awdl_pm_step_check(&p->pm, now);
+	if (pm_act == AWDL_ACT_TEARDOWN_DARK || pm_act == AWDL_ACT_TEARDOWN_PM) {
+		u8 reason = (pm_act == AWDL_ACT_TEARDOWN_PM) ? AWDL_SUSP_PM : AWDL_SUSP_DARK;
+		if (p->pm.vfl) {
+			if (mutex_is_locked(&hw->wiphy->mtx))
+				return;
+			wiphy_lock(hw->wiphy);
+			(void)awdl_pm_commit_suspend(&p->pm, reason);
+			nw_awdl_probe_busy = p->pm.busy;
+			vdev_down_all(p);
+			wiphy_unlock(hw->wiphy);
+			lx_log(6, "ELDEN-AWDL-PROBE: dark-suspend reason=%s rx=%u tx=%u",
+			       (pm_act == AWDL_ACT_TEARDOWN_PM) ? "pm" : "screen-off",
+			       p->rx_data, p->tx_ok);
+		} else {
+			(void)awdl_pm_commit_suspend(&p->pm, reason);
+			nw_awdl_probe_busy = p->pm.busy;
+			lx_log(6, "ELDEN-AWDL-PROBE: dark-suspend reason=%s idle=1",
+			       (pm_act == AWDL_ACT_TEARDOWN_PM) ? "pm" : "screen-off");
+		}
+		return;
+	}
+
+	if (p->pm.st == AS_ACTIVE) {
 		int i;
 		struct nw_wifi_status st;
 		nw_wifi_status_get(&st);
-		if (st.state >= NW_STA_AUTH && st.state < NW_STA_UP && !mutex_is_locked(&hw->wiphy->mtx)) {
+		if ((st.state == NW_STA_OFF || !(ar->allocated_vdev_map & 1ULL) ||
+		     (st.state >= NW_STA_AUTH && st.state < NW_STA_UP)) &&
+		    !mutex_is_locked(&hw->wiphy->mtx)) {
 			wiphy_lock(hw->wiphy);
+			p->pm.st = AS_SETTLE;
+			p->pm.busy = 0u;
+			nw_awdl_probe_busy = 0u;
 			vdev_down_all(p);
 			wiphy_unlock(hw->wiphy);
-			p->st = AS_SETTLE;
 			p->deadline = 0;
 			return;
 		}
@@ -1208,7 +1494,7 @@ void nw_awdl_probe_step(struct ieee80211_hw *hw)
 					reap_slot(p, i); p->tx_err++;
 				}
 		}
-		if (p->peer_ast_pending && p->vfl && p->vdev_id >= 0 &&
+		if (p->peer_ast_pending && p->pm.vfl && p->vdev_id >= 0 &&
 		    ar->scan.state == ATH12K_SCAN_IDLE && !mutex_is_locked(&hw->wiphy->mtx)) {
 			struct ath12k_vif *ahvif = ath12k_vif_to_ahvif(&p->v.vif);
 			u8 pend = p->peer_ast_pending;
@@ -1290,21 +1576,37 @@ void nw_awdl_probe_step(struct ieee80211_hw *hw)
 
 	if (ar->scan.state != ATH12K_SCAN_IDLE || mutex_is_locked(&hw->wiphy->mtx)) return;
 
-	if (p->st == AS_SETTLE) {
+	if (p->pm.st == AS_SETTLE) {
 		struct nw_wifi_status st;
 		nw_wifi_status_get(&st);
-		if (!(ar->allocated_vdev_map & 1ULL) ||
+		if (st.state == NW_STA_OFF || !(ar->allocated_vdev_map & 1ULL) ||
 		    (st.state >= NW_STA_AUTH && st.state < NW_STA_UP)) {
 			p->deadline = 0;
+			p->pm.busy = 0u;
+			nw_awdl_probe_busy = 0u;
 			return;
 		}
+		if (p->pm.dark_screen)
+			return;
 		if (!p->deadline) { p->deadline = now + AWDL_SETTLE_MS; return; }
 		if (now < p->deadline) return;
-		p->st = AS_OPEN;
+		p->pm.st = AS_OPEN;
+		p->pm.busy = 1u;
+		nw_awdl_probe_busy = 1u;
 		return;
 	}
 
-	if (p->st == AS_OPEN) {
+	if (p->pm.st == AS_OPEN) {
+		struct nw_wifi_status st;
+		nw_wifi_status_get(&st);
+		if (st.state == NW_STA_OFF || !(ar->allocated_vdev_map & 1ULL) ||
+		    (st.state >= NW_STA_AUTH && st.state < NW_STA_UP)) {
+			p->pm.st = AS_SETTLE;
+			p->deadline = 0;
+			p->pm.busy = 0u;
+			nw_awdl_probe_busy = 0u;
+			return;
+		}
 		p->ar = ar;
 		memcpy(p->mac, ar->mac_addr, 6);
 		p->mac[0] = (u8)((p->mac[0] | 0x02u) & ~0x01u);
@@ -1313,11 +1615,21 @@ void nw_awdl_probe_step(struct ieee80211_hw *hw)
 		wiphy_lock(hw->wiphy);
 		if (vdev_up_one(ar)) {
 			vdev_down_all(p);
-			p->st = AS_ERR; nw_awdl_probe_busy = 0;
 			wiphy_unlock(hw->wiphy);
+			if (++p->pm.open_retries < AWDL_OPEN_RETRY_MAX) {
+				p->pm.st = AS_SETTLE;
+				p->deadline = now + AWDL_RETRY_DELAY_MS;
+				p->pm.busy = 0u;
+				nw_awdl_probe_busy = 0u;
+			} else {
+				p->pm.st = AS_ERR;
+				p->pm.busy = 0u;
+				nw_awdl_probe_busy = 0u;
+			}
 			return;
 		}
 		wiphy_unlock(hw->wiphy);
+		p->pm.open_retries = 0u;
 		p->up_ms = now;
 		p->last_stat_ms = now;
 		p->last_peers = p->peer_cnt;
@@ -1325,7 +1637,9 @@ void nw_awdl_probe_step(struct ieee80211_hw *hw)
 		p->last_tx_ok = p->tx_ok;
 		p->last_tx_err = p->tx_err;
 		p->next_mif = now; p->next_stat = now + AWDL_STAT_TICK_MS;
-		p->st = AS_ACTIVE;
+		p->pm.st = AS_ACTIVE;
+		p->pm.busy = 1u;
+		nw_awdl_probe_busy = 1u;
 		lx_log(6, "ELDEN-AWDL-PROBE: AWDL-UP mac=%02x:%02x:%02x:%02x:%02x:%02x ch=%u",
 		       p->mac[0], p->mac[1], p->mac[2], p->mac[3], p->mac[4], p->mac[5], AWDL_CH);
 		if (p->ops && p->ops->on_start) p->ops->on_start(p->mac);

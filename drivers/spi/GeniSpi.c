@@ -253,8 +253,9 @@ static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size
         wr(s, SE_DMA_TX_LEN, (uint32_t)len);
     }
     int tx_done = !tx, rx_done = !rx, status = GENI_ERR_TIMEOUT;
-    for (unsigned n = 0; n < s->poll_limit; n++) {
-        uint32_t ts = tx ? rd(s, SE_DMA_TX_IRQ_STAT) : 0, rs = rx ? rd(s, SE_DMA_RX_IRQ_STAT) : 0;
+    for (unsigned n = 0, elapsed = 0; n < s->poll_limit && elapsed < s->poll_limit; n++) {
+        uint32_t ts = (tx && !tx_done) ? rd(s, SE_DMA_TX_IRQ_STAT) : 0;
+        uint32_t rs = (rx && !rx_done) ? rd(s, SE_DMA_RX_IRQ_STAT) : 0;
         uint32_t ms = rd(s, SE_GENI_M_IRQ_STATUS);
         if (ts) wr(s, SE_DMA_TX_IRQ_CLR, ts);
         if (rs) wr(s, SE_DMA_RX_IRQ_CLR, rs);
@@ -263,7 +264,14 @@ static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size
         if (ts & GENI_DMA_DONE) tx_done = 1;
         if (rs & GENI_DMA_DONE) rx_done = 1;
         if (tx_done && rx_done) { status = 0; break; }
-        if (s->se.delay_us) s->se.delay_us(s->se.ctx, 1);
+        if (s->se.delay_us) {
+            /* Short bounded adaptive spin: cuts AHB MMIO reads ~4.5x on 110 B touch frames
+             * (~92 us at 9.6 MHz) and ~35x on 15 KiB firmware chunks while preserving exact timeout. */
+            unsigned step_us = (n < 16u) ? 4u : (n < 128u) ? 8u : 50u;
+            if (step_us > s->poll_limit - elapsed) step_us = s->poll_limit - elapsed;
+            s->se.delay_us(s->se.ctx, step_us);
+            elapsed += step_us;
+        }
     }
     s->last_tx_in = tx ? rd(s, SE_DMA_TX_LEN_IN) : 0;
     s->last_rx_in = rx ? rd(s, SE_DMA_RX_LEN_IN) : 0;

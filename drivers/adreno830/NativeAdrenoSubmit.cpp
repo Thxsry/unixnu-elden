@@ -422,6 +422,19 @@ NativeAdrenoSubmit::ClientPolicy NativeAdrenoSubmit::clientPolicySnapshot(uint32
     out.light_non_focal=out.proven_light || isLightNonFocalLocked(cp,eff_now);
     return out;
 }
+uint32_t NativeAdrenoSubmit::targetRingForClient(uint32_t range,bool high_prio,uint32_t source,uint64_t now_us) const
+{
+    NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
+    if(!attached_)return 0u;
+    const bool hw_preempt=(ring1_!=nullptr) && (table_mode_!=1) && a830_preempt_active();
+    if(!hw_preempt || high_prio || source==NativeAdrenoRingSourceRender || source==NativeAdrenoRingSourceKernel)
+        return 0u;
+    const uint64_t eff_now=nowUs(now_us);
+    const ClientPacing &cp=client_pacing_[range%NativeAdrenoSubmitRanges];
+    const bool fresh=cp.valid && cp.range==range && !NativeAdrenoPacing::samplesExpired(eff_now,cp.last_sample_us);
+    if(fresh && isProvenLightLocked(cp,3500u,6000u))return 0u;
+    return 1u;
+}
 bool NativeAdrenoSubmit::hasUnfinishedJobLocked() const
 {
     for(size_t i=0;jobs_ && i<job_cap_;++i) {

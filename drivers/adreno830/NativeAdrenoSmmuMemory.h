@@ -13,15 +13,23 @@ extern "C" volatile uint32_t native_adreno_table_pages[4];   /* [0] live, [1] ta
 class NativeAdrenoTablePages final {
     struct Page {uint64_t physical;volatile uint64_t *mapping;IOBufferMemoryDescriptor *descriptor;};
     Page *pages_=nullptr;       /* sorted by physical address */
+    const volatile uint64_t **by_mapping_=nullptr; /* sorted by mapping pointer for O(log N) contains() */
     size_t count_=0,capacity_=0;
     uint64_t limit_=0;          /* every page lies below 1 << output_bits */
     bool quarantined_=false;
     ArmSmmu4KTablePages provider_{};
     size_t lowerBound(uint64_t physical) const;
+    size_t lowerBoundMapping(const volatile void *mapping) const;
     static int allocatePage(void *,uint64_t *,volatile uint64_t **);
     static volatile uint64_t *findPage(void *,uint64_t);
     static int overlapsPages(void *,uint64_t,uint64_t);
 public:
+    /* Wave 2 recycled 4 KiB page-table slab cache (up to 512 wired, pre-zeroed pages = 2 MiB max).
+     * Enabled in kernel native_adreno_publish() so process VM create/teardown and BoMap L3 table
+     * growth skip XNU IOBufferMemoryDescriptor wire/unwire churn. */
+    static void enableTablePool(bool enable);
+    static void drainTablePool();
+    static void tablePoolStats(uint64_t out[3]); /* [0] hits, [1] misses, [2] resident */
     NativeAdrenoTablePages()=default;
     ~NativeAdrenoTablePages()=default;
     NativeAdrenoTablePages(const NativeAdrenoTablePages &)=delete;

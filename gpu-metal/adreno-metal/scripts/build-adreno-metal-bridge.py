@@ -88,7 +88,8 @@ PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / name for name in [
     '0122-match-rotated-texture-backing.patch',
     '0123-cap-turnip-darwin-lazy-pools.patch',
     '0124-check-overlapping-host-imports.patch',
-    '0125-affine-image-write-grid-clamp.patch']]
+    '0125-affine-image-write-grid-clamp.patch',
+    '0126-r39-wave1-track-a.patch']]
 
 
 def git_tree(*steps):

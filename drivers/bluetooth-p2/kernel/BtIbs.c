@@ -85,3 +85,20 @@ unsigned pb_ibs_tick(PbIbs *s, uint64_t now_ms)
     }
     return 0u;
 }
+
+unsigned pb_ibs_force_sleep(PbIbs *s)
+{
+    if (!s || !s->sleep_enabled) return 0u;
+    if (s->tx == PbIbsAsleep) {
+        s->idle_at = 0;
+        s->retry_at = 0;
+        s->tries = 0;
+        return 0u;
+    }
+    s->tx = PbIbsAsleep;
+    s->tries = 0;
+    s->retry_at = 0;
+    s->idle_at = 0;
+    s->sleeps_sent++;
+    return PbIbsSendSleep;
+}

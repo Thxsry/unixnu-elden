@@ -702,6 +702,159 @@ static void test_mcast_repeater_and_stat_ratelimit(void)
 	printf("[PASS] test_mcast_repeater_and_stat_ratelimit (1414B 2-slot QR=1 guard + 5s/60s stat)\n");
 }
 
+static void test_dark_suspend_resume_and_pm_state_machine(void)
+{
+	struct awdl_pm_state pm;
+	uint32_t i;
+
+	/* Command constants must be disjoint from boolean boot-arg values (0 / 1). */
+	assert(NW_AWDL_CMD_SCREEN_OFF == 0x100);
+	assert(NW_AWDL_CMD_SCREEN_ON == 0x101);
+	assert(NW_AWDL_CMD_PM_SUSPEND == 0x102);
+	assert(NW_AWDL_CMD_PM_RESUME == 0x103);
+
+	/* 1) Completely inert when disabled (AS_OFF, awdl-probe=0). */
+	memset(&pm, 0, sizeof(pm));
+	awdl_pm_on_screen_off(&pm, 5000u);
+	assert(pm.st == AS_OFF && pm.busy == 0u && pm.dark_screen == 0u);
+	assert(awdl_pm_on_screen_on(&pm) == AWDL_ACT_NONE && pm.st == AS_OFF);
+	awdl_pm_request_pm_suspend(&pm);
+	assert(pm.st == AS_OFF && pm.pm_pending == 0u && pm.susp_mask == 0u);
+	assert(awdl_pm_commit_suspend(&pm, AWDL_SUSP_PM) == AWDL_ACT_NONE && pm.st == AS_OFF);
+	assert(awdl_pm_on_pm_resume(&pm) == AWDL_ACT_NONE && pm.st == AS_OFF);
+	assert(awdl_pm_step_check(&pm, 10000u) == AWDL_ACT_NONE);
+	awdl_pm_note_xfer(&pm, 10000u);
+	assert(pm.has_xfer == 0u);
+
+	/* 2) Early-boot dark-suspend with zero prior AirDrop xfer (now < 10000ms):
+	 *    must suspend right at 1.5s, NOT falsely wait for 10s! */
+	awdl_pm_enable(&pm);
+	assert(pm.st == AS_SETTLE && pm.busy == 1u);
+	pm.st = AS_ACTIVE;
+	pm.vfl = VFL_CREATED | VFL_TX_ATTACHED | VFL_BSSID_DP | VFL_BSSID_PEER | VFL_STARTED | VFL_UP;
+	awdl_pm_on_screen_off(&pm, 5000u);
+	assert(pm.dark_screen == 1u && pm.dark_since == 5000u);
+	/* Redundant screen-off call must NOT reset dark_since */
+	awdl_pm_on_screen_off(&pm, 6000u);
+	assert(pm.dark_since == 5000u);
+	/* Underflow guard: now < dark_since -> 0 */
+	assert(awdl_should_dark_suspend(&pm, 4999u) == 0);
+	assert(awdl_pm_step_check(&pm, 6499u) == AWDL_ACT_NONE);
+	assert(awdl_pm_step_check(&pm, 6500u) == AWDL_ACT_TEARDOWN_DARK);
+
+	/* Commit dark-suspend + simulated vdev_down_all */
+	assert(awdl_pm_commit_suspend(&pm, AWDL_SUSP_DARK) == AWDL_ACT_TEARDOWN_DARK);
+	assert(pm.st == AS_SUSPENDED && pm.busy == 0u && pm.susp_mask == AWDL_SUSP_DARK);
+	pm.vfl = 0u;
+	pm.has_xfer = 0u;
+	pm.last_xfer_ms = 0u;
+	/* Double-suspend guard: already AS_SUSPENDED + vfl==0 -> AWDL_ACT_NONE */
+	assert(awdl_pm_commit_suspend(&pm, AWDL_SUSP_DARK) == AWDL_ACT_NONE);
+	assert(awdl_pm_step_check(&pm, 9000u) == AWDL_ACT_NONE);
+
+	/* Immediate dark-resume on screenOff == 0 -> AS_OPEN + busy == 1 */
+	assert(awdl_pm_on_screen_on(&pm) == AWDL_ACT_RESUME_OPEN);
+	assert(pm.st == AS_OPEN && pm.busy == 1u && pm.dark_screen == 0u && pm.susp_mask == 0u);
+	/* Double screen-on is a no-op */
+	assert(awdl_pm_on_screen_on(&pm) == AWDL_ACT_NONE && pm.st == AS_OPEN);
+
+	/* 3) Active AirDrop transfer deferral (10s grace after last rx_data / tx_ok) */
+	pm.st = AS_ACTIVE;
+	pm.vfl = VFL_CREATED | VFL_UP;
+	awdl_pm_note_xfer(&pm, 20000u);
+	assert(pm.has_xfer == 1u && pm.last_xfer_ms == 20000u);
+	awdl_pm_on_screen_off(&pm, 21000u);
+	/* At 22500: screenOff >= 1.5s, but xfer was 2.5s ago (< 10s) -> DEFER! */
+	assert(awdl_pm_step_check(&pm, 22500u) == AWDL_ACT_NONE);
+	/* Mid-transfer packet extends grace window */
+	awdl_pm_note_xfer(&pm, 28000u);
+	assert(awdl_should_dark_suspend(&pm, 27999u) == 0); /* underflow guard */
+	assert(awdl_pm_step_check(&pm, 37999u) == AWDL_ACT_NONE);
+	assert(awdl_pm_step_check(&pm, 38000u) == AWDL_ACT_TEARDOWN_DARK);
+	assert(awdl_pm_commit_suspend(&pm, AWDL_SUSP_DARK) == AWDL_ACT_TEARDOWN_DARK);
+	pm.vfl = 0u;
+	pm.has_xfer = 0u;
+
+	/* 4) S2Idle WoW/M3 while already dark-suspended + 15s watchdog wake (screenOff == 1) */
+	awdl_pm_request_pm_suspend(&pm);
+	assert(pm.pm_pending == 0u && pm.susp_mask == (AWDL_SUSP_DARK | AWDL_SUSP_PM) && pm.busy == 0u);
+	assert(awdl_pm_commit_suspend(&pm, AWDL_SUSP_PM) == AWDL_ACT_NONE);
+	/* 15s watchdog wake with screenOff STILL 1: MUST stay AS_SUSPENDED & busy == 0! */
+	awdl_pm_on_screen_off(&pm, 53000u);
+	assert(awdl_pm_on_pm_resume(&pm) == AWDL_ACT_NONE);
+	assert(pm.st == AS_SUSPENDED && pm.susp_mask == AWDL_SUSP_DARK && pm.busy == 0u);
+	/* Second S2Idle cycle + screen-ON wake (screen flips ON before nw_wifi_pm_resume runs):
+	 * on_screen_on must NOT resume prematurely while AWDL_SUSP_PM is still held! */
+	awdl_pm_request_pm_suspend(&pm);
+	assert(awdl_pm_commit_suspend(&pm, AWDL_SUSP_PM) == AWDL_ACT_NONE);
+	assert(awdl_pm_on_screen_on(&pm) == AWDL_ACT_NONE);
+	assert(pm.st == AS_SUSPENDED && pm.susp_mask == AWDL_SUSP_PM && pm.busy == 0u);
+	assert(awdl_pm_on_pm_resume(&pm) == AWDL_ACT_RESUME_OPEN);
+	assert(pm.st == AS_OPEN && pm.susp_mask == 0u && pm.busy == 1u);
+
+	/* 5) S2Idle WoW/M3 suspend while awdl0 is STILL active (active transfer / < 1.5s dark) */
+	pm.st = AS_ACTIVE;
+	pm.vfl = VFL_CREATED | VFL_STARTED | VFL_UP;
+	awdl_pm_note_xfer(&pm, 60000u);
+	awdl_pm_on_screen_off(&pm, 60500u);
+	assert(awdl_pm_step_check(&pm, 60600u) == AWDL_ACT_NONE);
+	awdl_pm_request_pm_suspend(&pm);
+	assert(pm.pm_pending == 1u);
+	assert(awdl_pm_step_check(&pm, 60600u) == AWDL_ACT_TEARDOWN_PM);
+	assert(awdl_pm_commit_suspend(&pm, AWDL_SUSP_PM) == AWDL_ACT_TEARDOWN_PM);
+	assert(pm.st == AS_SUSPENDED && pm.pm_pending == 0u && pm.busy == 0u);
+	assert(pm.susp_mask == (AWDL_SUSP_DARK | AWDL_SUSP_PM));
+	pm.vfl = 0u;
+	pm.has_xfer = 0u;
+	/* Safety-net nw_awdl_probe_suspend inside nw_wifi_pm_suspend is now an idempotent no-op */
+	assert(awdl_pm_commit_suspend(&pm, AWDL_SUSP_PM) == AWDL_ACT_NONE);
+	/* Watchdog wake with screenOff == 1 keeps awdl0 suspended */
+	assert(awdl_pm_on_pm_resume(&pm) == AWDL_ACT_NONE);
+	assert(pm.st == AS_SUSPENDED && pm.susp_mask == AWDL_SUSP_DARK && pm.busy == 0u);
+
+	/* 6) Failed WoW suspend recovery with screen ON vs screen OFF */
+	assert(awdl_pm_on_screen_on(&pm) == AWDL_ACT_RESUME_OPEN);
+	pm.st = AS_ACTIVE;
+	pm.vfl = VFL_CREATED | VFL_UP;
+	awdl_pm_request_pm_suspend(&pm);
+	assert(awdl_pm_commit_suspend(&pm, AWDL_SUSP_PM) == AWDL_ACT_TEARDOWN_PM);
+	pm.vfl = 0u;
+	/* WoW suspend failed with screen ON -> NW_AWDL_CMD_PM_RESUME immediately recovers to AS_OPEN */
+	assert(awdl_pm_on_pm_resume(&pm) == AWDL_ACT_RESUME_OPEN);
+	assert(pm.st == AS_OPEN && pm.susp_mask == 0u && pm.busy == 1u);
+
+	/* 7) Rapid lock/unlock stress (100 cycles: short <1.5s bounces + AS_OPEN bounce + full cycles) */
+	pm.st = AS_ACTIVE;
+	pm.vfl = VFL_CREATED | VFL_UP;
+	for (i = 0u; i < 100u; i++) {
+		uint64_t t = 100000u + (uint64_t)i * 5000u;
+		/* Short <1.5s bounce must NOT tear down vdev1 */
+		awdl_pm_on_screen_off(&pm, t);
+		assert(awdl_pm_step_check(&pm, t + 1000u) == AWDL_ACT_NONE);
+		assert(awdl_pm_on_screen_on(&pm) == AWDL_ACT_NONE);
+		assert(pm.st == AS_ACTIVE && pm.vfl != 0u && pm.busy == 1u);
+
+		/* Full >=1.5s dark-suspend -> unlock -> re-lock before AS_OPEN completes -> unlock */
+		awdl_pm_on_screen_off(&pm, t + 1500u);
+		assert(awdl_pm_step_check(&pm, t + 3000u) == AWDL_ACT_TEARDOWN_DARK);
+		assert(awdl_pm_commit_suspend(&pm, AWDL_SUSP_DARK) == AWDL_ACT_TEARDOWN_DARK);
+		pm.vfl = 0u;
+		assert(awdl_pm_on_screen_on(&pm) == AWDL_ACT_RESUME_OPEN);
+		assert(pm.st == AS_OPEN && pm.busy == 1u);
+		/* Screen turns back OFF before AS_OPEN runs -> immediately cancel open without vdev_up */
+		awdl_pm_on_screen_off(&pm, t + 3010u);
+		assert(awdl_pm_step_check(&pm, t + 3010u) == AWDL_ACT_TEARDOWN_DARK);
+		assert(awdl_pm_commit_suspend(&pm, AWDL_SUSP_DARK) == AWDL_ACT_TEARDOWN_DARK);
+		assert(pm.st == AS_SUSPENDED && pm.busy == 0u);
+		/* Final unlock completes cycle cleanly */
+		assert(awdl_pm_on_screen_on(&pm) == AWDL_ACT_RESUME_OPEN);
+		assert(pm.st == AS_OPEN && pm.busy == 1u);
+		pm.st = AS_ACTIVE;
+		pm.vfl = VFL_CREATED | VFL_UP;
+	}
+	printf("[PASS] test_dark_suspend_resume_and_pm_state_machine (1.5s dark + 10s xfer grace + S2Idle + 100x lock/unlock)\n");
+}
+
 int main(void)
 {
 	test_card_caps();
@@ -712,6 +865,7 @@ int main(void)
 	test_tlv_0x01_parse_and_mdns_synth();
 	test_mdns_resp_ucast_dup_and_qu_query();
 	test_mcast_repeater_and_stat_ratelimit();
+	test_dark_suspend_resume_and_pm_state_machine();
 	printf("ALL NATIVE 24B156 AIRDROP BRIDGE UNIT TESTS PASSED!\n");
 	return 0;
 }

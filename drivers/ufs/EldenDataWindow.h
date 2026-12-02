@@ -245,7 +245,8 @@ static inline bool eldenVerifyStoreIdentity(const EldenStoreIdentitySpec &spec, 
   return true;
 }
 
-// Runtime SCSI write gate: admits ONLY LUN 0 WRITE(10) with FUA (0x08) strictly inside the verified
+// Runtime SCSI write gate: admits ONLY LUN 0 WRITE(10) with FUA=0 (0x00, write-back paired with
+// SYNCHRONIZE CACHE(10) barriers) or FUA=1 (0x08, write-through) strictly inside the verified
 // runtime [windowFirst, windowFirst + windowBlocks) window and LUN 0 SYNCHRONIZE CACHE(10) (0x35).
 static inline bool eldenDataWriteCommand(bool open, uint64_t windowFirst, uint64_t windowBlocks,
                                          uint8_t lun, const uint8_t *cdb, unsigned length,
@@ -257,7 +258,7 @@ static inline bool eldenDataWriteCommand(bool open, uint64_t windowFirst, uint64
     for (unsigned i = 1; i < length; ++i) if (cdb[i]) return false;
     return true;
   }
-  if (cdb[0] != 0x2a || cdb[1] != 0x08 || cdb[6] || cdb[9] || direction != 1) return false;
+  if (cdb[0] != 0x2a || (cdb[1] != 0x00 && cdb[1] != 0x08) || cdb[6] || cdb[9] || direction != 1) return false;
   const uint64_t first = (uint64_t(cdb[2]) << 24) | (uint64_t(cdb[3]) << 16) |
                          (uint64_t(cdb[4]) << 8) | uint64_t(cdb[5]);
   const uint64_t blocks = (uint64_t(cdb[7]) << 8) | uint64_t(cdb[8]);

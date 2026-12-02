@@ -33,7 +33,7 @@ typedef struct {
     uint8_t first_discarded_rx; /* valid only when discarded_rx is nonzero */
     int error;
     bool clock_changed,rate_changed,pins_changed,engine_changed;
-    bool acquired,quarantined,rfr_ready;
+    bool acquired,quarantined,rfr_ready,suspended;
 } EldenWcnUart;
 /* Single executor owns UART14/pins24..27. Full physical radio/reset/parent
  * qualification precedes writes; FIFO-disabled/GPI/active/nonempty refuse.
@@ -44,6 +44,18 @@ int elden_wcn_uart_baud(EldenWcnUart *,uint32_t baud);
 int elden_wcn_uart_flow(EldenWcnUart *,bool ready);
 int elden_wcn_uart_write(EldenWcnUart *,const uint8_t *,size_t,unsigned timeout_ms);
 int elden_wcn_uart_read(EldenWcnUart *,uint8_t *,size_t,size_t *bytes);
+/* Secondary (RX) GENI IRQ routing (SE_IRQ_EN bit 3 -> GIC SPI 461 / INTID 493).
+ * Keep SE6 clock running during dark-awake: TB322FC android-fdt.dtb has no
+ * separate GPIO host-wake pin (only SPI 461 + GPIO27=UART14_RX with wakeup-byte 0xfd),
+ * so gating SE6 clock while APSS is awake drops WCN7861 IBS_WAKE_IND (0xfd).
+ * rx_irq_enable(true) returns 0 if armed, 1 if RX FIFO/IRQ is already pending, <0 on error. */
+int elden_wcn_uart_rx_pending(EldenWcnUart *);
+int elden_wcn_uart_rx_irq_enable(EldenWcnUart *,bool enable);
+/* True S2Idle suspend/resume: parks RFR, stops RX, gates SE6 RCG + GCC vote
+ * (preserving Wrap2 common clocks if any sibling SE is voted), and restores clocks
+ * strictly before touching SE MMIO or restarting RX/RFR on resume. */
+int elden_wcn_uart_suspend(EldenWcnUart *);
+int elden_wcn_uart_resume(EldenWcnUart *);
 /* Requires the same physical owner to verify radio-stopped. Outstanding RX
  * can then be discarded explicitly; unknown SE state retains every resource. */
 int elden_wcn_uart_release(EldenWcnUart *);

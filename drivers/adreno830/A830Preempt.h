@@ -115,6 +115,10 @@ public:
     void onSwIrq();
     /* Primary IRQ top-half hook for RBBM_INT_0_CP_CACHE_FLUSH_TS (BIT(20)). */
     void onRetire();
+    /* Wave 2 priority inheritance: RB0 (compositor) is waiting on an uncompleted RB1 fence `seq31`
+     * (surface hazard, wait_fence, or cross-ring timeline sync). Immediately grant RB1 a bounded
+     * fairness turn targeting `seq31` instead of letting RB1 age behind RB0 for 8 ms. */
+    void boostRing1ForFence(uint32_t seq31);
 
     /* Reset ring's memptrs+0x10..0x18 TTBR0 shadow back to kernel_ttbr0 (GPU idle / forgetVm / recovery). */
     void resetRingTable(uint32_t ring_id, uint64_t kernel_ttbr0);
@@ -171,6 +175,7 @@ private:
 extern "C" {
 bool a830_preempt_active(void);
 uint32_t a830_preempt_level(void);
+void a830_preempt_boost_ring1(uint32_t seq31);
 void elden_a830_preempt_report(void);
 }
 #endif

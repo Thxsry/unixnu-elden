@@ -823,6 +823,31 @@ void pb_bridge_mark_ready(PbBridge *b)
     report(b);
 }
 
+int pb_bridge_quiesce_ibs(PbBridge *b)
+{
+    if (!b || !b->io) return PbBridgeStop;
+    lock(b);
+    if (b->link != PbLinkUp) {
+        unlock(b);
+        return PbBridgeStop;
+    }
+    const unsigned act = pb_ibs_force_sleep(&b->ibs);
+    unlock(b);
+    if (act & PbIbsSendSleep) {
+        const uint8_t byte = PbIbsSleep;
+        const int rc = b->io->uart_write(b->io->ctx, &byte, 1u, PbBridgeWriteMs);
+        if (rc) {
+            lock(b);
+            trip(b, PbGuardWrite);
+            unlock(b);
+            report(b);
+            return PbBridgeStop;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 int pb_bridge_step(PbBridge *b)
 {
     const PbBridgeIo *io = b->io;
