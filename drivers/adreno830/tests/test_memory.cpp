@@ -232,6 +232,23 @@ static unsigned bestEffortPool()
     CHECK(NativeAdrenoMemory::reservePoolBestEffort(36,512,16,true,nullptr)==kIOReturnBadArgument);
     CHECK(NativeAdrenoMemory::reservePoolBestEffort(33,512,16,true,&reserved)==kIOReturnBadArgument && !reserved);controls+=2;
     CHECK(NativeAdrenoMemory::reservePoolBestEffort(36,0,16,true,&reserved)==kIOReturnSuccess && !reserved);++controls;
+    /* Step-down ladder above 1024 MiB: 256 MiB decrements clamped to 1024 MiB so 1024 is never skipped, then halve. */
+    {
+        static std::vector<uint32_t> attempts;
+        attempts.clear();
+        fixture.contiguous_limit=32u<<20;   /* force every attempt >= 64 MiB to fail so the full ladder runs */
+        fixture.allocation_hook=[](unsigned options,size_t bytes) {
+            if(options&kIOMemoryPhysicallyContiguous)attempts.push_back(uint32_t(bytes>>20));
+        };
+        CHECK(NativeAdrenoMemory::reservePoolBestEffort(36,1536,64,true,&reserved)==kIOReturnSuccess && !reserved);
+        const std::vector<uint32_t> expected1536={1536,1280,1024,512,256,128,64};
+        CHECK(attempts==expected1536);++controls;
+        attempts.clear();
+        CHECK(NativeAdrenoMemory::reservePoolBestEffort(36,1200,512,true,&reserved)==kIOReturnSuccess && !reserved);
+        const std::vector<uint32_t> expected1200={1200,1024,512};
+        CHECK(attempts==expected1200);++controls;
+        fixture.allocation_hook=nullptr;
+    }
     fixture.contiguous_limit=64u<<20;   /* a fragmented boot: 512, 256 and 128 MiB fail */
     CHECK(NativeAdrenoMemory::reservePoolBestEffort(36,512,256,true,&reserved)==kIOReturnSuccess && !reserved);++controls;
     /* Not write-combined yet: the zero fill's failure below needs the clean a cacheable pool takes. */

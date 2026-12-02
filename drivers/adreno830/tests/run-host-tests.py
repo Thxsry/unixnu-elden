@@ -124,7 +124,7 @@ class Runner:
         self.kits = args.unixnu / 'kits'
         self.failures, self.passed, self.skipped, self.expected_failures = [], 0, [], []
         includes = self.out / 'host-include'
-        for name in ('IOKit/IOTypes.h', 'IOKit/IOReturn.h', 'IOKit/IOBufferMemoryDescriptor.h', 'IOKit/IOLib.h', 'kern/task.h'):
+        for name in ('IOKit/IOTypes.h', 'IOKit/IOReturn.h', 'IOKit/IOBufferMemoryDescriptor.h', 'IOKit/IOLib.h', 'IOKit/IOLocks.h', 'kern/task.h'):
             path = includes / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('#include "XnuMemoryFixture.h"\n')

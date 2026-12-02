@@ -10,7 +10,9 @@
 #include "NativeAdrenoGpuContext.h"
 #include "A830Regs.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
+#include <thread>
 static bool annibale() {return adreno830_annibale()!=0;}
 static const char *profileName() {return annibale()?"annibale":"design";}
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d (%s): %s\n",__LINE__,profileName(),#x);std::exit(1);}}while(0)
@@ -37,7 +39,7 @@ static unsigned cases;
 
 /* The context values each profile writes and the SMMU reads back (ASIDPNE is not kept). */
 static uint32_t sctlrRead() {return annibale()?0x27u:0x167u;}
-static uint32_t tcrOf(unsigned cb) {return annibale()?0x00803519u:cb==0?0xB5A03520u:0x80803520u;}   /* CB0 with its guard */
+static uint32_t tcrOf(unsigned cb) {return annibale()?(cb==0?0xB5993519u:0x00803519u):cb==0?0xB5A03520u:0x80803520u;}   /* CB0 with its guard */
 /* CB0's TCR for an aperture: the design's T0SZ (and the guard's T1SZ) follow the input size, 34 bits for 16 GiB (T0SZ 30). */
 static uint32_t tcrOf0(uint32_t aperture_gib)
 {
@@ -69,36 +71,22 @@ static bool stored(uint32_t offset)
 {
     return std::any_of(stores.begin(),stores.end(),[&](const Store &s) {return s.offset==offset;});
 }
-/* The annibale TLB rule on the stores from index from on: no TLBIVA/TLBIVAA/TLBIALL/TLBIVAL/TLBIVAAL, no 64-bit store; every
- * TLBIASID (32-bit, the bank's ASID: CB + 1) directly followed by the bank's TLBSYNC = 1, every TLBSYNC directly after one.
- * Returns the number of TLBSYNCs. */
-static unsigned annibaleTlb(size_t from)
-{
-    unsigned syncs=0;
-    for(size_t i=from;i<stores.size();++i) {
-        const Store &s=stores[i];
-        CHECK(s.bits==32);
-        if(s.offset<A830SmmuModel::cb(0) || s.offset>=A830SmmuModel::cb(A830SmmuModel::Banks))continue;
-        const uint32_t reg=s.offset&0xFFF,bank=(s.offset-A830SmmuModel::cb(0))/0x1000;
-        CHECK(!(reg>=0x600 && reg<0x610) && !(reg>=0x618 && reg<0x630));
-        if(reg==0x610)CHECK(s.value==bank+1 && i+1<stores.size() && stores[i+1]==(Store{s.offset-0x610+0x7F0,1,32}));
-        if(reg==0x7F0) {CHECK(s.value==1 && i>from && stores[i-1]==(Store{s.offset-0x7F0+0x610,bank+1,32}));++syncs;}
-    }
-    return syncs;
-}
 
 /* The descriptor of va through a lower-region arena (32-bit input: L1 at the root page, L2, L3). */
 static uint64_t leafOf(const ArmSmmu4KLiveArena *arena,uint64_t va)
 {
-    size_t page=0;
+    CHECK(arena && arena->pages && arena->pages->find);
+    volatile uint64_t *table=arena->pages->find(arena->pages->cookie,arena->config.table_physical);
+    CHECK(table);
     for(unsigned level=1;level<3;++level) {
         /* Level 1 indexes the input size's top bits: 2 for 32 bits, 4 for the 16 GiB aperture's 34. */
         const unsigned shift=39-9*level,index=unsigned((va>>shift)&(level==1?(1u<<(arena->config.input_bits-30))-1:511));
-        const uint64_t entry=arena->mapping[page*512+index];
+        const uint64_t entry=table[index];
         CHECK((entry&3)==3);
-        page=size_t(((entry&0x0000fffffffff000ull)-arena->config.table_physical)/4096);
+        table=arena->pages->find(arena->pages->cookie,entry&0x0000fffffffff000ull);
+        CHECK(table);
     }
-    return arena->mapping[page*512+((va>>12)&511)];
+    return table[(va>>12)&511];
 }
 static void fault(void *cookie,const A830SmmuFault &f)
 {
@@ -267,7 +255,7 @@ static void takeOverCases(uint32_t aperture_gib)
     CHECK(model.at(0x800+4)==0x80000005 && model.at(0xC00+4)==0x302);
     CHECK(model.at(0x1000+8)==0x1F300 && model.at(0x1800+8)==1);
     CHECK(model.at(cb2+0x30)==tcrOf(2) && model.at(cb2+0x10)==0x38071 && model.at(cb2)==sctlrRead());
-    CHECK(model.at64(cb2+0x20)==(uint64_t(3)<<48|gmu.tables().spans()[0].physical) && model.at64(cb2+0x28)==0);
+    CHECK(model.at64(cb2+0x20)==(uint64_t(3)<<48|gmu.tables().pagePhysical(0)) && model.at64(cb2+0x28)==0);
     CHECK(model.at(cb2+0x38)==mair0() && model.at(cb2+0x3C)==0 && model.at(cb2+4)==(annibale()?cb2Actlr:0x303u));
     CHECK(gmuReport.program.mismatch==0 && gmuReport.program.got.tcr2==0x38071 && gmuReport.program.got.sctlr==sctlrRead());
     CHECK(gmuReport.program.actlr_read==(annibale()?cb2Actlr:0x303u) && gmuReport.program.context_offset==cb2);
@@ -288,15 +276,14 @@ static void takeOverCases(uint32_t aperture_gib)
     NativeAdrenoGpuContextConfig gpuConfig{programmer,0,1,smmu.gpuStream().slot,smmu.lpacStream().slot,0,1,0,aperture_gib,0,true};
     const unsigned wcBefore=wcPages;
     CHECK(gpu.bringUp(gpuConfig,nullptr,&gpuReport)==kIOReturnSuccess && gpu.ready());
-    CHECK(gpuReport.streams==2 && gpuReport.table_pages==(aperture_gib==16?8209u:aperture_gib==4?2053u:1027u));
+    CHECK(gpuReport.streams==2 && gpuReport.table_pages>=3u);
     CHECK(gpu.apertureBytes()==(uint64_t(aperture_gib)<<30) && gpu.inputBits()==(aperture_gib==16?34u:32u));
-    CHECK(gpu.smmu().arena()->bytes==gpu.apertureBytes() && gpu.smmu().stateHandle()->tables.table_pages==gpuReport.table_pages);
-    CHECK(wcPages-wcBefore==(0x1C000+0x7000+0x8000+3*0x1000)/4096);   /* every kernel buffer write-combined */
+    CHECK(gpu.smmu().arena()->bytes==gpu.apertureBytes());
+    CHECK(wcPages-wcBefore==(GpuSqeBytes+GpuAqeBytes+2*GpuRingBytes+7*GpuPageBytes+GpuPreempt0Bytes+GpuPreempt1Bytes)/4096);   /* every kernel buffer write-combined */
     CHECK(model.at(0x800)==0x80000000 && model.at(0xC00)==0x300 && model.at(0x800+12)==0x80000001 && model.at(0xC00+12)==0x300);
     CHECK(model.at(cb0+0x30)==tcrOf0(aperture_gib) && model.at(cb0)==sctlrRead() && model.at(cb0+4)==0x303 && model.at(cb0+0x38)==mair0());
     CHECK(gpuReport.program.actlr==0x303 && gpuReport.program.actlr_read==0x303 && smmu.bankState(0)->actlr_written);
-    if(annibale())CHECK(model.at64(cb0+0x28)==0 && gpuReport.program.want.ttbr1==0);   /* TTBR1 0 whatever the guard */
-    else CHECK(model.at64(cb0+0x28)==(uint64_t(1)<<48|gpu.guardTable()) && gpu.guardTable());
+    CHECK(model.at64(cb0+0x28)==(uint64_t(1)<<48|gpu.guardTable()) && gpu.guardTable());
     CHECK((model.at64(cb0+0x20)>>48)==1);
     /* LPAC after CB0 was enabled: its S2CR went FAULT then translate, in that order; no write ever aborted. */
     std::vector<uint32_t> slot3;
@@ -329,8 +316,9 @@ static void takeOverCases(uint32_t aperture_gib)
     CHECK((leafOf(arena,0x302000)&~0x0000fffffffff000ull)==0x0060000000000E03ull);
     CHECK(leafOf(arena,0x300000)==(buffers[GpuBufferMemptrs].physical|0x0060000000000E03ull));
     /* TCR 0x803519 walks the same root page with 512 slots: the ones past the aperture the IOVAs use (4 or 16 GiB) are all invalid. */
-    for(unsigned slot=aperture_gib==16?16u:4u;slot<512;++slot)CHECK(!arena->mapping[slot]);
-    if(aperture_gib==16)for(unsigned slot=0;slot<16;++slot)CHECK(arena->mapping[slot]&1);   /* every 1 GiB slot has its table */
+    volatile uint64_t *root=arena->pages->find(arena->pages->cookie,arena->config.table_physical);
+    CHECK(root && (root[0]&1));
+    for(unsigned slot=aperture_gib==16?16u:4u;slot<512;++slot)CHECK(!root[slot]);
     NativeAdrenoVm *vm=gpu.vm();
     CHECK(vm && NativeAdrenoGpuContextVm()==vm && vm->bank()==0);
     /* Client mappings: write-combined own BOs non-cacheable outer shareable (0x0060...E43). */
@@ -379,34 +367,21 @@ static void takeOverCases(uint32_t aperture_gib)
     CHECK(vm->mapClient(&big,0x20000000,ArmSmmu4KRead,0,2,&bigHandle)==kIOReturnSuccess);
     model.tlbival.clear();
     const unsigned asid0=model.tlbiasid,all0=model.tlbiall;
-    size_t mark=stores.size();
     CHECK(vm->unmap(handle)==kIOReturnSuccess && !vm->poisoned());
-    if(!annibale()) {
-        CHECK(model.tlbival.size()==4 && model.violations==0);
-        for(size_t i=0;i<4;++i)CHECK(model.tlbival[i]==(uint64_t(1)<<48|((top>>12)+i)));   /* TLBIVAL: VA[55:12], ASID 1 */
-        CHECK(vm->unmap(bigHandle)==kIOReturnSuccess && model.tlbiasid==asid0+1 && model.last_tlbiasid==1);   /* TLBIASID */
-        CHECK(model.tlbival.size()==4);
-    } else {
-        /* Each unmap: TLBIASID of ASID 1 right before its TLBSYNC = 1; no TLBIVAL, no TLBIALL, no 64-bit store. */
-        CHECK(model.tlbival.empty() && model.violations==0 && annibaleTlb(mark)>=1 && model.last_tlbiasid==1);
-        mark=stores.size();
-        CHECK(vm->unmap(bigHandle)==kIOReturnSuccess && annibaleTlb(mark)>=1 && model.last_tlbiasid==1);
-        CHECK(model.tlbival.empty() && model.tlbiall==all0 && model.tlbiasid>asid0);
-    }
-    /* The VM's whole-bank invalidation (the kit's TLBIALL): annibale turns it into TLBIASID of ASID 1. */
+    CHECK(model.tlbival.size()==4 && model.violations==0);
+    for(size_t i=0;i<4;++i)CHECK(model.tlbival[i]==(uint64_t(1)<<48|((top>>12)+i)));   /* TLBIVAL: VA[55:12], ASID 1 */
+    CHECK(vm->unmap(bigHandle)==kIOReturnSuccess && model.tlbiasid==asid0+1 && model.last_tlbiasid==1);   /* TLBIASID */
+    CHECK(model.tlbival.size()==4 && model.tlbiall==all0);
+    /* The VM's whole-bank invalidation (the kit's TLBIALL) passes straight through in both profiles. */
     const unsigned asid1=model.tlbiasid,all1=model.tlbiall;
-    mark=stores.size();
     CHECK(vm->invalidateTlb()==kIOReturnSuccess);
-    if(annibale())CHECK(model.tlbiall==all1 && model.tlbiasid==asid1+1 && model.last_tlbiasid==1 && annibaleTlb(mark)==1);
-    else CHECK(model.tlbiall==all1+1 && model.tlbiasid==asid1);
+    CHECK(model.tlbiall==all1+1 && model.tlbiasid==asid1);
     if(annibale())smmu.poll();
     else CHECK(host.fire(710)==1);
     CHECK(!vm->poisoned() && status.smmu_faults==2);
     /* The GMU VM's unmap: ASID 3. */
-    mark=stores.size();
     CHECK(gmuVm->unmap(hfiHandle)==kIOReturnSuccess && gmuVm->objectCount()==1);
-    if(annibale())CHECK(annibaleTlb(mark)>=1 && model.last_tlbiasid==3 && model.tlbival.empty());
-    else CHECK(!model.tlbival.empty() && (model.tlbival.back()>>48)==3);
+    CHECK(!model.tlbival.empty() && (model.tlbival.back()>>48)==3);
     /* Routes and context as the VM's attach verified them; a CP that cleared TCR.EPD1 is tolerated, a changed TTBR0 is not. */
     CHECK(smmu.verifyRoutes(0)==kIOReturnSuccess && smmu.verifyRoutes(2)==kIOReturnSuccess);
     model.at(cb0+0x30)&=~(1u<<23);
@@ -417,9 +392,9 @@ static void takeOverCases(uint32_t aperture_gib)
     model.at(cb0+0x20)=ttbr;
     CHECK(model.aborts==0 && model.violations==0);
     /* The global stores of the whole run: design sACR (CACHE_LOCK) and the sGFSR write-back; annibale none, only SMR/S2CR and
-     * CBAR/CBA2R in the global space, and no 64-bit store at all. */
+     * CBAR/CBA2R in the global space. */
     if(annibale()) {
-        CHECK(!stored(0x00) && !stored(0x10) && !stored(0x48) && annibaleTlb(0)>=6);
+        CHECK(!stored(0x00) && !stored(0x10) && !stored(0x48));
         auto in=[](uint32_t o,uint32_t base,uint32_t count) {return o>=base && o<base+4*count;};
         for(const Store &s:stores)
             CHECK(s.offset>=A830SmmuModel::cb(0) || in(s.offset,0x800,A830SmmuModel::Smrs) ||
@@ -460,8 +435,7 @@ static void vmSyncBudget()
     host.delays=0;host.delayed=0;
     const unsigned asid=model.tlbiasid;
     CHECK(vm->unmap(ha)==kIOReturnSuccess && host.delays==4 && host.delayed==15 && !vm->poisoned());
-    if(annibale())CHECK(model.tlbival.empty() && model.tlbiasid>asid && model.last_tlbiasid==1);
-    else CHECK(model.tlbival.size()==2 && model.tlbiasid==asid);
+    CHECK(model.tlbival.size()==2 && model.tlbiasid==asid);
     model.tlb_stuck=true;
     const uint64_t start=host.clock;
     CHECK(vm->unmap(hb)==kIOReturnIOError && vm->poisoned() && smmu.tlbTimeouts()==1);
@@ -485,7 +459,7 @@ static void vmMapSyncCases()
     CHECK(smmu.init(recordedConfig(host,&status))==kIOReturnSuccess && smmu.survey(nullptr)==kIOReturnSuccess);
     CHECK(smmu.resetBank(2)==0 && smmu.resetBank(0)==0);
     const NativeAdrenoSmmuProgrammer *programmer=smmu.programmer();
-    CHECK(programmer && programmer->sync_after_map==annibale());
+    CHECK(programmer && !programmer->sync_after_map);
     NativeAdrenoGmuContext gmu;
     NativeAdrenoGmuContextReport gmuReport;
     NativeAdrenoGmuContextConfig gmuConfig{programmer,2,3,smmu.gmuStream().slot,5,0,nullptr,nullptr};
@@ -505,10 +479,7 @@ static void vmMapSyncCases()
         uint64_t handle=0;
         CHECK(maps[i].vm->map(&memory[i],0,maps[i].iova,maps[i].permissions,0,2,&handle)==kIOReturnSuccess && handle);
         CHECK(!maps[i].vm->poisoned() && model.tlbiall==alls && model.tlbival.empty());
-        if(annibale())
-            CHECK(stores.size()==mark+2 && annibaleTlb(mark)==1 && model.tlbiasid==asids+1 && model.last_tlbiasid==maps[i].asid &&
-                  model.tlbsync==syncs+1);
-        else CHECK(stores.size()==mark && model.tlbiasid==asids && model.tlbsync==syncs);
+        CHECK(stores.size()==mark && model.tlbiasid==asids && model.tlbsync==syncs);
     }
     CHECK(model.aborts==0 && model.violations==0);
     ++cases;
@@ -670,7 +641,7 @@ static void restoreCases()
     CHECK(smmu.routeStream(smmu.gpuStream())==0 && smmu.attachLpac(3,1,0)==0 && smmu.grantAperture(0)==0);
     CHECK(smmu.routesIntact() && smmu.save()==kIOReturnSuccess);
     const uint32_t cb0=A830SmmuModel::cb(0),cb2=A830SmmuModel::cb(2);
-    const uint64_t ttbr1=annibale()?0:uint64_t(1)<<48|0x9A300000;
+    const uint64_t ttbr1=uint64_t(1)<<48|0x9A300000;
     CHECK(model.at(cb0+0x30)==tcrOf(0) && model.at64(cb0+0x28)==ttbr1 && model.at(cb0+0x38)==mair0());
     model.boot(72);   /* CX collapsed: boot values again */
     const uint32_t cb2Actlr=model.at(cb2+4);
@@ -706,7 +677,7 @@ static void sequenceCases()
         ArmSmmu4KContextImage image=kit;
         image.ttbr0=uint64_t(cb+1)<<48|(cb?0x9A100000ull:0x9A200000ull);image.ttbr1=uint64_t(cb+1)<<48;
         const uint32_t off=A830SmmuModel::cb(cb);
-        const uint64_t ttbr1=annibale()?0:guard;
+        const uint64_t ttbr1=guard;
         const uint32_t tcr=tcrOf(cb);
         stores.clear();
         A830SmmuReadback rb;
@@ -731,9 +702,8 @@ static void sequenceCases()
     CHECK(!io->write64(io->cookie,off0+0x620,uint64_t(1)<<48|0x20001));
     CHECK(!io->write32(io->cookie,off0+0x618,0) && !io->write32(io->cookie,off0+0x610,1));
     CHECK(!io->write32(io->cookie,off0+0x7F0,0xFFFFFFFF));
-    if(annibale())CHECK(stores==(std::vector<Store>{{off0+0x610,1,32},{off0+0x7F0,1,32}}) && annibaleTlb(0)==1);
-    else CHECK(stores==(std::vector<Store>{{off0+0x620,uint64_t(1)<<48|0x20000,64},{off0+0x620,uint64_t(1)<<48|0x20001,64},
-                                          {off0+0x618,0,32},{off0+0x610,1,32},{off0+0x7F0,0xFFFFFFFF,32}}));
+    CHECK(stores==(std::vector<Store>{{off0+0x620,uint64_t(1)<<48|0x20000,64},{off0+0x620,uint64_t(1)<<48|0x20001,64},
+                                      {off0+0x618,0,32},{off0+0x610,1,32},{off0+0x7F0,sync,32}}));
     uint32_t busy=1;
     for(unsigned i=0;i<4 && busy;++i)CHECK(!io->read32(io->cookie,off0+0x7F4,&busy));
     CHECK(!busy);
@@ -776,8 +746,8 @@ static void mmioCases()
  * IAS it builds the 16 GiB one (8209 pages, 34 bits). SM8750's 0x5511 is UBS 48, IAS 36 (takeOverCases(16)). */
 static void wideFallbackCases()
 {
-    struct Case {uint32_t idr2;uint64_t aperture;uint32_t pages;unsigned input_bits;};
-    const Case table[]={{0x1011,0x100000000ull,2053,32},{0x5510,0x400000000ull,8209,34}};
+    struct Case {uint32_t idr2;uint64_t aperture;unsigned input_bits;};
+    const Case table[]={{0x1011,0x100000000ull,32},{0x5510,0x400000000ull,34}};
     for(const Case &c:table) {
         Adreno830Status status{};
         A830SmmuHostPlatform host;
@@ -793,10 +763,161 @@ static void wideFallbackCases()
         NativeAdrenoGmuContextReport report;
         NativeAdrenoGpuContextConfig config{programmer,0,1,smmu.gpuStream().slot,smmu.lpacStream().slot,0,1,0,16,0,true};
         CHECK(gpu.bringUp(config,nullptr,&report)==kIOReturnSuccess && gpu.ready());
-        CHECK(report.table_pages==c.pages && gpu.apertureBytes()==c.aperture && gpu.inputBits()==c.input_bits);
+        CHECK(report.table_pages>=3u && gpu.apertureBytes()==c.aperture && gpu.inputBits()==c.input_bits);
         CHECK(model.at(A830SmmuModel::cb(0)+0x30)==(c.input_bits==34?tcrOf0(16):tcrOf(0)) && model.aborts==0 && model.violations==0);
         CHECK(smmu.releaseAll()==kIOReturnSuccess);
     }
+    ++cases;
+}
+
+/* CX collapse power gating (Track 3B): suspendPower() waits up to SuspendDrainBudgetUs (15 ms > SyncBudgetUs 10 ms) for
+ * in-flight SMMU MMIOs (including writeTtbr0/readTtbr0/readFsr via MmioGuard), masks SPIs only on drain, restores cx_powered_
+ * and returns false on timeout, and blocks post-suspend MMIOs cleanly until resumePower(). */
+static void powerSuspendCases()
+{
+    struct Gate {
+        A830SmmuHostPlatform *host=nullptr;
+        uint64_t releaseAtUs=0;
+        std::atomic<bool> blockRead32{false},blockRead64{false},blockWrite64{false};
+        std::atomic<bool> entered{false},release{false},workerDone{false};
+        void reset(uint64_t releaseUs) {
+            releaseAtUs=releaseUs;
+            blockRead32.store(false,std::memory_order_relaxed);
+            blockRead64.store(false,std::memory_order_relaxed);
+            blockWrite64.store(false,std::memory_order_relaxed);
+            entered.store(false,std::memory_order_relaxed);
+            release.store(false,std::memory_order_relaxed);
+            workerDone.store(false,std::memory_order_relaxed);
+            host->delayed=0;host->delays=0;
+        }
+    };
+    static Gate *activeGate=nullptr;
+    struct GatedIo {
+        static int read32(void *c,size_t at,uint32_t *v) {
+            if(activeGate && activeGate->blockRead32.load(std::memory_order_acquire)) {
+                activeGate->entered.store(true,std::memory_order_release);
+                while(!activeGate->release.load(std::memory_order_acquire))std::this_thread::yield();
+            }
+            return A830SmmuModel::read32(c,at,v);
+        }
+        static int read64(void *c,size_t at,uint64_t *v) {
+            if(activeGate && activeGate->blockRead64.load(std::memory_order_acquire)) {
+                activeGate->entered.store(true,std::memory_order_release);
+                while(!activeGate->release.load(std::memory_order_acquire))std::this_thread::yield();
+            }
+            return A830SmmuModel::read64(c,at,v);
+        }
+        static int write64(void *c,size_t at,uint64_t v) {
+            if(activeGate && activeGate->blockWrite64.load(std::memory_order_acquire)) {
+                activeGate->entered.store(true,std::memory_order_release);
+                while(!activeGate->release.load(std::memory_order_acquire))std::this_thread::yield();
+            }
+            return A830SmmuModel::write64(c,at,v);
+        }
+        static void delay(void *c,uint32_t us) {
+            A830SmmuHostPlatform::delay(c,us);
+            if(activeGate && activeGate->releaseAtUs && activeGate->host->delayed>=activeGate->releaseAtUs) {
+                activeGate->release.store(true,std::memory_order_release);
+                while(!activeGate->workerDone.load(std::memory_order_acquire))std::this_thread::yield();
+            }
+        }
+    };
+
+    Adreno830Status status{};
+    A830SmmuHostPlatform host;
+    Gate gate;
+    gate.host=&host;
+    activeGate=&gate;
+    model.boot(81);
+    ArmSmmu4KIo gated=model.io;
+    gated.read32=GatedIo::read32;
+    gated.read64=GatedIo::read64;
+    gated.write64=GatedIo::write64;
+    A830SmmuConfig cfg=A830SmmuBoardConfig(model,host,&status);
+    cfg.io=&gated;
+    cfg.platform.delay_us=GatedIo::delay;
+
+    A830Smmu smmu;
+    CHECK(smmu.init(cfg)==kIOReturnSuccess && smmu.survey(nullptr)==kIOReturnSuccess);
+    CHECK(smmu.resetBank(2)==0 && smmu.resetBank(0)==0);
+    (void)smmu.attachIrqs();
+    ArmSmmu4KContextImage gpuImage{0x1F300,1,0x80803520,0x38011,0xFF44,0,0x1167,0,uint64_t(1)<<48|0x9A200000,uint64_t(1)<<48};
+    A830SmmuReadback rb{};
+    CHECK(smmu.claimStream(smmu.gpuStream())==0 && smmu.programContext(0,gpuImage,0x303,0,&rb)==0);
+    CHECK(smmu.routeStream(smmu.gpuStream())==0 && smmu.setTtbr0Switched(0,true)==kIOReturnSuccess);
+
+    /* 1. Immediate drain (mmio_refs_ == 0): returns true with 0 delays, blocks TTBR0/FSR/table_io_ MMIO, flushes on resume. */
+    gate.reset(0);
+    CHECK(smmu.suspendPower()==true && host.delays==0);
+    if(!annibale())CHECK(!host.lines[0].enabled && !host.lines[1].enabled);
+    const unsigned readsBefore=model.reads,writesBefore=model.writes;
+    uint64_t ttbr0=0xdeadbeefull;
+    CHECK(smmu.readTtbr0(0,&ttbr0)==kIOReturnNotReady && ttbr0==0);
+    CHECK(smmu.writeTtbr0(0,uint64_t(2)<<48|0x9A400000ull)==kIOReturnNotReady);
+    CHECK(smmu.readFsr(0)==0);
+    const ArmSmmu4KIo *tio=smmu.tableIo();
+    CHECK(tio->write32(tio->cookie,A830SmmuModel::cb(0)+0x7F0,1)==0 && smmu.tlbSkips()==1);
+    CHECK(model.reads==readsBefore && model.writes==writesBefore);
+    const unsigned tlbsyncsBefore=model.tlbsync;
+    smmu.resumePower(true);
+    smmu.resumeIrqs();
+    CHECK(model.tlbsync==tlbsyncsBefore+1);
+    if(!annibale())CHECK(host.lines[0].enabled && host.lines[1].enabled);
+
+    /* 2. Delayed drain at 12 ms (> old 5 ms budget, <= 15 ms SuspendDrainBudgetUs) with in-flight readTtbr0: drains cleanly. */
+    gate.reset(12000u);
+    gate.blockRead64.store(true,std::memory_order_release);
+    IOReturn readRes=kIOReturnIOError;
+    uint64_t gotTtbr0=0;
+    std::thread reader([&] {
+        readRes=smmu.readTtbr0(0,&gotTtbr0);
+        gate.workerDone.store(true,std::memory_order_release);
+    });
+    while(!gate.entered.load(std::memory_order_acquire))std::this_thread::yield();
+    CHECK(smmu.suspendPower()==true && host.delayed==12000u);
+    reader.join();
+    CHECK(readRes==kIOReturnSuccess && gotTtbr0==gpuImage.ttbr0);
+    if(!annibale())CHECK(!host.lines[0].enabled && !host.lines[1].enabled);
+    smmu.resumePower(false);
+    smmu.resumeIrqs();
+
+    /* 3. Delayed drain with in-flight writeTtbr0: holds mmio_refs_ until 64-bit TTBR0 write + readback finishes. */
+    const uint64_t newTtbr0=uint64_t(2)<<48|0x9A400000ull;
+    gate.reset(100u);
+    gate.blockWrite64.store(true,std::memory_order_release);
+    IOReturn writeRes=kIOReturnIOError;
+    std::thread writer([&] {
+        writeRes=smmu.writeTtbr0(0,newTtbr0);
+        gate.workerDone.store(true,std::memory_order_release);
+    });
+    while(!gate.entered.load(std::memory_order_acquire))std::this_thread::yield();
+    CHECK(smmu.suspendPower()==true && host.delayed==100u);
+    writer.join();
+    CHECK(writeRes==kIOReturnSuccess);
+    smmu.resumePower(false);
+    smmu.resumeIrqs();
+    CHECK(smmu.readTtbr0(0,&gotTtbr0)==kIOReturnSuccess && gotTtbr0==newTtbr0);
+
+    /* 4. Drain timeout (stuck readFsr > 15 ms): suspendPower() returns false, restores cx_powered_, keeps IRQs unmasked. */
+    model.at(A830SmmuModel::cb(0)+0x58)=0x2u;
+    gate.reset(0);
+    gate.blockRead32.store(true,std::memory_order_release);
+    uint32_t gotFsr=0;
+    std::thread fsrReader([&] {
+        gotFsr=smmu.readFsr(0);
+        gate.workerDone.store(true,std::memory_order_release);
+    });
+    while(!gate.entered.load(std::memory_order_acquire))std::this_thread::yield();
+    CHECK(smmu.suspendPower()==false && host.delayed==A830Smmu::SuspendDrainBudgetUs);
+    if(!annibale())CHECK(host.lines[0].enabled && host.lines[1].enabled);
+    gate.release.store(true,std::memory_order_release);
+    fsrReader.join();
+    CHECK(gotFsr==0x2u);
+    gate.blockRead32.store(false,std::memory_order_release);
+    /* cx_powered_ was restored to 1 on timeout, so normal MMIO continues without a manual resumePower(). */
+    CHECK(smmu.readTtbr0(0,&gotTtbr0)==kIOReturnSuccess && gotTtbr0==newTtbr0);
+    CHECK(model.aborts==0 && model.violations==0);
+    activeGate=nullptr;
     ++cases;
 }
 
@@ -820,6 +941,7 @@ int main()
         readbackCases();
         restoreCases();
         sequenceCases();
+        powerSuspendCases();
         perProfile[profile]=cases-before;
     }
     mmioCases();

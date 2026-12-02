@@ -187,7 +187,8 @@ static std::atomic<uint64_t> gTileDispatches,gTilePipelines;   // tile dispatche
 static std::atomic<uint64_t> gBigPassesEnded,gBigPassesWhole,gBigPassesEmpty,gBigPassTargetPixels,gBigPassScissorPixels;
 // Where the time goes on the CPU side of the bridge: pipeline, library and function creation (count, total and slowest, in microseconds), and the
 // last commits with what each held and how long the GPU took (commit to completion).
-static uint64_t nowUs() {return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000;}
+static uint64_t nowNs() {return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);}
+static uint64_t nowUs() {return nowNs()/1000;}
 struct Timed {std::atomic<uint64_t> count{0},total{0},slowest{0};
  void add(uint64_t began){const uint64_t took=nowUs()-began;count++;total+=took;uint64_t seen=slowest.load();while(took>seen && !slowest.compare_exchange_weak(seen,took)){}}};
 static Timed gTimePipeline,gTimeLibrary,gTimeFunction,gTimeEncodeToCommit,gTimeKernelGate;
@@ -1668,41 +1669,72 @@ extern "C" bool native_bridge_metal_purge_counts(uint64_t out[16]) {return gDevi
 // What a memory pressure event gives back: the surface imports held between frames, what the caller declared discardable (first,
 // so the blocks it empties go with the rest), then the runtime's parked objects and its spare and kept empty blocks (bridge patches
 // 0021 and 0034), as Metal's resource cache gives memory back. The bytes discarded.
+static uint64_t reclaimIdleTiledShadows(uint64_t nowNsVal,uint64_t maxIdleNs,uint64_t *pendingIdleOut=nullptr);
 extern "C" uint64_t native_bridge_metal_relieve_memory(void) {
  trimHeldImports(true);
+ const uint64_t reclaimedShadows=reclaimIdleTiledShadows(nowNs(),0);
  const uint64_t discarded=native_bridge_metal_purge(0,0);
  if(gDevice)gPressureEvents[2]+=nmb_device_release_kept_memory(gDevice);
+ if(reclaimedShadows && rotDiagOn())
+  kernelLine("tsh-reclaim pressure n=%llu",(unsigned long long)reclaimedShadows);
  return discarded;
 }
 // A wallpaper/gallery extension can keep its device alive long after the
 // view disappears; pressure events are rare while the backing pages are
-// wired. After a quiet period, drop only cached imports, parked objects and
-// empty/spare blocks from large *non-compositor* clients. Never discard a
-// nonvolatile texture owned by the caller, or force a GPU completion.
-static std::atomic<uint64_t> gIdleCacheActivity{0},gIdleCacheTrims{0},gIdleCacheBlocks{0};
+// wired. After a quiet period, drop cached imports, idle tiled shadows,
+// parked objects and empty/spare blocks (3s quiet / 5s shadow idle for
+// non-compositor clients; gentle 20s quiet / 15s shadow idle with 0 in-flight
+// CBs for the render server). Never discard a nonvolatile texture owned by
+// the caller, or force a GPU completion.
+static std::atomic<uint64_t> gIdleCacheActivity{0},gIdleCacheTrims{0},gIdleCacheBlocks{0},gTiledShadowReclaims{0};
 static std::atomic<bool> gIdleCacheArmed{false};
 static void noteIdleCacheActivity() {
  const uint64_t now=nowUs();uint64_t old=gIdleCacheActivity.load(std::memory_order_relaxed);
  while(now>old && !gIdleCacheActivity.compare_exchange_weak(old,now,std::memory_order_release,std::memory_order_relaxed)){}
 }
 static void armIdleCacheTrim() {
- if(isRenderServer() || !gDevice || gIdleCacheArmed.exchange(true,std::memory_order_acq_rel))return;
- dispatch_after(dispatch_time(DISPATCH_TIME_NOW,3000*NSEC_PER_MSEC),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+ if(!gDevice || gIdleCacheArmed.exchange(true,std::memory_order_acq_rel))return;
+ const bool rs=isRenderServer();
+ const uint64_t quietUs=rs?20000000ull:3000000ull;
+ const uint64_t shadowIdleNs=rs?15000000000ull:5000000000ull;
+ const int64_t delayMs=rs?20000:3000;
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,delayMs*NSEC_PER_MSEC),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
   @autoreleasepool {
    gIdleCacheArmed.store(false,std::memory_order_release);
    const uint64_t now=nowUs(),last=gIdleCacheActivity.load(std::memory_order_acquire);
    bool commandsPending;
    @synchronized(gInFlight){commandsPending=gInFlight.count>0;}
-   if(commandsPending || now<last || now-last<3000000u){armIdleCacheTrim();return;}
+   if(commandsPending || now<last || now-last<quietUs){armIdleCacheTrim();return;}
+   if(rs) {
+    (void)sweepHeldImports(false);
+    uint64_t pendingIdle=0;
+    const uint64_t reclaimed=reclaimIdleTiledShadows(nowNs(),shadowIdleNs,&pendingIdle);
+    bool stillIdle=false;
+    @synchronized(gInFlight){stillIdle=gInFlight.count==0;}
+    stillIdle=stillIdle && gIdleCacheActivity.load(std::memory_order_acquire)==last;
+    uint64_t blocks=0;
+    if(stillIdle)blocks=nmb_device_release_kept_memory(gDevice);
+    if(blocks || reclaimed) {
+     gIdleCacheTrims++;gIdleCacheBlocks+=blocks;
+     if(rotDiagOn())
+      kernelLine("idle-cache-trim blocks=%llu tsh=%llu",(unsigned long long)blocks,(unsigned long long)reclaimed);
+    }
+    if(pendingIdle)armIdleCacheTrim();
+    return;
+   }
+   uint64_t pendingIdle=0;
+   const uint64_t reclaimed=reclaimIdleTiledShadows(nowNs(),shadowIdleNs,&pendingIdle);
    uint64_t imports=0,mc[10]={};
    {std::lock_guard<std::mutex> guard(gSurfaceImportLock);imports=gImportCache.totalBytes;}
    const bool haveCounts=nmb_device_memory_counts(gDevice,mc);
    const bool large=imports>=(32ull<<20) || (haveCounts && (mc[2]>=(16ull<<20) || mc[0]+mc[3]+mc[4]>=(128ull<<20)));
-   if(!large)return;
-   trimHeldImports(true);
-   const uint64_t blocks=nmb_device_release_kept_memory(gDevice);
-   gIdleCacheTrims++;gIdleCacheBlocks+=blocks;
-   kernelLine("idle-cache-trim blocks=%llu imports=%lluM",(unsigned long long)blocks,(unsigned long long)(imports>>20));
+   if(large || reclaimed) {
+    if(large)trimHeldImports(true);
+    const uint64_t blocks=nmb_device_release_kept_memory(gDevice);
+    gIdleCacheTrims++;gIdleCacheBlocks+=blocks;
+    kernelLine("idle-cache-trim blocks=%llu imports=%lluM tsh=%llu",(unsigned long long)blocks,(unsigned long long)(imports>>20),(unsigned long long)reclaimed);
+   }
+   if(pendingIdle)armIdleCacheTrim();
   }
  });
 }
@@ -2047,6 +2079,11 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
  return true;
 }
 static std::mutex gStandingSeedLock;
+// Strict lock order: gTiledShadowListLock -> NBTexture::_fullHandleLock.
+// NmbTexture handles are always released outside both locks; -[NBTexture dealloc]
+// unregisters under gTiledShadowListLock before tearing down ivars or handles.
+static std::mutex gTiledShadowListLock;
+static std::vector<void *> gTiledShadowTextures;
 static bool dvmBlockFormat(MTLPixelFormat format, NSUInteger &bytes, NSUInteger &width, NSUInteger &height);
 static std::optional<TextureTransferLayout> hostTransfer(MTLPixelFormat format, MTLSize size, NSUInteger row,
                                                         const NSUInteger *image) {
@@ -2058,16 +2095,18 @@ static std::optional<TextureTransferLayout> hostTransfer(MTLPixelFormat format, 
 }
 @implementation NBTexture {
  uint8_t _purgeCounted;   // as NBBuffer's
- std::atomic<uint32_t> _gpuHolds;   // command buffers that name the texture and have not completed (purgeHold: pairs)
- std::mutex _fullHandleLock;
  NmbTexture *_fullHandle;   // lazily created 4x fallback handle if a capped memoryless texture joins an uncapped pass
  NmbTexture *_privateSingleHandle; // lazily created 1x Private handle for rotated resolve targets (avoids rotated-color/unrotated-depth mismatch)
- NmbTexture *_tiledShadowHandle;   // lazily created Private TILED+UBWC shadow for unrotated render-server scanout IOSurfaces
  NmbTextureDescriptor _requestedDescriptor;
 @public
+ std::atomic<uint32_t> _gpuHolds;   // command buffers that name the texture and have not completed (purgeHold: pairs)
+ std::mutex _fullHandleLock;
+ NmbTexture *_tiledShadowHandle;   // lazily created Private TILED+UBWC shadow for unrotated large RenderTarget IOSurfaces
  std::atomic<uint64_t> _standingState;   // (1ull << 32) | last verified IOSurface seed, or 0 when unverified
+ std::atomic<uint64_t> _tiledShadowLastUseNs;   // CLOCK_UPTIME_RAW ns when _tiledShadowHandle was last used/completed
+ std::atomic<bool> _tiledShadowRegistered;      // present in gTiledShadowTextures
  bool _externalStanding;   // rotated framebufferOnly IOSurface texture opted into seed-verified shadow standing
- bool _tiledShadowEligible; // unrotated render-server framebufferOnly scanout IOSurface using TILED+UBWC Private shadow
+ bool _tiledShadowEligible; // unrotated large RenderTarget IOSurface using TILED+UBWC Private shadow
 }
 - (void)configureCappedMsaa:(const NmbTextureDescriptor &)requested {
  _msaaCapped=YES;
@@ -2105,23 +2144,36 @@ static std::optional<TextureTransferLayout> hostTransfer(MTLPixelFormat format, 
 }
 - (NmbTexture *)tiledShadowHandle {
  if(!_tiledShadowEligible)return nullptr;
- std::lock_guard<std::mutex> guard(_fullHandleLock);
- if(!_tiledShadowHandle) {
-  NmbTextureDescriptor d=_descriptor;
-  d.options=(d.options&~MTLResourceStorageModeMask)|MTLResourceStorageModePrivate;
-  d.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
-  d.framebuffer_only=0;
-  d.is_drawable=0;
-  d.rotation=0;
-  _tiledShadowHandle=nmb_texture_new(gDevice,&d);
-  if(!_tiledShadowHandle)NBLOG(@"native-metal: tiled scanout shadow (%llux%llu fmt %llu) refused: %@",
-                               (unsigned long long)d.width,(unsigned long long)d.height,
-                               (unsigned long long)d.format,lastError());
+ NmbTexture *sh=nullptr;
+ {
+  std::lock_guard<std::mutex> guard(_fullHandleLock);
+  if(!_tiledShadowHandle) {
+   NmbTextureDescriptor d=_descriptor;
+   d.options=(d.options&~MTLResourceStorageModeMask)|MTLResourceStorageModePrivate;
+   d.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
+   d.framebuffer_only=0;
+   d.is_drawable=0;
+   d.rotation=0;
+   _tiledShadowHandle=nmb_texture_new(gDevice,&d);
+   if(!_tiledShadowHandle)NBLOG(@"native-metal: tiled scanout shadow (%llux%llu fmt %llu) refused: %@",
+                                (unsigned long long)d.width,(unsigned long long)d.height,
+                                (unsigned long long)d.format,lastError());
+  }
+  sh=_tiledShadowHandle;
+  if(sh)_tiledShadowLastUseNs.store(nowNs(),std::memory_order_release);
  }
- return _tiledShadowHandle;
+ if(sh && !_tiledShadowRegistered.load(std::memory_order_acquire)) {
+  std::lock_guard<std::mutex> regGuard(gTiledShadowListLock);
+  if(!_tiledShadowRegistered.load(std::memory_order_relaxed)) {
+   gTiledShadowTextures.push_back((__bridge void *)self);
+   _tiledShadowRegistered.store(true,std::memory_order_release);
+  }
+ }
+ return sh;
 }
 - (BOOL)purgeHold:(BOOL)hold {
  if(hold){_gpuHolds.fetch_add(1);return nmb_texture_hold(_handle);}
+ if(_tiledShadowEligible)_tiledShadowLastUseNs.store(nowNs(),std::memory_order_release);
  _gpuHolds.fetch_sub(1);nmb_texture_unhold(_handle);return NO;
 }
 // Metal's resource SPI isComplete: no GPU work that names the texture is outstanding. AppleMetalGLRenderer's
@@ -2140,6 +2192,12 @@ static std::optional<TextureTransferLayout> hostTransfer(MTLPixelFormat format, 
 }
 - (void)dealloc {
  DetailSpan timing(5,(uintptr_t)_handle);
+ if(_tiledShadowEligible) {
+  std::lock_guard<std::mutex> regGuard(gTiledShadowListLock);
+  auto it=std::find(gTiledShadowTextures.begin(),gTiledShadowTextures.end(),(__bridge void *)self);
+  if(it!=gTiledShadowTextures.end())gTiledShadowTextures.erase(it);
+  _tiledShadowRegistered.store(false,std::memory_order_release);
+ }
  if(_purgeCounted)countPurgeable(_purgeCounted,0,nmb_texture_allocated_size(_handle));
  if(_fullHandle)nmb_texture_release(_fullHandle);
  if(_privateSingleHandle)nmb_texture_release(_privateSingleHandle);
@@ -2248,6 +2306,53 @@ NB_RESOURCE_SPI
  [self getBytes:bytes bytesPerRow:row imagePitch:nullptr fromRegion:r mipmapLevel:level slice:0];
 }
 @end
+// Reclaim idle Private TILED+UBWC shadows whose owning NBTexture has no in-flight GPU/CB holds
+// (_gpuHolds == 0, which also implies it is not in any CB's _dirtyTiledShadows).
+// Lock order: gTiledShadowListLock -> NBTexture::_fullHandleLock; NmbTexture release is outside both locks.
+static uint64_t reclaimIdleTiledShadows(uint64_t nowNsVal,uint64_t maxIdleNs,uint64_t *pendingIdleOut) {
+ std::vector<NmbTexture *> toRelease;
+ uint64_t pendingIdle=0;
+ {
+  std::lock_guard<std::mutex> regGuard(gTiledShadowListLock);
+  size_t writeIdx=0;
+  for(size_t i=0;i<gTiledShadowTextures.size();++i) {
+   void *ptr=gTiledShadowTextures[i];
+   __unsafe_unretained NBTexture *tex=(__bridge NBTexture *)ptr;
+   bool keep=true;
+   if(tex->_gpuHolds.load(std::memory_order_acquire)==0) {
+    const uint64_t lastUse=tex->_tiledShadowLastUseNs.load(std::memory_order_acquire);
+    const bool expired=(maxIdleNs==0) || (nowNsVal>=lastUse && (nowNsVal-lastUse)>=maxIdleNs);
+    if(expired) {
+     std::lock_guard<std::mutex> handleGuard(tex->_fullHandleLock);
+     if(tex->_gpuHolds.load(std::memory_order_acquire)==0) {
+      const uint64_t lastUseLocked=tex->_tiledShadowLastUseNs.load(std::memory_order_acquire);
+      const bool stillExpired=(maxIdleNs==0) || (nowNsVal>=lastUseLocked && (nowNsVal-lastUseLocked)>=maxIdleNs);
+      if(stillExpired) {
+       if(tex->_tiledShadowHandle) {
+        toRelease.push_back(tex->_tiledShadowHandle);
+        tex->_tiledShadowHandle=nullptr;
+       }
+       tex->_standingState.store(0,std::memory_order_release);
+       tex->_tiledShadowRegistered.store(false,std::memory_order_release);
+       keep=false;
+      } else {
+       ++pendingIdle;
+      }
+     }
+    } else {
+     ++pendingIdle;
+    }
+   }
+   if(keep)gTiledShadowTextures[writeIdx++]=ptr;
+  }
+  gTiledShadowTextures.resize(writeIdx);
+ }
+ for(NmbTexture *h:toRelease)nmb_texture_release(h);
+ const uint64_t reclaimed=(uint64_t)toRelease.size();
+ if(reclaimed)gTiledShadowReclaims.fetch_add(reclaimed,std::memory_order_relaxed);
+ if(pendingIdleOut)*pendingIdleOut=pendingIdle;
+ return reclaimed;
+}
 // A command can use many independent imports/views of one IOSurface. Their
 // owners keep the mapping live through this phase. Maintain each exact CPU
 // range once; no address identity or decision is carried into another phase
@@ -4216,6 +4321,9 @@ static uint64_t encodeCommandOf(id object) {
  NmbTexture *texHandle=texture?[(NBTexture *)texture handle]:nullptr;
  if(texture) {
   NBTexture *nbTex=(NBTexture *)texture;
+  // Zero-copy shadow read redirect for both NBRenderEncoder (stages 1..5) and NBComputeEncoder
+  // (setTexture:atIndex:/setTextures:withRange:, stage 0; _tiledShadowEligible forbids ShaderWrite
+  // and shadow handle has ShaderRead, avoiding any compute-encoder flush stall).
   if(nbTex->_tiledShadowEligible && [_commandBuffer hasDirtyTiledShadow:nbTex]) {
    if(NmbTexture *sh=[nbTex tiledShadowHandle]){texHandle=sh;_commandBuffer->_tshShadowReads++;}
   }
@@ -4733,6 +4841,7 @@ static void glDepthRange(double &n,double &f) {
  NBTexture *target=(NBTexture *)texture;
  if(target)[self.commandBuffer own:target];
  if(target.surface){[self.commandBuffer.surfaces addObject:target];[self.commandBuffer.writtenSurfaces addObject:target];}
+ if(target && target->_tiledShadowEligible)target->_standingState.store(0,std::memory_order_release);
  NmbTexture *handle=target?target.handle:nullptr;
  ENCODE([self check:nmb_render_set_color_resolve_target(self.handle,handle,slice,depthPlane,level,(uint32_t)index) what:"setColorResolveTexture"]);
 }
@@ -5285,6 +5394,7 @@ static std::vector<uint32_t> nbFanLoopIndices(bool fan,const uint8_t *source,uns
      destinationOrigin:(MTLOrigin)dO {
  if(![self buffers:NB_OBJECTS(s) count:1] || ![self textures:NB_OBJECTS(d) count:1])return;
  if([(NBTexture *)d surface])[self.commandBuffer.writtenSurfaces addObject:d];
+ if(((NBTexture *)d)->_tiledShadowEligible)((NBTexture *)d)->_standingState.store(0,std::memory_order_release);
  if(gLogTextures && textureLogTurn()) {
   const NmbTextureDescriptor t=[(NBTexture *)d descriptor];
   GLOG(@"native-metal: texture-log %llu bufferToTexture size %lux%lu origin %lu,%lu level %lu slice %lu | rows %lu image %lu offset %lu "
@@ -6233,8 +6343,13 @@ static char kUserDictionaryKey;
    texSamples=texture.requestedSamples;
   }
   if(!actualPassSamples && texSamples)actualPassSamples=texSamples;
+  if(texture.parent && [(id)texture.parent isKindOfClass:[NBTexture class]] &&
+     ((NBTexture *)texture.parent)->_tiledShadowEligible && a.storeAction!=MTLStoreActionDontCare) {
+   ((NBTexture *)texture.parent)->_standingState.store(0,std::memory_order_release);
+  }
   out.texture=texHandle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
-  if(attachmentIndex<8 && !a.resolveTexture && texture->_tiledShadowEligible && a.level==0 && a.slice==0) {
+  if(attachmentIndex<8 && !a.resolveTexture && texture->_tiledShadowEligible && a.level==0 && a.slice==0 &&
+     (a.storeAction!=MTLStoreActionDontCare || [_dirtyTiledShadows containsObject:texture])) {
    NmbTexture *sh=[texture tiledShadowHandle];
    if(sh) {
     if(![_dirtyTiledShadows containsObject:texture]) {
@@ -6250,7 +6365,9 @@ static char kUserDictionaryKey;
      texture->_standingState.store(want,std::memory_order_release);
     }
     out.texture=sh;
-    [_dirtyTiledShadows addObject:texture];
+    if(a.storeAction!=MTLStoreActionDontCare)[_dirtyTiledShadows addObject:texture];
+   } else if(a.storeAction!=MTLStoreActionDontCare) {
+    texture->_standingState.store(0,std::memory_order_release);
    }
   }
   if(a.resolveTexture) {
@@ -6258,6 +6375,7 @@ static char kUserDictionaryKey;
    NBTexture *resolve=(NBTexture *)a.resolveTexture;
    [self own:resolve];if(resolve.surface){[_surfaces addObject:resolve];if(a.storeAction==MTLStoreActionMultisampleResolve || a.storeAction==MTLStoreActionStoreAndMultisampleResolve)[_writtenSurfaces addObject:resolve];nbVerifyStanding(resolve);}
    const bool resolves=a.storeAction==MTLStoreActionMultisampleResolve || a.storeAction==MTLStoreActionStoreAndMultisampleResolve;
+   bool resolveUsesTiledShadow=false;
    if(directSingleResolve) {
     if(resolves) {
      const uint64_t width=std::max<uint64_t>(1,texture.width>>a.level),height=std::max<uint64_t>(1,texture.height>>a.level);
@@ -6268,7 +6386,22 @@ static char kUserDictionaryKey;
                                rWidth==width && rHeight==height;
      if(directTargetOk) {
       // The source is discarded and unrotated relative to the pass, so draw into the final attachment directly.
-      out.texture=resolve.handle;out.level=a.resolveLevel;out.slice=a.resolveSlice;out.depth_plane=a.resolveDepthPlane;
+      // When resolve is an eligible unrotated large RenderTarget IOSurface, draw into its TILED+UBWC shadow
+      // (a.loadAction != Load, so no pre-copy is needed) and flush to the linear IOSurface on commit.
+      NmbTexture *targetHandle=resolve.handle;
+      if(attachmentIndex<8 && resolve->_tiledShadowEligible && a.resolveLevel==0 && a.resolveSlice==0) {
+       if(NmbTexture *sh=[resolve tiledShadowHandle]) {
+        if(![_dirtyTiledShadows containsObject:resolve]) {
+         std::lock_guard<std::mutex> guard(gStandingSeedLock);
+         const uint32_t seed=resolve.surface?IOSurfaceGetSeed(resolve.surface):0u;
+         resolve->_standingState.store((1ull<<32)|seed,std::memory_order_release);
+        }
+        targetHandle=sh;
+        [_dirtyTiledShadows addObject:resolve];
+        resolveUsesTiledShadow=true;
+       }
+      }
+      out.texture=targetHandle;out.level=a.resolveLevel;out.slice=a.resolveSlice;out.depth_plane=a.resolveDepthPlane;
      } else {
       // Load/StoreAndResolve or rotated resolve target: render into an unrotated 1x Private attachment and blit to resolve.
       NmbTexture *copySrc=texHandle;
@@ -6288,6 +6421,17 @@ static char kUserDictionaryKey;
     out.resolve_texture=resolve.handle;out.resolve_level=a.resolveLevel;
     out.resolve_slice=a.resolveSlice;out.resolve_depth_plane=a.resolveDepthPlane;
    }
+   if(resolves && resolve->_tiledShadowEligible && !resolveUsesTiledShadow) {
+    if([_dirtyTiledShadows containsObject:resolve]) {
+     if(NmbTexture *sh=[resolve tiledShadowHandle]) {
+      preShadowCopies.push_back({sh,resolve.handle,0,0,0,0,{0,0,0},{0,0,0},
+                                 {resolve.descriptor.width,resolve.descriptor.height,1}});
+      _tshFlushes++;
+     }
+     [_dirtyTiledShadows removeObject:resolve];
+    }
+    resolve->_standingState.store(0,std::memory_order_release);
+   }
   }
   if(diagOn()) {
    TraceRec rec{};rec.type=16;rec.t0=nowUs();rec.t1=traceNumber;rec.t2=(uintptr_t)out.texture;rec.t3=(uintptr_t)out.resolve_texture;
@@ -6302,7 +6446,7 @@ static char kUserDictionaryKey;
      self.wallpaperOutput=written;
    };
    if(out.store==MTLStoreActionStore || out.store==MTLStoreActionStoreAndMultisampleResolve)
-    output(out.texture==texHandle?texture:(NBTexture *)a.resolveTexture);
+    output(a.resolveTexture && out.texture!=texHandle?(NBTexture *)a.resolveTexture:texture);
    if(out.resolve_texture || resolveCopies.size()>copiesBefore)output((NBTexture *)a.resolveTexture);
   }
   return true;
@@ -6554,8 +6698,9 @@ static char kUserDictionaryKey;
   const uint64_t c2d=tDone>=self.committedUs?(tDone-self.committedUs):0;
   const uint64_t enc=self.committedUs>=createdUs?(self.committedUs-createdUs):0;
   if(rotSnapN>0 || c2d>=8000) {
-   kernelLine("rcb#%u p%u d%u c%u b%u e%u c2d%u kg%u/%u/%d",self.commitIndex,encodedWork.passes,encodedWork.draws,
-              encodedWork.dispatches,encodedWork.blits,(unsigned)enc,(unsigned)c2d,rotKGatePubUs,rotKGatePendUs,rotKGateDeclined?1:0);
+   kernelLine("rcb#%u p%u d%u c%u b%u e%u c2d%u kg%u/%u/%d tf%u tp%u tr%u",self.commitIndex,encodedWork.passes,encodedWork.draws,
+              encodedWork.dispatches,encodedWork.blits,(unsigned)enc,(unsigned)c2d,rotKGatePubUs,rotKGatePendUs,rotKGateDeclined?1:0,
+              _tshFlushes,_tshPreCopies,_tshShadowReads);
    for(unsigned i=0;i<rotSnapN;i++) {
     const uint32_t sdPost=IOSurfaceGetSeed(rotSnaps[i].s);
     kernelLine("rsf#%u id=%u %ux%u f=%08x sd=%u>%u",self.commitIndex,rotSnaps[i].id,rotSnaps[i].w,rotSnaps[i].h,
@@ -8300,6 +8445,19 @@ static uint64_t sandboxSafePhysicalMemory() {
  if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
  return (id<MTLTexture>)texture;
 }
+static bool tiledScanoutDisabled() {static const bool off=getenv("NATIVE_METAL_NO_TILED_SCANOUT")!=nullptr;return off;}
+static bool isTiledShadowEligible(const NmbTextureDescriptor &d,NSUInteger plane) {
+ if(tiledScanoutDisabled())return false;
+ if(d.rotation!=0 || plane!=0)return false;
+ if(d.type!=MTLTextureType2D || d.samples!=1 || d.levels!=1 || d.array_length!=1)return false;
+ if(d.height==0 || d.width>(UINT64_MAX/d.height) || d.width*d.height<2000000ull)return false;
+ if((d.usage&MTLTextureUsageRenderTarget)==0)return false;
+ if((d.usage&(MTLTextureUsageShaderWrite|MTLTextureUsagePixelFormatView))!=0)return false;
+ if(d.format!=MTLPixelFormatBGRA8Unorm && d.format!=MTLPixelFormatBGRA8Unorm_sRGB &&
+    d.format!=MTLPixelFormatRGBA8Unorm && d.format!=MTLPixelFormatRGBA8Unorm_sRGB &&
+    d.format!=MTLPixelFormatBGR10A2Unorm)return false;
+ return !isYCbCrDestWrapper(d,plane);
+}
 // The surface's pages are the texels: its mapping in this process is imported without a copy (pinned by the kernel, mapped into the GPU's
 // 4 KiB context by Turnip), so every process that imports the surface renders and samples the same memory.
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane {
@@ -8340,18 +8498,7 @@ static uint64_t sandboxSafePhysicalMemory() {
   nmb_texture_enable_external_standing(texture.handle);
   texture->_externalStanding=true;
   texture->_standingState.store((1ull<<32)|IOSurfaceGetSeed(surface),std::memory_order_release);
- } else if(isRenderServer() && !getenv("NATIVE_METAL_NO_TILED_SCANOUT") &&
-           texture.descriptor.rotation==0 && plane==0 &&
-           texture.descriptor.type==MTLTextureType2D && texture.descriptor.samples==1 &&
-           texture.descriptor.levels==1 && texture.descriptor.array_length==1 &&
-           texture.descriptor.width*texture.descriptor.height>=2000000ull &&
-           (texture.descriptor.usage&MTLTextureUsageRenderTarget)!=0 &&
-           (texture.descriptor.usage&(MTLTextureUsageShaderWrite|MTLTextureUsagePixelFormatView))==0 &&
-           (texture.descriptor.framebuffer_only || (texture.descriptor.usage&MTLTextureUsageShaderRead)==0) &&
-           (texture.descriptor.format==MTLPixelFormatBGRA8Unorm || texture.descriptor.format==MTLPixelFormatBGRA8Unorm_sRGB ||
-            texture.descriptor.format==MTLPixelFormatRGBA8Unorm || texture.descriptor.format==MTLPixelFormatRGBA8Unorm_sRGB ||
-            texture.descriptor.format==MTLPixelFormatBGR10A2Unorm) &&
-           !isYCbCrDestWrapper(texture.descriptor,plane)) {
+ } else if(isTiledShadowEligible(texture.descriptor,plane)) {
   texture->_tiledShadowEligible=true;
   texture->_standingState.store(0,std::memory_order_release);
   static std::atomic<uint32_t> tshCount{0};
@@ -8361,7 +8508,8 @@ static uint64_t sandboxSafePhysicalMemory() {
               (unsigned long long)texture.descriptor.width,(unsigned long long)texture.descriptor.height,
               (unsigned long long)texture.descriptor.format,(unsigned long long)texture.descriptor.usage,
               (unsigned long long)texture.descriptor.framebuffer_only);
- } else if(rotDiagOn() && isRenderServer() && texture.descriptor.rotation==0 && plane==0 &&
+ } else if(rotDiagOn() && texture.descriptor.rotation==0 && plane==0 &&
+           texture.descriptor.height!=0 && texture.descriptor.width<=(UINT64_MAX/texture.descriptor.height) &&
            texture.descriptor.width*texture.descriptor.height>=2000000ull &&
            (texture.descriptor.usage&MTLTextureUsageRenderTarget)!=0) {
   static std::atomic<uint32_t> tshSkip{0};
@@ -9616,7 +9764,7 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
   }
   row("IMT sweep n%llu %llums max%lluus visit%llu stale%llu",(ull)gTimeImportSweep.count.load(),
       ms(gTimeImportSweep.total.load()),(ull)gTimeImportSweep.slowest.load(),(ull)gImportSweepVisits.load(),(ull)gImportSweepStale.load());
-  row("IMT idle n%llu blocks%llu",(ull)gIdleCacheTrims.load(),(ull)gIdleCacheBlocks.load());
+  row("IMT idle n%llu blocks%llu tsh%llu",(ull)gIdleCacheTrims.load(),(ull)gIdleCacheBlocks.load(),(ull)gTiledShadowReclaims.load());
   // Two-plane YCbCr surface textures (video frames; bridge patch 0035): made over their planes alone and made with a converted
   // image, images made later at a slot binding that could not read the planes in place, textures another call made whole, the
   // converted images alive and their MiB; then why a texture kept its image: the device, the layout, a swizzle, the planes'
@@ -10168,11 +10316,21 @@ static void nbComputeMemoryBarrierResources(NBEncoder *encoder,const id<MTLResou
  for(NSUInteger k=0;k<n;k++) {
   id r=rs[k];
   if(!r)continue;
-  if([r isKindOfClass:[NBBuffer class]]){kinds.push_back(0);handles.push_back(((NBBuffer *)r).handle);}
-  else if([r isKindOfClass:[NBTexture class]]){kinds.push_back(1);handles.push_back(((NBTexture *)r).handle);}
-  else if([r isKindOfClass:[NBIcb class]]){kinds.push_back(2);handles.push_back(((NBIcb *)r).handle);}
-  else continue;
-  [encoder.commandBuffer own:r];
+  if([r isKindOfClass:[NBBuffer class]]) {
+   [encoder.commandBuffer own:r];
+   kinds.push_back(0);handles.push_back(((NBBuffer *)r).handle);
+  } else if([r isKindOfClass:[NBTexture class]]) {
+   [encoder.commandBuffer own:r];
+   NBTexture *nbTex=(NBTexture *)r;
+   NmbTexture *h=nbTex.handle;
+   if(nbTex->_tiledShadowEligible && [encoder.commandBuffer hasDirtyTiledShadow:nbTex]) {
+    if(NmbTexture *sh=[nbTex tiledShadowHandle])h=sh;
+   }
+   kinds.push_back(1);handles.push_back(h);
+  } else if([r isKindOfClass:[NBIcb class]]) {
+   [encoder.commandBuffer own:r];
+   kinds.push_back(2);handles.push_back(((NBIcb *)r).handle);
+  } else continue;
   [held addObject:r];
  }
  if(kinds.empty())return;
@@ -10191,11 +10349,21 @@ static void nbRenderMemoryBarrierResources(NBEncoder *encoder,const id<MTLResour
  for(NSUInteger k=0;k<n;k++) {
   id r=rs[k];
   if(!r)continue;
-  if([r isKindOfClass:[NBBuffer class]]){kinds.push_back(0);handles.push_back(((NBBuffer *)r).handle);}
-  else if([r isKindOfClass:[NBTexture class]]){kinds.push_back(1);handles.push_back(((NBTexture *)r).handle);}
-  else if([r isKindOfClass:[NBIcb class]]){kinds.push_back(2);handles.push_back(((NBIcb *)r).handle);}
-  else continue;
-  [encoder.commandBuffer own:r];
+  if([r isKindOfClass:[NBBuffer class]]) {
+   [encoder.commandBuffer own:r];
+   kinds.push_back(0);handles.push_back(((NBBuffer *)r).handle);
+  } else if([r isKindOfClass:[NBTexture class]]) {
+   [encoder.commandBuffer own:r];
+   NBTexture *nbTex=(NBTexture *)r;
+   NmbTexture *h=nbTex.handle;
+   if(nbTex->_tiledShadowEligible && [encoder.commandBuffer hasDirtyTiledShadow:nbTex]) {
+    if(NmbTexture *sh=[nbTex tiledShadowHandle])h=sh;
+   }
+   kinds.push_back(1);handles.push_back(h);
+  } else if([r isKindOfClass:[NBIcb class]]) {
+   [encoder.commandBuffer own:r];
+   kinds.push_back(2);handles.push_back(((NBIcb *)r).handle);
+  } else continue;
   [held addObject:r];
  }
  if(kinds.empty())return;

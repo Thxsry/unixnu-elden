@@ -2296,8 +2296,11 @@ IOReturn opCxPowerOn(void *)
 IOReturn opCxPowerOff(void *,uint32_t *warnings)
 {
     TraceScope scope("cxPowerOff");
-    /* Gate concurrent VM TLB MMIOs and mask SMMU CB0/CB2 SPIs (710/712) before cutting GPU_CX clocks/GDSC. */
-    g830.smmu.suspendPower();
+    /* Gate concurrent SMMU MMIOs and mask SMMU CB0/CB2 SPIs (710/712) before cutting GPU_CX clocks/GDSC. */
+    if(!g830.smmu.suspendPower()) {
+        if(warnings)*warnings=0;
+        return scope.end(kIOReturnTimeout);
+    }
     g830.power={};
     const Sm8750GpuPowerStatus status=Sm8750GpuPowerOff(&g830.power_io,&g830.power);
     if(warnings)*warnings=g830.power.warnings;

@@ -719,9 +719,12 @@ IOReturn AGXDeviceUserClient::mount(bool kernel)
         if(g.info)box->core.attachDeviceInfo(g.info);
         box->core.attachStatus(&box->status);
         box->core.setRenderServer(render_server);
-        if(terms.reserve)
+        if(terms.reserve) {
+            const size_t share=NativeAdrenoMemory::poolBytes()/NativeAdrenoPoolRenderShare;
+            const size_t cap=size_t(256u)<<20;
             (void)box->core.setReserve(NativeAdrenoVmRenderReserveObjects,NativeAdrenoVmRenderReserveSpans,
-                NativeAdrenoMemory::poolBytes()/NativeAdrenoPoolRenderShare);
+                share<cap?share:cap);
+        }
         status=kernel?box->core.setScope(0,0,0):
             box->core.setScope(slot*NativeAdrenoAbiMaxQueues,g.windows[slot].start,g.windows[slot].bytes);
         if(status) {

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
-// Unit tests for Track B2 userspace Metal policies:
+// Unit tests for Track B2 & Track 2A userspace Metal policies:
 // 1. NATIVE_METAL_LARGE_MSAA_CAP parsing and giant memoryless 4x MSAA pass qualification
 // 2. KMD SubmitSurface waitUntilScheduled pipelining vs synchronous fallback gating
+// 3. Unrotated large RenderTarget IOSurface TILED+UBWC shadow eligibility, compute/render
+//    zero-copy read redirect, standingState invalidation, and idle/pressure reclamation
 #include "SurfaceSyncPolicy.h"
 #include <cassert>
 #include <cstdint>
@@ -115,6 +117,138 @@ bool canPipelineWaitUntilScheduled(bool renderServer,
     }
     return true;
 }
+
+// Track 2A: TILED+UBWC Private shadow eligibility for unrotated large RenderTarget IOSurfaces
+// (mirrors isTiledShadowEligible in NativeBridgeMetalFrontend.mm).
+constexpr uint64_t kUsageShaderRead = 0x1ull;
+constexpr uint64_t kUsageShaderWrite = 0x2ull;
+constexpr uint64_t kUsageRenderTarget = 0x4ull;
+constexpr uint64_t kUsagePixelFormatView = 0x10ull;
+constexpr uint64_t kFmtRGBA8Unorm = 70ull;
+constexpr uint64_t kFmtRGBA8Unorm_sRGB = 71ull;
+constexpr uint64_t kFmtBGRA8Unorm = 80ull;
+constexpr uint64_t kFmtBGRA8Unorm_sRGB = 81ull;
+constexpr uint64_t kFmtBGR10A2Unorm = 94ull;
+constexpr uint64_t kFmtRGBA16Float = 115ull;
+constexpr uint64_t kFmtYCbCr420 = 500ull;
+
+struct ShadowSurfaceDesc {
+    uint64_t type;
+    uint64_t format;
+    uint64_t width;
+    uint64_t height;
+    uint64_t levels;
+    uint64_t samples;
+    uint64_t arrayLength;
+    uint64_t usage;
+    uint64_t rotation;
+    uint64_t framebufferOnly;
+    uint64_t plane;
+};
+
+bool isYCbCrDestWrapper(const ShadowSurfaceDesc &d) {
+    return d.format == kFmtYCbCr420 && d.plane == 0 && d.framebufferOnly != 0 &&
+           (d.usage & kUsageRenderTarget) != 0;
+}
+
+bool isTiledShadowEligible(const ShadowSurfaceDesc &d, bool noTiledScanout) {
+    if (noTiledScanout) return false;
+    if (d.rotation != 0 || d.plane != 0) return false;
+    if (d.type != 2 || d.samples != 1 || d.levels != 1 || d.arrayLength != 1) return false;
+    if (d.height == 0 || d.width > (UINT64_MAX / d.height) || d.width * d.height < 2000000ull) return false;
+    if ((d.usage & kUsageRenderTarget) == 0) return false;
+    if ((d.usage & (kUsageShaderWrite | kUsagePixelFormatView)) != 0) return false;
+    if (d.format != kFmtBGRA8Unorm && d.format != kFmtBGRA8Unorm_sRGB &&
+        d.format != kFmtRGBA8Unorm && d.format != kFmtRGBA8Unorm_sRGB &&
+        d.format != kFmtBGR10A2Unorm) return false;
+    return !isYCbCrDestWrapper(d);
+}
+
+enum class ReclaimDecision { ActivePinned, KeepNotExpired, Reclaim };
+
+ReclaimDecision evalShadowReclaim(uint32_t gpuHolds, uint64_t lastUseNs, uint64_t nowNs, uint64_t maxIdleNs) {
+    if (gpuHolds != 0) return ReclaimDecision::ActivePinned;
+    if (maxIdleNs == 0) return ReclaimDecision::Reclaim;
+    if (nowNs >= lastUseNs && (nowNs - lastUseNs) >= maxIdleNs) return ReclaimDecision::Reclaim;
+    return ReclaimDecision::KeepNotExpired;
+}
+
+struct IdleTrimConfig {
+    uint64_t quietUs;
+    uint64_t shadowIdleNs;
+};
+
+constexpr IdleTrimConfig idleTrimConfig(bool renderServer) {
+    return renderServer ? IdleTrimConfig{20000000ull, 15000000000ull}
+                        : IdleTrimConfig{3000000ull, 5000000000ull};
+}
+
+// Lightweight state machine mirroring CB tiled shadow redirect, resolve, blit invalidation, and reclaim.
+struct SimShadowTex {
+    bool eligible = false;
+    bool hasShadow = false;
+    uint32_t gpuHolds = 0;
+    uint32_t seed = 0;
+    uint64_t standingState = 0;
+    uint64_t lastUseNs = 0;
+};
+
+struct SimCbShadowState {
+    bool dirty = false;
+    uint32_t flushes = 0;
+    uint32_t preCopies = 0;
+    uint32_t shadowReads = 0;
+
+    void renderDirect(SimShadowTex &t, Load load, Store store, uint64_t nowNs) {
+        if (!t.eligible || (store == Store::DontCare && !dirty)) return;
+        t.hasShadow = true;
+        t.lastUseNs = nowNs;
+        if (!dirty) {
+            const uint64_t want = (1ull << 32) | t.seed;
+            if (t.standingState != want && load == Load::Load) preCopies++;
+            t.standingState = want;
+        }
+        if (store != Store::DontCare) dirty = true;
+    }
+
+    void renderResolve(SimShadowTex &resolve, bool directSingleResolve, bool directTargetOk,
+                       bool resolves, uint64_t nowNs) {
+        if (!resolves || !resolve.eligible) return;
+        if (directSingleResolve && directTargetOk) {
+            resolve.hasShadow = true;
+            resolve.lastUseNs = nowNs;
+            if (!dirty) resolve.standingState = (1ull << 32) | resolve.seed;
+            dirty = true;
+            return;
+        }
+        if (dirty) {
+            flushes++;
+            dirty = false;
+        }
+        resolve.standingState = 0;
+    }
+
+    bool bindForShaderOrComputeRead(SimShadowTex &t, uint64_t nowNs) {
+        if (t.eligible && dirty && t.hasShadow) {
+            t.lastUseNs = nowNs;
+            shadowReads++;
+            return true; // bound shadow zero-copy without flushing
+        }
+        return false;
+    }
+
+    void beginBlitEncoder(SimShadowTex &t, uint64_t nowNs) {
+        if (dirty) {
+            t.lastUseNs = nowNs;
+            flushes++;
+            dirty = false;
+        }
+    }
+
+    void blitCopyFromBufferToTexture(SimShadowTex &dst) {
+        if (dst.eligible) dst.standingState = 0;
+    }
+};
 
 } // namespace
 
@@ -232,6 +366,113 @@ int main() {
         assert(!win2.isHeavy(651000));
     }
 
-    std::puts("PASS: Track B2 large MSAA cap, heavySurfaceProducer, and KMD SubmitSurface waitUntilScheduled policies");
+    // 6. Track 2A: TILED+UBWC shadow eligibility (backboardd + MercuryPosterExtens + rotation safety)
+    {
+        // backboardd unrotated 1904x3040 BGRA8 scanout (u=5, fb=1)
+        const ShadowSurfaceDesc bbScanout = {2, kFmtBGRA8Unorm, 1904, 3040, 1, 1, 1,
+                                             kUsageRenderTarget | kUsageShaderRead, 0, 1, 0};
+        assert(isTiledShadowEligible(bbScanout, false));
+        assert(!isTiledShadowEligible(bbScanout, true)); // NATIVE_METAL_NO_TILED_SCANOUT disables
+
+        // MercuryPosterExtens unrotated 1904x3040 BGRA8 / BGRA8_sRGB (both fb=0 and fb=1, u=4 and u=5)
+        ShadowSurfaceDesc mercuryFb0 = bbScanout;
+        mercuryFb0.framebufferOnly = 0;
+        assert(isTiledShadowEligible(mercuryFb0, false));
+        mercuryFb0.format = kFmtBGRA8Unorm_sRGB;
+        assert(isTiledShadowEligible(mercuryFb0, false));
+        mercuryFb0.usage = kUsageRenderTarget;
+        assert(isTiledShadowEligible(mercuryFb0, false));
+        mercuryFb0.format = kFmtRGBA8Unorm;
+        assert(isTiledShadowEligible(mercuryFb0, false));
+        mercuryFb0.format = kFmtRGBA8Unorm_sRGB;
+        assert(isTiledShadowEligible(mercuryFb0, false));
+        mercuryFb0.format = kFmtBGR10A2Unorm;
+        assert(isTiledShadowEligible(mercuryFb0, false));
+
+        // CRITICAL: rotation != 0 MUST stay strictly on metal2vulkan's _externalStanding (prevents Landscape clock clip)
+        for (uint64_t rot : {1ull, 2ull, 3ull, 4ull}) {
+            ShadowSurfaceDesc rotated = bbScanout;
+            rotated.rotation = rot;
+            assert(!isTiledShadowEligible(rotated, false));
+        }
+
+        // Disallowed usages, formats, sizes, geometry, overflow
+        ShadowSurfaceDesc bad = bbScanout;
+        bad.usage = kUsageRenderTarget | kUsageShaderRead | kUsageShaderWrite;
+        assert(!isTiledShadowEligible(bad, false)); // ShaderWrite forbidden (compute read-only invariant)
+        bad.usage = kUsageRenderTarget | kUsageShaderRead | kUsagePixelFormatView;
+        assert(!isTiledShadowEligible(bad, false)); // PixelFormatView forbidden
+        bad.usage = kUsageShaderRead;
+        assert(!isTiledShadowEligible(bad, false)); // Must have RenderTarget
+        bad = bbScanout; bad.format = kFmtYCbCr420;
+        assert(!isTiledShadowEligible(bad, false)); // YCbCr capture target excluded
+        bad = bbScanout; bad.format = kFmtRGBA16Float;
+        assert(!isTiledShadowEligible(bad, false)); // Unsupported format excluded
+        bad = bbScanout; bad.width = 238; bad.height = 380;
+        assert(!isTiledShadowEligible(bad, false)); // < 2 Mpx thumbnail excluded
+        bad = bbScanout; bad.width = UINT64_MAX; bad.height = 2;
+        assert(!isTiledShadowEligible(bad, false)); // overflow safe
+        bad = bbScanout; bad.plane = 1;
+        assert(!isTiledShadowEligible(bad, false));
+        bad = bbScanout; bad.samples = 4;
+        assert(!isTiledShadowEligible(bad, false));
+        bad = bbScanout; bad.levels = 2;
+        assert(!isTiledShadowEligible(bad, false));
+        bad = bbScanout; bad.arrayLength = 2;
+        assert(!isTiledShadowEligible(bad, false));
+        bad = bbScanout; bad.type = 3; // 2DArray
+        assert(!isTiledShadowEligible(bad, false));
+    }
+
+    // 7. Track 2A: Zero-copy compute/render shadow read redirect, resolve & blit invalidation
+    {
+        SimShadowTex tex{true, false, 1, 7u, 0, 0};
+        SimCbShadowState cb{};
+        // Direct render pass (LoadAction::Clear) -> no pre-copy, marks dirty & standingState
+        cb.renderDirect(tex, Load::Clear, Store::Store, 1000);
+        assert(tex.hasShadow && cb.dirty && cb.preCopies == 0 && cb.flushes == 0);
+        assert(tex.standingState == ((1ull << 32) | 7u));
+        // Compute encoder reads dirty shadow in same CB -> zero-copy redirect, ZERO flush!
+        assert(cb.bindForShaderOrComputeRead(tex, 1100));
+        assert(cb.shadowReads == 1 && cb.flushes == 0 && cb.dirty);
+        // Blit encoder forces flush before copy, and copyFromBuffer:toTexture: invalidates standingState
+        cb.beginBlitEncoder(tex, 1200);
+        assert(cb.flushes == 1 && !cb.dirty);
+        cb.blitCopyFromBufferToTexture(tex);
+        assert(tex.standingState == 0);
+        // Next LoadAction::Load render pass must pre-copy from linear IOSurface into shadow
+        cb.renderDirect(tex, Load::Load, Store::Store, 1300);
+        assert(cb.preCopies == 1 && cb.dirty);
+        // Non-direct MSAA resolve into dirty shadow pre-flushes and clears standingState
+        cb.renderResolve(tex, false, false, true, 1400);
+        assert(cb.flushes == 2 && !cb.dirty && tex.standingState == 0);
+        // MercuryPosterExtens directSingleResolve && directTargetOk draws directly into TILED+UBWC shadow
+        cb.renderResolve(tex, true, true, true, 1500);
+        assert(cb.dirty && tex.standingState == ((1ull << 32) | 7u) && cb.preCopies == 1);
+    }
+
+    // 8. Track 2A: Idle & pressure shadow reclamation + gentle backboardd idle trim config
+    {
+        constexpr auto rsCfg = idleTrimConfig(true);
+        constexpr auto appCfg = idleTrimConfig(false);
+        static_assert(rsCfg.quietUs == 20000000ull && rsCfg.shadowIdleNs == 15000000000ull);
+        static_assert(appCfg.quietUs == 3000000ull && appCfg.shadowIdleNs == 5000000000ull);
+
+        // Active GPU hold (in-flight CB or dirty shadow) -> NEVER reclaim, even at pressure maxIdleNs=0
+        assert(evalShadowReclaim(1u, 1000ull, 999999999999ull, 0ull) == ReclaimDecision::ActivePinned);
+        assert(evalShadowReclaim(2u, 1000ull, 999999999999ull, appCfg.shadowIdleNs) == ReclaimDecision::ActivePinned);
+        // Pressure (maxIdleNs == 0) with 0 holds -> reclaim immediately
+        assert(evalShadowReclaim(0u, 1000ull, 1000ull, 0ull) == ReclaimDecision::Reclaim);
+        assert(evalShadowReclaim(0u, 5000ull, 1000ull, 0ull) == ReclaimDecision::Reclaim);
+        // Non-render-server 5s idle threshold (clock skew / underflow safe)
+        assert(evalShadowReclaim(0u, 5000ull, 4000ull, appCfg.shadowIdleNs) == ReclaimDecision::KeepNotExpired);
+        assert(evalShadowReclaim(0u, 1000000000ull, 5999999999ull, appCfg.shadowIdleNs) == ReclaimDecision::KeepNotExpired);
+        assert(evalShadowReclaim(0u, 1000000000ull, 6000000000ull, appCfg.shadowIdleNs) == ReclaimDecision::Reclaim);
+        // Render server 15s idle threshold
+        assert(evalShadowReclaim(0u, 1000000000ull, 15999999999ull, rsCfg.shadowIdleNs) == ReclaimDecision::KeepNotExpired);
+        assert(evalShadowReclaim(0u, 1000000000ull, 16000000000ull, rsCfg.shadowIdleNs) == ReclaimDecision::Reclaim);
+    }
+
+    std::puts("PASS: Track B2 + Track 2A large MSAA cap, heavySurfaceProducer, KMD SubmitSurface, and TILED+UBWC shadow policies");
     return 0;
 }

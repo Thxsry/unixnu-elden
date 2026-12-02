@@ -248,12 +248,14 @@ IOReturn NativeAdrenoMemory::reservePoolBestEffort(unsigned bits,uint32_t mib,ui
     if(!outputWidth(bits))return kIOReturnBadArgument;
     if(!pool.descriptor) {
         if(!min_mib)min_mib=16;
-        /* Halved until a reservation succeeds (a fragmented boot may not have 512 MiB contiguous); none is not an error: every
-         * BO is then scattered and changes its own pages' attribute. */
-        for(uint32_t size=mib;size && size>=min_mib;size>>=1) {
+        /* Above 1024 MiB step down in 256 MiB increments (clamped to 1024 MiB so 1024 is never skipped), then halve until a
+         * reservation succeeds; none is not an error: every BO is then scattered and changes its own pages' attribute. */
+        for(uint32_t size=mib;size && size>=min_mib;) {
             const IOReturn status=reservePool(bits,(size_t)size<<20);
             native_adreno_pool_status=(uint32_t)status;
             if(status==kIOReturnSuccess)break;
+            if(size>1024u)size=size-256u>1024u?size-256u:1024u;
+            else size>>=1;
         }
     }
     if(!pool.descriptor)return kIOReturnSuccess;

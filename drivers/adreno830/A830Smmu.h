@@ -160,7 +160,8 @@ struct A830SmmuConfig {
 
 class A830Smmu final {
 public:
-    enum : unsigned {MaxBanks=8,MaxStreams=8,StormLimit=64,SyncSpin=10,SyncBudgetUs=10000,SyncBackoffMaxUs=1024};
+    enum : unsigned {MaxBanks=8,MaxStreams=8,StormLimit=64,SyncSpin=10,SyncBudgetUs=10000,SyncBackoffMaxUs=1024,
+                     SuspendDrainBudgetUs=15000};
     struct Bank {                     /* one context bank this driver owns; the interrupt context of contextIrq */
         A830Smmu *owner;
         uint32_t intid;
@@ -199,10 +200,26 @@ private:
     bool initialized_=false,surveyed_=false;
     bool annibale_=false;             /* adreno830_sm8750_quirks() when init() ran */
     bool bringup_lite_=false;         /* adreno830_bringup_lite() when init() ran (Annibale only) */
-    volatile uint32_t cx_powered_=1u; /* 0 while GPU_CX is collapsed: table_io_ skips MMIO and marks dirty_tlb_ */
-    volatile uint32_t mmio_refs_=0u;  /* in-flight table_io_ MMIO calls drained by suspendPower() */
+    volatile uint32_t cx_powered_=1u; /* 0 while GPU_CX is collapsed: MMIO accessors skip and table_io_ marks dirty_tlb_ */
+    mutable volatile uint32_t mmio_refs_=0u; /* in-flight SMMU MMIO calls drained by suspendPower() */
     volatile uint32_t dirty_tlb_=0u;  /* 1 if any VM TLB invalidation was skipped while !cx_powered_ */
     volatile uint32_t tlb_skips_=0u;  /* diagnostic counter of guarded TLB MMIO calls skipped during CX collapse */
+    /* Increment-then-check guard paired with suspendPower()'s store-then-load drain (sequentially consistent):
+     * guarantees no SMMU MMIO runs after suspendPower() returns true. */
+    struct MmioGuard {
+        const A830Smmu *smmu;
+        bool active;
+        explicit MmioGuard(const A830Smmu *s) : smmu(s), active(false) {
+            __atomic_fetch_add(&smmu->mmio_refs_,1u,__ATOMIC_SEQ_CST);
+            if(__atomic_load_n(&smmu->cx_powered_,__ATOMIC_SEQ_CST))active=true;
+            else __atomic_fetch_sub(&smmu->mmio_refs_,1u,__ATOMIC_SEQ_CST);
+        }
+        ~MmioGuard() {
+            if(active)__atomic_fetch_sub(&smmu->mmio_refs_,1u,__ATOMIC_SEQ_CST);
+        }
+        MmioGuard(const MmioGuard &)=delete;
+        MmioGuard &operator=(const MmioGuard &)=delete;
+    };
     int read32(uint32_t offset,uint32_t *value) const;
     int write32(uint32_t offset,uint32_t value) const;
     int barrier() const;
@@ -316,11 +333,12 @@ public:
     uint32_t storms() const {return storms_;}
     /* Slumber with CX collapsed (ARCHITECTURE 4.17 P1, M13): routesIntact() tells whether the SMMU kept our state; restore()
      * replays the take-over from the recorded images (claim, program, route, LPAC, aperture) over the unchanged tables.
-     * suspendPower()/resumePower() gate concurrent VM TLB MMIOs and mask SPI 710/712 across GPU_CX collapse. */
+     * suspendPower()/resumePower() gate concurrent SMMU MMIOs and mask SPI 710/712 across GPU_CX collapse; suspendPower()
+     * returns false (and restores cx_powered_) if in-flight MMIOs do not drain within SuspendDrainBudgetUs (15 ms). */
     bool routesIntact();
     IOReturn save();
     IOReturn restore();
-    void suspendPower();
+    bool suspendPower();
     void resumePower(bool flushIfDirty);
     void suspendIrqs();
     void resumeIrqs();

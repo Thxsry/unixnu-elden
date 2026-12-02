@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <mutex>
 #include <vector>
 using IOReturn=int;
 using IOOptionBits=unsigned;
@@ -55,6 +56,12 @@ inline void fixtureMetadataFree(void *p) {
 }
 #define IONewData(type,count) static_cast<type *>(fixtureMetadata(sizeof(type)*(count)))
 #define IODeleteData(ptr,type,count) do {fixtureMetadataFree(ptr);ptr=nullptr;}while(0)
+#define IONewZero(type,count) static_cast<type *>(std::calloc((count),sizeof(type)))
+struct IOLock {std::mutex m;};
+inline IOLock *IOLockAlloc() {return new IOLock;}
+inline void IOLockFree(IOLock *l) {delete l;}
+inline void IOLockLock(IOLock *l) {if(l)l->m.lock();}
+inline void IOLockUnlock(IOLock *l) {if(l)l->m.unlock();}
 /* The ownership ledger and reserved-pool free list persist for the simulated
  * kernel's lifetime, not a single allocation test. */
 inline void *IOMallocZero(size_t bytes) {return fixture.metadata_fail?nullptr:std::calloc(1,bytes);}

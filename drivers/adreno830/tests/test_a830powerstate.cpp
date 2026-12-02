@@ -235,13 +235,15 @@ static void testFailures()
         {"rscc",A830SlumberStepRscc,[] {gOps.fail["rsccSleep"]=kIOReturnTimeout;}},
         {"gbif",A830SlumberStepGbif,[] {gHw.gbifAck=false;}},
         {"power off",A830SlumberStepPowerOff,[] {gOps.fail["cxPowerOff"]=kIOReturnIOError;}},
+        {"smmu drain timeout",A830SlumberStepPowerOff,[] {gOps.fail["cxPowerOff"]=kIOReturnTimeout;}},
     };
     for(const Case &c:cases) {
         boot(full());
         c.arrange();
         const IOReturn r=gPower.enterSlumber(A830SlumberFull);
         CHECK(r!=kIOReturnSuccess);
-        CHECK(gPower.phase()==A830PowerRecovering && gSinkCalls==1 && gSinkCause==A830FaultSlumber);
+        CHECK(gPower.phase()==A830PowerRecovering && gPower.cxOn() && !gPower.cxLost() &&
+              gSinkCalls==1 && gSinkCause==A830FaultSlumber);
         CHECK(uint16_t(gSinkDetail>>32)==c.step && gPower.stats().lastStep==c.step && gPower.stats().failures==1);
         CHECK(gPower.acquire()==A830ReturnNotResponding && !gPower.accessBegin(false));
     }
@@ -272,9 +274,16 @@ static void testFailures()
 
 static void testIfpc()
 {
-    /* config.ifpc: S5 always boots P0; the first quiet moment restarts the GMU (CX-keeping cycle) with IFPC on. */
-    A830PowerConfig c;c.ifpc=true;
+    /* config.ifpc: S5 boots directly with IFPC active (zero mid-boot restart cycle). */
+    A830PowerConfig direct;direct.ifpc=true;
+    boot(direct);
+    CHECK(gPower.ifpcActive() && gPower.ifpcRequested() && gPower.stats().ifpcCycles==0);
+    gPower.tick(gEnv.now);
+    CHECK(gPower.ifpcActive() && gPower.stats().ifpcCycles==0 && gOps.calls.empty());
+    /* Runtime setIfpc(true) from P0 restarts the GMU (CX-keeping cycle) with IFPC on. */
+    A830PowerConfig c;
     boot(c);
+    gPower.setIfpc(true);
     CHECK(!gPower.ifpcActive() && gPower.ifpcRequested());
     gPower.tick(gEnv.now);
     CHECK(gPower.ifpcActive() && gPower.stats().ifpcCycles==1 && gOps.lastArgs.ifpc && gOps.count("cxPowerOff")==0);
@@ -289,27 +298,24 @@ static void testIfpc()
     /* P1 + P2: S3 waits for the IFPC level and GX clocks off. */
     A830PowerConfig both=full();both.ifpc=true;
     boot(both);
-    gPower.tick(gEnv.now);
     CHECK(gPower.ifpcActive());
     gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_RPMH_POWER_STATE))=A830_GMU_RPMH_POWER_STATE_IFPC;
     gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_GFX_PWR_CLK_STATUS))=0;   /* GX still on: not idle yet */
     CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnTimeout && gSinkCause==A830FaultSlumber);
     boot(both);
-    gPower.tick(gEnv.now);
     gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_RPMH_POWER_STATE))=A830_GMU_RPMH_POWER_STATE_IFPC;
     gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_GFX_PWR_CLK_STATUS))=A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF;
     CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnSuccess);
     /* Switching it off again also restarts the GMU. */
     A830PowerConfig on;on.ifpc=true;
     boot(on);
-    gPower.tick(gEnv.now);
     gPower.setIfpc(false);
     gOps.calls.clear();
     /* The power cycle waits for the idle level now in force: IFPC with GX collapsed. */
     gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_RPMH_POWER_STATE))=A830_GMU_RPMH_POWER_STATE_IFPC;
     gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_GFX_PWR_CLK_STATUS))=A8XX_GMUCX_GFX_PWR_CLK_STATUS_GX_OFF;
     gPower.tick(gEnv.now);
-    CHECK(!gPower.ifpcActive() && !gOps.lastArgs.ifpc && gPower.stats().ifpcCycles==2);
+    CHECK(!gPower.ifpcActive() && !gOps.lastArgs.ifpc && gPower.stats().ifpcCycles==1);
 }
 
 /* The annibale profile (A830Profile.h): every bring-up leaves its OOB_GPU set (the orchestrator's S7 and secureResume do
@@ -323,7 +329,7 @@ static void testAnnibale()
     gOps.oobDepth=1;
     runFor(300);
     CHECK(gPower.phase()==A830PowerSlumber && gOps.oobDepth==0);
-    const std::vector<std::string> expected={"oobSet","irq:01:off","oobClear","oobClear","hfi:33:ffff0002:00000002","rsccSleep",
+    const std::vector<std::string> expected={"oobSet","irq:01:off","oobClear","oobClear","hfi:33:00000002:00000002","rsccSleep",
                                              "irq:3f:off","cxPowerOff"};
     CHECK(gOps.calls==expected);
     /* The wake is the design's: the bring-up operations set it again (gmuStart), resume keeps it (not modelled here). */
@@ -337,8 +343,9 @@ static void testAnnibale()
     CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnBusy && gOps.oobDepth==1);
     CHECK(gOps.calls==std::vector<std::string>({"oobSet","oobClear"}));
     /* The IFPC switch (a CX-keeping cycle) releases it the same way; GX readers then stack on the held reference. */
-    A830PowerConfig c;c.ifpc=true;
+    A830PowerConfig c;
     boot(c);
+    gPower.setIfpc(true);
     gOps.oobDepth=1;
     gPower.tick(gEnv.now);
     CHECK(gPower.ifpcActive() && gOps.count("oobClear")==2 && gOps.oobDepth==0);

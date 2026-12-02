@@ -182,7 +182,7 @@ static void testBoosts()
     CHECK(gDcvs.level()==6 && gDcvs.stats().wakeBoosts==boosts+1);
     steps(4,100,false);
     CHECK(gDcvs.level()==1);
-    /* Touch boost: >= 525 MHz (g6) until 300 ms after the last touch. */
+    /* Touch boost: >= 525 MHz (g6) for 300 ms after last touch, extended up to 1200 ms while submitting (spring tail). */
     pagani_input_touch_events=pagani_input_touch_events+1;
     step(100);
     CHECK(gDcvs.level()==6 && gDcvs.stats().touchBoosts==1);
@@ -191,19 +191,21 @@ static void testBoosts()
     steps(18,100);
     CHECK(gDcvs.level()==6 && gDcvs.stats().touchBoosts==1 && gDcvs.stats().touches==2);
     steps(2,100);
+    CHECK(gDcvs.level()==6);   /* active-submission spring tail keeps boost past 300 ms */
+    steps(60,100);             /* past 1200 ms spring-tail cap -> drops back to floor */
     CHECK(gDcvs.level()==1);
-    /* Late frame with a busy window (> 50 %): current + 1 for 100 ms; with a quiet window: nothing. */
-    steps(4,510);
+    /* Late frame: busy > 25 % boosts +1 (+2 above 50 %) for 100 ms; quiet window (<= 25 %) does nothing. */
+    steps(4,300);
     const uint8_t base=gDcvs.level();
     adreno830_dcvs_late_frame(4000);
-    step(510);
+    step(300);
     CHECK(gDcvs.level()==base+1 && gDcvs.stats().lateBoosts==1);
-    steps(5,510);
+    steps(5,300);
     CHECK(gDcvs.level()==base+1);
-    steps(2,510);
+    steps(2,300);
     CHECK(gDcvs.level()==base);
     adreno830_dcvs_late_frame(4000);
-    step(300);
+    step(200);
     CHECK(gDcvs.stats().lateBoosts==1 && gDcvs.stats().lateFrames==2);
     /* Boosts never pass the ceiling: the 105 C emergency (389 MHz, g4) beats the touch boost. */
     temperature(1060);
@@ -560,16 +562,15 @@ static void testCompositing()
     CHECK(gDcvs.level()==9);
     work(1,1000);
     CHECK(gDcvs.level()==10);
-    /* Late frames in a row: one level above the governor's, not one more each (they are mostly the CPU's), and never past the sustain
-     * limit. */
+    /* Late frames in a row: escalate up to the ceiling while busy > 25 %, then settle back to the load's level once clear. */
     work(200,300);
     CHECK(gDcvs.level()==6);
-    for(unsigned i=0;i<30;++i) {adreno830_dcvs_late_frame(4000);work(1,300);CHECK(gDcvs.level()<=7);}
+    for(unsigned i=0;i<30;++i) {adreno830_dcvs_late_frame(4000);work(1,300);CHECK(gDcvs.level()<=gDcvs.ceiling());}
     work(10,300);
     CHECK(gDcvs.level()==6);
     work(200,620);
     CHECK(gDcvs.level()==9);
-    for(unsigned i=0;i<20;++i) {adreno830_dcvs_late_frame(4000);work(1,620);CHECK(gDcvs.level()==9);}
+    for(unsigned i=0;i<20;++i) {adreno830_dcvs_late_frame(4000);work(1,620);CHECK(gDcvs.level()<=gDcvs.ceiling());}
     /* A wake boost that ends: the load's level, not the floor and the saturated windows after it. */
     steps(10,0,false);
     CHECK(gDcvs.level()==1);
@@ -904,16 +905,22 @@ static void testAnnibale()
     CHECK(gDcvs.ceiling()==3 && gDcvs.level()==3);
     steps(10,950);
     CHECK(gDcvs.ceiling()==1 && gDcvs.level()==1 && gDcvs.stats().zone==Sm8750ThermalUnknown);
-    /* An unacknowledged vote ends the changes: no retry, the target stays the level the GMU has. */
+    /* A transient vote failure never permanently halts DCVS: keeps current level, backs off voteRetryMs, then retries. */
     boot(c);
     gOps.fail["perfVote"]=kIOReturnTimeout;
+    gOps.sticky["perfVote"]=true;
     steps(3,950);
-    CHECK(gDcvs.level()==1 && gDcvs.stats().voteFailures==1 && gDcvs.stats().votesStopped && gPower.targetLevel()==1 &&
-          gPower.targetBus()==2 && adreno830_status.vote_failures==1);
+    CHECK(gDcvs.level()==1 && gDcvs.bus()==2 && gDcvs.stats().voteFailures==1 && !gDcvs.stats().votesStopped &&
+          gPower.targetLevel()==3 && gPower.targetBus()==3 && adreno830_status.vote_failures==1);
     const unsigned attempts=gOps.count("perfVote");
-    steps(200,950);
-    temperature(800);steps(10,950);temperature(450);steps(10,950);
-    CHECK(gOps.count("perfVote")==attempts && gDcvs.level()==1 && gPower.targetLevel()==1);
+    steps(30,950);   /* 480 ms < 1000 ms backoff: no retry yet */
+    CHECK(gOps.count("perfVote")==attempts && gDcvs.level()==1);
+    steps(40,950);   /* past 1000 ms backoff: retries */
+    CHECK(gOps.count("perfVote")==attempts+1 && gDcvs.stats().voteFailures==2 && gDcvs.level()==1);
+    gOps.sticky.erase("perfVote");
+    gOps.fail.erase("perfVote");
+    steps(70,950);   /* next retry after backoff succeeds and raises the level */
+    CHECK(gDcvs.level()==3);
     /* Fixed mode (pagani-gpu-dcvs=0): pagani-gpu-perf under the 342 MHz ceiling, voted at once. */
     A830DcvsConfig fixed=c;fixed.governor=false;fixed.fixedLevel=7;
     boot(fixed);

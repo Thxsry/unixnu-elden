@@ -699,7 +699,8 @@ void A830Smmu::contextIrq(void *context)
     Bank *b=static_cast<Bank *>(context);
     if(!b || !b->owner)return;
     A830Smmu *s=b->owner;
-    if(!__atomic_load_n(&s->cx_powered_,__ATOMIC_ACQUIRE))return;
+    const MmioGuard guard(s);
+    if(!guard.active)return;
     /* The jobs in flight right now, before any register read (M14 P0): the faulting one is among them unless it completed in the
      * few microseconds since the fault. */
     uint32_t completed=0,issued=0;
@@ -741,7 +742,9 @@ unsigned A830Smmu::drainFaults(void (*sink)(void *cookie,const A830SmmuFault &fa
 }
 void A830Smmu::poll()
 {
-    if(!surveyed_ || !__atomic_load_n(&cx_powered_,__ATOMIC_ACQUIRE))return;
+    if(!surveyed_)return;
+    const MmioGuard guard(this);
+    if(!guard.active)return;
     const uint8_t banks[2]={config_.cb_gpu,config_.cb_gmu};
     for(uint8_t cb:banks) {
         Bank &b=banks_[cb];
@@ -829,14 +832,23 @@ void A830Smmu::resumeIrqs()
     }
 }
 
-void A830Smmu::suspendPower()
+bool A830Smmu::suspendPower()
 {
     __atomic_store_n(&cx_powered_,0u,__ATOMIC_SEQ_CST);
-    /* Drain any in-flight VM TLB invalidation / TLBSYNC poll before GPU_CX GDSC collapses. */
-    for(unsigned waited=0;waited<5000u && __atomic_load_n(&mmio_refs_,__ATOMIC_SEQ_CST)!=0u;waited+=5u)
-        config_.platform.delay_us(config_.platform.cookie,5u);
+    /* Drain any in-flight SMMU MMIO (VM TLB invalidation / TLBSYNC / TTBR0 / diagnostic read) before GPU_CX collapses.
+     * SuspendDrainBudgetUs (15 ms) exceeds SyncBudgetUs (10 ms) so a slow TLB sync always drains cleanly. */
+    bool drained=__atomic_load_n(&mmio_refs_,__ATOMIC_SEQ_CST)==0u;
+    for(unsigned waited=0;!drained && waited<SuspendDrainBudgetUs;waited+=5u) {
+        if(config_.platform.delay_us)config_.platform.delay_us(config_.platform.cookie,5u);
+        drained=__atomic_load_n(&mmio_refs_,__ATOMIC_SEQ_CST)==0u;
+    }
+    if(!drained) {
+        __atomic_store_n(&cx_powered_,1u,__ATOMIC_SEQ_CST);
+        return false;
+    }
     suspendIrqs();
-    (void)barrier();
+    if(initialized_)(void)barrier();
+    return true;
 }
 
 void A830Smmu::resumePower(bool flushIfDirty)
@@ -1127,21 +1139,25 @@ IOReturn A830Smmu::setTtbr0Switched(unsigned cb,bool switched)
 IOReturn A830Smmu::writeTtbr0(unsigned cb,uint64_t ttbr0)
 {
     const Bank *b=bank(cb);
-    if(!b || !b->programmed || !__atomic_load_n(&b->ttbr0_switched,__ATOMIC_ACQUIRE) ||
-       !__atomic_load_n(&cx_powered_,__ATOMIC_ACQUIRE))return kIOReturnNotReady;
+    if(!b || !b->programmed || !__atomic_load_n(&b->ttbr0_switched,__ATOMIC_ACQUIRE))return kIOReturnNotReady;
+    const MmioGuard guard(this);
+    if(!guard.active)return kIOReturnNotReady;
     ArmSmmu4KProgramResult r{};
     return ArmSmmu4KWriteContextTtbr0(&io_,cbOffset(cb),ttbr0,&r)==ArmSmmu4KSuccess?kIOReturnSuccess:kIOReturnIOError;
 }
 IOReturn A830Smmu::readTtbr0(unsigned cb,uint64_t *out) const
 {
     if(!out)return kIOReturnBadArgument;*out=0;
-    if(!surveyed_ || cb>=MaxBanks || cb>=survey_.banks || !__atomic_load_n(&cx_powered_,__ATOMIC_ACQUIRE))
-        return kIOReturnNotReady;
+    if(!surveyed_ || cb>=MaxBanks || cb>=survey_.banks)return kIOReturnNotReady;
+    const MmioGuard guard(this);
+    if(!guard.active)return kIOReturnNotReady;
     return io_.read64(io_.cookie,cbOffset(cb)+A830_SMMU_CB_TTBR0,out)?kIOReturnIOError:kIOReturnSuccess;
 }
 uint32_t A830Smmu::readFsr(unsigned cb) const
 {
-    if(!surveyed_ || cb>=MaxBanks || cb>=survey_.banks || !__atomic_load_n(&cx_powered_,__ATOMIC_ACQUIRE))return 0;
+    if(!surveyed_ || cb>=MaxBanks || cb>=survey_.banks)return 0;
+    const MmioGuard guard(this);
+    if(!guard.active)return 0;
     uint32_t fsr=0;
     (void)io_.read32(io_.cookie,cbOffset(cb)+A830_SMMU_CB_FSR,&fsr);
     return fsr;
