@@ -3491,7 +3491,7 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
          * through to the next codec candidate (e.g. VCPHEVC.videocodec for HEIC tile snapshots). */
         static volatile uint32_t tileRefusals = 0u;
         const uint32_t n = __atomic_add_fetch(&tileRefusals, 1u, __ATOMIC_RELAXED);
-        if (n <= 8u || (n & (n - 1u)) == 0u) {
+        if (n == 1u) {
             IOLog("ELDEN-VTPV: '%s' tile unsupported -> %d proc=%s n=%u\n",
                   (msgType == kMsgEsts) ? "ests" : "dsts",
                   kCMBaseObjectError_UnsupportedOperation, mProcName, n);

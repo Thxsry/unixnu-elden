@@ -166,6 +166,8 @@ struct SensorsState {
     volatile uint32_t frpcRxTotal;
     volatile uint32_t frpcRxEarly;
     volatile uint32_t frpcErrLogged;
+    volatile uint32_t frpcEnoentCount;
+    volatile uint32_t frpcUnexpectedErrCount;
     EldenFastRpc      rpc;
 
     /* IPCRTR / QRTR + QMI Service Locator + SSC client (svc 400). */
@@ -177,7 +179,9 @@ struct SensorsState {
     volatile uint32_t locReqs;
     volatile uint32_t locAns;
     volatile uint32_t sscErrLogged;
+    volatile uint32_t suidEmptyCount;
     volatile uint32_t unknownEvLogged;
+    volatile uint32_t initWakeSeq;
 
     /* Discovered SSC SUIDs. */
     bool    hasAccelSuid;
@@ -263,6 +267,22 @@ static uint64_t snsNowUs(void)
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns / 1000ull;
+}
+
+static void waitOnSeqUntil(volatile uint32_t *seqVar, uint32_t seqBefore, uint64_t deadline)
+{
+    const uint64_t now = mach_absolute_time();
+    if (now >= deadline) return;
+    uint64_t leftNs = 0;
+    absolutetime_to_nanoseconds(deadline - now, &leftNs);
+    uint32_t waitMs = (uint32_t)(leftNs / 1000000ull);
+    if (waitMs == 0u) waitMs = 1u;
+    assert_wait_timeout((event_t)seqVar, THREAD_UNINT, waitMs, kMillisecondScale);
+    if (__atomic_load_n(seqVar, __ATOMIC_ACQUIRE) == seqBefore) {
+        thread_block(THREAD_CONTINUE_NULL);
+    } else {
+        clear_wait(current_thread(), THREAD_AWAKENED);
+    }
 }
 
 static unsigned snsClassifyOrient(int32_t fx, int32_t fy)
@@ -620,9 +640,11 @@ static int frpcWaitRsp(void *ctx, uint64_t wantCtx, uint32_t timeoutMs, int32_t 
             idleLogged = true;
             EldenSensorsSmmuFaults flt = {};
             elden_sensors_smmu_read_faults(&st->smmu, &flt);
-            printf("ELDEN-SNS-FRPC: listener waiting (5s) calls=%u opens=%u std=%u errs=%u rx=%u/%u gfsr=%#x fsr=%#x\n",
+            printf("ELDEN-SNS-FRPC: listener waiting (5s) calls=%u opens=%u std=%u errs=%u(enoent=%u,unexp=%u) rx=%u/%u gfsr=%#x fsr=%#x\n",
                    st->rpc.listener_calls, st->rpc.remotectl_opens, st->rpc.apps_std_calls,
                    st->rpc.apps_std_errors,
+                   __atomic_load_n(&st->frpcEnoentCount, __ATOMIC_RELAXED),
+                   __atomic_load_n(&st->frpcUnexpectedErrCount, __ATOMIC_RELAXED),
                    __atomic_load_n(&st->frpcRxTotal, __ATOMIC_RELAXED),
                    __atomic_load_n(&st->frpcRxEarly, __ATOMIC_RELAXED),
                    flt.gfsr, flt.cb_fsr);
@@ -655,10 +677,22 @@ static void frpcLogEvent(void *ctx, const EldenFastRpcLogEvent *ev)
         printf("ELDEN-SNS-FRPC: remotectl open \"%s\" -> rc=%d (in=%u out=%u len0=%u/%u)\n",
                ev->text ? ev->text : "?", ev->result, ev->n_in, ev->n_out, ev->in0_len, ev->out0_len);
     } else if (ev->kind == ELDEN_FRPC_LOG_ERROR) {
-        if (__atomic_fetch_add(&st->frpcErrLogged, 1u, __ATOMIC_RELAXED) < 24u) {
-            printf("ELDEN-SNS-FRPC: err=%d h=%u m=%u in=%u(len0=%u) out=%u req=%u path=\"%s\"\n",
-                   ev->result, ev->handle, ev->method, ev->n_in, ev->in0_len, ev->n_out, ev->out0_len,
-                   ev->text ? ev->text : "");
+        const bool expectedEnoent =
+            (ev->result == ELDEN_AEE_EFAILED &&
+             (ev->method == 19u || ev->method == 24u || ev->method == 31u));
+        const bool expectedOptUnsup =
+            (ev->result == ELDEN_AEE_EUNSUPPORTED && ev->method == 36u);
+        if (expectedEnoent) {
+            __atomic_fetch_add(&st->frpcEnoentCount, 1u, __ATOMIC_RELAXED);
+        } else if (!expectedOptUnsup) {
+            __atomic_fetch_add(&st->frpcUnexpectedErrCount, 1u, __ATOMIC_RELAXED);
+        }
+        if ((!expectedEnoent && !expectedOptUnsup) || st->verboseLog) {
+            if (__atomic_fetch_add(&st->frpcErrLogged, 1u, __ATOMIC_RELAXED) < 24u) {
+                printf("ELDEN-SNS-FRPC: err=%d h=%u m=%u in=%u(len0=%u) out=%u req=%u path=\"%s\"\n",
+                       ev->result, ev->handle, ev->method, ev->n_in, ev->in0_len, ev->n_out, ev->out0_len,
+                       ev->text ? ev->text : "");
+            }
         }
     } else if (ev->kind == ELDEN_FRPC_LOG_FPRINT_STR && st->verboseLog) {
         printf("ELDEN-SNS-DSP: %s", ev->text ? ev->text : "");
@@ -671,9 +705,24 @@ static void fastrpcListenerThread(void *arg, wait_result_t)
     thread_set_thread_name(current_thread(), "elden-sns-frpc");
     elden_bind_ncc0(1);
 
-    /* Wait up to 30 s for fastrpcglink-apps-dsp channel UP. */
-    for (unsigned elapsed = 0u; elapsed < 30000u && !__atomic_load_n(&st->frpcLinkUp, __ATOMIC_ACQUIRE); elapsed += 50u) {
-        IOSleep(50);
+    /* Wait up to 30 s for fastrpcglink-apps-dsp channel UP (event-driven wakeup). */
+    {
+        uint64_t linkDeadline = 0;
+        clock_interval_to_deadline(30000u, kMillisecondScale, &linkDeadline);
+        while (!__atomic_load_n(&st->frpcLinkUp, __ATOMIC_ACQUIRE)) {
+            const uint64_t now = mach_absolute_time();
+            if (now >= linkDeadline) break;
+            uint64_t leftNs = 0;
+            absolutetime_to_nanoseconds(linkDeadline - now, &leftNs);
+            uint32_t waitMs = (uint32_t)(leftNs / 1000000ull);
+            if (waitMs == 0u) waitMs = 1u;
+            assert_wait_timeout((event_t)&st->frpcLinkUp, THREAD_UNINT, waitMs, kMillisecondScale);
+            if (!__atomic_load_n(&st->frpcLinkUp, __ATOMIC_ACQUIRE)) {
+                thread_block(THREAD_CONTINUE_NULL);
+            } else {
+                clear_wait(current_thread(), THREAD_AWAKENED);
+            }
+        }
     }
     if (!__atomic_load_n(&st->frpcLinkUp, __ATOMIC_ACQUIRE)) {
         printf("ELDEN-SNS-FRPC: fastrpcglink-apps-dsp UP timeout\n");
@@ -917,39 +966,53 @@ static void sscClientCb(void *ctx, QcomQrtr *, uint32_t, uint32_t, uint32_t,
             SscSuidEvent se = {};
             if (ssc_parse_suid_event(ev.payload, ev.length, &se) == 0) {
                 if (se.count > 0u) {
+                    bool suidAdded = false;
                     if (strcmp(se.data_type, "accel") == 0 && !st->hasAccelSuid) {
-                        st->accelSuid    = se.suid[0];
-                        st->hasAccelSuid = true;
+                        st->accelSuid = se.suid[0];
+                        __atomic_store_n(&st->hasAccelSuid, true, __ATOMIC_RELEASE);
+                        suidAdded = true;
                         printf("ELDEN-SNS-P2: SUID accel=%016llx:%016llx (cnt=%u)\n",
                                (unsigned long long)se.suid[0].high, (unsigned long long)se.suid[0].low, se.count);
                     } else if (strcmp(se.data_type, "gyro") == 0 && !st->hasGyroSuid) {
-                        st->gyroSuid    = se.suid[0];
-                        st->hasGyroSuid = true;
+                        st->gyroSuid = se.suid[0];
+                        __atomic_store_n(&st->hasGyroSuid, true, __ATOMIC_RELEASE);
+                        suidAdded = true;
                         printf("ELDEN-SNS-P2: SUID gyro=%016llx:%016llx (cnt=%u)\n",
                                (unsigned long long)se.suid[0].high, (unsigned long long)se.suid[0].low, se.count);
                     } else if (strcmp(se.data_type, "ambient_light") == 0 && !st->hasAlsSuid) {
-                        st->alsSuid    = se.suid[0];
-                        st->hasAlsSuid = true;
+                        st->alsSuid = se.suid[0];
+                        __atomic_store_n(&st->hasAlsSuid, true, __ATOMIC_RELEASE);
+                        suidAdded = true;
                         printf("ELDEN-SNS-P2: SUID ambient_light=%016llx:%016llx (cnt=%u)\n",
                                (unsigned long long)se.suid[0].high, (unsigned long long)se.suid[0].low, se.count);
                     } else if (strcmp(se.data_type, "hall") == 0 && !st->hasHallSuid) {
-                        st->hallSuid    = se.suid[0];
-                        st->hasHallSuid = true;
+                        st->hallSuid = se.suid[0];
+                        __atomic_store_n(&st->hasHallSuid, true, __ATOMIC_RELEASE);
+                        suidAdded = true;
                         printf("ELDEN-SNS-P2: SUID hall=%016llx:%016llx (cnt=%u)\n",
                                (unsigned long long)se.suid[0].high, (unsigned long long)se.suid[0].low, se.count);
                     } else if (strcmp(se.data_type, "mag") == 0 && !st->hasMagSuid) {
-                        st->magSuid    = se.suid[0];
-                        st->hasMagSuid = true;
+                        st->magSuid = se.suid[0];
+                        __atomic_store_n(&st->hasMagSuid, true, __ATOMIC_RELEASE);
+                        suidAdded = true;
                         printf("ELDEN-SNS-P2: SUID mag=%016llx:%016llx (cnt=%u)\n",
                                (unsigned long long)se.suid[0].high, (unsigned long long)se.suid[0].low, se.count);
                     } else if (strcmp(se.data_type, "proximity") == 0 && !st->hasProxSuid) {
-                        st->proxSuid    = se.suid[0];
-                        st->hasProxSuid = true;
+                        st->proxSuid = se.suid[0];
+                        __atomic_store_n(&st->hasProxSuid, true, __ATOMIC_RELEASE);
+                        suidAdded = true;
                         printf("ELDEN-SNS-P2: SUID proximity=%016llx:%016llx (cnt=%u)\n",
                                (unsigned long long)se.suid[0].high, (unsigned long long)se.suid[0].low, se.count);
                     }
-                } else if (__atomic_fetch_add(&st->sscErrLogged, 1u, __ATOMIC_RELAXED) < 12u) {
-                    printf("ELDEN-SNS-P2: SUID empty type=\"%s\" cnt=0\n", se.data_type);
+                    if (suidAdded) {
+                        __atomic_fetch_add(&st->initWakeSeq, 1u, __ATOMIC_RELEASE);
+                        thread_wakeup((event_t)&st->initWakeSeq);
+                    }
+                } else {
+                    const uint32_t emptyIdx = __atomic_fetch_add(&st->suidEmptyCount, 1u, __ATOMIC_RELAXED);
+                    if (st->verboseLog && emptyIdx < 12u) {
+                        printf("ELDEN-SNS-P2: SUID empty type=\"%s\" cnt=0\n", se.data_type);
+                    }
                 }
             }
         } else if (ev.msg_id == SSC_MSG_ATTR_EVENT && evs.has_suid) {
@@ -961,17 +1024,26 @@ static void sscClientCb(void *ctx, QcomQrtr *, uint32_t, uint32_t, uint32_t,
                 SscAttrs attrs;
                 ssc_attrs_clear(&attrs);
                 if (ssc_parse_attr_event(ev.payload, ev.length, &attrs) == 0) {
+                    bool attrUpdated = false;
                     if (isAls && attrs.stream_type >= 0) {
                         __atomic_store_n(&st->alsStreamType, (int)attrs.stream_type, __ATOMIC_RELEASE);
+                        attrUpdated = true;
                     }
                     if (isHall && attrs.stream_type >= 0) {
                         __atomic_store_n(&st->hallStreamType, (int)attrs.stream_type, __ATOMIC_RELEASE);
+                        attrUpdated = true;
                     }
                     if (isMag && attrs.stream_type >= 0) {
                         __atomic_store_n(&st->magStreamType, (int)attrs.stream_type, __ATOMIC_RELEASE);
+                        attrUpdated = true;
                     }
                     if (isProx && attrs.stream_type >= 0) {
                         __atomic_store_n(&st->proxStreamType, (int)attrs.stream_type, __ATOMIC_RELEASE);
+                        attrUpdated = true;
+                    }
+                    if (attrUpdated) {
+                        __atomic_fetch_add(&st->initWakeSeq, 1u, __ATOMIC_RELEASE);
+                        thread_wakeup((event_t)&st->initWakeSeq);
                     }
                     const char *tag = isAls ? "als" : (isHall ? "hall" : (isMag ? "mag" : "prox"));
                     printf("ELDEN-SNS-P2: ATTR %s name=\"%s\" vendor=\"%s\" api=\"%s\" stream=%lld dri=%d rates=%u\n",
@@ -1077,8 +1149,14 @@ static void onIpcrtrRecv(void *ctx, const uint8_t *data, uint32_t length)
 {
     auto *st = static_cast<SensorsState *>(ctx);
     IOLockLock(st->qrtrLock);
+    const bool hadSsc = (qcom_qrtr_find_remote(&st->qrtr, kSscClientSvc) >= 0);
     (void)qcom_qrtr_receive(&st->qrtr, data, length);
+    const bool hasSsc = (qcom_qrtr_find_remote(&st->qrtr, kSscClientSvc) >= 0);
     IOLockUnlock(st->qrtrLock);
+    if (!hadSsc && hasSsc) {
+        __atomic_fetch_add(&st->initWakeSeq, 1u, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&st->initWakeSeq);
+    }
 }
 
 static bool findSsc400(SensorsState *st, uint32_t *outNode, uint32_t *outPort)
@@ -1423,11 +1501,17 @@ static void sensorsMainThread(void *arg, wait_result_t)
         return;
     }
 
-    /* 5. Wait for SSC svc 400 over IPCRTR/QRTR and discover accel + gyro SUIDs. */
+    /* 5. Wait for SSC svc 400 over IPCRTR/QRTR (event-driven wakeup) and discover accel + gyro SUIDs. */
     uint32_t sscNode = 0u, sscPort = 0u;
-    for (unsigned elapsed = 0u; elapsed < 30000u; elapsed += 200u) {
-        if (findSsc400(st, &sscNode, &sscPort)) break;
-        IOSleep(200);
+    {
+        uint64_t sscDeadline = 0;
+        clock_interval_to_deadline(30000u, kMillisecondScale, &sscDeadline);
+        for (;;) {
+            const uint32_t seqBefore = __atomic_load_n(&st->initWakeSeq, __ATOMIC_ACQUIRE);
+            if (findSsc400(st, &sscNode, &sscPort)) break;
+            if (mach_absolute_time() >= sscDeadline) break;
+            waitOnSeqUntil(&st->initWakeSeq, seqBefore, sscDeadline);
+        }
     }
     if (!sscNode) {
         printf("ELDEN-SNS-P2: SSC svc 400 discovery timeout\n");
@@ -1436,37 +1520,57 @@ static void sensorsMainThread(void *arg, wait_result_t)
     }
     printf("ELDEN-SNS-P2: SSC svc 400 online at %u:%u\n", sscNode, sscPort);
 
-    /* Discover accel + gyro + ambient_light + hall + mag + proximity SUIDs without ever delaying IMU bring-up. */
-    unsigned imuReadyGrace = 0u;
-    for (unsigned tries = 0u; tries < 80u; ++tries) {
-        bool wantAls  = st->alsEnabled && !st->hasAlsSuid;
-        bool wantHall = !st->hasHallSuid;
-        bool wantMag  = st->magEnabled && !st->hasMagSuid;
-        bool wantProx = !st->hasProxSuid;
-        if (st->hasAccelSuid && st->hasGyroSuid && !wantAls && !wantHall && !wantMag && !wantProx) break;
-        if ((tries % 8u) == 0u) {
-            if (!st->hasAccelSuid) (void)sendSscSuidsReq(st, sscNode, sscPort, "accel");
-            if (!st->hasGyroSuid)  (void)sendSscSuidsReq(st, sscNode, sscPort, "gyro");
-            if (wantAls)           (void)sendSscSuidsReq(st, sscNode, sscPort, "ambient_light");
-            if (wantHall)          (void)sendSscSuidsReq(st, sscNode, sscPort, "hall");
-            if (wantMag)           (void)sendSscSuidsReq(st, sscNode, sscPort, "mag");
-            if (wantProx)          (void)sendSscSuidsReq(st, sscNode, sscPort, "proximity");
-        }
-        IOSleep(500);
-        if (st->hasAccelSuid && st->hasGyroSuid) {
-            /* Once accel & gyro are found, allow at most 1 extra second for secondary SUIDs. */
-            if (++imuReadyGrace >= 2u) break;
+    /* Discover accel + gyro + ambient_light + hall + mag + proximity SUIDs via event-driven wakeup. */
+    {
+        uint64_t totalDeadline = 0, nextReqAt = 0, imuGraceDeadline = 0;
+        clock_interval_to_deadline(40000u, kMillisecondScale, &totalDeadline);
+        for (;;) {
+            const uint32_t seqBefore = __atomic_load_n(&st->initWakeSeq, __ATOMIC_ACQUIRE);
+            const bool haveAccel = __atomic_load_n(&st->hasAccelSuid, __ATOMIC_ACQUIRE);
+            const bool haveGyro  = __atomic_load_n(&st->hasGyroSuid,  __ATOMIC_ACQUIRE);
+            const bool wantAls   = st->alsEnabled && !__atomic_load_n(&st->hasAlsSuid,  __ATOMIC_ACQUIRE);
+            const bool wantHall  = !__atomic_load_n(&st->hasHallSuid, __ATOMIC_ACQUIRE);
+            const bool wantMag   = st->magEnabled && !__atomic_load_n(&st->hasMagSuid,  __ATOMIC_ACQUIRE);
+            const bool wantProx  = !__atomic_load_n(&st->hasProxSuid, __ATOMIC_ACQUIRE);
+            if (haveAccel && haveGyro && !wantAls && !wantHall && !wantMag && !wantProx) break;
+
+            const uint64_t now = mach_absolute_time();
+            if (now >= totalDeadline) break;
+            if (haveAccel && haveGyro) {
+                if (imuGraceDeadline == 0u) {
+                    /* Once accel & gyro are found, allow at most 1 extra second for secondary SUIDs. */
+                    clock_interval_to_deadline(1000u, kMillisecondScale, &imuGraceDeadline);
+                } else if (now >= imuGraceDeadline) {
+                    break;
+                }
+            }
+            if (nextReqAt == 0u || now >= nextReqAt) {
+                if (!haveAccel) (void)sendSscSuidsReq(st, sscNode, sscPort, "accel");
+                if (!haveGyro)  (void)sendSscSuidsReq(st, sscNode, sscPort, "gyro");
+                if (wantAls)    (void)sendSscSuidsReq(st, sscNode, sscPort, "ambient_light");
+                if (wantHall)   (void)sendSscSuidsReq(st, sscNode, sscPort, "hall");
+                if (wantMag)    (void)sendSscSuidsReq(st, sscNode, sscPort, "mag");
+                if (wantProx)   (void)sendSscSuidsReq(st, sscNode, sscPort, "proximity");
+                clock_interval_to_deadline(4000u, kMillisecondScale, &nextReqAt);
+            }
+            uint64_t wakeAt = totalDeadline;
+            if (nextReqAt < wakeAt) wakeAt = nextReqAt;
+            if (imuGraceDeadline != 0u && imuGraceDeadline < wakeAt) wakeAt = imuGraceDeadline;
+            waitOnSeqUntil(&st->initWakeSeq, seqBefore, wakeAt);
         }
     }
     uint32_t ovUsed = 0u;
     for (uint32_t i = 0u; i < ELDEN_SSCPACK_MAX_OVERLAY; ++i) {
         if (st->fs.overlay[i].used && !st->fs.overlay[i].deleted) ++ovUsed;
     }
-    printf("ELDEN-SNS-P2: SUID discovery done accel=%u gyro=%u als=%u hall=%u mag=%u prox=%u frpc_calls=%u std=%u errs=%u ov=%u/%u heap=%zu qrtr_rx=%u/%u tx=%u res=%u\n",
+    printf("ELDEN-SNS-P2: SUID discovery done accel=%u gyro=%u als=%u hall=%u mag=%u prox=%u frpc_calls=%u std=%u errs=%u(enoent=%u,unexp=%u) suid_empty=%u ov=%u/%u heap=%zu qrtr_rx=%u/%u tx=%u res=%u\n",
            (unsigned)st->hasAccelSuid, (unsigned)st->hasGyroSuid,
            (unsigned)st->hasAlsSuid, (unsigned)st->hasHallSuid,
            (unsigned)st->hasMagSuid, (unsigned)st->hasProxSuid,
            st->rpc.listener_calls, st->rpc.apps_std_calls, st->rpc.apps_std_errors,
+           __atomic_load_n(&st->frpcEnoentCount, __ATOMIC_RELAXED),
+           __atomic_load_n(&st->frpcUnexpectedErrCount, __ATOMIC_RELAXED),
+           __atomic_load_n(&st->suidEmptyCount, __ATOMIC_RELAXED),
            ovUsed, (unsigned)ELDEN_SSCPACK_MAX_OVERLAY, st->fs.heap_used,
            st->qrtr.rx_packets, st->qrtr.rx_data, st->qrtr.tx_packets, st->qrtr.resumes_sent);
     if (!st->hasAccelSuid && !st->hasGyroSuid && !st->hasAlsSuid && !st->hasHallSuid &&
@@ -1475,19 +1579,23 @@ static void sensorsMainThread(void *arg, wait_result_t)
         return;
     }
 
-    /* Query attributes for ambient_light, hall, mag & proximity (non-blocking; capped at 250 ms). */
+    /* Query attributes for ambient_light, hall, mag & proximity (event-driven; capped at 250 ms). */
     if (st->hasAlsSuid)                 (void)sendSscEmptyReq(st, sscNode, sscPort, &st->alsSuid,  SSC_MSG_ATTR_REQ, SSC_DELIVERY_WAKEUP);
     if (st->hasHallSuid)                (void)sendSscEmptyReq(st, sscNode, sscPort, &st->hallSuid, SSC_MSG_ATTR_REQ, SSC_DELIVERY_WAKEUP);
     if (st->hasMagSuid && st->magEnabled) (void)sendSscEmptyReq(st, sscNode, sscPort, &st->magSuid,  SSC_MSG_ATTR_REQ, SSC_DELIVERY_WAKEUP);
     if (st->hasProxSuid)                (void)sendSscEmptyReq(st, sscNode, sscPort, &st->proxSuid, SSC_MSG_ATTR_REQ, SSC_DELIVERY_WAKEUP);
     if (st->hasAlsSuid || st->hasHallSuid || (st->hasMagSuid && st->magEnabled) || st->hasProxSuid) {
-        for (unsigned waited = 0u; waited < 250u; waited += 25u) {
+        uint64_t attrDeadline = 0;
+        clock_interval_to_deadline(250u, kMillisecondScale, &attrDeadline);
+        for (;;) {
+            const uint32_t seqBefore = __atomic_load_n(&st->initWakeSeq, __ATOMIC_ACQUIRE);
             bool alsDone  = !st->hasAlsSuid  || __atomic_load_n(&st->alsStreamType,  __ATOMIC_ACQUIRE) >= 0;
             bool hallDone = !st->hasHallSuid || __atomic_load_n(&st->hallStreamType, __ATOMIC_ACQUIRE) >= 0;
             bool magDone  = !(st->hasMagSuid && st->magEnabled) || __atomic_load_n(&st->magStreamType,  __ATOMIC_ACQUIRE) >= 0;
             bool proxDone = !st->hasProxSuid || __atomic_load_n(&st->proxStreamType, __ATOMIC_ACQUIRE) >= 0;
             if (alsDone && hallDone && magDone && proxDone) break;
-            IOSleep(25);
+            if (mach_absolute_time() >= attrDeadline) break;
+            waitOnSeqUntil(&st->initWakeSeq, seqBefore, attrDeadline);
         }
     }
 
