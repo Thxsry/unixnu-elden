@@ -1295,10 +1295,29 @@ void rtLog(int level, const char *line)
     if (level >= 7 && !gPlat->logVerbose) return;
     if (level >= 6 && !gPlat->logVerbose) {
         static uint32_t healthyRxStats = 0;
-        const bool healthyReo = containsSubstr(line, "wifi: rx reo ") && containsSubstr(line, "err 0 push 0 0 0 0");
+        const bool healthyReo = containsSubstr(line, "wifi: rx reo ") &&
+                                containsSubstr(line, "err 0 push 0 0 0 0") &&
+                                !containsSubstr(line, "=");
         const bool healthyRefill = containsSubstr(line, "wifi: rx rings refill ") &&
                                    containsSubstr(line, "waiting 0 0 0 0; queued 0, dropped 0");
         if ((healthyReo || healthyRefill) && __atomic_fetch_add(&healthyRxStats, 1u, __ATOMIC_RELAXED) >= 4u) {
+            return;
+        }
+    }
+    const bool keyOrEapol = containsSubstr(line, "EAPOL") || containsSubstr(line, "set_key");
+    if (keyOrEapol) {
+        static uint32_t keyLogCount = 0;
+        if (__atomic_fetch_add(&keyLogCount, 1u, __ATOMIC_RELAXED) < 512u) {
+            printf("ELDEN-WIFI-RT[%d]: %s\n", level, line);
+            return;
+        }
+    }
+    const bool rxErrOrStats = containsSubstr(line, "wifi: rx ") &&
+                              (containsSubstr(line, "dma") || containsSubstr(line, "reo"));
+    if (rxErrOrStats) {
+        static uint32_t rxDiagLogCount = 0;
+        if (__atomic_fetch_add(&rxDiagLogCount, 1u, __ATOMIC_RELAXED) < 512u) {
+            printf("ELDEN-WIFI-RT[%d]: %s\n", level, line);
             return;
         }
     }

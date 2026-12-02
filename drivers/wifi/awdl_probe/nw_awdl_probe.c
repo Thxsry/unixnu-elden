@@ -4,9 +4,16 @@
  * STA-only vdev1 on 2.4GHz Ch 6 (true 2-LMAC DBS concurrent with 5GHz en0 on
  * vdev0; zero WMI_VDEV_TYPE_MONITOR / zero rx_mac_buf_ring touching), dynamic
  * TDLS peer AST for REO Data RX (src=2) + WMI_MGMT_RX (src=0) + WBM-err
- * fallback (src=3), 218B+ spec-valid AWDL MIF keepalive, and 32-slot
- * WMI_MGMT_TX (1400B IPv6 MTU) + multicast superframe repeat.
+ * fallback (src=3), 218B+ spec-valid AWDL MIF keepalive, inbound TLV 0x01 ->
+ * IPv6/UDP/mDNS QM query synthesis for Mac->Tablet AirDrop, and 32-slot
+ * WMI_MGMT_TX (1400B IPv6 MTU) + 2-slot full-MTU multicast repeater +
+ * unicast mDNS QR=1 response duplicate.
  * 100% gated on boot-arg `awdl-probe=1` (0 = completely inert). */
+#ifdef NW_AWDL_HOST_TEST
+#include <stdint.h>
+#include <string.h>
+#include "nw_awdl_probe.h"
+#else
 #include "lx_plat.h"
 #include <net/mac80211.h>
 #include "core.h"
@@ -20,12 +27,20 @@
 #include "wifi7/hal_desc.h"
 #include "nw_abi.h"
 #include "nw_awdl_probe.h"
+#endif
 
 #define AWDL_SETTLE_MS       4000u
 #define AWDL_MIF_GAP_MS        80u
 #define AWDL_MCAST_REPS        18u  /* 18 * 15ms = 270ms > 262ms Mac superframe */
 #define AWDL_MCAST_GAP_MS      15u
-#define AWDL_MCAST_MAX_LEN    512u
+#define AWDL_MCAST_MAX_LEN   1414u
+#define AWDL_MCAST_SLOTS        2u
+#define AWDL_SREQ_RL_SLOTS     16u
+#define AWDL_SREQ_RL_MS      1000u
+#define AWDL_SREQ_MAX_PER_FRM   8u
+#define AWDL_STAT_TICK_MS    5000u
+#define AWDL_STAT_FAST_MS   30000u
+#define AWDL_STAT_SLOW_MS   60000u
 #define AWDL_TX_SLOTS          32
 #define AWDL_MAX_PEERS          8
 #define AWDL_DEDUP_SLOTS        8
@@ -33,6 +48,419 @@
 #define AWDL_FREQ            2437u
 #define AWDL_OPC             0x51u
 #define OUI_AWDL_LE   0x08f21700u /* 00:17:f2:08 LE */
+
+static const uint8_t k_mdns_dst[16] = {
+	0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfb
+};
+static const uint8_t k_mdns_mcast_mac[6] = {
+	0x33, 0x33, 0x00, 0x00, 0x00, 0xfb
+};
+
+/* ---------------- Pure-C AWDL TLV 0x01 / IPv6 / mDNS Helpers ---------------- */
+
+static void awdl_make_eui64_ll(const uint8_t mac[6], uint8_t out_ip6[16])
+{
+	memset(out_ip6, 0, 16u);
+	out_ip6[0] = 0xfeu;
+	out_ip6[1] = 0x80u;
+	out_ip6[8] = (uint8_t)(mac[0] ^ 0x02u);
+	out_ip6[9] = mac[1];
+	out_ip6[10] = mac[2];
+	out_ip6[11] = 0xffu;
+	out_ip6[12] = 0xfeu;
+	out_ip6[13] = mac[3];
+	out_ip6[14] = mac[4];
+	out_ip6[15] = mac[5];
+}
+
+/* RFC 8200 Section 8.1 UDPv6 checksum (skips udp[6..7]; maps 0x0000 -> 0xffff). */
+static uint16_t awdl_udpv6_checksum(const uint8_t *ip, uint32_t udp_len)
+{
+	const uint8_t *udp = ip + 40u;
+	uint32_t sum = udp_len + 17u, i;
+	uint16_t csum;
+
+	for (i = 8u; i < 40u; i += 2u)
+		sum += ((uint32_t)ip[i] << 8) | ip[i + 1u];
+	for (i = 0u; i + 1u < udp_len; i += 2u) {
+		if (i == 6u)
+			continue;
+		sum += ((uint32_t)udp[i] << 8) | udp[i + 1u];
+	}
+	if (udp_len & 1u)
+		sum += (uint32_t)udp[udp_len - 1u] << 8;
+	while (sum >> 16)
+		sum = (sum & 0xffffu) + (sum >> 16);
+	csum = (uint16_t)(~sum);
+	return csum ? csum : 0xffffu;
+}
+
+/* Strictly bounds-checked DNS wire name expansion for AWDL D2D fixed pointers:
+ *   0xc00c -> ._tcp.local.
+ *   0xc011 -> .local.
+ *   0xc017 -> ._udp.local.
+ * Returns expanded wire name length (including trailing 0x00), or 0 on error. */
+static uint32_t awdl_expand_d2d_name(const uint8_t *src, uint32_t src_len,
+				     uint8_t *out, uint32_t out_cap,
+				     uint32_t *consumed_out)
+{
+	static const uint8_t k_tcp_local[12] = {
+		4, '_', 't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l', 0
+	};
+	static const uint8_t k_local[7] = {
+		5, 'l', 'o', 'c', 'a', 'l', 0
+	};
+	static const uint8_t k_udp_local[12] = {
+		4, '_', 'u', 'd', 'p', 5, 'l', 'o', 'c', 'a', 'l', 0
+	};
+	uint32_t pos = 0u, opos = 0u;
+	uint32_t max_out = out_cap < 255u ? out_cap : 255u;
+	int done = 0;
+
+	if (!src || !out || !consumed_out || src_len == 0u || max_out < 2u)
+		return 0u;
+	*consumed_out = 0u;
+
+	while (pos < src_len) {
+		uint8_t b = src[pos];
+		if (b == 0u) {
+			if (opos + 1u > max_out)
+				return 0u;
+			out[opos++] = 0u;
+			pos++;
+			done = 1;
+			break;
+		}
+		if ((b & 0xc0u) == 0xc0u) {
+			const uint8_t *sfx = (const uint8_t *)0;
+			uint32_t slen = 0u;
+			uint16_t ptr;
+
+			if (pos + 2u > src_len)
+				return 0u;
+			ptr = (uint16_t)(((uint16_t)b << 8) | src[pos + 1u]);
+			if (ptr == 0xc00cu) {
+				sfx = k_tcp_local; slen = sizeof(k_tcp_local);
+			} else if (ptr == 0xc011u) {
+				sfx = k_local; slen = sizeof(k_local);
+			} else if (ptr == 0xc017u) {
+				sfx = k_udp_local; slen = sizeof(k_udp_local);
+			} else {
+				return 0u;
+			}
+			if (opos + slen > max_out)
+				return 0u;
+			memcpy(out + opos, sfx, slen);
+			opos += slen;
+			pos += 2u;
+			done = 1;
+			break;
+		}
+		if (b & 0xc0u)
+			return 0u;
+		if (pos + 1u + (uint32_t)b > src_len || opos + 1u + (uint32_t)b > max_out)
+			return 0u;
+		for (uint32_t j = 0u; j < (uint32_t)b; j++) {
+			if (src[pos + 1u + j] == 0u)
+				return 0u;
+		}
+		memcpy(out + opos, src + pos, 1u + (uint32_t)b);
+		opos += 1u + (uint32_t)b;
+		pos += 1u + (uint32_t)b;
+	}
+
+	if (!done || opos < 2u || out[opos - 1u] != 0u)
+		return 0u;
+	*consumed_out = pos;
+	return opos;
+}
+
+static int awdl_parse_d2d_key_tail(const uint8_t *tail, uint32_t rem,
+				   uint16_t *out_qtype, uint8_t *out_flags)
+{
+	uint16_t qt = 0u;
+	uint8_t fl = 0u;
+
+	if (rem == 3u) {
+		qt = (uint16_t)(((uint16_t)tail[0] << 8) | tail[1]);
+		fl = tail[2];
+	} else if (rem == 2u) {
+		qt = (uint16_t)(((uint16_t)tail[0] << 8) | tail[1]);
+	} else if (rem == 1u) {
+		qt = tail[0];
+	} else {
+		return -1;
+	}
+	if (qt == 0u || qt > 255u)
+		return -1;
+	*out_qtype = qt;
+	if (out_flags)
+		*out_flags = fl;
+	return 0;
+}
+
+/* Parse inbound AWDL TLV 0x01 (NW_AWDL_TLV_SVC_REQ) value payload into an
+ * expanded RFC 1035 wire QNAME + QTYPE + flags. Strictly bounds-checked.
+ * Supports:
+ *   1) Apple 4B header (req_offset=0 LE, req_length LE) + D2D key
+ *      (exact wire inverse of nw_awdl_encode_tlv_svc_req)
+ *   2) u16 LE len-prefixed name + rr_type [+ flags] (TLV 0x02 twin)
+ *   3) Unprefixed D2D key (<name> <be16 qtype> <u8 flags>) */
+static int awdl_parse_tlv_svc_req(const uint8_t *val, uint32_t val_len,
+				  uint8_t *out_qname, uint32_t out_cap,
+				  uint32_t *out_qname_len,
+				  uint16_t *out_qtype, uint8_t *out_flags)
+{
+	uint32_t qlen = 0u, consumed = 0u;
+	uint16_t qt = 0u;
+	uint8_t fl = 0u;
+
+	if (!val || !out_qname || !out_qname_len || !out_qtype || val_len < 4u || out_cap < 2u)
+		return -1;
+	*out_qname_len = 0u;
+	*out_qtype = 0u;
+	if (out_flags)
+		*out_flags = 0u;
+
+	/* Format 1: u16 req_offset (must be 0) + u16 req_length + D2D key */
+	if (val_len >= 7u && nw_awdl_rd16_le(val) == 0u) {
+		uint16_t req_len = nw_awdl_rd16_le(val + 2u);
+		if (req_len == 0u || (4u + (uint32_t)req_len <= val_len)) {
+			const uint8_t *key = val + 4u;
+			uint32_t klen = req_len ? (uint32_t)req_len : (val_len - 4u);
+			qlen = awdl_expand_d2d_name(key, klen, out_qname, out_cap, &consumed);
+			if (qlen > 0u && consumed < klen &&
+			    awdl_parse_d2d_key_tail(key + consumed, klen - consumed, &qt, &fl) == 0) {
+				*out_qname_len = qlen;
+				*out_qtype = qt;
+				if (out_flags)
+					*out_flags = fl;
+				return 0;
+			}
+		}
+		return -1;
+	}
+
+	/* Format 2: u16 LE name_len_plus_1 / key_len prefix + compressed name + qtype */
+	if (val_len >= 5u) {
+		uint16_t plen = nw_awdl_rd16_le(val);
+		if (plen >= 2u && 2u + (uint32_t)plen <= val_len) {
+			qlen = awdl_expand_d2d_name(val + 2u, plen, out_qname, out_cap, &consumed);
+			if (qlen > 0u) {
+				uint32_t inside_rem = (uint32_t)plen - consumed;
+				uint32_t after_rem = val_len - (2u + (uint32_t)plen);
+				int ok = -1;
+
+				if (inside_rem >= 1u && inside_rem <= 3u) {
+					ok = awdl_parse_d2d_key_tail(val + 2u + consumed, inside_rem, &qt, &fl);
+					if (ok == 0 && inside_rem < 3u && after_rem >= 1u)
+						fl = val[2u + plen];
+				} else if (inside_rem == 0u && after_rem >= 1u && after_rem <= 3u) {
+					if (after_rem >= 2u && val[2u + plen] == 0u) {
+						ok = awdl_parse_d2d_key_tail(val + 2u + plen, after_rem, &qt, &fl);
+					} else {
+						qt = val[2u + plen];
+						fl = after_rem >= 2u ? val[2u + plen + 1u] : 0u;
+						ok = (qt >= 1u && qt <= 255u) ? 0 : -1;
+					}
+				}
+				if (ok == 0) {
+					*out_qname_len = qlen;
+					*out_qtype = qt;
+					if (out_flags)
+						*out_flags = fl;
+					return 0;
+				}
+			}
+		}
+	}
+
+	/* Format 3: Direct unprefixed D2D key (<name> <be16 qtype> <u8 flags>) */
+	qlen = awdl_expand_d2d_name(val, val_len, out_qname, out_cap, &consumed);
+	if (qlen > 0u && consumed < val_len &&
+	    awdl_parse_d2d_key_tail(val + consumed, val_len - consumed, &qt, &fl) == 0) {
+		*out_qname_len = qlen;
+		*out_qtype = qt;
+		if (out_flags)
+			*out_flags = fl;
+		return 0;
+	}
+
+	return -1;
+}
+
+/* Synthesize a valid RFC 6762 IPv6/UDP/mDNS QM (QU=0) query from a peer's
+ * MAC + parsed QNAME/QTYPE for injection into XNU awdl0. Returns IPv6 packet
+ * length (64 + qname_len <= 319), or 0 on invalid inputs. */
+static uint32_t awdl_synth_mdns_query(const uint8_t peer_mac[6],
+				      const uint8_t *qname, uint32_t qname_len,
+				      uint16_t qtype,
+				      uint8_t *out_ip6, uint32_t out_cap)
+{
+	uint32_t dns_len, udp_len, total_len;
+	uint8_t *udp, *dns;
+	uint16_t csum;
+
+	if (!peer_mac || !qname || !out_ip6 || qname_len < 2u || qname_len > 255u || qtype == 0u)
+		return 0u;
+	dns_len = 12u + qname_len + 4u;
+	udp_len = 8u + dns_len;
+	total_len = 40u + udp_len;
+	if (total_len > out_cap)
+		return 0u;
+
+	/* IPv6 header (40B) */
+	memset(out_ip6, 0, 40u);
+	out_ip6[0] = 0x60u;
+	out_ip6[4] = (uint8_t)(udp_len >> 8);
+	out_ip6[5] = (uint8_t)(udp_len & 0xffu);
+	out_ip6[6] = 17u;   /* IPPROTO_UDP */
+	out_ip6[7] = 255u;  /* RFC 6762 mDNS Hop Limit = 255 */
+	awdl_make_eui64_ll(peer_mac, out_ip6 + 8u);
+	memcpy(out_ip6 + 24u, k_mdns_dst, 16u);
+
+	/* UDP header (8B) */
+	udp = out_ip6 + 40u;
+	udp[0] = (uint8_t)(5353u >> 8);
+	udp[1] = (uint8_t)(5353u & 0xffu);
+	udp[2] = (uint8_t)(5353u >> 8);
+	udp[3] = (uint8_t)(5353u & 0xffu);
+	udp[4] = (uint8_t)(udp_len >> 8);
+	udp[5] = (uint8_t)(udp_len & 0xffu);
+	udp[6] = 0u;
+	udp[7] = 0u;
+
+	/* mDNS header (12B) + 1 QM Question (QU=0, QCLASS=0x0001) */
+	dns = udp + 8u;
+	memset(dns, 0, 12u);
+	dns[5] = 1u; /* QDCOUNT = 1 */
+	memcpy(dns + 12u, qname, qname_len);
+	dns[12u + qname_len] = (uint8_t)(qtype >> 8);
+	dns[12u + qname_len + 1u] = (uint8_t)(qtype & 0xffu);
+	dns[12u + qname_len + 2u] = 0x00u; /* QU=0 (QM) */
+	dns[12u + qname_len + 3u] = 0x01u; /* QCLASS=IN */
+
+	csum = awdl_udpv6_checksum(out_ip6, udp_len);
+	udp[6] = (uint8_t)(csum >> 8);
+	udp[7] = (uint8_t)(csum & 0xffu);
+	return total_len;
+}
+
+/* RFC 6762 Section 5.4: set the QU (unicast-response) bit on outbound IPv6 mDNS
+ * queries sent over awdl0 so peers reply unicast directly to our link-local MAC
+ * (received at 100% reliability via WCN7861 STA+TDLS REO unicast path). */
+static void awdl_patch_mdns_qu(uint8_t *ip, uint32_t ip_len)
+{
+	uint8_t *udp, *dns;
+	uint32_t udp_len, dns_len, pos, i;
+	uint16_t dport, qd, csum;
+	int changed = 0;
+
+	if (ip_len < 60u || (ip[0] >> 4) != 6u || ip[6] != 17u)
+		return;
+	if (memcmp(ip + 24u, k_mdns_dst, 16u) != 0)
+		return;
+	udp = ip + 40u;
+	dport = (uint16_t)(((uint16_t)udp[2] << 8) | udp[3]);
+	udp_len = (uint32_t)(((uint32_t)udp[4] << 8) | udp[5]);
+	if (dport != 5353u || udp_len < 20u || 40u + udp_len > ip_len)
+		return;
+	dns = udp + 8u;
+	dns_len = udp_len - 8u;
+	if (dns[2] & 0x80u)
+		return;
+	qd = (uint16_t)(((uint16_t)dns[4] << 8) | dns[5]);
+	if (!qd || qd > 16u)
+		return;
+	pos = 12u;
+	for (i = 0u; i < qd; i++) {
+		while (pos < dns_len) {
+			uint8_t l = dns[pos];
+			if (l == 0u) { pos++; break; }
+			if ((l & 0xc0u) == 0xc0u) { pos += 2u; break; }
+			if (l & 0xc0u) return;
+			pos += 1u + (uint32_t)l;
+		}
+		if (pos + 4u > dns_len)
+			return;
+		if (!(dns[pos + 2u] & 0x80u)) {
+			dns[pos + 2u] |= 0x80u;
+			changed = 1;
+		}
+		pos += 4u;
+	}
+	if (changed) {
+		csum = awdl_udpv6_checksum(ip, udp_len);
+		udp[6] = (uint8_t)(csum >> 8);
+		udp[7] = (uint8_t)(csum & 0xffu);
+	}
+}
+
+/* Return 1 iff IPv6 payload is an outbound multicast mDNS QR=1 response
+ * (dst == ff02::fb, dport == 5353, (dns[2] & 0x80) != 0). */
+static int awdl_is_mdns_mcast_resp(const uint8_t *ip, uint32_t ip_len)
+{
+	const uint8_t *udp, *dns;
+	uint32_t udp_len;
+	uint16_t dport;
+
+	if (!ip || ip_len < 60u || (ip[0] >> 4) != 6u || ip[6] != 17u)
+		return 0;
+	if (memcmp(ip + 24u, k_mdns_dst, 16u) != 0)
+		return 0;
+	udp = ip + 40u;
+	dport = (uint16_t)(((uint16_t)udp[2] << 8) | udp[3]);
+	udp_len = (uint32_t)(((uint32_t)udp[4] << 8) | udp[5]);
+	if (dport != 5353u || udp_len < 20u || 40u + udp_len > ip_len)
+		return 0;
+	dns = udp + 8u;
+	return (dns[2] & 0x80u) != 0u ? 1 : 0;
+}
+
+/* Rewrite an outbound multicast mDNS QR=1 response in-place into a unicast
+ * duplicate addressed to fe80::eui64(peer_mac):5353 with fresh RFC 8200 UDPv6 csum. */
+static int awdl_rewrite_mdns_ucast_ip6(uint8_t *ip, uint32_t ip_len, const uint8_t peer_mac[6])
+{
+	uint8_t *udp;
+	uint32_t udp_len;
+	uint16_t csum;
+
+	if (!peer_mac || !awdl_is_mdns_mcast_resp(ip, ip_len))
+		return -1;
+	udp = ip + 40u;
+	udp_len = (uint32_t)(((uint32_t)udp[4] << 8) | udp[5]);
+	awdl_make_eui64_ll(peer_mac, ip + 24u);
+	csum = awdl_udpv6_checksum(ip, udp_len);
+	udp[6] = (uint8_t)(csum >> 8);
+	udp[7] = (uint8_t)(csum & 0xffu);
+	return 0;
+}
+
+/* Select a slot in the 2-slot multicast repeater while protecting in-flight
+ * mDNS QR=1 responses from being overwritten by ND/MLD/query packets. */
+static int awdl_select_mcast_slot(const uint8_t rem[AWDL_MCAST_SLOTS],
+				  const uint8_t is_resp[AWDL_MCAST_SLOTS],
+				  uint8_t new_is_resp)
+{
+	if (!rem[0]) return 0;
+	if (!rem[1]) return 1;
+	if (!is_resp[0]) return 0;
+	if (!is_resp[1]) return 1;
+	if (new_is_resp)
+		return rem[0] <= rem[1] ? 0 : 1;
+	return -1; /* Both slots hold active mDNS QR=1 responses; protect them. */
+}
+
+static int awdl_should_log_stat(uint64_t now, uint64_t up_ms, uint64_t last_stat_ms, int changed)
+{
+	if ((now - up_ms) < AWDL_STAT_FAST_MS)
+		return 1;
+	if (changed)
+		return 1;
+	return (now - last_stat_ms) >= AWDL_STAT_SLOW_MS ? 1 : 0;
+}
+
+#ifndef NW_AWDL_HOST_TEST
 
 enum { AS_OFF = 0, AS_SETTLE, AS_OPEN, AS_ACTIVE, AS_SUSPENDED, AS_ERR };
 
@@ -106,13 +534,35 @@ static const u8 k_mif_tpl[218] = {
 	0x15, 2, 0, 0x42, 0x01,
 };
 
+struct awdl_sreq_rl {
+	u32 hash;
+	u64 last_ms;
+};
+
+struct awdl_mcast_slot {
+	u8  eth[AWDL_MCAST_MAX_LEN];
+	u16 len;
+	u8  rem;
+	u8  is_mdns_resp;
+	u64 next_ms;
+};
+
+/* Heap-allocated state (0B static __DATA): 2-slot full-MTU multicast repeater,
+ * TX slot timestamps, and per-(peer, qname, qtype) TLV 0x01 rate-limit table. */
+struct awdl_heap {
+	struct awdl_mcast_slot mcast[AWDL_MCAST_SLOTS];
+	u16 mgmt_ts[AWDL_TX_SLOTS];
+	struct awdl_sreq_rl sreq_rl[AWDL_SREQ_RL_SLOTS];
+	u8  sreq_rl_idx;
+};
+
 u8 nw_awdl_probe_busy;
 
 struct awdl_ctx {
-	u8 st, vfl, vdev_type, mgmt_cnt, peer_cnt, peer_dirty, peer_ast_pending, peer_ast_added, dedup_idx, mcast_rem;
-	u16 seq, mcast_len, svc_update_ind;
+	u8 st, vfl, vdev_type, mgmt_cnt, peer_cnt, peer_dirty, peer_ast_pending, peer_ast_added, dedup_idx, last_peers, sreq_logged;
+	u16 seq, svc_update_ind;
 	int vdev_id;
-	u64 deadline, next_mif, mcast_next, next_stat, last_act_fwd;
+	u64 deadline, next_mif, next_stat, last_act_fwd, up_ms, last_stat_ms;
 	u8 mac[6];
 	u8 peers[AWDL_MAX_PEERS][6];
 	u32 dedup_sa[AWDL_DEDUP_SLOTS];
@@ -120,9 +570,10 @@ struct awdl_ctx {
 	u32 mgmt_id[AWDL_TX_SLOTS];
 	u8  mgmt_used[AWDL_TX_SLOTS];
 	u32 rx_act, rx_data, rx_s0, rx_s2, rx_s3, tx_ok, tx_err;
+	u32 last_rx, last_tx_ok, last_tx_err;
 	struct ath12k *ar;
 	const struct nw_awdl_ops *ops;
-	u8 *mcast_buf; /* heap-allocated 512B (0B static __DATA) */
+	struct awdl_heap *heap; /* heap-allocated via kzalloc (0B static __DATA) */
 	spinlock_t svc_lock;
 	struct nw_awdl_svc_entry *svc_tbl; /* heap-allocated on demand (0B static __DATA) */
 
@@ -265,6 +716,71 @@ static void note_peer(struct awdl_ctx *p, const u8 *mac)
 	p->peer_ast_pending |= (u8)(1u << i);
 }
 
+static bool awdl_sreq_allow(struct awdl_heap *h, const u8 peer[6],
+			    const u8 *qname, u32 qname_len, u16 qtype, u64 now)
+{
+	u32 hash = 2166136261u, i;
+	int empty = -1;
+
+	for (i = 0u; i < 6u; i++) { hash ^= peer[i]; hash *= 16777619u; }
+	for (i = 0u; i < qname_len; i++) { hash ^= qname[i]; hash *= 16777619u; }
+	hash ^= (u8)(qtype >> 8); hash *= 16777619u;
+	hash ^= (u8)(qtype & 0xffu); hash *= 16777619u;
+	if (!hash) hash = 1u;
+
+	for (i = 0u; i < AWDL_SREQ_RL_SLOTS; i++) {
+		if (h->sreq_rl[i].hash == hash) {
+			if (now - h->sreq_rl[i].last_ms < AWDL_SREQ_RL_MS)
+				return false;
+			h->sreq_rl[i].last_ms = now;
+			return true;
+		}
+		if (empty < 0 && h->sreq_rl[i].hash == 0u)
+			empty = (int)i;
+	}
+	i = (empty >= 0) ? (u32)empty : ((u32)(h->sreq_rl_idx++) & (AWDL_SREQ_RL_SLOTS - 1u));
+	h->sreq_rl[i].hash = hash;
+	h->sreq_rl[i].last_ms = now;
+	return true;
+}
+
+static noinline void awdl_handle_svc_req_frame(struct awdl_ctx *p, const u8 *d, u32 len)
+{
+	u32 off = 40u, injected = 0u;
+	u64 now = lx_now_ms();
+	u8 qname[256];
+	u8 synth_ip6[320];
+
+	while (off + 3u <= len && injected < AWDL_SREQ_MAX_PER_FRM) {
+		u8 t = d[off];
+		u16 tl = nw_awdl_rd16_le(d + off + 1u);
+		if (off + 3u + (u32)tl > len)
+			break;
+		if (t == NW_AWDL_TLV_SVC_REQ && tl >= 4u) {
+			u32 qname_len = 0u;
+			u16 qtype = 0u;
+			u8 flags = 0u;
+			if (awdl_parse_tlv_svc_req(d + off + 3u, tl, qname, sizeof(qname),
+						   &qname_len, &qtype, &flags) == 0 &&
+			    awdl_sreq_allow(p->heap, d + 10, qname, qname_len, qtype, now)) {
+				u32 synth_len = awdl_synth_mdns_query(d + 10, qname, qname_len, qtype,
+								      synth_ip6, sizeof(synth_ip6));
+				if (synth_len > 0u) {
+					p->ops->on_rx(k_mdns_mcast_mac, d + 10, synth_ip6, synth_len);
+					injected++;
+					if (p->sreq_logged < 8u) {
+						p->sreq_logged++;
+						lx_log(6, "ELDEN-AWDL-PROBE: SREQ->mDNS peer=%02x:%02x:%02x:%02x:%02x:%02x qt=%u fl=%u len=%u",
+						       d[10], d[11], d[12], d[13], d[14], d[15],
+						       (unsigned)qtype, (unsigned)flags, (unsigned)synth_len);
+					}
+				}
+			}
+		}
+		off += 3u + (u32)tl;
+	}
+}
+
 bool nw_awdl_probe_rx(u8 src, const u8 *d, u32 len, u32 freq, s32 sig)
 {
 	struct awdl_ctx *p = &g_a;
@@ -277,14 +793,18 @@ bool nw_awdl_probe_rx(u8 src, const u8 *d, u32 len, u32 freq, s32 sig)
 	fc = rd16(d);
 
 	if (len >= 32 && (fc & 0xfc) == 0xd0 && d[24] == 0x7f && rd32(d + 25) == OUI_AWDL_LE) {
+		int has_svc = 0;
 		if (eq6(d + 10, p->mac)) return true;
 		if (src == 0) p->rx_s0++;
 		else if (src == 2) p->rx_s2++;
 		else if (src == 3) p->rx_s3++;
 		p->rx_act++;
 		note_peer(p, d + 10);
+		if (len > 40u)
+			has_svc = nw_awdl_frame_has_svc_tlv(d, len);
+		if (src == 0 && has_svc && eq6(d + 16, k_bssid) && p->ops && p->ops->on_rx && p->heap)
+			awdl_handle_svc_req_frame(p, d, len);
 		if (p->ops && p->ops->on_action_rx) {
-			int has_svc = nw_awdl_frame_has_svc_tlv(d, len);
 			u64 now = lx_now_ms();
 			if (has_svc || (now - p->last_act_fwd >= 1000u)) {
 				if (!has_svc)
@@ -332,6 +852,7 @@ bool nw_awdl_probe_mgmt_compl(u32 desc_id, u32 status, u32 ack_rssi)
 	struct awdl_ctx *p = &g_a;
 	int i;
 
+	(void)ack_rssi;
 	asm("" : "+r"(p));
 	if (!p->mgmt_cnt) return false;
 	for (i = 0; i < AWDL_TX_SLOTS; i++) {
@@ -349,6 +870,7 @@ bool nw_awdl_probe_dp_compl(struct sk_buff *msdu,
 			    struct hal_wbm_completion_ring_tx *tx_st,
 			    struct hal_tx_status *ts)
 {
+	(void)msdu; (void)tx_st; (void)ts;
 	return false;
 }
 
@@ -461,7 +983,12 @@ static noinline void vdev_down_all(struct awdl_ctx *p)
 	ab = ar->ab;
 	for (i = 0; i < AWDL_TX_SLOTS; i++)
 		if (p->mgmt_used[i]) reap_slot(p, i);
-	p->mcast_rem = 0;
+	if (p->heap) {
+		p->heap->mcast[0].rem = 0;
+		p->heap->mcast[1].rem = 0;
+		memset(p->heap->sreq_rl, 0, sizeof(p->heap->sreq_rl));
+		p->heap->sreq_rl_idx = 0;
+	}
 
 	if (p->vfl) {
 		int vid = p->vdev_id;
@@ -548,7 +1075,7 @@ static int wmi_tx_frame(struct awdl_ctx *p, u8 kind, struct sk_buff *skb)
 		if (bid >= 0) {
 			atomic_inc(&ar->num_pending_mgmt_tx);
 			p->mgmt_id[slot] = (u32)bid; p->mgmt_used[slot] = kind; p->mgmt_cnt++;
-			if (p->mcast_buf) ((u16 *)(p->mcast_buf + AWDL_MCAST_MAX_LEN))[slot] = (u16)lx_now_ms();
+			if (p->heap) p->heap->mgmt_ts[slot] = (u16)lx_now_ms();
 			rc = ath12k_wmi_mgmt_send(arvif, (u32)bid, skb);
 			if (rc) { reap_slot(p, slot); return rc; }
 			return 0;
@@ -559,71 +1086,7 @@ static int wmi_tx_frame(struct awdl_ctx *p, u8 kind, struct sk_buff *skb)
 	return rc;
 }
 
-/* RFC 6762 Section 5.4: set the QU (unicast-response) bit on outbound IPv6 mDNS
- * queries sent over awdl0 so peers reply unicast directly to our link-local MAC
- * (received at 100% reliability via WCN7861 STA+TDLS REO unicast path). */
-static void awdl_patch_mdns_qu(u8 *ip, u32 ip_len)
-{
-	static const u8 k_mdns_dst[16] = {
-		0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfb
-	};
-	u8 *udp, *dns;
-	u32 udp_len, dns_len, pos, sum, i;
-	u16 dport, qd, csum;
-	int changed = 0;
-
-	if (ip_len < 60u || (ip[0] >> 4) != 6u || ip[6] != 17u)
-		return;
-	if (memcmp(ip + 24, k_mdns_dst, 16) != 0)
-		return;
-	udp = ip + 40;
-	dport = (u16)(((u16)udp[2] << 8) | udp[3]);
-	udp_len = (u32)(((u32)udp[4] << 8) | udp[5]);
-	if (dport != 5353u || udp_len < 20u || 40u + udp_len > ip_len)
-		return;
-	dns = udp + 8;
-	dns_len = udp_len - 8u;
-	if (dns[2] & 0x80u)
-		return;
-	qd = (u16)(((u16)dns[4] << 8) | dns[5]);
-	if (!qd || qd > 16u)
-		return;
-	pos = 12u;
-	for (i = 0; i < qd; i++) {
-		while (pos < dns_len) {
-			u8 l = dns[pos];
-			if (l == 0u) { pos++; break; }
-			if ((l & 0xc0u) == 0xc0u) { pos += 2u; break; }
-			if (l & 0xc0u) return;
-			pos += 1u + (u32)l;
-		}
-		if (pos + 4u > dns_len)
-			return;
-		if (!(dns[pos + 2] & 0x80u)) {
-			dns[pos + 2] |= 0x80u;
-			changed = 1;
-		}
-		pos += 4u;
-	}
-	if (changed) {
-		udp[6] = 0; udp[7] = 0;
-		sum = udp_len + 17u;
-		for (i = 8u; i < 40u; i += 2u)
-			sum += ((u32)ip[i] << 8) | ip[i + 1];
-		for (i = 0; i + 1u < udp_len; i += 2u)
-			sum += ((u32)udp[i] << 8) | udp[i + 1];
-		if (udp_len & 1u)
-			sum += (u32)udp[udp_len - 1u] << 8;
-		while (sum >> 16)
-			sum = (sum & 0xffffu) + (sum >> 16);
-		csum = (u16)(~sum);
-		if (!csum) csum = 0xffffu;
-		udp[6] = (u8)(csum >> 8);
-		udp[7] = (u8)(csum & 0xffu);
-	}
-}
-
-static int tx_eth_once(struct awdl_ctx *p, const u8 *eth, u32 eth_len)
+static int tx_eth_once(struct awdl_ctx *p, const u8 *eth, u32 eth_len, const u8 *ucast_peer)
 {
 	struct sk_buff *skb;
 	u8 *b;
@@ -639,14 +1102,21 @@ static int tx_eth_once(struct awdl_ctx *p, const u8 *eth, u32 eth_len)
 	if (eth) {
 		memset(b, 0, 42);
 		b[0] = 0x88;
-		memcpy(b + 4, eth, 6);
+		memcpy(b + 4, ucast_peer ? ucast_peer : eth, 6);
 		memcpy(b + 10, p->mac, 6);
 		memcpy(b + 16, k_bssid, 6);
 		memcpy(b + 26, k_llc, 8);
 		wr32(b + 34, 0x00000403u | ((u32)sn << 16));
 		b[40] = 0x86; b[41] = 0xdd;
 		memcpy(b + 42, eth + 14, eth_len - 14u);
-		awdl_patch_mdns_qu(b + 42, eth_len - 14u);
+		if (ucast_peer) {
+			if (awdl_rewrite_mdns_ucast_ip6(b + 42, eth_len - 14u, ucast_peer) != 0) {
+				dev_kfree_skb_any(skb);
+				return -EINVAL;
+			}
+		} else {
+			awdl_patch_mdns_qu(b + 42, eth_len - 14u);
+		}
 	} else {
 		u32 ts = (u32)(lx_now_ms() * 1000u);
 		memcpy(b, k_mif_tpl, sizeof(k_mif_tpl));
@@ -675,19 +1145,35 @@ static int tx_eth_once(struct awdl_ctx *p, const u8 *eth, u32 eth_len)
 int nw_wifi_awdl_tx_eth(const u8 *eth, u32 eth_len)
 {
 	struct awdl_ctx *p = &g_a;
-	int rc;
+	int rc, is_mdns_resp;
 
 	asm("" : "+r"(p));
 	if (p->st != AS_ACTIVE || !p->ar || !eth || eth_len < 54u || eth_len > 1414u)
 		return -EINVAL;
 	if (eth[12] != 0x86 || eth[13] != 0xdd)
 		return 0;
-	rc = tx_eth_once(p, eth, eth_len);
-	if (!rc && (eth[0] & 1) && p->mcast_buf && eth_len <= AWDL_MCAST_MAX_LEN) {
-		memcpy(p->mcast_buf, eth, eth_len);
-		p->mcast_len = (u16)eth_len;
-		p->mcast_rem = AWDL_MCAST_REPS;
-		p->mcast_next = lx_now_ms() + AWDL_MCAST_GAP_MS;
+	is_mdns_resp = (eth[0] & 1u) ? awdl_is_mdns_mcast_resp(eth + 14u, eth_len - 14u) : 0;
+	rc = tx_eth_once(p, eth, eth_len, NULL);
+	if (!rc && (eth[0] & 1u) && p->heap && eth_len <= AWDL_MCAST_MAX_LEN) {
+		u8 rems[AWDL_MCAST_SLOTS] = { p->heap->mcast[0].rem, p->heap->mcast[1].rem };
+		u8 resps[AWDL_MCAST_SLOTS] = { p->heap->mcast[0].is_mdns_resp, p->heap->mcast[1].is_mdns_resp };
+		int slot = awdl_select_mcast_slot(rems, resps, (u8)is_mdns_resp);
+		if (slot >= 0) {
+			struct awdl_mcast_slot *ms = &p->heap->mcast[slot];
+			memcpy(ms->eth, eth, eth_len);
+			ms->len = (u16)eth_len;
+			ms->rem = AWDL_MCAST_REPS;
+			ms->is_mdns_resp = (u8)is_mdns_resp;
+			ms->next_ms = lx_now_ms() + AWDL_MCAST_GAP_MS;
+		}
+	}
+	if (!rc && is_mdns_resp) {
+		int i;
+		for (i = 0; i < p->peer_cnt; i++) {
+			if (p->mgmt_cnt >= AWDL_TX_SLOTS - 4)
+				break;
+			(void)tx_eth_once(p, eth, eth_len, p->peers[i]);
+		}
 	}
 	return rc;
 }
@@ -716,10 +1202,9 @@ void nw_awdl_probe_step(struct ieee80211_hw *hw)
 			p->deadline = 0;
 			return;
 		}
-		if (p->mgmt_cnt && p->mcast_buf) {
-			u16 *ts = (u16 *)(p->mcast_buf + AWDL_MCAST_MAX_LEN);
+		if (p->mgmt_cnt && p->heap) {
 			for (i = 0; i < AWDL_TX_SLOTS; i++)
-				if (p->mgmt_used[i] && (u16)((u16)now - ts[i]) > 1500u) {
+				if (p->mgmt_used[i] && (u16)((u16)now - p->heap->mgmt_ts[i]) > 1500u) {
 					reap_slot(p, i); p->tx_err++;
 				}
 		}
@@ -769,20 +1254,36 @@ void nw_awdl_probe_step(struct ieee80211_hw *hw)
 		}
 		if (ar->scan.state == ATH12K_SCAN_IDLE) {
 			if (p->ops && p->ops->pull_tx) p->ops->pull_tx();
-			if (p->mcast_rem && now >= p->mcast_next && p->mgmt_cnt < AWDL_TX_SLOTS - 2) {
-				p->mcast_rem--;
-				p->mcast_next = now + AWDL_MCAST_GAP_MS;
-				(void)tx_eth_once(p, p->mcast_buf, p->mcast_len);
+			if (p->heap) {
+				for (i = 0; i < (int)AWDL_MCAST_SLOTS; i++) {
+					struct awdl_mcast_slot *ms = &p->heap->mcast[i];
+					if (ms->rem && now >= ms->next_ms && p->mgmt_cnt < AWDL_TX_SLOTS - 2) {
+						ms->rem--;
+						ms->next_ms = now + AWDL_MCAST_GAP_MS;
+						(void)tx_eth_once(p, ms->eth, ms->len, NULL);
+					}
+				}
 			}
 			if (now >= p->next_mif) {
 				p->next_mif = now + AWDL_MIF_GAP_MS;
-				(void)tx_eth_once(p, NULL, 0);
+				(void)tx_eth_once(p, NULL, 0, NULL);
 			}
 		}
 		if (now >= p->next_stat) {
-			p->next_stat = now + 5000u;
-			lx_log(6, "ELDEN-AWDL-PROBE: MGMT-TX-COMPL stat peers=%u act=%u rx=%u s=%u/%u/%u tx=%u/%u mc=%u",
-			       p->peer_cnt, p->rx_act, p->rx_data, p->rx_s0, p->rx_s2, p->rx_s3, p->tx_ok, p->tx_err, p->mgmt_cnt);
+			int changed = (p->peer_cnt != p->last_peers) ||
+				      (p->rx_data != p->last_rx) ||
+				      (p->tx_ok != p->last_tx_ok) ||
+				      (p->tx_err != p->last_tx_err);
+			p->next_stat = now + AWDL_STAT_TICK_MS;
+			if (awdl_should_log_stat(now, p->up_ms, p->last_stat_ms, changed)) {
+				p->last_stat_ms = now;
+				p->last_peers = p->peer_cnt;
+				p->last_rx = p->rx_data;
+				p->last_tx_ok = p->tx_ok;
+				p->last_tx_err = p->tx_err;
+				lx_log(6, "ELDEN-AWDL-PROBE: MGMT-TX-COMPL stat peers=%u act=%u rx=%u s=%u/%u/%u tx=%u/%u mc=%u",
+				       p->peer_cnt, p->rx_act, p->rx_data, p->rx_s0, p->rx_s2, p->rx_s3, p->tx_ok, p->tx_err, p->mgmt_cnt);
+			}
 		}
 		return;
 	}
@@ -808,7 +1309,7 @@ void nw_awdl_probe_step(struct ieee80211_hw *hw)
 		memcpy(p->mac, ar->mac_addr, 6);
 		p->mac[0] = (u8)((p->mac[0] | 0x02u) & ~0x01u);
 		p->mac[5] ^= 0x01u;
-		if (!p->mcast_buf) p->mcast_buf = kmalloc(AWDL_MCAST_MAX_LEN + AWDL_TX_SLOTS * sizeof(u16), GFP_KERNEL);
+		if (!p->heap) p->heap = kzalloc(sizeof(*p->heap), GFP_KERNEL);
 		wiphy_lock(hw->wiphy);
 		if (vdev_up_one(ar)) {
 			vdev_down_all(p);
@@ -817,10 +1318,18 @@ void nw_awdl_probe_step(struct ieee80211_hw *hw)
 			return;
 		}
 		wiphy_unlock(hw->wiphy);
-		p->next_mif = now; p->next_stat = now + 5000u;
+		p->up_ms = now;
+		p->last_stat_ms = now;
+		p->last_peers = p->peer_cnt;
+		p->last_rx = p->rx_data;
+		p->last_tx_ok = p->tx_ok;
+		p->last_tx_err = p->tx_err;
+		p->next_mif = now; p->next_stat = now + AWDL_STAT_TICK_MS;
 		p->st = AS_ACTIVE;
 		lx_log(6, "ELDEN-AWDL-PROBE: AWDL-UP mac=%02x:%02x:%02x:%02x:%02x:%02x ch=%u",
 		       p->mac[0], p->mac[1], p->mac[2], p->mac[3], p->mac[4], p->mac[5], AWDL_CH);
 		if (p->ops && p->ops->on_start) p->ops->on_start(p->mac);
 	}
 }
+
+#endif /* !NW_AWDL_HOST_TEST */

@@ -13,6 +13,7 @@
 
 #define NW_AWDL_HOST_TEST 1
 #include "nw_awdl_probe.h"
+#include "nw_awdl_probe.c"
 #include "../EldenWifi24B156/WifiScan.h"
 
 static void test_card_caps(void)
@@ -359,6 +360,348 @@ static void test_ring_buffer_wrap_and_bounds(void)
 	printf("[PASS] test_ring_buffer_wrap_and_bounds (2000 wraps + boundary guards)\n");
 }
 
+/* Independent RFC 8200 UDPv6 checksum verifier: summing pseudo-header + all
+ * UDP octets (including udp[6..7]) folded to 16 bits MUST equal 0xFFFF. */
+static uint16_t verify_udpv6_csum_ffff(const uint8_t *ip, uint32_t ip_len)
+{
+	uint32_t udp_len, sum, i;
+	const uint8_t *udp;
+
+	assert(ip_len >= 48u && (ip[0] >> 4) == 6u && ip[6] == 17u);
+	udp = ip + 40u;
+	udp_len = ((uint32_t)udp[4] << 8) | udp[5];
+	assert(udp_len >= 8u && 40u + udp_len <= ip_len);
+	assert((udp[6] | udp[7]) != 0u); /* RFC 8200: UDPv6 checksum must never be 0x0000 */
+
+	sum = udp_len + 17u;
+	for (i = 8u; i < 40u; i += 2u)
+		sum += ((uint32_t)ip[i] << 8) | ip[i + 1u];
+	for (i = 0u; i + 1u < udp_len; i += 2u)
+		sum += ((uint32_t)udp[i] << 8) | udp[i + 1u];
+	if (udp_len & 1u)
+		sum += (uint32_t)udp[udp_len - 1u] << 8;
+	while (sum >> 16)
+		sum = (sum & 0xffffu) + (sum >> 16);
+	return (uint16_t)sum;
+}
+
+static void test_tlv_0x01_parse_and_mdns_synth(void)
+{
+	static const uint8_t peer_mac[6] = { 0xac, 0xde, 0x48, 0x11, 0x22, 0x33 };
+	static const uint8_t expect_src_ip6[16] = {
+		0xfe, 0x80, 0, 0, 0, 0, 0, 0,
+		0xae, 0xde, 0x48, 0xff, 0xfe, 0x11, 0x22, 0x33
+	};
+	static const uint8_t expect_dst_ip6[16] = {
+		0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfb
+	};
+	uint8_t qname[256], synth[320], wire[64];
+	uint32_t qlen = 0u, slen = 0u;
+	uint16_t qtype = 0u;
+	uint8_t flags = 0u;
+
+	/* 1) Format 1 (nw_awdl_encode_tlv_svc_req round-trip): _airdrop._tcp.local. PTR (0xc00c) */
+	static const uint8_t key_tcp[14] = {
+		0x08, '_', 'a', 'i', 'r', 'd', 'r', 'o', 'p', 0xc0, 0x0c,
+		0x00, 0x0c, 0x01
+	};
+	static const uint8_t expect_airdrop[21] = {
+		0x08, '_', 'a', 'i', 'r', 'd', 'r', 'o', 'p',
+		0x04, '_', 't', 'c', 'p',
+		0x05, 'l', 'o', 'c', 'a', 'l', 0x00
+	};
+	uint32_t wlen = nw_awdl_encode_tlv_svc_req(wire, sizeof(wire), key_tcp, sizeof(key_tcp));
+	assert(wlen == 21u && wire[0] == NW_AWDL_TLV_SVC_REQ);
+	assert(awdl_parse_tlv_svc_req(wire + 3u, nw_awdl_rd16_le(wire + 1u),
+				      qname, sizeof(qname), &qlen, &qtype, &flags) == 0);
+	assert(qlen == sizeof(expect_airdrop) && memcmp(qname, expect_airdrop, qlen) == 0);
+	assert(qtype == 12u && flags == 1u);
+
+	/* Synthesize RFC 6762 QM (QU=0) IPv6/UDP/mDNS query (odd qlen=21 exercises odd-byte csum) */
+	slen = awdl_synth_mdns_query(peer_mac, qname, qlen, qtype, synth, sizeof(synth));
+	assert(slen == 64u + sizeof(expect_airdrop));
+	assert(synth[0] == 0x60u && synth[6] == 17u && synth[7] == 255u);
+	assert((((uint32_t)synth[4] << 8) | synth[5]) == slen - 40u);
+	assert(memcmp(synth + 8u, expect_src_ip6, 16u) == 0);
+	assert(memcmp(synth + 24u, expect_dst_ip6, 16u) == 0);
+	assert((((uint16_t)synth[40] << 8) | synth[41]) == 5353u);
+	assert((((uint16_t)synth[42] << 8) | synth[43]) == 5353u);
+	assert((((uint32_t)synth[44] << 8) | synth[45]) == slen - 40u);
+	assert(synth[48] == 0u && synth[49] == 0u && synth[50] == 0u && synth[51] == 0u); /* ID=0, QR=0 */
+	assert(synth[52] == 0u && synth[53] == 1u); /* QDCOUNT=1 */
+	assert(memcmp(synth + 60u, expect_airdrop, sizeof(expect_airdrop)) == 0);
+	assert(synth[60u + qlen] == 0x00u && synth[60u + qlen + 1u] == 0x0cu); /* QTYPE=PTR */
+	assert(synth[60u + qlen + 2u] == 0x00u && synth[60u + qlen + 3u] == 0x01u); /* QU=0, IN */
+	assert(verify_udpv6_csum_ffff(synth, slen) == 0xffffu);
+
+	/* 2) 0xc011 (.local.) expansion + even qlen=14 AAAA query */
+	static const uint8_t key_local[12] = {
+		0x06, 'm', 'y', 'h', 'o', 's', 't', 0xc0, 0x11,
+		0x00, 0x1c, 0x01
+	};
+	static const uint8_t expect_local[14] = {
+		0x06, 'm', 'y', 'h', 'o', 's', 't',
+		0x05, 'l', 'o', 'c', 'a', 'l', 0x00
+	};
+	wlen = nw_awdl_encode_tlv_svc_req(wire, sizeof(wire), key_local, sizeof(key_local));
+	assert(wlen == 19u);
+	assert(awdl_parse_tlv_svc_req(wire + 3u, nw_awdl_rd16_le(wire + 1u),
+				      qname, sizeof(qname), &qlen, &qtype, &flags) == 0);
+	assert(qlen == sizeof(expect_local) && memcmp(qname, expect_local, qlen) == 0);
+	assert(qtype == 28u && flags == 1u);
+	slen = awdl_synth_mdns_query(peer_mac, qname, qlen, qtype, synth, sizeof(synth));
+	assert(slen == 64u + sizeof(expect_local));
+	assert(verify_udpv6_csum_ffff(synth, slen) == 0xffffu);
+
+	/* 3) 0xc017 (._udp.local.) expansion + non-zero req_length in Format 1 */
+	static const uint8_t val_udp[17] = {
+		0x00, 0x00, /* req_offset=0 */
+		0x0d, 0x00, /* req_length=13 */
+		0x07, '_', 'd', 'n', 's', '-', 's', 'd', 0xc0, 0x17,
+		0x00, 0x0c, 0x02
+	};
+	static const uint8_t expect_udp[20] = {
+		0x07, '_', 'd', 'n', 's', '-', 's', 'd',
+		0x04, '_', 'u', 'd', 'p',
+		0x05, 'l', 'o', 'c', 'a', 'l', 0x00
+	};
+	assert(awdl_parse_tlv_svc_req(val_udp, sizeof(val_udp),
+				      qname, sizeof(qname), &qlen, &qtype, &flags) == 0);
+	assert(qlen == sizeof(expect_udp) && memcmp(qname, expect_udp, qlen) == 0);
+	assert(qtype == 12u && flags == 2u);
+	slen = awdl_synth_mdns_query(peer_mac, qname, qlen, qtype, synth, sizeof(synth));
+	assert(slen == 64u + sizeof(expect_udp));
+	assert(verify_udpv6_csum_ffff(synth, slen) == 0xffffu);
+
+	/* 4) Format 2 (len-prefixed name_len_plus_1 + rr_type + flags) & Format 3 (unprefixed) */
+	static const uint8_t val_fmt2[15] = {
+		0x0c, 0x00, /* name_len_plus_1 = 12 */
+		0x08, '_', 'a', 'i', 'r', 'd', 'r', 'o', 'p', 0xc0, 0x0c,
+		0x0c,       /* PTR */
+		0x01        /* flags */
+	};
+	assert(awdl_parse_tlv_svc_req(val_fmt2, sizeof(val_fmt2),
+				      qname, sizeof(qname), &qlen, &qtype, &flags) == 0);
+	assert(qlen == sizeof(expect_airdrop) && memcmp(qname, expect_airdrop, qlen) == 0);
+	assert(qtype == 12u && flags == 1u);
+
+	assert(awdl_parse_tlv_svc_req(key_tcp, sizeof(key_tcp),
+				      qname, sizeof(qname), &qlen, &qtype, &flags) == 0);
+	assert(qlen == sizeof(expect_airdrop) && qtype == 12u && flags == 1u);
+
+	/* Uncompressed root-terminated name */
+	static const uint8_t val_uncomp[18] = {
+		0x00, 0x00, 0x00, 0x00,
+		0x03, 'f', 'o', 'o', 0x05, 'l', 'o', 'c', 'a', 'l', 0x00,
+		0x00, 0x21, 0x01 /* SRV */
+	};
+	assert(awdl_parse_tlv_svc_req(val_uncomp, sizeof(val_uncomp),
+				      qname, sizeof(qname), &qlen, &qtype, &flags) == 0);
+	assert(qlen == 11u && qtype == 33u && flags == 1u);
+
+	/* 5) Malformed / truncated / out-of-bounds inputs MUST all be rejected cleanly */
+	static const uint8_t bad_trunc_ptr[] = { 0, 0, 0, 0, 0x03, 'a', 'b', 'c', 0xc0 };
+	static const uint8_t bad_unk_ptr[]   = { 0, 0, 0, 0, 0x03, 'a', 'b', 'c', 0xc0, 0x27, 0x00, 0x0c, 0x01 };
+	static const uint8_t bad_res_lbl[]   = { 0, 0, 0, 0, 0x45, 'a', 'b', 'c', 'd', 'e', 0x00, 0x00, 0x0c, 0x01 };
+	static const uint8_t bad_trunc_lbl[] = { 0, 0, 0, 0, 0x10, 'a', 'b', 'c' };
+	static const uint8_t bad_empty_nm[]  = { 0, 0, 0, 0, 0x00, 0x00, 0x0c, 0x01 };
+	static const uint8_t bad_nul_lbl[]   = { 0, 0, 0, 0, 0x03, 'a', 0x00, 'c', 0x00, 0x00, 0x0c, 0x01 };
+	static const uint8_t bad_nz_off[]    = { 0x01, 0x00, 0x00, 0x00, 0x08, '_', 'a', 'i', 'r', 'd', 'r', 'o', 'p', 0xc0, 0x0c, 0x00, 0x0c, 0x01 };
+	static const uint8_t bad_big_rlen[]  = { 0x00, 0x00, 0xff, 0x00, 0x03, 'a', 'b', 'c', 0xc0, 0x11, 0x00, 0x0c, 0x01 };
+	static const uint8_t bad_zero_qt[]   = { 0, 0, 0, 0, 0x03, 'a', 'b', 'c', 0xc0, 0x11, 0x00, 0x00, 0x01 };
+	static const uint8_t bad_hi_qt[]     = { 0, 0, 0, 0, 0x03, 'a', 'b', 'c', 0xc0, 0x11, 0x01, 0x00, 0x01 };
+	static const uint8_t bad_no_tail[]   = { 0, 0, 0, 0, 0x03, 'a', 'b', 'c', 0xc0, 0x11 };
+
+	assert(awdl_parse_tlv_svc_req(NULL, 10u, qname, sizeof(qname), &qlen, &qtype, &flags) == -1);
+	assert(awdl_parse_tlv_svc_req(wire + 3u, 3u, qname, sizeof(qname), &qlen, &qtype, &flags) == -1);
+	assert(awdl_parse_tlv_svc_req(bad_trunc_ptr, sizeof(bad_trunc_ptr), qname, sizeof(qname), &qlen, &qtype, &flags) == -1);
+	assert(awdl_parse_tlv_svc_req(bad_unk_ptr, sizeof(bad_unk_ptr), qname, sizeof(qname), &qlen, &qtype, &flags) == -1);
+	assert(awdl_parse_tlv_svc_req(bad_res_lbl, sizeof(bad_res_lbl), qname, sizeof(qname), &qlen, &qtype, &flags) == -1);
+	assert(awdl_parse_tlv_svc_req(bad_trunc_lbl, sizeof(bad_trunc_lbl), qname, sizeof(qname), &qlen, &qtype, &flags) == -1);
+	assert(awdl_parse_tlv_svc_req(bad_empty_nm, sizeof(bad_empty_nm), qname, sizeof(qname), &qlen, &qtype, &flags) == -1);
+	assert(awdl_parse_tlv_svc_req(bad_nul_lbl, sizeof(bad_nul_lbl), qname, sizeof(qname), &qlen, &qtype, &flags) == -1);
+	assert(awdl_parse_tlv_svc_req(bad_nz_off, sizeof(bad_nz_off), qname, sizeof(qname), &qlen, &qtype, &flags) == -1);
+	assert(awdl_parse_tlv_svc_req(bad_big_rlen, sizeof(bad_big_rlen), qname, sizeof(qname), &qlen, &qtype, &flags) == -1);
+	assert(awdl_parse_tlv_svc_req(bad_zero_qt, sizeof(bad_zero_qt), qname, sizeof(qname), &qlen, &qtype, &flags) == -1);
+	assert(awdl_parse_tlv_svc_req(bad_hi_qt, sizeof(bad_hi_qt), qname, sizeof(qname), &qlen, &qtype, &flags) == -1);
+	assert(awdl_parse_tlv_svc_req(bad_no_tail, sizeof(bad_no_tail), qname, sizeof(qname), &qlen, &qtype, &flags) == -1);
+	assert(awdl_parse_tlv_svc_req(wire + 3u, nw_awdl_rd16_le(wire + 1u), qname, 10u, &qlen, &qtype, &flags) == -1);
+
+	/* Over-255B expanded DNS name rejected */
+	uint8_t huge_tlv[4 + 5 * 61 + 2 + 3];
+	memset(huge_tlv, 0, sizeof(huge_tlv));
+	for (uint32_t i = 0u; i < 5u; i++) {
+		huge_tlv[4u + i * 61u] = 60u;
+		memset(huge_tlv + 4u + i * 61u + 1u, 'a', 60u);
+	}
+	huge_tlv[4u + 5u * 61u] = 0xc0u;
+	huge_tlv[4u + 5u * 61u + 1u] = 0x0cu;
+	huge_tlv[4u + 5u * 61u + 3u] = 0x0cu;
+	huge_tlv[4u + 5u * 61u + 4u] = 0x01u;
+	assert(awdl_parse_tlv_svc_req(huge_tlv, sizeof(huge_tlv), qname, sizeof(qname), &qlen, &qtype, &flags) == -1);
+
+	/* Tight output capacity on awdl_synth_mdns_query rejected */
+	assert(awdl_synth_mdns_query(peer_mac, expect_airdrop, sizeof(expect_airdrop), 12u, synth, 84u) == 0u);
+
+	/* Exhaustive truncation sweep (ASan/UBSan bounds check on every prefix length) */
+	for (uint32_t trunc = 0u; trunc < nw_awdl_rd16_le(wire + 1u); trunc++) {
+		int rc = awdl_parse_tlv_svc_req(wire + 3u, trunc, qname, sizeof(qname), &qlen, &qtype, &flags);
+		if (trunc < 15u) /* key_local (16B): need 4B hdr + 9B name + 2B BE qtype */
+			assert(rc == -1);
+	}
+	wlen = nw_awdl_encode_tlv_svc_req(wire, sizeof(wire), key_tcp, sizeof(key_tcp));
+	assert(wlen == 21u);
+	for (uint32_t trunc = 0u; trunc < nw_awdl_rd16_le(wire + 1u); trunc++) {
+		int rc = awdl_parse_tlv_svc_req(wire + 3u, trunc, qname, sizeof(qname), &qlen, &qtype, &flags);
+		if (trunc < 17u) /* key_tcp (18B): need 4B hdr + 11B name + 2B BE qtype */
+			assert(rc == -1);
+	}
+	for (uint32_t trunc = 0u; trunc < sizeof(val_fmt2); trunc++) {
+		int rc = awdl_parse_tlv_svc_req(val_fmt2, trunc, qname, sizeof(qname), &qlen, &qtype, &flags);
+		if (trunc < 14u) /* val_fmt2 (15B): need 2B plen + 11B name + 1B rr_type */
+			assert(rc == -1);
+	}
+	printf("[PASS] test_tlv_0x01_parse_and_mdns_synth (0xc00c/0xc011/0xc017 + QM UDPv6 0xFFFF + bounds)\n");
+}
+
+static void test_mdns_resp_ucast_dup_and_qu_query(void)
+{
+	static const uint8_t tablet_mac[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+	static const uint8_t mac_peer[6]   = { 0x6a, 0x7b, 0x8c, 0x9d, 0xae, 0xbf };
+	static const uint8_t expect_peer_ip6[16] = {
+		0xfe, 0x80, 0, 0, 0, 0, 0, 0,
+		0x68, 0x7b, 0x8c, 0xff, 0xfe, 0x9d, 0xae, 0xbf
+	};
+	uint8_t ip[1400], orig[1400];
+	const uint32_t resp_lens[2] = { 733u, 1180u }; /* odd and even large AirDrop responses (>512B!) */
+
+	for (uint32_t t = 0u; t < 2u; t++) {
+		uint32_t ip_len = resp_lens[t];
+		uint32_t udp_len = ip_len - 40u;
+		memset(ip, 0, ip_len);
+		ip[0] = 0x60u;
+		ip[4] = (uint8_t)(udp_len >> 8);
+		ip[5] = (uint8_t)(udp_len & 0xffu);
+		ip[6] = 17u;
+		ip[7] = 255u;
+		awdl_make_eui64_ll(tablet_mac, ip + 8u);
+		memcpy(ip + 24u, k_mdns_dst, 16u);
+		ip[40] = (uint8_t)(5353u >> 8); ip[41] = (uint8_t)(5353u & 0xffu);
+		ip[42] = (uint8_t)(5353u >> 8); ip[43] = (uint8_t)(5353u & 0xffu);
+		ip[44] = (uint8_t)(udp_len >> 8); ip[45] = (uint8_t)(udp_len & 0xffu);
+		ip[50] = 0x84u; /* QR=1, AA=1 (mDNS Response) */
+		ip[55] = 0x03u; /* ANCOUNT=3 */
+		for (uint32_t k = 60u; k < ip_len; k++)
+			ip[k] = (uint8_t)((k * 37u + t) & 0xffu);
+		uint16_t csum = awdl_udpv6_checksum(ip, udp_len);
+		ip[46] = (uint8_t)(csum >> 8);
+		ip[47] = (uint8_t)(csum & 0xffu);
+		assert(verify_udpv6_csum_ffff(ip, ip_len) == 0xffffu);
+
+		/* Must classify as mDNS QR=1 response and be untouched by awdl_patch_mdns_qu */
+		assert(awdl_is_mdns_mcast_resp(ip, ip_len) == 1);
+		memcpy(orig, ip, ip_len);
+		awdl_patch_mdns_qu(ip, ip_len);
+		assert(memcmp(ip, orig, ip_len) == 0);
+
+		/* Unicast duplicate rewrite -> dst=fe80::eui64(mac_peer):5353, checksum == 0xFFFF */
+		assert(awdl_rewrite_mdns_ucast_ip6(ip, ip_len, mac_peer) == 0);
+		assert(memcmp(ip + 24u, expect_peer_ip6, 16u) == 0);
+		assert((((uint16_t)ip[42] << 8) | ip[43]) == 5353u);
+		assert(memcmp(ip + 48u, orig + 48u, ip_len - 48u) == 0); /* DNS payload intact */
+		assert(verify_udpv6_csum_ffff(ip, ip_len) == 0xffffu);
+	}
+
+	/* Outbound mDNS Query (QR=0, QU=0, 2 questions): NOT classified as response, QU=1 patched cleanly */
+	static const uint8_t q1[] = { 0x08, '_', 'a', 'i', 'r', 'd', 'r', 'o', 'p', 0x04, '_', 't', 'c', 'p', 0x05, 'l', 'o', 'c', 'a', 'l', 0x00 };
+	static const uint8_t q2[] = { 0x06, 'i', 'p', 'a', 'd', '2', '7', 0x05, 'l', 'o', 'c', 'a', 'l', 0x00 };
+	uint32_t dns_len = 12u + (uint32_t)sizeof(q1) + 4u + (uint32_t)sizeof(q2) + 4u;
+	uint32_t udp_len = 8u + dns_len;
+	uint32_t ip_len = 40u + udp_len;
+	memset(ip, 0, ip_len);
+	ip[0] = 0x60u;
+	ip[4] = (uint8_t)(udp_len >> 8); ip[5] = (uint8_t)(udp_len & 0xffu);
+	ip[6] = 17u; ip[7] = 255u;
+	awdl_make_eui64_ll(tablet_mac, ip + 8u);
+	memcpy(ip + 24u, k_mdns_dst, 16u);
+	ip[40] = (uint8_t)(5353u >> 8); ip[41] = (uint8_t)(5353u & 0xffu);
+	ip[42] = (uint8_t)(5353u >> 8); ip[43] = (uint8_t)(5353u & 0xffu);
+	ip[44] = (uint8_t)(udp_len >> 8); ip[45] = (uint8_t)(udp_len & 0xffu);
+	ip[53] = 2u; /* QDCOUNT=2, QR=0 */
+	uint32_t off = 60u;
+	memcpy(ip + off, q1, sizeof(q1)); off += (uint32_t)sizeof(q1);
+	ip[off] = 0x00u; ip[off + 1u] = 0x0cu; ip[off + 2u] = 0x00u; ip[off + 3u] = 0x01u;
+	uint32_t q1_cls_off = off + 2u;
+	off += 4u;
+	memcpy(ip + off, q2, sizeof(q2)); off += (uint32_t)sizeof(q2);
+	ip[off] = 0x00u; ip[off + 1u] = 0x1cu; ip[off + 2u] = 0x00u; ip[off + 3u] = 0x01u;
+	uint32_t q2_cls_off = off + 2u;
+	uint16_t qcsum = awdl_udpv6_checksum(ip, udp_len);
+	ip[46] = (uint8_t)(qcsum >> 8); ip[47] = (uint8_t)(qcsum & 0xffu);
+	assert(verify_udpv6_csum_ffff(ip, ip_len) == 0xffffu);
+
+	assert(awdl_is_mdns_mcast_resp(ip, ip_len) == 0);
+	assert(awdl_rewrite_mdns_ucast_ip6(ip, ip_len, mac_peer) == -1);
+	awdl_patch_mdns_qu(ip, ip_len);
+	assert(ip[q1_cls_off] == 0x80u && ip[q1_cls_off + 1u] == 0x01u); /* QU=1 */
+	assert(ip[q2_cls_off] == 0x80u && ip[q2_cls_off + 1u] == 0x01u); /* QU=1 */
+	assert(verify_udpv6_csum_ffff(ip, ip_len) == 0xffffu);
+
+	/* RFC 8200 zero-checksum corner case (~sum == 0 -> transmitted as 0xFFFF) */
+	uint8_t zbuf[60];
+	memset(zbuf, 0, sizeof(zbuf));
+	zbuf[0] = 0x60u; zbuf[5] = 20u; zbuf[6] = 17u; zbuf[7] = 255u;
+	awdl_make_eui64_ll(tablet_mac, zbuf + 8u);
+	memcpy(zbuf + 24u, k_mdns_dst, 16u);
+	zbuf[40] = 0x14u; zbuf[41] = 0xe9u;
+	zbuf[42] = 0x14u; zbuf[43] = 0xe9u;
+	zbuf[45] = 20u;
+	uint16_t raw_c = awdl_udpv6_checksum(zbuf, 20u);
+	/* Put raw_c into DNS payload [58..59] so remaining sum becomes 0xFFFF -> ~sum == 0x0000 */
+	zbuf[58] = (uint8_t)(raw_c >> 8);
+	zbuf[59] = (uint8_t)(raw_c & 0xffu);
+	uint16_t zero_mapped = awdl_udpv6_checksum(zbuf, 20u);
+	assert(zero_mapped == 0xffffu);
+	zbuf[46] = (uint8_t)(zero_mapped >> 8);
+	zbuf[47] = (uint8_t)(zero_mapped & 0xffu);
+	assert(verify_udpv6_csum_ffff(zbuf, sizeof(zbuf)) == 0xffffu);
+	printf("[PASS] test_mdns_resp_ucast_dup_and_qu_query (QR=1 ucast dup 0xFFFF + QU=1 query intact)\n");
+}
+
+static void test_mcast_repeater_and_stat_ratelimit(void)
+{
+	assert(AWDL_MCAST_MAX_LEN == 1414u);
+	assert(AWDL_MCAST_SLOTS == 2u);
+
+	/* Both empty -> slot 0 */
+	uint8_t rem0[2] = { 0u, 0u }, resp0[2] = { 0u, 0u };
+	assert(awdl_select_mcast_slot(rem0, resp0, 1u) == 0);
+
+	/* Slot 0 active mDNS QR=1 response -> ND/MLD MUST take slot 1 (never clobber slot 0) */
+	uint8_t rem1[2] = { 12u, 0u }, resp1[2] = { 1u, 0u };
+	assert(awdl_select_mcast_slot(rem1, resp1, 0u) == 1);
+
+	/* Slot 0 active mDNS resp, slot 1 active ND/MLD -> second mDNS resp preempts ND/MLD slot 1 */
+	uint8_t rem2[2] = { 12u, 15u }, resp2[2] = { 1u, 0u };
+	assert(awdl_select_mcast_slot(rem2, resp2, 1u) == 1);
+
+	/* Both slots active mDNS QR=1 responses -> ND/MLD rejected (-1); newer mDNS resp replaces older (smaller rem) */
+	uint8_t rem3[2] = { 5u, 14u }, resp3[2] = { 1u, 1u };
+	assert(awdl_select_mcast_slot(rem3, resp3, 0u) == -1);
+	assert(awdl_select_mcast_slot(rem3, resp3, 1u) == 0);
+	uint8_t rem4[2] = { 16u, 3u }, resp4[2] = { 1u, 1u };
+	assert(awdl_select_mcast_slot(rem4, resp4, 1u) == 1);
+
+	/* AWDL 5s/60s stat rate-limit predicate */
+	assert(awdl_should_log_stat(15000u, 10000u, 10000u, 0) == 1);  /* first 30s -> log every 5s */
+	assert(awdl_should_log_stat(35000u, 10000u, 30000u, 0) == 1);  /* 25s < 30s -> log */
+	assert(awdl_should_log_stat(40000u, 10000u, 35000u, 0) == 0);  /* >= 30s, unchanged, 5s < 60s -> skip */
+	assert(awdl_should_log_stat(40000u, 10000u, 35000u, 1) == 1);  /* >= 30s, changed -> log */
+	assert(awdl_should_log_stat(94999u, 10000u, 35000u, 0) == 0);  /* 59.999s < 60s -> skip */
+	assert(awdl_should_log_stat(95000u, 10000u, 35000u, 0) == 1);  /* 60s -> log */
+	printf("[PASS] test_mcast_repeater_and_stat_ratelimit (1414B 2-slot QR=1 guard + 5s/60s stat)\n");
+}
+
 int main(void)
 {
 	test_card_caps();
@@ -366,6 +709,9 @@ int main(void)
 	test_tlv_0x01_svc_req_and_ioc120_browse();
 	test_tlv_0x02_svc_resp_ptr_txt_srv();
 	test_ring_buffer_wrap_and_bounds();
+	test_tlv_0x01_parse_and_mdns_synth();
+	test_mdns_resp_ucast_dup_and_qu_query();
+	test_mcast_repeater_and_stat_ratelimit();
 	printf("ALL NATIVE 24B156 AIRDROP BRIDGE UNIT TESTS PASSED!\n");
 	return 0;
 }

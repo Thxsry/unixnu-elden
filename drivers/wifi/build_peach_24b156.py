@@ -201,12 +201,98 @@ def apply_awdl_hooks(module: Path) -> None:
             w7rx_txt = w7rx_txt.replace(wbm_target, new_wbm, 1)
         w7rx_c.write_text(w7rx_txt)
 
+    # Keep WCN7850/WCN7861 RXDMA filter clean (revert MD/MO if present in existing prepared tree).
+    mcast_old = (
+        '\ttlv_filter.pkt_filter_flags3 = HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_MCAST |\n'
+        '\t\t\t\t\tHTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_MCAST |\n'
+        '\t\t\t\t\tHTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_MCAST |\n'
+        '\t\t\t\t\tHTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_UCAST |\n'
+        '\t\t\t\t\tHTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_NULL_DATA;'
+    )
+    mcast_clean = (
+        '\ttlv_filter.pkt_filter_flags3 = HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_MCAST |\n'
+        '\t\t\t\t\tHTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_UCAST |\n'
+        '\t\t\t\t\tHTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_NULL_DATA;'
+    )
+    if mcast_old in w7rx_txt:
+        w7rx_txt = w7rx_txt.replace(mcast_old, mcast_clean, 1)
+        w7rx_c.write_text(w7rx_txt)
+
+
+def apply_gtk_rekey_fix(module: Path) -> None:
+    """Idempotently fix WPA2/WPA3 GTK rekey (encrypt PAE after PTK) and add low-volume EAPOL/set_key logs."""
+    ctl_c = module / 'src/nw_cfg80211_control.c'
+    txt = ctl_c.read_text()
+    changed = False
+
+    old_cp = '  assoc_request.crypto.control_port_no_encrypt = true;'
+    new_cp = '  assoc_request.crypto.control_port_no_encrypt = !wpa_versions;'
+    if new_cp not in txt:
+        assert txt.count(old_cp) == 1, 'nw_cfg80211_control.c control_port_no_encrypt target mismatch'
+        txt = txt.replace(old_cp, new_cp, 1)
+        changed = True
+
+    set_key_log = '  lx_log(5, "wifi: set_key idx=%u pw=%d cipher=0x%08x seq=%u rc=%d", index, pairwise ? 1 : 0, cipher, (unsigned)sequence_length, result);'
+    if set_key_log not in txt:
+        old_sk = (
+            '  if (!result && (flags & NW_CONTROL_KEY_DEFAULT_MGMT))\n'
+            '    result = rdev->ops->set_default_mgmt_key ? rdev_set_default_mgmt_key(rdev, primary, -1, index) : -EOPNOTSUPP;\n'
+            '  return result;\n'
+            '}'
+        )
+        new_sk = (
+            '  if (!result && (flags & NW_CONTROL_KEY_DEFAULT_MGMT))\n'
+            '    result = rdev->ops->set_default_mgmt_key ? rdev_set_default_mgmt_key(rdev, primary, -1, index) : -EOPNOTSUPP;\n'
+            + set_key_log + '\n'
+            '  return result;\n'
+            '}'
+        )
+        assert txt.count(old_sk) == 1, 'nw_cfg80211_control.c set_key log target mismatch'
+        txt = txt.replace(old_sk, new_sk, 1)
+        changed = True
+
+    tx_eapol_log = '    lx_log(5, "wifi: TX_EAPOL no_encrypt=%u len=%u rc=%d", no_encrypt, (unsigned)length, result);'
+    if tx_eapol_log not in txt:
+        old_tx = (
+            '    int result = rdev_tx_control_port(rdev, primary, payload, length, destination, cpu_to_be16(protocol), no_encrypt, -1, &cookie);\n'
+            '    if (!result && nw_control_put_u64(reply, NW_CONTROL_ATTR_COOKIE, cookie)) return NW_CONTROL_NO_MEMORY;'
+        )
+        new_tx = (
+            '    int result = rdev_tx_control_port(rdev, primary, payload, length, destination, cpu_to_be16(protocol), no_encrypt, -1, &cookie);\n'
+            + tx_eapol_log + '\n'
+            '    if (!result && nw_control_put_u64(reply, NW_CONTROL_ATTR_COOKIE, cookie)) return NW_CONTROL_NO_MEMORY;'
+        )
+        assert txt.count(old_tx) == 1, 'nw_cfg80211_control.c TX_EAPOL log target mismatch'
+        txt = txt.replace(old_tx, new_tx, 1)
+        changed = True
+
+    rx_eapol_log = '  lx_log(5, "wifi: RX_EAPOL no_encrypt=%d len=%u rc=%d", unencrypted ? 1 : 0, skb->len, result);'
+    if rx_eapol_log not in txt:
+        old_rx = (
+            '  if (!result) result = nw_cfg80211_event_send(&b);\n'
+            '  memzero_explicit(bytes, allocation); kfree(bytes);\n'
+            '  return result == 0;'
+        )
+        new_rx = (
+            '  if (!result) result = nw_cfg80211_event_send(&b);\n'
+            + rx_eapol_log + '\n'
+            '  memzero_explicit(bytes, allocation); kfree(bytes);\n'
+            '  return result == 0;'
+        )
+        assert txt.count(old_rx) == 1, 'nw_cfg80211_control.c RX_EAPOL log target mismatch'
+        txt = txt.replace(old_rx, new_rx, 1)
+        changed = True
+
+    if changed:
+        ctl_c.write_text(txt)
+
 
 def stage_component(out: Path) -> Path:
     module = out / 'component'
     if (module / 'out/elden-24b156-prepared.json').is_file():
         print('[stage] reusing already-prepared component tree:', module)
         apply_awdl_hooks(module)
+        apply_gtk_rekey_fix(module)
         ctl_h = (module / 'include/nw_control.h').read_text()
         assert 'NW_CONTROL_ATTR_WPA_VERSIONS' in ctl_h, (
             'Stale pre-PR#14 nw_control.h detected (missing NW_CONTROL_ATTR_WPA_VERSIONS)!'
@@ -1309,6 +1395,7 @@ def stage_component(out: Path) -> Path:
 
     # 12) Round 39 Phase 2: Monitor-Free DBS AWDL Engine (100% gated on awdl-probe=1)
     apply_awdl_hooks(module)
+    apply_gtk_rekey_fix(module)
 
     abi_txt = abi_h.read_text()
     if 'nw_wifi_awdl_probe_set' not in abi_txt:
