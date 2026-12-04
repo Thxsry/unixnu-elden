@@ -36,7 +36,8 @@ static inline unsigned NativeAdrenoMeterKindOf(uint32_t method)
     case NativeAdrenoMethodBoAlloc:return Adreno830CallAlloc;
     case NativeAdrenoMethodBoMap:return Adreno830CallMap;
     case NativeAdrenoMethodBoFree:return Adreno830CallFree;
-    case NativeAdrenoMethodBoImport:return Adreno830CallImport;
+    case NativeAdrenoMethodBoImport:
+    case NativeAdrenoMethodBoImportSurface:return Adreno830CallImport;
     case NativeAdrenoMethodSubmit:
     case NativeAdrenoMethodSubmitSync:
     case NativeAdrenoMethodSubmitSurface:return Adreno830CallSubmit;
@@ -50,7 +51,8 @@ static inline unsigned NativeAdrenoCallClassOf(uint32_t method)
     case NativeAdrenoMethodBoAlloc:return Adreno830ClassAlloc;
     case NativeAdrenoMethodBoMap:return Adreno830ClassMap;
     case NativeAdrenoMethodBoFree:return Adreno830ClassFree;
-    case NativeAdrenoMethodBoImport:return Adreno830ClassImport;
+    case NativeAdrenoMethodBoImport:
+    case NativeAdrenoMethodBoImportSurface:return Adreno830ClassImport;
     case NativeAdrenoMethodSubmit:
     case NativeAdrenoMethodSubmitSync:
     case NativeAdrenoMethodSubmitSurface:return Adreno830ClassSubmit;
@@ -99,7 +101,7 @@ static inline void NativeAdrenoMeterTake(Adreno830StatusCalls *out,uint64_t seen
     out->fence_us=__atomic_exchange_n(&native_adreno_meter_fence,0u,__ATOMIC_RELAXED);
     uint64_t kinds[NativeAdrenoVmKinds][2];
     for(unsigned kind=0;kind<NativeAdrenoVmKinds;++kind)for(unsigned word=0;word<2;++word) {
-        const uint64_t now=native_adreno_vm_kind_us[kind][word];
+        const uint64_t now=__atomic_load_n(&native_adreno_vm_kind_us[kind][word],__ATOMIC_RELAXED);
         kinds[kind][word]=now-seen[kind][word];seen[kind][word]=now;
     }
     /* Kinds: 0 map of driver memory, 1 import map without preflight's alias pass, 2 with it, 3 and 4 unmaps. */

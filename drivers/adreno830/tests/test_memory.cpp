@@ -429,11 +429,183 @@ static unsigned poolExtents()
     delete[] bos;
     return controls;
 }
+static unsigned surfaceImports()
+{
+    unsigned controls=0;
+    struct FakeSurface { int tag=0; };
+    FakeSurface owner{};
+    auto *owner_obj=reinterpret_cast<OSObject *>(&owner);
+    auto resetSurf=[&]() {
+        fixture.mode=Contiguous;fixture.prepare_fail=false;fixture.complete_fail=false;
+        fixture.write_protected_imports=false;fixture.metadata_fail=false;
+        fixture.prepared=0;fixture.completed=0;fixture.segment_calls=0;
+    };
+    /* 1. Descriptor without kIOMemoryThreadSafe (and non-physical) must be refused without touching prepare(). */
+    resetSurf();
+    {
+        IOMemoryDescriptor desc{};
+        desc.bytes=16384;desc.physical_base=0x40000000;
+        desc.options=kIODirectionInOut; /* missing kIOMemoryThreadSafe */
+        NativeAdrenoMemory mem;
+        CHECK(mem.importSurface(owner_obj,&desc,16384,36)==kIOReturnUnsupported);
+        CHECK(!fixture.prepared && !mem.backed() && !mem.quarantined());
+        ++controls;
+    }
+    /* 2. Unknown/write-only direction (kIODirectionNone / kIODirectionIn) must be refused without touching prepare(). */
+    for(unsigned bad_dir:{kIODirectionNone,kIODirectionIn}) {
+        resetSurf();
+        IOMemoryDescriptor desc{};
+        desc.bytes=16384;desc.physical_base=0x40000000;
+        desc.options=kIOMemoryThreadSafe|bad_dir;
+        NativeAdrenoMemory mem;
+        CHECK(mem.importSurface(owner_obj,&desc,16384,36)==kIOReturnUnsupported);
+        CHECK(!fixture.prepared && !mem.backed() && !mem.quarantined());
+        ++controls;
+    }
+    /* 3. Read-only descriptor (kIODirectionOut) preserves readOnly()==true and passes kIODirectionOut to prepare/complete. */
+    resetSurf();
+    {
+        IOMemoryDescriptor desc{};
+        desc.bytes=16384;desc.physical_base=0x40000000;
+        desc.options=kIOMemoryThreadSafe|kIODirectionOut;
+        NativeAdrenoMemory mem;
+        CHECK(mem.importSurface(owner_obj,&desc,16384,36)==kIOReturnSuccess);
+        CHECK(mem.imported() && mem.readOnly() && desc.last_prepare_dir==kIODirectionOut);
+        CHECK(mem.release()==kIOReturnSuccess && desc.last_complete_dir==kIODirectionOut);
+        CHECK(fixture.prepared==1 && fixture.completed==1 && !mem.backed());
+        ++controls;
+    }
+    /* 4. kIODirectionInOut + kIOMemoryPreparedReadOnly forces readOnly()==true. */
+    resetSurf();
+    {
+        IOMemoryDescriptor desc{};
+        desc.bytes=16384;desc.physical_base=0x40000000;
+        desc.options=kIOMemoryThreadSafe|kIODirectionInOut|kIOMemoryPreparedReadOnly;
+        NativeAdrenoMemory mem;
+        CHECK(mem.importSurface(owner_obj,&desc,16384,36)==kIOReturnSuccess);
+        CHECK(mem.readOnly() && desc.last_prepare_dir==kIODirectionOut);
+        CHECK(mem.release()==kIOReturnSuccess && desc.last_complete_dir==kIODirectionOut);
+        ++controls;
+    }
+    /* 5. kIODirectionInOut with write protection failure falls back to kIODirectionOut and sets readOnly()==true. */
+    resetSurf();
+    {
+        fixture.write_protected_imports=true;
+        IOMemoryDescriptor desc{};
+        desc.bytes=16384;desc.physical_base=0x40000000;
+        desc.options=kIOMemoryThreadSafe|kIODirectionInOut;
+        NativeAdrenoMemory mem;
+        CHECK(mem.importSurface(owner_obj,&desc,16384,36)==kIOReturnSuccess);
+        CHECK(mem.readOnly() && desc.last_prepare_dir==kIODirectionOut);
+        CHECK(mem.release()==kIOReturnSuccess && desc.last_complete_dir==kIODirectionOut);
+        ++controls;
+    }
+    /* 6. Rollback complete() failure during importSurface() under OOM (metadata_fail after pre-reserve):
+     *    quarantines and takes ownership; quarantineAbandoned() holds (owner, desc) without allocating. */
+    resetSurf();
+    {
+        FakeSurface owner6{6};
+        auto *owner6_obj=reinterpret_cast<OSObject *>(&owner6);
+        fixture.mode=ZeroPhysical;
+        fixture.complete_fail=true;
+        IOMemoryDescriptor desc{};
+        desc.bytes=16384;desc.physical_base=0x40000000;
+        desc.options=kIOMemoryThreadSafe|kIODirectionInOut;
+        NativeAdrenoMemory mem;
+        const uint32_t q_before=NativeAdrenoMemory::quarantinedCount();
+        CHECK(mem.importSurface(owner6_obj,&desc,16384,36)==kIOReturnUnsupported);
+        CHECK(mem.quarantined() && mem.imported());
+        fixture.metadata_fail=true;   /* inject OOM during quarantineAbandoned(): must still succeed via pre-reserved node */
+        CHECK(NativeAdrenoMemory::quarantineAbandoned(mem));
+        CHECK(!mem.quarantined() && !mem.backed() && NativeAdrenoMemory::quarantinedCount()==q_before+1u);
+        CHECK(NativeAdrenoMemory::quarantinedContains(owner6_obj,&desc));
+        ++controls;
+    }
+    /* 7. release() complete() failure after moveFrom() under OOM (metadata_fail=true):
+     *    quarantineAbandoned() holds exact (owner, desc) in gQuarantineHead without allocating. */
+    resetSurf();
+    {
+        FakeSurface owner7{7};
+        auto *owner7_obj=reinterpret_cast<OSObject *>(&owner7);
+        IOMemoryDescriptor desc{};
+        desc.bytes=16384;desc.physical_base=0x40000000;
+        desc.options=kIOMemoryThreadSafe|kIODirectionInOut;
+        NativeAdrenoMemory mem,moved;
+        CHECK(mem.importSurface(owner7_obj,&desc,16384,36)==kIOReturnSuccess && !mem.readOnly());
+        CHECK(moved.moveFrom(mem)==kIOReturnSuccess && !mem.backed() && moved.imported());
+        fixture.complete_fail=true;
+        fixture.metadata_fail=true;   /* OOM on failure path must NOT lose quarantined backing */
+        const uint32_t q_before=NativeAdrenoMemory::quarantinedCount();
+        CHECK(moved.release()==kIOReturnIOError && moved.quarantined());
+        CHECK(NativeAdrenoMemory::quarantineAbandoned(moved));
+        CHECK(!moved.quarantined() && !moved.backed() && NativeAdrenoMemory::quarantinedCount()==q_before+1u);
+        CHECK(NativeAdrenoMemory::quarantinedContains(owner7_obj,&desc));
+        ++controls;
+    }
+    /* 8. importTask() failure after prepare() with complete_fail=true + metadata_fail=true hands off
+     *    its pre-reserved holder via quarantineAbandoned() without allocating. */
+    resetSurf();
+    {
+        int fake_task_tag=1;
+        void *fake_task=&fake_task_tag;
+        fixture.mode=ZeroPhysical;
+        fixture.complete_fail=true;
+        NativeAdrenoMemory mem;
+        const uint32_t q_before=NativeAdrenoMemory::quarantinedCount();
+        CHECK(mem.importTask(fake_task,0x100000000ull,16384,36,16384)==kIOReturnUnsupported);
+        CHECK(mem.quarantined() && mem.imported() && mem.quarantineHolder()!=nullptr);
+        fixture.metadata_fail=true;
+        CHECK(NativeAdrenoMemory::quarantineAbandoned(mem));
+        CHECK(!mem.quarantined() && !mem.backed() && NativeAdrenoMemory::quarantinedCount()==q_before+1u);
+        ++controls;
+    }
+    /* 9. Concurrent cross-connection importSurface()/release() on a shared thread-safe descriptor
+     *    plus strict verification that every simultaneously live BO holds a unique quarantine holder. */
+    resetSurf();
+    {
+        IOMemoryDescriptor shared{};
+        shared.bytes=16384;shared.physical_base=0x40000000;
+        shared.options=kIOMemoryThreadSafe|kIODirectionInOut;
+        std::mutex holder_mu;
+        std::vector<const void *> live_holders;
+        std::thread workers[4];
+        for(unsigned t=0;t<4;++t) {
+            workers[t]=std::thread([&]() {
+                for(unsigned i=0;i<64;++i) {
+                    NativeAdrenoMemory m;
+                    CHECK(m.importSurface(owner_obj,&shared,16384,36)==kIOReturnSuccess);
+                    const void *h=m.quarantineHolder();
+                    CHECK(h!=nullptr);
+                    {
+                        std::lock_guard<std::mutex> lk(holder_mu);
+                        CHECK(std::find(live_holders.begin(),live_holders.end(),h)==live_holders.end());
+                        live_holders.push_back(h);
+                    }
+                    CHECK(!m.readOnly() && m.spanCount()==4);
+                    {
+                        std::lock_guard<std::mutex> lk(holder_mu);
+                        auto it=std::find(live_holders.begin(),live_holders.end(),h);
+                        CHECK(it!=live_holders.end());
+                        live_holders.erase(it);
+                    }
+                    CHECK(m.release()==kIOReturnSuccess);
+                }
+            });
+        }
+        for(auto &w:workers)w.join();
+        CHECK(live_holders.empty());
+        ++controls;
+    }
+    return controls;
+}
 int main()
 {
     auto profiles=successes(),failure_controls=failures(),argument_controls=arguments();reset();
     const unsigned backing=systemBacking();
     const unsigned scanout=scanoutImports(),pool=bestEffortPool(),threaded=poolThreads(),extents=poolExtents(),runs=maintenanceRuns();
+    const unsigned surf=surfaceImports();
+    CHECK(surf==10u);
+    std::printf("PASS: %u surface-import security/RO/quarantine/concurrency controls\n",surf);
     std::printf("PASS: %u native pageable backing and exact ownership/Prepare/Complete controls\n",backing);
     std::printf("PASS: %u cache maintenance run controls (64 pages at a time, each with its pin and barriers, the whole range once)\n",runs);
     std::printf("PASS: %u pooled BOs zeroed outside the lock by four threads, none reaching another's pages\n",threaded);

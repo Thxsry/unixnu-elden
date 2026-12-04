@@ -2782,7 +2782,8 @@ Adreno830Device *adreno830_device_for_test(void) {return ensureG830();}
 extern "C" bool elden_a830_metal_fence_range(uint32_t *submitted, uint32_t *retired)
 {
     if (!g830Ptr || adreno830_status.stage != A830SRunning || !submitted || !retired) return false;
-    const uint32_t hi = g830.submit.lastHighSubmitted();
+    const uint32_t render = g830.submit.lastRenderSubmitted();
+    const uint32_t hi = render ? render : g830.submit.lastHighSubmitted();
     *submitted = hi ? hi : g830.ring.lastSubmitted();
     *retired = g830.fence.completed();
     return *submitted && *retired;

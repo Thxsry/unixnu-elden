@@ -109,6 +109,7 @@ class NativeAdrenoUserClient final {
     NativeAdrenoAbiSubmit submit_request_{};   /* the submit request as copied in, for the same reason */
     uint32_t retry_fence_=0;   /* after a submit answered NativeAdrenoSubmitRetry: the fence to sleep on */
     uint32_t retry_wait_us_=0; /* optional bounded sleep hint (us) when retry_fence_ == 0 */
+    bool retry_adaptive_defer_=false; /* true when last retry came from Phase 3 adaptive post-HI NoFit */
     uint64_t window_start_=0,window_bytes_=0,window_peak_=0;
     /* setReserve(): what this client's mappings leave of the VM's tables, and BO pool bytes its allocations leave (0: none kept). */
     size_t keep_objects_=0,keep_spans_=0,keep_pool_=0;
@@ -192,13 +193,13 @@ public:
         NativeAdrenoSubmit *submit,const NativeAdrenoRingClock *clock,NativeAdrenoMemory *out_mem);
     static IOReturn prepareImportMemory(const NativeAdrenoAbiBoImport *request,void *task,uint32_t output_bits,
         const NativeAdrenoScanoutMapping *scanout,NativeAdrenoMemory *out_mem,bool *out_is_scanout);
-    static void releasePreparedMemory(NativeAdrenoMemory *mem,NativeAdrenoSubmit *submit);
+    static IOReturn releasePreparedMemory(NativeAdrenoMemory *mem,NativeAdrenoSubmit *submit);
     static void noteImportCall();
     static void noteImportFailure(IOReturn status,uint32_t stage,uint64_t bytes,uint64_t address);
     static void noteMethodStat(uint32_t method,IOReturn status);
     void noteAllocFailure(IOReturn status,uint64_t bytes);
     IOReturn adoptBo(NativeAdrenoMemory &mem,bool imported,bool scanout,uint64_t import_address,uint64_t import_bytes,
-        NativeAdrenoAbiBoAllocReply *reply);
+        NativeAdrenoAbiBoAllocReply *reply,uint32_t surface_id=0);
     /* Pure KMD-internal IOSurfaceID association: pin immutable BO spans under lock_, verify backing outside lock_,
      * then record only uint32_t surface_id under lock_ (zero retained OSObject*). */
     IOReturn beginSurfaceAssociation(uint64_t handle,const NativeAdrenoMemory **out_memory);
@@ -228,9 +229,11 @@ public:
      * answers it can return NativeAdrenoSubmitRetry (the caller has nothing in flight and the ring is full): the IOKit wrapper sleeps
      * on retryFence() without any lock and submits again (NativeAdrenoSubmitWithRetry); that status never reaches user space. */
     IOReturn submit(const NativeAdrenoAbiSubmit *,NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *,
-        const NativeAdrenoSubmitSurface *surfaces=nullptr,uint32_t surface_count=0);
+        const NativeAdrenoSubmitSurface *surfaces=nullptr,uint32_t surface_count=0,
+        uint64_t adaptive_until_us=0);
     uint32_t retryFence() const {return retry_fence_;}
     uint32_t retryWaitUs() const {return retry_wait_us_;}
+    bool retryAdaptiveDefer() const {return retry_adaptive_defer_;}
     /* A submission's wait_fence: zero, or a fence the ring already issued (at most the newest handed out); anything else is refused. */
     IOReturn validateWaitFence(uint64_t fence) const;
     IOReturn cpuMap(const NativeAdrenoAbiBoCpuMap *,NativeAdrenoAbiBoCpuMapReply *);

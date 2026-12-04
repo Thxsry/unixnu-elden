@@ -1,0 +1,220 @@
+diff --git a/crates/metal2vulkan-runtime/src/buffer_texture.rs b/crates/metal2vulkan-runtime/src/buffer_texture.rs
+index c2bf782..c8dac45 100644
+--- a/crates/metal2vulkan-runtime/src/buffer_texture.rs
++++ b/crates/metal2vulkan-runtime/src/buffer_texture.rs
+@@ -1962,15 +1962,19 @@ impl Texels {
+     /// plane's rows from the same offset, of the extent Metal stores the texture as at
+     /// `rotation`. Both lie on one layout for the GPU and the CPU (the plane's offset and rows
+     /// are multiples of 16 bytes, `Buffer::turned_plane`).
+-    pub(super) fn turned(&self, rotation: u8, [width, height]: [u32; 2]) -> Texels {
++    pub(super) fn turned_layout(&self, rotation: u8, [width, height]: [u32; 2]) -> BufferLayout {
+         let [width, height] = rotated::stored_extent(rotation, [width, height]);
+         let row_bytes = u64::from(width) * self.texel_bytes;
+-        let layout = BufferLayout {
++        BufferLayout {
+             row_bytes,
+             rows: u64::from(height),
+             slice_pitch: self.layout.row_pitch * u64::from(height),
+             ..self.layout
+-        };
++        }
++    }
++
++    pub(super) fn turned(&self, rotation: u8, [width, height]: [u32; 2]) -> Texels {
++        let layout = self.turned_layout(rotation, [width, height]);
+         let descriptor = TextureDescriptor {
+             allow_gpu_optimized_contents: self.allow_gpu_optimized_contents,
+             ..TextureDescriptor::default()
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index cef8def..26a417c 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2538,10 +2538,13 @@ impl Opening {
+     }
+ }
+ 
+-// The direct shader variant maps an ordinary sampled image's coordinates into the pass
+-// frame. Keep rotated consumer views on the normal stored-frame binding path.
+-fn rotated_read_consumer(rotation: u8) -> bool {
+-    rotation == 0
++// Plain Metal functions always read a rotated texture's unturned stored frame (`texture/rotation.rs`),
++// so both an unrotated (`rotation == 0`) consumer and an in-place stored-frame linear alias of a
++// rotated texture (`rotation in 1..=3` with `Storage::Alias`, never `rotation == 4` or shadow/storage)
++// expose identical unturned stored-frame coordinates to shaders and can be redirected directly to the
++// live UBWC `pass_texture` once exact stored extent, layout, pitch, and byte span match (0122).
++fn rotated_read_consumer(rotation: u8, is_stored_alias: bool) -> bool {
++    rotation == 0 || (matches!(rotation, 1..=3) && is_stored_alias)
+ }
+ 
+ // Same shape and format still allow different placement or row pitch within one buffer.
+@@ -7396,8 +7399,10 @@ impl RenderLowering {
+         let rec = texture.record();
+         let [w, h, _] = rec.extent();
+         let is_big = u64::from(w) * u64::from(h) >= 1_000_000;
++        let consumer_rot = rec.presented.rotation;
++        let is_stored_alias = texture.is_alias_storage();
+         if rec.texture_type != metal2vulkan::metal::TextureType::Type2D
+-            || !rotated_read_consumer(rec.presented.rotation)
++            || !rotated_read_consumer(consumer_rot, is_stored_alias)
+             || rec.base_level != 0
+             || rec.level_count != 1
+             || rec.base_layer != 0
+@@ -7408,11 +7413,16 @@ impl RenderLowering {
+         {
+             if is_big {
+                 let mut m = 0u64;
+-                if !rotated_read_consumer(rec.presented.rotation) { m |= 1 << 1; } else { m |= 1 << 0; }
++                if !rotated_read_consumer(consumer_rot, is_stored_alias) { m |= 1 << 1; } else { m |= 1 << 0; }
+                 crate::pass_runs::note_rr_big_miss(m);
+             }
+             return None;
+         }
++        let stored_ext = if consumer_rot != 0 {
++            crate::rotated::stored_extent(consumer_rot, [w, h])
++        } else {
++            [w, h]
++        };
+         let read = texture.bound_use(Access::NONE, Access::NONE);
+         let tracker::UseRange::Bytes(read_bytes) = &read.range else {
+             if is_big { crate::pass_runs::note_rr_big_miss(1 << 2); }
+@@ -7422,18 +7432,14 @@ impl RenderLowering {
+             if is_big { crate::pass_runs::note_rr_big_miss(1 << 2); }
+             return None;
+         };
+-        let read_layout = read_texels.layout;
++        let read_layout = if consumer_rot != 0 {
++            read_texels.turned_layout(consumer_rot, [w, h])
++        } else {
++            read_texels.layout
++        };
+         let rebinds = &self.core.device().shared().rebinds;
+-        let mut big_miss = 0u64;
++        let mut same_bytes_miss = 0u64;
+         let run = self.open_rotated.iter().find(|r| {
+-            if r.pixel_format != rec.pixel_format {
+-                if is_big { big_miss |= 1 << 3; }
+-                return false;
+-            }
+-            if r.stored_extent != [w, h] {
+-                if is_big { big_miss |= 1 << 4; }
+-                return false;
+-            }
+             let Some(pass_tex) = &r.pass_texture else {
+                 return false;
+             };
+@@ -7442,27 +7448,34 @@ impl RenderLowering {
+             else {
+                 return false;
+             };
+-            let Some(write_texels) = pass_tex.buffer_texels() else {
+-                return false;
+-            };
+-            let write_layout = write_texels.layout;
+-            if !rotated_read_same_layout(read_layout, write_layout) {
+-                if is_big { big_miss |= 1 << 5; }
+-                return false;
+-            }
+             if !rotated_read_same_bytes(
+                 (read.key, read_bytes),
+                 (write_key, &write_bytes),
+                 |key| rebinds.host_range(key),
+             ) {
+-                if is_big { big_miss |= 1 << 6; }
++                return false;
++            }
++            if r.pixel_format != rec.pixel_format {
++                same_bytes_miss |= 1 << 3;
++                return false;
++            }
++            if r.stored_extent != stored_ext {
++                same_bytes_miss |= 1 << 4;
++                return false;
++            }
++            let Some(write_texels) = pass_tex.buffer_texels() else {
++                return false;
++            };
++            let write_layout = write_texels.layout;
++            if !rotated_read_same_layout(read_layout, write_layout) {
++                same_bytes_miss |= 1 << 5;
+                 return false;
+             }
+             true
+         });
+         let Some(run) = run else {
+-            if is_big && big_miss != 0 {
+-                crate::pass_runs::note_rr_big_miss(big_miss);
++            if same_bytes_miss != 0 {
++                crate::pass_runs::note_rr_big_miss(same_bytes_miss);
+             }
+             return None;
+         };
+@@ -7474,7 +7487,7 @@ impl RenderLowering {
+                 d.s_address_mode != d.t_address_mode
+             });
+             if asym {
+-                if is_big { crate::pass_runs::note_rr_big_miss(1 << 7); }
++                crate::pass_runs::note_rr_big_miss(1 << 7);
+                 return None;
+             }
+         }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 5371608..0e86c19 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -6232,6 +6232,12 @@ impl Texture {
+         }
+     }
+ 
++    /// Whether this texture is backed by an in-place linear `Storage::Alias` image over buffer
++    /// bytes (such as a read-only rotated scanout texture's unturned stored-frame alias).
++    pub(super) fn is_alias_storage(&self) -> bool {
++        matches!(self.stored(), Stored::Made(Storage::Alias { .. }))
++    }
++
+     /// The buffer's bytes a blit of the texture runs on (`blit_texture.rs`'s **Textures over
+     /// buffers**): a texture over a buffer's, but a tiled one of more than one level's
+     /// (`Buffer::new_tiled_texture`), which is an image to a blit, its own copy of the bytes taken
+diff --git a/crates/metal2vulkan-runtime/src/tracker.rs b/crates/metal2vulkan-runtime/src/tracker.rs
+index 1253476..5ccb7bf 100644
+--- a/crates/metal2vulkan-runtime/src/tracker.rs
++++ b/crates/metal2vulkan-runtime/src/tracker.rs
+@@ -568,7 +568,9 @@ impl Barrier {
+             ),
+             dst: Access::new(
+                 vk::PipelineStageFlags2::COMPUTE_SHADER,
+-                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
++                vk::AccessFlags2::SHADER_SAMPLED_READ
++                    | vk::AccessFlags2::SHADER_STORAGE_READ
++                    | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+             ),
+         }
+     }
+@@ -580,15 +582,16 @@ impl Barrier {
+         Barrier {
+             src: Access::new(
+                 vk::PipelineStageFlags2::COMPUTE_SHADER,
+-                vk::AccessFlags2::SHADER_WRITE,
++                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+             ),
+             dst: Access::new(
+                 vk::PipelineStageFlags2::VERTEX_SHADER
+                     | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                     | vk::PipelineStageFlags2::COMPUTE_SHADER
+                     | vk::PipelineStageFlags2::ALL_TRANSFER,
+-                vk::AccessFlags2::SHADER_READ
+-                    | vk::AccessFlags2::SHADER_WRITE
++                vk::AccessFlags2::SHADER_SAMPLED_READ
++                    | vk::AccessFlags2::SHADER_STORAGE_READ
++                    | vk::AccessFlags2::SHADER_STORAGE_WRITE
+                     | vk::AccessFlags2::TRANSFER_READ
+                     | vk::AccessFlags2::TRANSFER_WRITE,
+             ),
+@@ -602,7 +605,7 @@ impl Barrier {
+         Barrier {
+             src: Access::new(
+                 vk::PipelineStageFlags2::COMPUTE_SHADER,
+-                vk::AccessFlags2::SHADER_WRITE,
++                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+             ),
+             dst: Access::new(
+                 vk::PipelineStageFlags2::HOST,

@@ -285,6 +285,27 @@ struct PassShapeCost {uint64_t passes=0,gpuNs=0,maxNs=0,draws=0;uint16_t fsInstr
 static std::mutex gPassTraceLock;
 static std::map<PassShapeKey,PassShapeCost> gPassShapes;
 static uint64_t gPassModeCount[3],gPassModeNs[3],gPassLost,gPassUnrun;
+struct CsTraceRec {
+ uint32_t seq,csHash,gx,gy,gz,flushBits,pvtmemSize;
+ uint16_t instrs,tex,systall,sstall,lx,ly,lz,pad0;
+ int8_t waves,regs;uint8_t flags,pad1;
+ uint64_t gpuPreFlush,gpuPreCs,gpuPostCs;
+};
+static_assert(sizeof(CsTraceRec)==72,"turnip cs record");
+struct CsShapeKey {
+ uint32_t csHash,gx,gy;uint16_t lx,ly;
+ bool operator<(const CsShapeKey &o) const {
+  return std::tie(csHash,gx,gy,lx,ly)<std::tie(o.csHash,o.gx,o.gy,o.lx,o.ly);
+ }
+};
+struct CsShapeCost {
+ uint64_t dispatches=0,execNs=0,flushNs=0,maxExecNs=0;
+ uint32_t flushMask=0,pvtmem=0;
+ uint16_t instrs=0,tex=0,systall=0,sstall=0;
+ int8_t waves=0,regs=0;
+};
+static std::map<CsShapeKey,CsShapeCost> gCsShapes;
+static uint64_t gCsTotalCount,gCsExecNs,gCsFlushNs,gCsLost,gCsUnrun;
 static bool rotDiagOn() {static const bool on=getenv("NATIVE_METAL_ROT_DIAG")!=nullptr;return on;}
 static void kernelLine(const char *format,...) __attribute__((format(printf,1,2)));
 static void startPassTrace() {
@@ -293,8 +314,10 @@ static void startPassTrace() {
  std::thread([]{
   pthread_setname_np("native-metal-passes");
   uint32_t (*passRead)(uint32_t,PassTraceRec *,uint32_t,uint32_t *)=nullptr;
-  uint32_t from=0;
+  uint32_t (*csRead)(uint32_t,CsTraceRec *,uint32_t,uint32_t *)=nullptr;
+  uint32_t from=0,csFrom=0;
   static PassTraceRec recs[256];
+  static CsTraceRec csRecs[256];
   bool drained=false;
   uint64_t lastEmitUs=0,lastTotal=0;
   for(;;usleep(drained?5000:15000)) {
@@ -302,7 +325,10 @@ static void startPassTrace() {
    if(!passRead) {
     if(gLoaderPath.empty())continue;
     void *turnip=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD);
-    if(turnip)passRead=(uint32_t (*)(uint32_t,PassTraceRec *,uint32_t,uint32_t *))dlsym(turnip,"tu_pass_ring_read");
+    if(turnip) {
+     passRead=(uint32_t (*)(uint32_t,PassTraceRec *,uint32_t,uint32_t *))dlsym(turnip,"tu_pass_ring_read");
+     csRead=(uint32_t (*)(uint32_t,CsTraceRec *,uint32_t,uint32_t *))dlsym(turnip,"tu_cs_ring_read");
+    }
     if(!passRead)continue;
    }
    for(;;) {
@@ -330,6 +356,30 @@ static void startPassTrace() {
      if(ns>=c.maxNs){c.maxNs=ns;c.fsInstrs=p.fsInstrs;c.fsTex=p.fsTex;c.fsSy=p.fsSy;c.fsSs=p.fsSs;c.fsWaves=p.fsWaves;c.fsRegs=p.fsRegs;c.bandwidth=p.bandwidth;}
     }
     if(taken<n || n<256)break;
+   }
+   if(csRead) {
+    for(;;) {
+     uint32_t newest=0;
+     const uint32_t n=csRead(csFrom,csRecs,256,&newest);
+     if(!n)break;
+     uint32_t taken=0;
+     std::lock_guard<std::mutex> lock(gPassTraceLock);
+     if(csFrom && csRecs[0].seq>csFrom)gCsLost+=csRecs[0].seq-csFrom;
+     for(;taken<n;taken++) {
+      const CsTraceRec &r=csRecs[taken];
+      if(!r.gpuPostCs && newest-r.seq<512u)break;
+      csFrom=r.seq+1;
+      drained=true;
+      if(!r.gpuPostCs || !r.gpuPreCs || !r.gpuPreFlush || r.gpuPostCs<r.gpuPreCs || r.gpuPreCs<r.gpuPreFlush){gCsUnrun++;continue;}
+      const uint64_t fNs=r.gpuPreCs-r.gpuPreFlush;
+      const uint64_t eNs=r.gpuPostCs-r.gpuPreCs;
+      gCsTotalCount++;gCsFlushNs+=fNs;gCsExecNs+=eNs;
+      CsShapeCost &c=gCsShapes[CsShapeKey{r.csHash,r.gx,r.gy,r.lx,r.ly}];
+      c.dispatches++;c.execNs+=eNs;c.flushNs+=fNs;c.flushMask|=r.flushBits;
+      if(eNs>=c.maxExecNs){c.maxExecNs=eNs;c.instrs=r.instrs;c.tex=r.tex;c.systall=r.systall;c.sstall=r.sstall;c.waves=r.waves;c.regs=r.regs;c.pvtmem=r.pvtmemSize;}
+     }
+     if(taken<n || n<256)break;
+    }
    }
    if(rotDiagOn() && !nativeIsRenderServer()) {
     const uint64_t now=nowUs();
@@ -1351,6 +1401,7 @@ static void waitForResource(id resource);
 - (NmbTexture *)tiledShadowViewHandleForParentShadow:(NmbTexture *)parentShadow;
 - (BOOL)isWholeUnswizzledView;
 @property(nonatomic,strong) NBBuffer *buffer;
+- (NBBuffer *)backingBuffer;
 @property(nonatomic) IOSurfaceRef surface;
 @property(nonatomic) NSUInteger surfacePlane;
 @property(nonatomic) NSUInteger offset,rowBytes;
@@ -1804,69 +1855,215 @@ static void cacheInsertLocked(NBBuffer *buffer,uint32_t globalId,uint64_t base,u
  gImportCache.totalBytes+=bytes;
 }
 using NativeSurfaceAssociate = bool (*)(uint64_t memory,uint64_t bytes,uint32_t surfaceId);
+using NativePushImportSurfaceHint = void (*)(const void *,uint64_t,uint32_t,void *);
+using NativePopImportSurfaceHint = void (*)(const void *);
+using NativeSurfacePending = bool (*)(uint64_t device,uint64_t semaphore,uint64_t value);
+using NativeSurfaceSyncEnabledFn = bool (*)();
+using NativeLastAssocDiagFn = void (*)(uint32_t *);
+using NativeS4DiagCopyFn = uint32_t (*)(uint32_t,char *,size_t);
+struct NativeTurnipSymbols {
+ std::atomic<bool> resolved{false};
+ NativeSurfaceSyncEnabledFn surfaceSyncEnabled=nullptr;
+ NativeSurfaceAssociate surfaceAssociate=nullptr;
+ NativeLastAssocDiagFn lastAssocDiag=nullptr;
+ NativeS4DiagCopyFn s4DiagCopy=nullptr;
+ NativeSurfacePending surfacePending=nullptr;
+ NativePushImportSurfaceHint pushImportHint=nullptr;
+ NativePopImportSurfaceHint popImportHint=nullptr;
+};
+static std::atomic<void *> gTurnipHandle{nullptr};
+static std::mutex gTurnipSymLock;
+static NativeTurnipSymbols gTurnipSyms;
 static void *nativeTurnipHandle() {
- if(gLoaderPath.empty())return nullptr;
- static void *turnip=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD);
- if(!turnip)turnip=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD);
- return turnip;
+ void *h=gTurnipHandle.load(std::memory_order_acquire);
+ if(h)return h;
+ std::lock_guard<std::mutex> lock(gTurnipSymLock);
+ h=gTurnipHandle.load(std::memory_order_relaxed);
+ if(h || gLoaderPath.empty())return h;
+ h=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD);
+ if(h)gTurnipHandle.store(h,std::memory_order_release);
+ return h;
+}
+static const NativeTurnipSymbols *nativeTurnipSymbols() {
+ if(gTurnipSyms.resolved.load(std::memory_order_acquire))return &gTurnipSyms;
+ void *turnip=nativeTurnipHandle();
+ if(!turnip)return nullptr;   // library not yet loaded: do NOT permanently cache null
+ std::lock_guard<std::mutex> lock(gTurnipSymLock);
+ if(!gTurnipSyms.resolved.load(std::memory_order_relaxed)) {
+  gTurnipSyms.surfaceSyncEnabled=reinterpret_cast<NativeSurfaceSyncEnabledFn>(dlsym(turnip,"tu_darwin_surface_sync_enabled"));
+  gTurnipSyms.surfaceAssociate=reinterpret_cast<NativeSurfaceAssociate>(dlsym(turnip,"tu_darwin_bo_associate_surface"));
+  gTurnipSyms.lastAssocDiag=reinterpret_cast<NativeLastAssocDiagFn>(dlsym(turnip,"tu_darwin_last_assoc_diag"));
+  gTurnipSyms.s4DiagCopy=reinterpret_cast<NativeS4DiagCopyFn>(dlsym(turnip,"tu_s4_diag_copy"));
+  gTurnipSyms.surfacePending=reinterpret_cast<NativeSurfacePending>(dlsym(turnip,"tu_darwin_surface_submission_pending"));
+  gTurnipSyms.pushImportHint=reinterpret_cast<NativePushImportSurfaceHint>(dlsym(turnip,"tu_darwin_push_import_surface_hint"));
+  gTurnipSyms.popImportHint=reinterpret_cast<NativePopImportSurfaceHint>(dlsym(turnip,"tu_darwin_pop_import_surface_hint"));
+  gTurnipSyms.resolved.store(true,std::memory_order_release);
+ }
+ return &gTurnipSyms;
 }
 static bool nativeSurfaceSyncEnabled() {
- void *turnip=nativeTurnipHandle();
- if(!turnip)return false;
- using Enabled=bool (*)();
- static const auto enabled=reinterpret_cast<Enabled>(dlsym(turnip,"tu_darwin_surface_sync_enabled"));
- return enabled && enabled();
+ const auto *s=nativeTurnipSymbols();
+ return s && s->surfaceSyncEnabled && s->surfaceSyncEnabled();
 }
 static NativeSurfaceAssociate nativeSurfaceAssociate() {
- if(!nativeSurfaceSyncEnabled())return nullptr;
- void *turnip=nativeTurnipHandle();
- if(!turnip)return nullptr;
- static const auto associate=reinterpret_cast<NativeSurfaceAssociate>(dlsym(turnip,"tu_darwin_bo_associate_surface"));
- return associate;
+ const auto *s=nativeTurnipSymbols();
+ return (s && s->surfaceSyncEnabled && s->surfaceSyncEnabled()) ? s->surfaceAssociate : nullptr;
 }
+static void nativeLastAssocDiag(uint32_t out[6]) {
+ memset(out,0,6*sizeof(uint32_t));
+ const auto *s=nativeTurnipSymbols();
+ if(s && s->lastAssocDiag)s->lastAssocDiag(out);
+}
+static uint32_t nativeS4DiagCopy(uint32_t idx,char *dst,size_t cap) {
+ const auto *s=nativeTurnipSymbols();
+ return (s && s->s4DiagCopy) ? s->s4DiagCopy(idx,dst,cap) : 0u;
+}
+static NativeSurfacePending nativeSurfaceSubmissionPending() {
+ const auto *s=nativeTurnipSymbols();
+ return s ? s->surfacePending : nullptr;
+}
+struct ScopedImportSurfaceHint {
+ NativePopImportSurfaceHint popFn=nullptr;
+ alignas(8) uint8_t saved[24]={};
+ static_assert(sizeof(saved)==24,"opaque hint save slot size");
+ ScopedImportSurfaceHint(const void *pointer,uint64_t size,uint32_t surfaceId) {
+  const auto *s=nativeTurnipSymbols();
+  if(s && s->pushImportHint && s->popImportHint) {
+   s->pushImportHint(pointer,size,surfaceId,saved);
+   popFn=s->popImportHint;
+  }
+ }
+ ~ScopedImportSurfaceHint() {
+  if(popFn)popFn(saved);
+ }
+ ScopedImportSurfaceHint(const ScopedImportSurfaceHint &)=delete;
+ ScopedImportSurfaceHint &operator=(const ScopedImportSurfaceHint &)=delete;
+};
 static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
  struct Key {uint64_t identity,address,bytes;};
  const uint32_t globalId=IOSurfaceGetID(surface);
  const uint64_t baseAddr=(uint64_t)(uintptr_t)base;
  const bool cacheable=(base && bytes && surfaceUsable(surface));
- const Key value={(uint64_t)globalId,baseAddr,bytes};
- NSValue *key=cacheable?[NSValue valueWithBytes:&value objCType:@encode(Key)]:nil;
  watchImportPressure();
  std::vector<NBBuffer *> gone;   // declared before any lock: released after lock scope exits
  const uint64_t now=nowUs();
- // Step 1: O(1) lock-fast path (0 syscalls) by global IOSurfaceID or retained VA.
+ NSValue *key=nil;
+ // Step 1: O(1) fast path by global IOSurfaceID or retained VA; validate surfaceBackingValid()
+ // OUTSIDE gSurfaceImportLock using revision-checked snapshot so concurrent lookups never serialize on kernel traps.
+ // On revision/entry mismatch after relocking, NEVER return stale cand or bypass VM-identity checks for globalId==0.
  if(cacheable) {
-  std::lock_guard<std::mutex> lock(gSurfaceImportLock);
-  if(globalId) {
-   auto gIt=gImportCache.byGlobal.find({globalId,bytes});
-   if(gIt!=gImportCache.byGlobal.end()) {
-    if(surfaceBackingValid(gIt->second->surface,gIt->second->base,gIt->second->bytes)) {
-     cacheTouchLocked(gIt->second,now);
-     gImportHits.fetch_add(1,std::memory_order_relaxed);
-     return gIt->second->buffer;
+  bool skipWeak=false;
+  for(int attempt=0;attempt<2;++attempt) {
+   NBBuffer *cand=nil;
+   IOSurfaceRef candSurf=nullptr;
+   uint64_t candBase=0,candBytes=0,candRev=0;
+   {
+    std::lock_guard<std::mutex> lock(gSurfaceImportLock);
+    if(globalId) {
+     auto gIt=gImportCache.byGlobal.find({globalId,bytes});
+     if(gIt!=gImportCache.byGlobal.end()) {
+      cand=gIt->second->buffer;candSurf=gIt->second->surface;
+      candBase=gIt->second->base;candBytes=gIt->second->bytes;candRev=gIt->second->revision;
+     }
+    } else {
+     auto vaIt=gImportCache.byVa.find({baseAddr,bytes});
+     if(vaIt!=gImportCache.byVa.end() && vaIt->second->surface==surface) {
+      cand=vaIt->second->buffer;candSurf=vaIt->second->surface;
+      candBase=vaIt->second->base;candBytes=vaIt->second->bytes;candRev=vaIt->second->revision;
+     }
     }
-    gImportCache.eraseLocked(gIt->second,gone);
-    gImportEvictInvalid.fetch_add(1,std::memory_order_relaxed);
    }
-  } else {
-   auto vaIt=gImportCache.byVa.find({baseAddr,bytes});
-   if(vaIt!=gImportCache.byVa.end()) {
-    if(surfaceBackingValid(vaIt->second->surface,vaIt->second->base,vaIt->second->bytes)) {
-     cacheTouchLocked(vaIt->second,now);
-     gImportHits.fetch_add(1,std::memory_order_relaxed);
-     return vaIt->second->buffer;
+   if(!cand)break;
+   const bool valid=surfaceBackingValid(candSurf,candBase,candBytes);
+   std::lock_guard<std::mutex> lock(gSurfaceImportLock);
+   bool matched=false,retryable=false;
+   if(globalId) {
+    auto gIt=gImportCache.byGlobal.find({globalId,bytes});
+    if(gIt!=gImportCache.byGlobal.end()) {
+     if(gIt->second->buffer==cand && ImportSweepPolicy::sameRevision(candRev,gIt->second->revision)) {
+      matched=true;
+      if(valid) {
+       cacheTouchLocked(gIt->second,now);
+       gImportHits.fetch_add(1,std::memory_order_relaxed);
+       return cand;
+      }
+      gImportCache.eraseLocked(gIt->second,gone);
+      gImportEvictInvalid.fetch_add(1,std::memory_order_relaxed);
+     } else {
+      retryable=true;
+     }
     }
-    gImportCache.eraseLocked(vaIt->second,gone);
-    gImportEvictInvalid.fetch_add(1,std::memory_order_relaxed);
+   } else {
+    auto vaIt=gImportCache.byVa.find({baseAddr,bytes});
+    if(vaIt!=gImportCache.byVa.end() && vaIt->second->buffer==cand &&
+       vaIt->second->surface==surface && ImportSweepPolicy::sameRevision(candRev,vaIt->second->revision)) {
+     matched=true;
+     if(valid) {
+      cacheTouchLocked(vaIt->second,now);
+      gImportHits.fetch_add(1,std::memory_order_relaxed);
+      return cand;
+     }
+     gImportCache.eraseLocked(vaIt->second,gone);
+     gImportEvictInvalid.fetch_add(1,std::memory_order_relaxed);
+     skipWeak=true;
+    } else {
+     skipWeak=true;   // globalId==0 mismatch/replacement: bypass weak map straight to Step 2 VM identity check
+    }
    }
+   if(matched || !retryable)break;
   }
-  if(!gSurfaceImports)gSurfaceImports=[NSMapTable strongToWeakObjectsMapTable];
-  if(NBBuffer *weakHit=key?[gSurfaceImports objectForKey:key]:nil) {
-   if(surfaceBackingValid(weakHit.importedSurface,baseAddr,bytes)) {
-    NBSurfVmKey emptyVm{};
-    cacheInsertLocked(weakHit,globalId,baseAddr,bytes,false,emptyVm,now,gone);
-    gImportHits.fetch_add(1,std::memory_order_relaxed);
-    return weakHit;
+  // Weak-map fallback (only allocate NSValue on cache miss of gImportCache).
+  const Key value={(uint64_t)globalId,baseAddr,bytes};
+  key=[NSValue valueWithBytes:&value objCType:@encode(Key)];
+  if(!skipWeak) {
+   NBBuffer *weakHit=nil;
+   {
+    std::lock_guard<std::mutex> lock(gSurfaceImportLock);
+    if(!gSurfaceImports)gSurfaceImports=[NSMapTable strongToWeakObjectsMapTable];
+    weakHit=[gSurfaceImports objectForKey:key];
+   }
+   const bool weakIdentityOk=weakHit && (globalId!=0u || weakHit.importedSurface==surface);
+   if(weakIdentityOk) {
+    std::lock_guard<std::mutex> lock(gSurfaceImportLock);
+    // Revalidate any concurrently published winner INSIDE gSurfaceImportLock, never overwrite strong-index
+    // conflicts, and validate weakHit itself ONLY inside the lock after verifying it was not just evicted invalid.
+    bool weakInvalidated=false;
+    if(globalId) {
+     auto gIt=gImportCache.byGlobal.find({globalId,bytes});
+     if(gIt!=gImportCache.byGlobal.end()) {
+      if(surfaceBackingValid(gIt->second->surface,gIt->second->base,gIt->second->bytes)) {
+       cacheTouchLocked(gIt->second,now);
+       gImportHits.fetch_add(1,std::memory_order_relaxed);
+       return gIt->second->buffer;
+      }
+      if(gIt->second->buffer==weakHit)weakInvalidated=true;
+      gImportCache.eraseLocked(gIt->second,gone);
+      gImportEvictInvalid.fetch_add(1,std::memory_order_relaxed);
+     }
+    }
+    auto vaIt=gImportCache.byVa.find({baseAddr,bytes});
+    if(vaIt!=gImportCache.byVa.end()) {
+     const bool sameIdentity=(globalId!=0u)?(vaIt->second->globalId==globalId):(vaIt->second->surface==surface);
+     if(sameIdentity) {
+      if(surfaceBackingValid(vaIt->second->surface,vaIt->second->base,vaIt->second->bytes)) {
+       cacheTouchLocked(vaIt->second,now);
+       gImportHits.fetch_add(1,std::memory_order_relaxed);
+       return vaIt->second->buffer;
+      }
+      if(vaIt->second->buffer==weakHit)weakInvalidated=true;
+      gImportCache.eraseLocked(vaIt->second,gone);
+      gImportEvictInvalid.fetch_add(1,std::memory_order_relaxed);
+     }
+    }
+    const bool noStrongConflict=(gImportCache.byVa.find({baseAddr,bytes})==gImportCache.byVa.end()) &&
+                                (!globalId || gImportCache.byGlobal.find({globalId,bytes})==gImportCache.byGlobal.end());
+    if(!weakInvalidated && noStrongConflict && [gSurfaceImports objectForKey:key]==weakHit &&
+       surfaceBackingValid(weakHit.importedSurface,baseAddr,bytes)) {
+     NBSurfVmKey emptyVm{};
+     cacheInsertLocked(weakHit,globalId,baseAddr,bytes,false,emptyVm,now,gone);
+     gImportHits.fetch_add(1,std::memory_order_relaxed);
+     return weakHit;
+    }
    }
   }
  }
@@ -1888,12 +2085,27 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
   }
  }
  // Step 3: True cache miss — perform BoImport outside gSurfaceImportLock so concurrent cache hits never stall.
+ // ScopedImportSurfaceHint binds {base, bytes, globalId} (even globalId==0 masks outer hints) with RAII restore.
  gImportMisses.fetch_add(1,std::memory_order_relaxed);
- NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface));
+ NmbBuffer *handle=nullptr;
+ {
+  ScopedImportSurfaceHint hintScope(base,bytes,globalId);
+  handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface));
+ }
  if(!handle){CFRelease(surface);NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
  bool associated=false;
  if(globalId)if(const auto associate=nativeSurfaceAssociate())
   associated=nmb_buffer_associate_surface(handle,globalId,associate);
+ if(rotDiagOn() && !isRenderServer() && globalId) {
+  static std::atomic<uint32_t> assocLogs{0};
+  const uint32_t n=assocLogs.fetch_add(1,std::memory_order_relaxed);
+  if(n<4u) {
+   uint32_t diag[6]={};nativeLastAssocDiag(diag);
+   kernelLine("assoc#%u id=%u alloc=%zu b=%zu ok=%d en=%d st=%u kr=%#x fl=%#x tun=%#x ms=%u bs=%u",
+              n+1u,globalId,IOSurfaceGetAllocSize(surface),bytes,associated?1:0,
+              nativeSurfaceSyncEnabled()?1:0,diag[0],diag[1],diag[2],diag[3],diag[4],diag[5]);
+  }
+ }
  gSurfaceImportsMade++;
  NBBuffer *buffer=[NBBuffer new];
  buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;buffer.importedSurface=surface;
@@ -2383,6 +2595,7 @@ static std::optional<TextureTransferLayout> hostTransfer(MTLPixelFormat format, 
 - (IOSurfaceRef)iosurface {return _surface;}
 - (NSUInteger)iosurfacePlane {return _surfacePlane;}
 - (id<MTLBuffer>)buffer {return _surface?nil:(id<MTLBuffer>)_buffer;}
+- (NBBuffer *)backingBuffer {return _buffer;}
 - (NSUInteger)bufferOffset {return _offset;}
 - (NSUInteger)bufferBytesPerRow {return _rowBytes;}
 - (id<MTLTexture>)parentTexture {return _parent;}
@@ -5948,14 +6161,14 @@ static bool writtenSurfacesKmdSynced(NSSet *writtenSurfaces,NSSet *allSurfaces) 
   IOSurfaceRef surface=texture.surface;
   if(!surface || IOSurfaceGetID(surface)==0)return false;
   if(nbNonDisplaySurface(surface,texture.usage))return false;
-  NBBuffer *buf=texture.buffer;
+  NBBuffer *buf=[texture backingBuffer];
   if(!buf || !buf.surfaceAssociated)return false;
  }
  if(allSurfaces.count>16) {
   std::vector<NBBuffer *> distinct;
   distinct.reserve(16);
   for(NBTexture *texture in allSurfaces) {
-   NBBuffer *buf=texture.buffer;
+   NBBuffer *buf=[texture backingBuffer];
    if(!buf || !buf.surfaceAssociated)continue;
    if(std::find(distinct.begin(),distinct.end(),buf)==distinct.end()) {
     if(distinct.size()>=16)return false;
@@ -6526,10 +6739,9 @@ static char kUserDictionaryKey;
   }
  }
 }
-// The resources go: the command buffer completed, was refused, or was released without a commit.
-- (void)disown {
- for(NBObject *resource in _resourceOwners)[resource purgeHold:NO];
- [_resourceOwners removeAllObjects];
+// Idempotent early release of counted IOSurface in-use pins (must run BEFORE waking waitUntilScheduled
+// waiters so IOSurfaceIsInUse() sees the just-completed surface as free immediately).
+- (void)releaseCountedSurfaces {
  std::vector<IOSurfaceRef> releaseSurfaces;
  {
   std::lock_guard<std::mutex> guard(surfaceUseLock);
@@ -6539,6 +6751,12 @@ static char kUserDictionaryKey;
   IOSurfaceDecrementUseCount(surface);
   CFRelease(surface);
  }
+}
+// The resources go: the command buffer completed, was refused, or was released without a commit.
+- (void)disown {
+ for(NBObject *resource in _resourceOwners)[resource purgeHold:NO];
+ [_resourceOwners removeAllObjects];
+ [self releaseCountedSurfaces];
 }
 - (void)watchTexture:(NBTexture *)texture {
  const uint8_t *bytes=texture.surface?(const uint8_t *)IOSurfaceGetBaseAddress(texture.surface):(const uint8_t *)texture.buffer.wrapped;
@@ -6733,6 +6951,30 @@ static char kUserDictionaryKey;
   }
  }
  const uint32_t msaaCap=renderPassQualifiesForLargeMsaaCap(d)?largeMsaaCap():0u;
+ if(rotDiagOn() && !isRenderServer() && d.colorAttachments[0].texture) {
+  id<MTLTexture> c0t=d.colorAttachments[0].texture;
+  const uint64_t px=(uint64_t)c0t.width*c0t.height;
+  const uint32_t reqS=[(id)c0t isKindOfClass:[NBTexture class]]?((NBTexture *)c0t).requestedSamples:(uint32_t)c0t.sampleCount;
+  if(px>=1500000ull && (c0t.sampleCount>=4 || reqS>=4)) {
+   static std::atomic<uint32_t> ms4Logs{0};
+   const uint32_t n=ms4Logs.fetch_add(1,std::memory_order_relaxed);
+   if(n<4u) {
+    MTLRenderPassColorAttachmentDescriptor *c0=d.colorAttachments[0];
+    id<MTLTexture> rt=c0.resolveTexture,dt=d.depthAttachment.texture;
+    NBTexture *c0nb=[(id)c0t isKindOfClass:[NBTexture class]]?(NBTexture *)c0t:nil;
+    NBTexture *dtnb=[(id)dt isKindOfClass:[NBTexture class]]?(NBTexture *)dt:nil;
+    kernelLine("ms4a#%u %lux%lu c=%lu,s%lu,st%lu,u%lx,l%lu,so%lu,mc%d",
+               n+1u,(unsigned long)c0t.width,(unsigned long)c0t.height,(unsigned long)c0t.pixelFormat,
+               (unsigned long)c0t.sampleCount,(unsigned long)c0t.storageMode,(unsigned long)c0t.usage,
+               (unsigned long)c0.loadAction,(unsigned long)c0.storeAction,c0nb&&c0nb.msaaCapped?1:0);
+    kernelLine("ms4b#%u r=%lu,st%lu ds=%lu,st%lu,l%lu,so%lu,mc%d cap=%u",
+               n+1u,(unsigned long)(rt?rt.pixelFormat:0),(unsigned long)(rt?rt.storageMode:0),
+               (unsigned long)(dt?dt.pixelFormat:0),(unsigned long)(dt?dt.storageMode:0),
+               (unsigned long)d.depthAttachment.loadAction,(unsigned long)d.depthAttachment.storeAction,
+               dtnb&&dtnb.msaaCapped?1:0,msaaCap);
+   }
+  }
+ }
  const bool directSingleResolve=singleSample() || msaaCap==1u;
  uint32_t actualPassSamples=0;
  if(msaaCap) {
@@ -6753,7 +6995,7 @@ static char kUserDictionaryKey;
   const size_t copiesBefore=resolveCopies.size();
   NmbTexture *texHandle=texture.handle;
   uint32_t texSamples=(uint32_t)texture.descriptor.samples;
-  if(texture.msaaCapped)_hasMsaaCappedPass=YES;
+  if(msaaCap && texture.msaaCapped)_hasMsaaCappedPass=YES;
   if(texture.msaaCapped && !msaaCap) {
    texHandle=[texture fullSampleHandle];
    if(!texHandle)return false;
@@ -7109,12 +7351,16 @@ static bool presentOnCompleteEnv() {
 - (void)waitKernelAccepted {
  const uint64_t began=nowUs();
  const auto probe=nativeScanoutPending();
+ const auto surfProbe=_kmdSurfaceSync?nativeSurfaceSubmissionPending():nullptr;
  uint64_t signal[3]={};bool installed=false;uint64_t published=0;bool first=true,waited=false;unsigned spins=0;
  while(probe && nowUs()-began<50000) {
   if(!signal[2] && !nmb_command_buffer_scanout_submission_signal(_handle,signal)){signal[2]=0;first=false;waited=true;if(spins++<8)sched_yield();else usleep(10);continue;}
   if(first && !published)gGateFirstHit++;else if(waited && !published)gGateWaited++;
   if(!published)published=nowUs();
-  if(probe(signal[0],signal[1],signal[2])){installed=true;break;}
+  if(probe(signal[0],signal[1],signal[2])){
+   installed=!_kmdSurfaceSync || (surfProbe && surfProbe(signal[0],signal[1],signal[2]));
+   break;
+  }
   if(spins++<8)sched_yield();else usleep(15);
  }
  // The two phases: until the runtime published the batch's Vulkan submission, then until Turnip installed it in the native FIFO.
@@ -7133,7 +7379,7 @@ static bool presentOnCompleteEnv() {
  frontStage(traceNumber,self.commitIndex,8);
  const uint64_t flushed=flushSurfaces(_surfaces);
  frontStage(traceNumber,self.commitIndex,9,flushed,(uint32_t)_surfaces.count);
- struct RotSurfSnap {IOSurfaceRef s;uint32_t id,w,h,fmt,sdPre;};
+ struct RotSurfSnap {IOSurfaceRef s;uint32_t id,w,h,fmt,sdPre,sdPost;};
  RotSurfSnap rotSnaps[2]={};
  unsigned rotSnapN=0;
  const bool doRotDiag=rotDiagOn() && !self.failedLocally;
@@ -7144,7 +7390,7 @@ static bool presentOnCompleteEnv() {
     IOSurfaceRef s=t.surface;
     if(!s || rotSnapN>=2)continue;
     rotSnaps[rotSnapN++]={s,IOSurfaceGetID(s),(uint32_t)IOSurfaceGetWidth(s),(uint32_t)IOSurfaceGetHeight(s),
-                          (uint32_t)IOSurfaceGetPixelFormat(s),IOSurfaceGetSeed(s)};
+                          (uint32_t)IOSurfaceGetPixelFormat(s),IOSurfaceGetSeed(s),0u};
    }
   }
  }
@@ -7161,10 +7407,24 @@ static bool presentOnCompleteEnv() {
   for(NBTexture *t in _writtenSurfaces)
    if(t->_tiledShadowEligible)t->_standingState.store(0,std::memory_order_release);
  }
+ for(unsigned i=0;i<rotSnapN;i++)rotSnaps[i].sdPost=IOSurfaceGetSeed(rotSnaps[i].s);
+ // Release IOSurface use-count pins BEFORE waking waitUntilScheduled waiters so producers checking
+ // IOSurfaceIsInUse() immediately see their just-finished surface as recyclable rather than allocating a new one.
+ [self releaseCountedSurfaces];
  // At this point GPU execution and IOSurface publication are complete. Do
  // not make a scheduling waiter queue behind resource pruning or arbitrary
  // client completion handlers on _queue.completionQueue.
  if(_surfaceReady)dispatch_group_leave(_surfaceReady);
+ if(doRotDiag && !isRenderServer()) {
+  static std::atomic<uint32_t> s4Dumped{0};
+  for(uint32_t idx=s4Dumped.load(std::memory_order_relaxed);idx<8u;idx++) {
+   char buf[64]={};
+   if(!nativeS4DiagCopy(idx,buf,sizeof buf))break;
+   uint32_t expect=idx;
+   if(s4Dumped.compare_exchange_strong(expect,idx+1u,std::memory_order_acq_rel))
+    kernelLine("tus4#%u %s",idx+1u,buf);
+  }
+ }
  if(doRotDiag && isRenderServer()) {
   const uint64_t tDone=nowUs();
   const uint64_t c2d=tDone>=self.committedUs?(tDone-self.committedUs):0;
@@ -7184,9 +7444,8 @@ static bool presentOnCompleteEnv() {
               encodedWork.dispatches,encodedWork.blits,(unsigned)enc,(unsigned)c2d,rotKGatePubUs,rotKGatePendUs,rotKGateDeclined?1:0,
               _tshFlushes,_tshPreCopies,_tshShadowReads);
    for(unsigned i=0;i<rotSnapN;i++) {
-    const uint32_t sdPost=IOSurfaceGetSeed(rotSnaps[i].s);
     kernelLine("rsf#%u id=%u %ux%u f=%08x sd=%u>%u",self.commitIndex,rotSnaps[i].id,rotSnaps[i].w,rotSnaps[i].h,
-               rotSnaps[i].fmt,rotSnaps[i].sdPre,sdPost);
+               rotSnaps[i].fmt,rotSnaps[i].sdPre,rotSnaps[i].sdPost);
    }
   }
  }
@@ -7410,10 +7669,28 @@ static bool presentOnCompleteEnv() {
   // write-before-read ordering is enforced in KMD. Gate waitUntilScheduled pipelining to
   // light/normal (<= 8.5 ms) non-msaaCapped surface producers and bump seeds in didSchedule;
   // heavy producers and msaaCapped passes preserve the synchronous _surfaceReady wait.
+  const bool heavyProd=heavySurfaceProducer(nowUs());
+  const bool syncEn=nativeSurfaceSyncEnabled();
+  const bool wsfOk=writtenSurfacesKmdSynced(_writtenSurfaces,_surfaces);
   const bool kmdSurfaceSync=!isRenderServer() && _writtenSurfaces.count && kernelGate && !_hasRateMap &&
-   !_hasMsaaCappedPass && !heavySurfaceProducer(nowUs()) &&
-   nativeSurfaceSyncEnabled() && writtenSurfacesKmdSynced(_writtenSurfaces,_surfaces);
+   !_hasMsaaCappedPass && !heavyProd && syncEn && wsfOk;
   _kmdSurfaceSync=kmdSurfaceSync;
+  if(rotDiagOn() && !isRenderServer() && _writtenSurfaces.count && !kmdSurfaceSync) {
+   static std::atomic<uint32_t> ksyncLogs{0};
+   const uint32_t n=ksyncLogs.fetch_add(1,std::memory_order_relaxed);
+   if(n<4u) {
+    unsigned id0=0,nonDisp=0,unassoc=0;
+    for(NBTexture *t in _writtenSurfaces) {
+     IOSurfaceRef s=t.surface;
+     if(!s || IOSurfaceGetID(s)==0)id0++;
+     else if(nbNonDisplaySurface(s,t.usage))nonDisp++;
+     else if(![t backingBuffer] || ![t backingBuffer].surfaceAssociated)unassoc++;
+    }
+    kernelLine("ksync#%u kg%d rm%d mc%d hv%d en%d ok%d w%u/%u i%u n%u u%u",
+               n+1u,kernelGate?1:0,_hasRateMap?1:0,_hasMsaaCappedPass?1:0,heavyProd?1:0,syncEn?1:0,wsfOk?1:0,
+               (unsigned)_writtenSurfaces.count,(unsigned)_surfaces.count,id0,nonDisp,unassoc);
+   }
+  }
   // Encoding is drained before any state-reading wait. Install this group
   // before the runtime can call finish, and keep it for the CB's lifetime.
   if(!isRenderServer() && _writtenSurfaces.count && !kmdSurfaceSync) {
@@ -7600,6 +7877,12 @@ static void scheduleFootprintCheck() {
 static void completed(void *context) {
  gCompleted++;
  NBCommandBuffer *commandBuffer=(__bridge_transfer NBCommandBuffer *)context;
+ // Release read-only IOSurface use-count pins (e.g. compositor reads) immediately after GPU
+ // fence retirement, ahead of commit-ring statistics and gCommitLock, so pooled producers
+ // checking IOSurfaceIsInUse() see retired frames free with minimum latency.
+ if(!commandBuffer.writtenSurfaces.count) {
+  [commandBuffer releaseCountedSurfaces];
+ }
  if(iconMetalTrace() && !commandBuffer.failedLocally &&
     (commandBuffer->encodedWork.draws || commandBuffer->encodedWork.dispatches)) {
   static std::atomic<unsigned> sampled{0};
@@ -8944,6 +9227,10 @@ static uint64_t sandboxSafePhysicalMemory() {
  return (id<MTLTexture>)texture;
 }
 static bool tiledScanoutDisabled() {static const bool off=getenv("NATIVE_METAL_NO_TILED_SCANOUT")!=nullptr;return off;}
+static bool xrDirectEnabled() {
+ static const bool on=[]{const char *v=getenv("NATIVE_METAL_XR_DIRECT");return !v || strcmp(v,"0")!=0;}();
+ return on;
+}
 static bool isTiledShadowEligible(const NmbTextureDescriptor &d,NSUInteger plane) {
  if(tiledScanoutDisabled())return false;
  if(d.rotation!=0 || plane!=0)return false;
@@ -8951,11 +9238,16 @@ static bool isTiledShadowEligible(const NmbTextureDescriptor &d,NSUInteger plane
  if(d.height==0 || d.width>(UINT64_MAX/d.height) || d.width*d.height<65536ull)return false;
  if((d.usage&MTLTextureUsageRenderTarget)==0)return false;
  if((d.usage&MTLTextureUsageShaderWrite)!=0)return false;
+ const bool isXr=(d.format==kNbFmtBGR10_XR || d.format==kNbFmtBGR10_XR_sRGB ||
+                  d.format==kNbFmtBGRA10_XR || d.format==kNbFmtBGRA10_XR_sRGB);
+ // R42: WebKit/App non-framebufferOnly ShaderRead XR backing stores ('w30r', fb=0, u=5) incur
+ // 41.2 MB/CB of linear->tiled pre-copy + tiled->linear flush on MTLLoadActionLoad passes;
+ // keep them direct linear while preserving backboardd's framebufferOnly=YES XR tiled shadow.
+ if(isXr && xrDirectEnabled() && !d.framebuffer_only && (d.usage&MTLTextureUsageShaderRead)!=0)return false;
  if(d.format!=MTLPixelFormatBGRA8Unorm && d.format!=MTLPixelFormatBGRA8Unorm_sRGB &&
     d.format!=MTLPixelFormatRGBA8Unorm && d.format!=MTLPixelFormatRGBA8Unorm_sRGB &&
     d.format!=MTLPixelFormatBGR10A2Unorm && d.format!=MTLPixelFormatRGBA16Float &&
-    d.format!=kNbFmtBGR10_XR && d.format!=kNbFmtBGR10_XR_sRGB &&
-    d.format!=kNbFmtBGRA10_XR && d.format!=kNbFmtBGRA10_XR_sRGB)return false;
+    !isXr)return false;
  return !isYCbCrDestWrapper(d,plane);
 }
 // The surface's pages are the texels: its mapping in this process is imported without a copy (pinned by the kernel, mapped into the GPU's
@@ -9932,10 +10224,9 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
    noteCacheDirectory(root);
   });
  }
- const bool renderStderr=diagOn() && nativeIsRenderServer();
- if(diagOn() && !gCacheRoot.empty() && (renderStderr || getenv("NATIVE_METAL_DUMP_CB"))) {
+ if(diagOn() && !gCacheRoot.empty() && (nativeIsRenderServer() || getenv("NATIVE_METAL_DUMP_CB"))) {
   const std::string path=gCacheRoot+"/runtime-stderr.log";
-  const int fd=open(path.c_str(),O_WRONLY|O_CREAT|(renderStderr?O_APPEND:O_TRUNC)|O_CLOEXEC|O_NOFOLLOW,0600);
+  const int fd=open(path.c_str(),O_WRONLY|O_CREAT|(nativeIsRenderServer()?O_APPEND:O_TRUNC)|O_CLOEXEC|O_NOFOLLOW,0600);
   if(fd>=0) {
    dprintf(fd,"native-metal runtime stderr boot=%s pid=%d\n",getenv("NATIVE_METAL_BOOT_SESSION")?:"unknown",getpid());
    if(fd!=STDERR_FILENO){dup2(fd,STDERR_FILENO);close(fd);}
@@ -10191,10 +10482,20 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
  // Turnip's own counters, once the runtime has loaded it.
  static void *turnip;
  static void (*cacheStats)(uint64_t *),(*modeStats)(uint64_t *),(*sideStats)(uint64_t *);
+ static void (*p3OptStats)(uint64_t[8]),(*p3LoadStats)(uint64_t[4]);
+ static uint64_t (*d9ProbeInfo)(char *,size_t,char *,size_t);
+ static size_t (*d9IsaCopy)(char *,size_t);
+ static bool d9IsaSaved=false;
+ static size_t d9IsaSavedBytes=0;
+ static int d9IsaLastErr=0;
  if(!turnip && !gLoaderPath.empty() && (turnip=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD))) {
   cacheStats=(void (*)(uint64_t *))dlsym(turnip,"tu_darwin_bo_cache_stats");
   modeStats=(void (*)(uint64_t *))dlsym(turnip,"tu_render_mode_stats");
   sideStats=(void (*)(uint64_t *))dlsym(turnip,"tu_gmem_side_stats");
+  p3OptStats=(void (*)(uint64_t[8]))dlsym(turnip,"tu_p3_opt_stats");
+  p3LoadStats=(void (*)(uint64_t[4]))dlsym(turnip,"tu_p3_load_stats");
+  d9ProbeInfo=(uint64_t (*)(char *,size_t,char *,size_t))dlsym(turnip,"tu_d9_probe_info");
+  d9IsaCopy=(size_t (*)(char *,size_t))dlsym(turnip,"tu_d9_isa_copy");
  }
  // ---- where this process's GPU memory is ----
  if(gDevice) {
@@ -10402,9 +10703,11 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
   if(nmb_device_fast_path_counts(gDevice,fast)) {
    row("FP group %llu/%llu pools %llu/%llu linear %llu/%llu evict %llu",(ull)fast[0],(ull)fast[1],(ull)fast[2],(ull)fast[3],
     (ull)fast[4],(ull)fast[5],(ull)fast[6]);
-   if(fast[9]==UINT64_MAX)row("CM calls %llu total %lluus",(ull)fast[7],(ull)fast[8]);
-   else row("CM calls %llu us %llu/%llu/%llu/%llu/%llu/%llu/%llu",(ull)fast[7],(ull)fast[8],(ull)fast[9],(ull)fast[10],(ull)fast[11],
-    (ull)fast[12],(ull)fast[13],(ull)fast[14]);
+   if(fast[9]==UINT64_MAX)row("CMa n%llu tot%llu",(ull)fast[7],(ull)fast[8]);
+   else {
+    row("CMa n%llu tot%llu low%llu rec%llu pipe%llu",(ull)fast[7],(ull)fast[8],(ull)fast[9],(ull)fast[10],(ull)fast[11]);
+    row("CMb lock%llu pass%llu sub%llu",(ull)fast[12],(ull)fast[13],(ull)fast[14]);
+   }
   }
   // The warm pass (records warmed, failed, unread, KiB of driver data) and where work ran: scheduler passes and batches at commit, render
   // log waits, encoder ends on the lowering thread.
@@ -10511,6 +10814,20 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
      (ull)(c.passes?c.draws/c.passes:0),(ull)(c.gpuNs/1000000),(ull)(c.passes?c.gpuNs/c.passes/1000:0),(ull)(c.maxNs/1000));
    }
   }
+  if(gCsTotalCount+gCsUnrun) {
+   row("CT n%llu exec %llums flush %llums | lost %llu unrun %llu",(ull)gCsTotalCount,
+    (ull)(gCsExecNs/1000000),(ull)(gCsFlushNs/1000000),(ull)gCsLost,(ull)gCsUnrun);
+   std::vector<std::pair<CsShapeKey,CsShapeCost>> ctop(gCsShapes.begin(),gCsShapes.end());
+   std::sort(ctop.begin(),ctop.end(),[](const auto &x,const auto &y){return (x.second.execNs+x.second.flushNs)>(y.second.execNs+y.second.flushNs);});
+   for(size_t i=0;i<ctop.size() && i<8;i++) {
+    const CsShapeKey &k=ctop[i].first;const CsShapeCost &c=ctop[i].second;
+    row("CT%c %08x g%ux%u l%ux%u n%llu e%llum/%llu f%llum/%llu i%u t%u w%d r%d p%u fl%x",
+     (char)('a'+i),(unsigned)k.csHash,(unsigned)k.gx,(unsigned)k.gy,(unsigned)k.lx,(unsigned)k.ly,
+     (ull)c.dispatches,(ull)(c.execNs/1000000),(ull)(c.dispatches?c.execNs/c.dispatches/1000:0),
+     (ull)(c.flushNs/1000000),(ull)(c.dispatches?c.flushNs/c.dispatches/1000:0),
+     (unsigned)c.instrs,(unsigned)c.tex,(int)c.waves,(int)c.regs,(unsigned)c.pvtmem,(unsigned)c.flushMask);
+   }
+  }
  }
  row("J scheduled wait n=%llu total=%llums max=%llums",(ull)gTimeWaitScheduled.count.load(),ms(gTimeWaitScheduled.total.load()),ms(gTimeWaitScheduled.slowest.load()));
  row("EQ batch n%llu wake%llu drain%llu dw%llu us%llu max%llu",(ull)gEncodeBatches.load(),(ull)gEncodeWakes.load(),(ull)gEncodeDrains.load(),(ull)gEncodeDrainWakes.load(),(ull)gEncodeDrainWait.total.load(),(ull)gEncodeDrainWait.slowest.load());
@@ -10546,6 +10863,62 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
    row("Lrb end %llu/%llu/%llu/%llu m%llx stp %llu ut %llu in %llu rr %llu si %llu/%llu/%llu",(ull)prc[8],(ull)prc[9],(ull)prc[10],
     (ull)prc[11],(ull)prc[12],(ull)prc[13],(ull)prc[14],(ull)prc[15],(ull)prc[16],
     (ull)gStandingSeedInv.load(),(ull)gStandingSeedCasFail.load(),(ull)gStandingSeedReset.load());
+   uint64_t pc[12]={};
+   if(nmb_device_pass_run_cause_counts(pc)) {
+    uint64_t imm = pc[0] >= (pc[1] + pc[2]) ? (pc[0] - pc[1] - pc[2]) : 0;
+    row("Lrc st %llu imm %llu dm %llu de %llu tk %llu nrp %llu | ro %llu mt %llu",(ull)pc[0],(ull)imm,(ull)pc[1],(ull)pc[2],(ull)pc[3],(ull)pc[4],(ull)pc[10],(ull)pc[11]);
+    row("Lrd cmp q%llu b%llu m%llx | rrm %llx rrb %llu",(ull)pc[5],(ull)pc[6],(ull)pc[7],(ull)pc[8],(ull)pc[9]);
+   }
+   uint64_t cr[6]={};
+   if(nmb_device_pta_crop_stats(cr)) {
+    row("L Pc tot%llu el%llu cr%llu kpx%llu/%llu r%llx",(ull)cr[0],(ull)cr[1],(ull)cr[2],(ull)cr[3],(ull)cr[5],(ull)cr[4]);
+   }
+   if(p3OptStats) {
+    uint64_t t3[8]={};p3OptStats(t3);
+    row("L T3 e%llu cul%llu ret%llu t2%llu rj%llu/%llx cr%llu tt%llu",
+     (ull)t3[0],(ull)t3[1],(ull)t3[2],(ull)t3[3],(ull)t3[4],(ull)t3[5],(ull)t3[6],(ull)t3[7]);
+   }
+   if(p3LoadStats) {
+    uint64_t t4[4]={};p3LoadStats(t4);
+    row("L T4 wr%llu lp%llu lt%llu fb%llu",(ull)t4[0],(ull)t4[1],(ull)t4[2],(ull)t4[3]);
+   }
+   if(d9IsaCopy && !d9IsaSaved && !gCacheRoot.empty() && nativeIsRenderServer()) {
+    const size_t isaLen=d9IsaCopy(nullptr,0);
+    if(isaLen>0) {
+     std::vector<char> isa(isaLen);
+     const size_t got=d9IsaCopy(isa.data(),isaLen);
+     const size_t nwrite=std::min(got,isaLen);
+     const std::string tmpPath=gCacheRoot+"/d9-isa.log.tmp";
+     const std::string finalPath=gCacheRoot+"/d9-isa.log";
+     const int fd=open(tmpPath.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW,0600);
+     if(fd>=0) {
+      size_t off=0;bool ok=true;
+      while(off<nwrite) {
+       const ssize_t w=write(fd,isa.data()+off,nwrite-off);
+       if(w>0){off+=(size_t)w;continue;}
+       if(w<0 && errno==EINTR)continue;
+       d9IsaLastErr=errno;ok=false;break;
+      }
+      if(close(fd)!=0 && ok){d9IsaLastErr=errno;ok=false;}
+      if(ok && rename(tmpPath.c_str(),finalPath.c_str())==0) {
+       d9IsaSaved=true;d9IsaSavedBytes=off;d9IsaLastErr=0;
+      } else {
+       if(ok)d9IsaLastErr=errno;
+       unlink(tmpPath.c_str());
+      }
+     } else {
+      d9IsaLastErr=errno;
+     }
+    }
+   }
+   if(d9ProbeInfo) {
+    char b1[128]={},b2[128]={};
+    if(d9ProbeInfo(b1,sizeof b1,b2,sizeof b2)) {
+     row("L D9i %.72s",b1);
+     row("L D9c %.72s",b2);
+     row("L D9f saved=%u bytes=%zu err=%d",d9IsaSaved?1u:0u,d9IsaSavedBytes,d9IsaLastErr);
+    }
+   }
   }
   // Textures over host pages at rows or offsets this GPU's linear images cannot take: how many, MiB, the largest and who made it.
   {

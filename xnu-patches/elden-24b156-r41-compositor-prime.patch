@@ -1,0 +1,61 @@
+--- a/osfmk/arm64/elden/elden_usb_console.c
++++ b/osfmk/arm64/elden/elden_usb_console.c
+@@ -1083,8 +1083,15 @@
+ 	    tg_data->thread_group_id == THREAD_GROUP_BACKGROUND ||
+ 	    tg_data->thread_group_id == THREAD_GROUP_VM ||
+ 	    tg_data->thread_group_id == THREAD_GROUP_IO_STORAGE;
++	const bool is_kernel_tg =
++	    tg_data->thread_group_id == THREAD_GROUP_SYSTEM ||
++	    tg_data->thread_group_id == THREAD_GROUP_PERF_CONTROLLER ||
++	    tg_data->thread_group_id == THREAD_GROUP_CELLULAR;
+ 	if (!eff_only) {
+-		/* Keep ABOVEUI (FIXPRI/kernel_task) on E-cluster; route only UI & USER_INITIATED to Prime. */
++		/* Keep kernel_task TGs on E-cluster; allow user-space ABOVEUI (CA render FIXPRI/RT) on Prime. */
++		if (!is_kernel_tg) {
++			overrides[PERFCONTROL_CLASS_ABOVEUI] = 1u;
++		}
+ 		overrides[PERFCONTROL_CLASS_UI] = 1u;
+ 		overrides[PERFCONTROL_CLASS_USER_INITIATED] = 1u;
+ 	}
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1409,9 +1409,12 @@
+ #if CONFIG_SCHED_EDGE && __AMP__ && defined(BCM2837)
+ 	/* Without AppleCLPC, route latency-critical / interactive buckets to the P cluster
+ 	 * (Prime cpu6..7) once all clusters are initialized, while keeping DF/UT/BG on E (cpu0..5). */
+-	/* Keep TH_BUCKET_FIXPRI (incl. kernel_task) on E-cluster; route only FG/IN to Prime. */
++	/* Keep kernel_task / system TGs on E-cluster; allow non-kernel user TGs' FIXPRI (CA render) on Prime. */
++	const bool user_fixpri = (bucket == TH_BUCKET_FIXPRI &&
++	    clutch->sc_tg != NULL &&
++	    thread_group_get_id(clutch->sc_tg) > THREAD_GROUP_CELLULAR);
+ 	if (os_atomic_load(&sched_edge_p_core_map, relaxed) != 0ULL &&
+-	    (bucket == TH_BUCKET_SHARE_FG || bucket == TH_BUCKET_SHARE_IN)) {
++	    (user_fixpri || bucket == TH_BUCKET_SHARE_FG || bucket == TH_BUCKET_SHARE_IN)) {
+ 		pset_node_t p_node = pset_node_for_pset_type(PSET_AMP_P);
+ 		if (p_node != NULL && p_node->psets != NULL) {
+ 			default_pset = p_node->psets->pset_id;
+@@ -1512,6 +1515,24 @@
+ 	if (thread->sched_flags & TH_SFLAG_DEPRESSED_MASK) {
+ 		sched_bucket = sched_clutch_thread_bucket_map(thread, thread->base_pri);
+ 	}
++#if CONFIG_SCHED_EDGE && __AMP__ && defined(BCM2837)
++	/* User-space FIXPRI/RT threads (e.g. compositor render server and propagated Metal workers)
++	 * can reside in THREAD_GROUP_SYSTEM alongside kernel_task. Route strictly non-kernel tasks
++	 * (excluding background/VM/IO TGs) to Prime while keeping kernel_task strictly on E-cluster. */
++	if (sched_bucket == TH_BUCKET_FIXPRI &&
++	    get_threadtask(thread) != kernel_task &&
++	    os_atomic_load(&sched_edge_p_core_map, relaxed) != 0ULL) {
++		uint64_t tg_id = clutch->sc_tg ? thread_group_get_id(clutch->sc_tg) : THREAD_GROUP_SYSTEM;
++		if (tg_id != THREAD_GROUP_BACKGROUND &&
++		    tg_id != THREAD_GROUP_VM &&
++		    tg_id != THREAD_GROUP_IO_STORAGE) {
++			pset_node_t p_node = pset_node_for_pset_type(PSET_AMP_P);
++			if (p_node != NULL && p_node->psets != NULL) {
++				return p_node->psets->pset_id;
++			}
++		}
++	}
++#endif
+ 	sched_clutch_bucket_group_t clutch_bucket_group = &clutch->sc_clutch_groups[sched_bucket];
+ 	return sched_edge_clutch_bucket_group_preferred_pset(clutch_bucket_group);
+ }

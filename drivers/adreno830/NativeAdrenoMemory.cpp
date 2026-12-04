@@ -14,6 +14,9 @@ volatile uint32_t native_adreno_meter_zero[2],native_adreno_meter_contig[3],nati
 void NativeAdrenoMemory::setKopt(uint32_t bits) {native_adreno_kopt=bits;}
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
+#ifdef KERNEL
+#include <IOKit/IOLocks.h>
+#endif
 #include <kern/task.h>
 #include <string.h>
 #ifdef KERNEL
@@ -43,8 +46,93 @@ extern "C" {volatile uint32_t native_adreno_pool_wc;}   /* [0] pool MiB, [1] BOs
 extern "C" {volatile uint32_t native_adreno_pool_shape[6];}
 /* Dynamic system BO memory stats: [0] allocs, [1] total spans, [2] live MiB, [3] peak MiB. */
 extern "C" {volatile uint32_t native_adreno_dyn_stats[4];}
+/* Import stage timing stats (cumulative, relaxed atomics, zero runtime log spam):
+ * [0]=task_cnt [1]=task_us [2]=surf_cnt [3]=surf_us [4]=assoc_cnt [5]=assoc_us [6]=surf_fail [7]=free_us */
+extern "C" {volatile uint64_t native_adreno_imp_stats[8];}
+extern "C" {volatile uint32_t native_adreno_quarantined_bos;}
 extern "C" uint64_t gPhysBase,gPhysSize;
 namespace {
+/* Striped leaf lock table serializing KMD prepare()/complete() on shared IOSurface descriptors across
+ * connections (belt-and-suspenders on top of XNU's kIOMemoryThreadSafe contract; zero static ctors). */
+constexpr unsigned kSurfacePrepLockBuckets=64u;
+IOLock *gSurfacePrepLocks[kSurfacePrepLockBuckets];
+IOLock *surfacePrepLock(const IOMemoryDescriptor *desc)
+{
+    if(!desc)return nullptr;
+    const unsigned bucket=static_cast<unsigned>((reinterpret_cast<uintptr_t>(desc)>>6)&(kSurfacePrepLockBuckets-1u));
+    IOLock *lock=__atomic_load_n(&gSurfacePrepLocks[bucket],__ATOMIC_ACQUIRE);
+    if(lock)return lock;
+    IOLock *fresh=IOLockAlloc();
+    if(!fresh)return nullptr;
+    IOLock *expected=nullptr;
+    if(!__atomic_compare_exchange_n(&gSurfacePrepLocks[bucket],&expected,fresh,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+        IOLockFree(fresh);
+        return expected;
+    }
+    return fresh;
+}
+IOReturn prepareSurfaceDesc(IOMemoryDescriptor *desc,IODirection dir)
+{
+    IOLock *lock=surfacePrepLock(desc);
+    if(!lock)return kIOReturnNoMemory;
+    IOLockLock(lock);
+    const IOReturn st=desc->prepare(dir);
+    IOLockUnlock(lock);
+    return st;
+}
+IOReturn completeSurfaceDesc(IOMemoryDescriptor *desc,IODirection dir)
+{
+    IOLock *lock=surfacePrepLock(desc);
+    if(lock)IOLockLock(lock);
+    const IOReturn st=desc->complete(dir);
+    if(lock)IOLockUnlock(lock);
+    return st;
+}
+struct QuarantineNode {
+    QuarantineNode *next;
+    NativeAdrenoMemory mem;
+};
+QuarantineNode *gQuarantineHead;
+QuarantineNode *gQuarantineFree;
+IOLock *gQuarantineFreeLock;
+IOLock *quarantineFreeLock()
+{
+    IOLock *lock=__atomic_load_n(&gQuarantineFreeLock,__ATOMIC_ACQUIRE);
+    if(lock)return lock;
+    IOLock *fresh=IOLockAlloc();
+    if(!fresh)return nullptr;
+    IOLock *expected=nullptr;
+    if(!__atomic_compare_exchange_n(&gQuarantineFreeLock,&expected,fresh,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+        IOLockFree(fresh);
+        return expected;
+    }
+    return fresh;
+}
+QuarantineNode *allocQuarantineNode()
+{
+    IOLock *lock=quarantineFreeLock();
+    if(!lock)return nullptr;
+    IOLockLock(lock);
+    QuarantineNode *node=gQuarantineFree;
+    if(node) {
+        gQuarantineFree=node->next;
+        node->next=nullptr;
+    }
+    IOLockUnlock(lock);
+    if(node)return node;
+    return static_cast<QuarantineNode *>(IOMallocZero(sizeof(QuarantineNode)));
+}
+void recycleQuarantineNode(void *raw)
+{
+    if(!raw)return;
+    IOLock *lock=quarantineFreeLock();
+    if(!lock)return;
+    auto *node=static_cast<QuarantineNode *>(raw);
+    IOLockLock(lock);
+    node->next=gQuarantineFree;
+    gQuarantineFree=node;
+    IOLockUnlock(lock);
+}
 uint64_t *ownedBits;
 const uint64_t kOwnedLowPages=UINT64_C(1)<<20;
 uint64_t dynLiveBytes,dynPeakBytes;
@@ -513,8 +601,10 @@ IOReturn NativeAdrenoMemory::allocate(size_t bytes,unsigned bits,bool contiguous
     if(contiguous)options|=kIOMemoryPhysicallyContiguous;
     descriptor_=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,options,bytes,(limit-1)&~UINT64_C(4095));
     if(!descriptor_)return kIOReturnNoMemory;
+    quarantine_node_=allocQuarantineNode();
+    if(!quarantine_node_) {descriptor_->release();descriptor_=nullptr;return kIOReturnNoMemory;}
     status=descriptor_->prepare();
-    if(status!=kIOReturnSuccess) {descriptor_->release();descriptor_=nullptr;return status;}
+    if(status!=kIOReturnSuccess) {recycleQuarantineNode(quarantine_node_);quarantine_node_=nullptr;descriptor_->release();descriptor_=nullptr;return status;}
     prepared_=true;bytes_=bytes;mapping_=descriptor_->getBytesNoCopy();
     status=kIOReturnUnsupported;
     if(!mapping_ || ((uintptr_t)mapping_&4095) || bytes>UINTPTR_MAX-(uintptr_t)mapping_ ||
@@ -586,10 +676,12 @@ IOReturn NativeAdrenoMemory::allocateSystem(size_t bytes,unsigned bits,bool writ
     const uint64_t t0=memNowUs();
     descriptor_=IOBufferMemoryDescriptor::inTaskWithOptions(nullptr,options,bytes,4096);
     if(!descriptor_)return kIOReturnNoMemory;
+    quarantine_node_=allocQuarantineNode();
+    if(!quarantine_node_) {descriptor_->release();descriptor_=nullptr;return kIOReturnNoMemory;}
     const uint64_t t1=memNowUs();
     status=descriptor_->prepare();
     const uint64_t t2=memNowUs();
-    if(status!=kIOReturnSuccess) {descriptor_->release();descriptor_=nullptr;return status;}
+    if(status!=kIOReturnSuccess) {recycleQuarantineNode(quarantine_node_);quarantine_node_=nullptr;descriptor_->release();descriptor_=nullptr;return status;}
     prepared_=true;system_=true;bytes_=bytes;write_combined_=write_combined;mapping_=nullptr;
     status=kIOReturnUnsupported;
     const size_t maximum_spans=bytes/4096;
@@ -704,6 +796,8 @@ IOReturn NativeAdrenoMemory::importTask(void *task,uint64_t address,size_t bytes
     imported_=importRange(address,bytes,kIODirectionInOut,task);
     native_adreno_import_stage=14;
     if(!imported_)return kIOReturnNoMemory;
+    quarantine_node_=allocQuarantineNode();
+    if(!quarantine_node_) {imported_->release();imported_=nullptr;return kIOReturnNoMemory;}
     native_adreno_import_stage=15;
     const uint64_t t1=memNowUs();
     status=imported_->prepare();
@@ -712,12 +806,12 @@ IOReturn NativeAdrenoMemory::importTask(void *task,uint64_t address,size_t bytes
          * read-only. Metal's no-copy buffers over such memory are only ever read by shaders. */
         imported_->release();imported_=nullptr;
         imported_=importRange(address,bytes,kIODirectionOut,task);
-        if(!imported_)return kIOReturnNoMemory;
+        if(!imported_) {recycleQuarantineNode(quarantine_node_);quarantine_node_=nullptr;return kIOReturnNoMemory;}
         status=imported_->prepare();
         if(status==kIOReturnSuccess)read_only_=true;
     }
     const uint64_t t2=memNowUs();
-    if(status!=kIOReturnSuccess) {imported_->release();imported_=nullptr;return status;}
+    if(status!=kIOReturnSuccess) {recycleQuarantineNode(quarantine_node_);quarantine_node_=nullptr;imported_->release();imported_=nullptr;return status;}
     prepared_=true;bytes_=bytes;
     status=kIOReturnUnsupported;
     native_adreno_import_stage=16;
@@ -770,6 +864,8 @@ IOReturn NativeAdrenoMemory::importTask(void *task,uint64_t address,size_t bytes
 #ifdef KERNEL
     {
         const uint64_t t3=memNowUs();
+        __atomic_fetch_add(&native_adreno_imp_stats[0],1ull,__ATOMIC_RELAXED);
+        if(t3>=t0)__atomic_fetch_add(&native_adreno_imp_stats[1],t3-t0,__ATOMIC_RELAXED);
         if(t3>=t0 && t3-t0>=50000ull) {
             IOLog("ELDEN-A830-SLOW-MEM: import bytes=%zu spans=%zu range_ms=%llu prep_ms=%llu seg_ms=%llu\n",
                   bytes,span_count_,(unsigned long long)((t1-t0)/1000ull),
@@ -782,6 +878,145 @@ IOReturn NativeAdrenoMemory::importTask(void *task,uint64_t address,size_t bytes
     return kIOReturnSuccess;
 failed:
     (void)release();return status;
+}
+IOReturn NativeAdrenoMemory::importSurface(OSObject *surface_owner,IOMemoryDescriptor *desc,size_t bytes,unsigned bits)
+{
+    if(descriptor_ || imported_ || surface_owner_ || spans_ || quarantined_)return kIOReturnBusy;
+    if(!surface_owner || !desc || !bytes || (bytes&4095) || !outputWidth(bits) || bytes>kMaxBackingBytes)
+        return kIOReturnBadArgument;
+    if(static_cast<uint64_t>(desc->getLength())!=static_cast<uint64_t>(bytes))
+        return kIOReturnBadArgument;
+    /* Verify XNU shared-descriptor thread-safety and access-direction contracts before touching prepare().
+     * Any descriptor lacking thread-safe prepare() or verifiable direction falls back to task-VA BoImport. */
+    const uint64_t desc_flags=desc->getFlags();
+    const IOOptionBits mem_type=static_cast<IOOptionBits>(desc_flags)&kIOMemoryTypeMask;
+    const bool thread_safe=((desc_flags&kIOMemoryThreadSafe)!=0) ||
+                           mem_type==kIOMemoryTypePhysical ||
+                           mem_type==kIOMemoryTypePhysical64;
+    if(!thread_safe) {
+#ifdef KERNEL
+        static volatile uint32_t skipTsLogs;
+        if(__atomic_load_n(&skipTsLogs,__ATOMIC_RELAXED)<4u &&
+           __atomic_fetch_add(&skipTsLogs,1u,__ATOMIC_RELAXED)<4u) {
+            IOLog("ELDEN-A830-SURF-IMP-SKIP: reason=not-ts flags=0x%llx dir=0x%x bytes=%zu\n",
+                  (unsigned long long)desc_flags,(unsigned)desc->getDirection(),bytes);
+        }
+#endif
+        return kIOReturnUnsupported;
+    }
+    const IOOptionBits dir_bits=static_cast<IOOptionBits>(desc->getDirection())&kIODirectionOutIn;
+    bool read_only=false;
+    IODirection prep_dir=kIODirectionNone;
+    if(dir_bits==kIODirectionOut) {
+        read_only=true;
+        prep_dir=kIODirectionOut;
+    } else if(dir_bits==kIODirectionInOut) {
+        if((desc_flags&kIOMemoryPreparedReadOnly)!=0) {
+            read_only=true;
+            prep_dir=kIODirectionOut;
+        } else {
+            read_only=false;
+            prep_dir=kIODirectionInOut;
+        }
+    } else {
+#ifdef KERNEL
+        static volatile uint32_t skipDirLogs;
+        if(__atomic_load_n(&skipDirLogs,__ATOMIC_RELAXED)<4u &&
+           __atomic_fetch_add(&skipDirLogs,1u,__ATOMIC_RELAXED)<4u) {
+            IOLog("ELDEN-A830-SURF-IMP-SKIP: reason=dir flags=0x%llx dir=0x%x bytes=%zu\n",
+                  (unsigned long long)desc_flags,(unsigned)desc->getDirection(),bytes);
+        }
+#endif
+        return kIOReturnUnsupported;
+    }
+    NativeAdrenoCpuState cpu{};
+    IOReturn status=NativeAdrenoQueryCpu4K(&cpu);if(status!=kIOReturnSuccess)return status;
+    /* Pre-reserve a quarantine holder BEFORE prepare() so rollback or release complete() failure
+     * can NEVER lose ownership under OOM. */
+    QuarantineNode *qnode=allocQuarantineNode();
+    if(!qnode)return kIOReturnNoMemory;
+    const uint64_t limit=UINT64_C(1)<<bits;
+    const uint64_t t0=memNowUs();
+    status=prepareSurfaceDesc(desc,prep_dir);
+    if(status==kNativeAdrenoProtectionFailure && prep_dir==kIODirectionInOut) {
+        prep_dir=kIODirectionOut;
+        read_only=true;
+        status=prepareSurfaceDesc(desc,prep_dir);
+    }
+    if(status!=kIOReturnSuccess) {recycleQuarantineNode(qnode);return status;}
+    if((desc->getFlags()&kIOMemoryPreparedReadOnly)!=0)read_only=true;
+    const size_t max_spans=bytes/4096;
+    size_t local_count=0;
+    auto *local_spans=IONewData(NativeAdrenoPhysicalSpan,max_spans);
+    if(!local_spans) {status=kIOReturnNoMemory;goto fail_before_own;}
+    {
+#if defined(KERNEL) && defined(KERNEL_PRIVATE)
+        alignas(IOMDDMAWalkSegmentArgs) IOMDDMAWalkSegmentState walk{};
+        auto *const segment=reinterpret_cast<IOMDDMAWalkSegmentArgs *>(walk);
+        bool use_cursor=true;
+#endif
+        for(size_t offset=0;offset<bytes;) {
+            IOByteCount length=0;
+            addr64_t physical=0;
+#if defined(KERNEL) && defined(KERNEL_PRIVATE)
+            if(use_cursor) {
+                segment->fOffset=offset;
+                segment->fLength=bytes-offset;
+                const auto operation=offset?kIOMDWalkSegments:kIOMDFirstSegment;
+                if(desc->dmaCommandOperation(operation,walk,sizeof(walk))==kIOReturnSuccess) {
+                    physical=segment->fIOVMAddr;
+                    length=segment->fLength;
+                } else {
+                    use_cursor=false;
+                }
+            }
+            if(!use_cursor)
+#endif
+                physical=desc->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
+            if(!physical || (physical&4095) || length<4096) {
+                status=kIOReturnUnsupported;
+                goto fail_before_own;
+            }
+            size_t step=static_cast<size_t>(length)&~size_t(4095);
+            if(step>bytes-offset)step=bytes-offset;
+            if(physical>=limit || step>limit-physical) {
+                status=kIOReturnUnsupported;
+                goto fail_before_own;
+            }
+            if(local_count && physical==local_spans[local_count-1].physical+local_spans[local_count-1].bytes)
+                local_spans[local_count-1].bytes+=step;
+            else local_spans[local_count++]={offset,physical,step};
+            offset+=step;
+        }
+    }
+    if(!local_count) {status=kIOReturnUnsupported;goto fail_before_own;}
+    /* Take ownership of caller's retained surface_owner only on full success. */
+    imported_=desc;surface_owner_=surface_owner;prepared_=true;prepared_dir_=static_cast<uint8_t>(prep_dir);bytes_=bytes;
+    spans_=local_spans;span_count_=local_count;span_capacity_=max_spans;
+    read_only_=read_only;device_=false;live_import_=true;quarantine_node_=qnode;
+    __atomic_fetch_add(&native_adreno_pool_stats[7],(uint32_t)span_count_,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&liveImports,1u,__ATOMIC_RELAXED);
+#ifdef KERNEL
+    {
+        const uint64_t t1=memNowUs();
+        __atomic_fetch_add(&native_adreno_imp_stats[2],1ull,__ATOMIC_RELAXED);
+        if(t1>=t0)__atomic_fetch_add(&native_adreno_imp_stats[3],t1-t0,__ATOMIC_RELAXED);
+    }
+#else
+    (void)t0;
+#endif
+    return kIOReturnSuccess;
+fail_before_own:
+    if(local_spans)IODeleteData(local_spans,NativeAdrenoPhysicalSpan,max_spans);
+    if(completeSurfaceDesc(desc,prep_dir)!=kIOReturnSuccess) {
+        /* complete() failed: preserve surface_owner, prepared state, and pre-reserved qnode in quarantine. */
+        imported_=desc;surface_owner_=surface_owner;prepared_=true;
+        prepared_dir_=static_cast<uint8_t>(prep_dir);bytes_=bytes;
+        read_only_=read_only;quarantined_=true;quarantine_node_=qnode;
+    } else {
+        recycleQuarantineNode(qnode);
+    }
+    return status;
 }
 IOReturn NativeAdrenoMemory::importDevice(IOMemoryDescriptor *scanout,uint64_t offset,size_t bytes)
 {
@@ -820,6 +1055,10 @@ IOReturn NativeAdrenoMemory::makeWriteCombined()
     if(!(descriptor_ || pooled_) || imported_ || !prepared_ || quarantined_ || device_references_ || write_combined_ || !mapping_ || !span_count_)
         return kIOReturnNotReady;
     if(pooled_ && pool.write_combined) {write_combined_=true;return kIOReturnSuccess;}
+    if(!quarantine_node_) {
+        quarantine_node_=allocQuarantineNode();
+        if(!quarantine_node_)return kIOReturnNoMemory;
+    }
     IOReturn status=NativeAdrenoMaintainOwnedPages(mapping_,bytes_,NativeAdrenoCleanInvalidate);
     if(status)return status;
     status=NativeAdrenoSetPagesCacheMode(spans_,span_count_,true);
@@ -833,6 +1072,7 @@ IOReturn NativeAdrenoMemory::moveFrom(NativeAdrenoMemory &src)
     if(src.deviceReferences() || src.quarantined_)return kIOReturnBusy;
     descriptor_=src.descriptor_;
     imported_=src.imported_;
+    surface_owner_=src.surface_owner_;
     read_only_=src.read_only_;
     device_=src.device_;
     live_import_=src.live_import_;
@@ -849,9 +1089,12 @@ IOReturn NativeAdrenoMemory::moveFrom(NativeAdrenoMemory &src)
     unzeroed_=src.unzeroed_;
     system_=src.system_;
     owned_=src.owned_;
+    prepared_dir_=src.prepared_dir_;
     pool_offset_=src.pool_offset_;
+    quarantine_node_=src.quarantine_node_;
     src.descriptor_=nullptr;
     src.imported_=nullptr;
+    src.surface_owner_=nullptr;
     src.read_only_=false;
     src.device_=false;
     src.live_import_=false;
@@ -868,8 +1111,66 @@ IOReturn NativeAdrenoMemory::moveFrom(NativeAdrenoMemory &src)
     src.unzeroed_=false;
     src.system_=false;
     src.owned_=false;
+    src.prepared_dir_=0;
     src.pool_offset_=0;
+    src.quarantine_node_=nullptr;
     return kIOReturnSuccess;
+}
+bool NativeAdrenoMemory::quarantineAbandoned(NativeAdrenoMemory &src)
+{
+    if(!src.quarantined_ && !src.backed() && !src.spans_)return true;
+    auto *node=static_cast<QuarantineNode *>(src.quarantine_node_);
+    if(!node)return false;   /* invariant: never allocate on failure path; caller retains ownership if false */
+    src.quarantine_node_=nullptr;
+    NativeAdrenoMemory &dst=node->mem;
+    dst.descriptor_=src.descriptor_;
+    dst.imported_=src.imported_;
+    dst.surface_owner_=src.surface_owner_;
+    dst.read_only_=src.read_only_;
+    dst.device_=src.device_;
+    dst.live_import_=src.live_import_;
+    dst.mapping_=src.mapping_;
+    dst.spans_=src.spans_;
+    dst.bytes_=src.bytes_;
+    dst.span_count_=src.span_count_;
+    dst.span_capacity_=src.span_capacity_;
+    __atomic_store_n(&dst.device_references_,__atomic_load_n(&src.device_references_,__ATOMIC_RELAXED),__ATOMIC_RELAXED);
+    dst.prepared_=src.prepared_;
+    dst.quarantined_=true;
+    dst.write_combined_=src.write_combined_;
+    dst.pooled_=src.pooled_;
+    dst.unzeroed_=src.unzeroed_;
+    dst.system_=src.system_;
+    dst.owned_=src.owned_;
+    dst.prepared_dir_=src.prepared_dir_;
+    dst.pool_offset_=src.pool_offset_;
+    dst.quarantine_node_=nullptr;
+    QuarantineNode *head=__atomic_load_n(&gQuarantineHead,__ATOMIC_RELAXED);
+    do {node->next=head;} while(!__atomic_compare_exchange_n(&gQuarantineHead,&head,node,true,__ATOMIC_RELEASE,__ATOMIC_RELAXED));
+    __atomic_fetch_add(&native_adreno_quarantined_bos,1u,__ATOMIC_RELAXED);
+    src.descriptor_=nullptr;src.imported_=nullptr;src.surface_owner_=nullptr;
+    src.read_only_=false;src.device_=false;src.live_import_=false;src.mapping_=nullptr;
+    src.spans_=nullptr;src.bytes_=0;src.span_count_=0;src.span_capacity_=0;
+    __atomic_store_n(&src.device_references_,0u,__ATOMIC_RELAXED);
+    src.prepared_=false;src.quarantined_=false;src.write_combined_=false;src.pooled_=false;
+    src.unzeroed_=false;src.system_=false;src.owned_=false;src.prepared_dir_=0;src.pool_offset_=0;
+    return true;
+}
+uint32_t NativeAdrenoMemory::quarantinedCount()
+{
+    return __atomic_load_n(&native_adreno_quarantined_bos,__ATOMIC_RELAXED);
+}
+bool NativeAdrenoMemory::quarantinedContains(const OSObject *owner,const IOMemoryDescriptor *desc)
+{
+    for(QuarantineNode *n=__atomic_load_n(&gQuarantineHead,__ATOMIC_ACQUIRE);n;n=n->next) {
+        if(!n->mem.quarantined_)continue;
+        if(owner) {
+            if(n->mem.surface_owner_==owner && n->mem.imported_==desc)return true;
+        } else if(desc && n->mem.imported_==desc) {
+            return true;
+        }
+    }
+    return false;
 }
 IOReturn NativeAdrenoMemory::release()
 {
@@ -883,12 +1184,30 @@ IOReturn NativeAdrenoMemory::release()
         write_combined_=false;
     }
     if(imported_) {
+        const uint64_t r0=memNowUs();
         if(prepared_) {
-            IOReturn status=imported_->complete();
+            const IOReturn status=surface_owner_
+                ?completeSurfaceDesc(imported_,static_cast<IODirection>(prepared_dir_))
+                :imported_->complete();
             if(status!=kIOReturnSuccess) {quarantined_=true;return status;}
             prepared_=false;
+            prepared_dir_=0;
         }
-        imported_->release();imported_=nullptr;
+        if(surface_owner_) {
+#if defined(KERNEL)
+            surface_owner_->release();
+#endif
+            surface_owner_=nullptr;
+            imported_=nullptr;
+        } else {
+            imported_->release();imported_=nullptr;
+        }
+#ifdef KERNEL
+        const uint64_t r1=memNowUs();
+        if(r1>=r0)__atomic_fetch_add(&native_adreno_imp_stats[7],r1-r0,__ATOMIC_RELAXED);
+#else
+        (void)r0;
+#endif
     }
     /* The presenter's descriptor of a device import was never retained or wired: only the spans go. */
     if(device_) {device_=false;prepared_=false;}
@@ -909,6 +1228,7 @@ IOReturn NativeAdrenoMemory::release()
     if(system_) {noteDynBytes(-(int64_t)bytes_);system_=false;}
     if(pooled_) {poolGive(pool_offset_,bytes_);pooled_=false;prepared_=false;pool_offset_=0;unzeroed_=false;}
     if(spans_)IODeleteData(spans_,NativeAdrenoPhysicalSpan,span_capacity_);
+    if(quarantine_node_) {recycleQuarantineNode(quarantine_node_);quarantine_node_=nullptr;}
     mapping_=nullptr;spans_=nullptr;bytes_=span_count_=span_capacity_=0;read_only_=false;
     return kIOReturnSuccess;
 }

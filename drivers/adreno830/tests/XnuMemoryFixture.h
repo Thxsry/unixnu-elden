@@ -17,8 +17,11 @@ constexpr IOReturn kIOReturnSuccess=0,kIOReturnBadArgument=1,kIOReturnBusy=2,
  kIOReturnNoResources=3,kIOReturnNoMemory=4,kIOReturnUnsupported=5,
  kIOReturnNotReady=6,kIOReturnIOError=7,kIOReturnTimeout=8;
 using IODirection=unsigned;
-constexpr unsigned kIODirectionOut=2,kIODirectionInOut=3,kIOMemoryMapperNone=0x800,kIOMemoryPhysicallyContiguous=0x10,kIOMemoryPersistent=0x10000,
- kIOMemoryPageable=0x20000,kIOMapWriteCombineCache=0x40000;
+constexpr unsigned kIODirectionNone=0,kIODirectionIn=1,kIODirectionOut=2,kIODirectionInOut=3,kIODirectionOutIn=3,
+ kIOMemoryTypePhysical=0x20,kIOMemoryTypePhysical64=0x70,kIOMemoryTypeMask=0xf0,
+ kIOMemoryMapperNone=0x800,kIOMemoryPhysicallyContiguous=0x10,kIOMemoryPreparedReadOnly=0x8000,
+ kIOMemoryPersistent=0x10000,kIOMemoryPageable=0x20000,kIOMapWriteCombineCache=0x40000,
+ kIOMemoryThreadSafe=0x100000;
 inline void *kernel_task=reinterpret_cast<void *>(1);
 using task_t=void *;
 /* Fixture-only aperture: low addresses below 4 GiB also exercise the
@@ -46,11 +49,15 @@ struct MemoryFixture {
     std::vector<unsigned> cache_operations;
 };
 inline MemoryFixture fixture;
+inline std::mutex fixture_meta_lock;
 inline void *fixtureMetadata(size_t bytes) {
     if(fixture.metadata_fail)return nullptr;
-    void *p=std::calloc(1,bytes);if(p)fixture.metadata.push_back(p);return p;
+    void *p=std::calloc(1,bytes);
+    if(p){std::lock_guard<std::mutex> lk(fixture_meta_lock);fixture.metadata.push_back(p);}
+    return p;
 }
 inline void fixtureMetadataFree(void *p) {
+    std::lock_guard<std::mutex> lk(fixture_meta_lock);
     auto at=std::find(fixture.metadata.begin(),fixture.metadata.end(),p);
     if(at==fixture.metadata.end())std::abort();fixture.metadata.erase(at);std::free(p);
 }
@@ -126,19 +133,34 @@ public:
 class IOMemoryDescriptor {
 public:
     uint64_t address=0,bytes=0,physical_base=0;unsigned options=0;
+    IODirection last_prepare_dir=0,last_complete_dir=0;
     static IOMemoryDescriptor *withAddressRange(uint64_t address,uint64_t bytes,unsigned options,task_t task) {
         if(!task || task==kernel_task || !(options&kIOMemoryMapperNone))std::abort();
         if(fixture.allocation_fail)return nullptr;
         auto *d=new IOMemoryDescriptor;d->options=options;d->address=address;d->bytes=bytes;d->physical_base=fixture.next_physical;
         fixture.next_physical+=2*bytes+0x10000;++fixture.imported;++fixture.imports_live;return d;
     }
-    IOReturn prepare() {++fixture.prepared;if(fixture.write_protected_imports && (options&1))return 2;return fixture.prepare_fail?kIOReturnIOError:kIOReturnSuccess;}
-    IOReturn complete() {++fixture.completed;return fixture.complete_fail?kIOReturnIOError:kIOReturnSuccess;}
+    uint64_t getFlags() const {return options;}
+    IODirection getDirection() const {return static_cast<IODirection>(options&kIODirectionOutIn);}
+    IOReturn prepare(IODirection dir=kIODirectionNone) {
+        ++fixture.prepared;
+        last_prepare_dir=dir;
+        const unsigned eff=(dir&kIODirectionOutIn)?(dir&kIODirectionOutIn):(options&kIODirectionOutIn);
+        if(fixture.write_protected_imports && (eff&1))return 2;
+        return fixture.prepare_fail?kIOReturnIOError:kIOReturnSuccess;
+    }
+    IOReturn complete(IODirection dir=kIODirectionNone) {
+        ++fixture.completed;
+        last_complete_dir=dir;
+        return fixture.complete_fail?kIOReturnIOError:kIOReturnSuccess;
+    }
     void release() {--fixture.imports_live;delete this;}
     uint64_t getLength() {return bytes;}
-    uint64_t getPhysicalSegment(size_t offset,size_t *length,unsigned options) {
-        if((offset&4095) || offset>=bytes || options!=kIOMemoryMapperNone)std::abort();
-        ++fixture.segment_calls;*length=4096;return physical_base+2*offset;
+    uint64_t getPhysicalSegment(size_t offset,size_t *length,unsigned opts) {
+        if((offset&4095) || offset>=bytes || opts!=kIOMemoryMapperNone)std::abort();
+        ++fixture.segment_calls;*length=4096;
+        if(fixture.mode==ZeroPhysical && offset==0)return 0;
+        return physical_base+2*offset;
     }
 };
 #endif

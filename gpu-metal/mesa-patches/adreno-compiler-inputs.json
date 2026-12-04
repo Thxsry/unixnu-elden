@@ -97,7 +97,11 @@
     "patches/mesa/turnip-r40-linear-cost-autotune.patch",
     "patches/mesa/turnip-darwin-surface-association.patch",
     "patches/mesa/turnip-darwin-native-surface-submit.patch",
-    "patches/mesa/turnip-darwin-thread-qos-inherit.patch"
+    "patches/mesa/turnip-darwin-thread-qos-inherit.patch",
+    "patches/mesa/turnip-r39-wave2-smoothness.patch",
+    "patches/mesa/turnip-r41-blit-and-cs-trace.patch",
+    "patches/mesa/turnip-r41-p4-tile-cull-load-store-pred.patch",
+    "patches/mesa/turnip-r42-bo-import-surface-and-s4-diag.patch"
   ],
   "integer_fma_reference": {
     "repository": "https://github.com/ucb-bar/berkeley-softfloat-3",

@@ -41,6 +41,7 @@ enum {
     NativeAdrenoMethodSubmitSync = 25,
     NativeAdrenoMethodBoAssociateSurface = 26,
     NativeAdrenoMethodSubmitSurface = 27,
+    NativeAdrenoMethodBoImportSurface = 28,
     NativeAdrenoAbiMetadataBytes = 64,
     NativeAdrenoAbiMaxQueues = 8,
     NativeAdrenoAbiMaxSyncPoints = 16
@@ -60,7 +61,8 @@ enum {
     NativeAdrenoParamsSurfaceSubmit = 16,     /* SubmitSurface tracks KMD-internal IOSurfaceID fences */
     NativeAdrenoParamsSurfaceBatch = 32,      /* SubmitSurface accepts up to 16 IOSurface accesses per submit */
     NativeAdrenoParamsAsyncTimeline = 64,     /* SyncWait supports NativeAdrenoSyncWaitRingOrdered + RB1 priority inheritance */
-    NativeAdrenoParamsStatusPage = 128        /* clientMemoryForType(NativeAdrenoStatusPageType) maps RO fence/status page */
+    NativeAdrenoParamsStatusPage = 128,       /* clientMemoryForType(NativeAdrenoStatusPageType) maps RO fence/status page */
+    NativeAdrenoParamsSurfaceImport = 256     /* BoImportSurface imports + associates a task-visible IOSurface in one call */
 };
 struct NativeAdrenoAbiBoAlloc {
     uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
@@ -77,6 +79,17 @@ struct NativeAdrenoAbiBoImport {
     uint64_t address;             /* 4KiB aligned */
     uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
 };
+struct NativeAdrenoAbiBoImportSurface {
+    uint32_t surface_id;          /* IOSurface visible to the calling task */
+    uint32_t reserved;            /* zero */
+    uint64_t bytes;               /* 4KiB multiple, == IOSurface descriptor length */
+};
+#ifdef __cplusplus
+static_assert(sizeof(NativeAdrenoAbiBoImportSurface) == 16, "NativeAdrenoAbiBoImportSurface wire size");
+static_assert(__builtin_offsetof(NativeAdrenoAbiBoImportSurface, surface_id) == 0, "surface_id offset");
+static_assert(__builtin_offsetof(NativeAdrenoAbiBoImportSurface, reserved) == 4, "reserved offset");
+static_assert(__builtin_offsetof(NativeAdrenoAbiBoImportSurface, bytes) == 8, "bytes offset");
+#endif
 struct NativeAdrenoAbiBoAssociateSurface {
     uint64_t handle;              /* live task-imported BO */
     uint32_t surface_id;          /* IOSurface visible to the calling task */

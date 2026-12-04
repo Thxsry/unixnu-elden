@@ -89,7 +89,13 @@ PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / name for name in [
     '0123-cap-turnip-darwin-lazy-pools.patch',
     '0124-check-overlapping-host-imports.patch',
     '0125-affine-image-write-grid-clamp.patch',
-    '0126-r39-wave1-track-a.patch']]
+    '0126-r39-wave1-track-a.patch',
+    '0127-r40-wave3-without-directory-system-layer.patch',
+    '0128-r41-sync2-and-lowering.patch',
+    '0129-r41-rotated-cause-probe.patch',
+    '0130-r41-p2-rotated-read-alias-and-barrier.patch',
+    '0131-r41-p3-standing-fold-and-render-area.patch',
+    '0132-r41-p4-general-crop-fast-guard.patch']]
 
 
 def git_tree(*steps):

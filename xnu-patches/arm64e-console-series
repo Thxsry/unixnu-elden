@@ -214,6 +214,8 @@ elden-24b156-r39-wowlan-usbwake.patch
 elden-24b156-r40-auto-s2idle.patch
 # Round 40 Hotfix: Fix 6 Wave 1 CONFIG_SCHED_EDGE IPI/thermal bugs (restore deferred IPIs, guard derecommended sched_edge_balance, keep FIXPRI on E-cluster, fix wi_notify rate-limit, VERSION_6 perfcontrol, cool fast_tsens/screen-off Prime) + raise ELDEN-TOP cap to 1024.
 elden-24b156-r40-sched-edge-thermal-fix.patch
+# Round 41 Phase 1: Restore Prime (PSET_AMP_P) preference strictly for non-kernel user-space FIXPRI/RT threads (backboardd CARenderServer & propagated Metal workers) while keeping kernel_task and screen-off idle strictly on E-cluster.
+elden-24b156-r41-compositor-prime.patch
 
 # On-device sapd / AMSMescal + PAT fast-fail dylib injection (13 allowlisted Weather/AppStore/Stocks procs)
 elden-24b156-mescal-inject.patch

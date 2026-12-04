@@ -510,6 +510,15 @@ const TIMING_LOG_LIMIT: usize = 512 * 1024;
 struct TimingLog { file: std::fs::File, bytes: usize }
 static TIMING_LOG: std::sync::OnceLock<std::sync::Mutex<TimingLog>> = std::sync::OnceLock::new();
 static POLICY_LOG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static ENC_TIME_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_set_encoder_times_hook(hook: Option<extern "C" fn(*const std::ffi::c_char)>) {
+    ENC_TIME_HOOK.store(
+        hook.map_or(0, |f| f as usize),
+        std::sync::atomic::Ordering::Release,
+    );
+}
 
 fn open_runtime_diagnostics(cache: &str) {
     if std::env::var_os("SHENG_DIAG").is_none() { return; }
@@ -570,7 +579,17 @@ fn log_message(message: &DebugMessage) {
 
 fn observe_message(message: &DebugMessage) {
     use std::sync::atomic::Ordering::Relaxed;
-    if message.id_name == "metal2vulkan-encoder-times" { note_encoder_timing(&message.text); }
+    if message.id_name == "metal2vulkan-encoder-times" {
+        note_encoder_timing(&message.text);
+        let raw = ENC_TIME_HOOK.load(std::sync::atomic::Ordering::Acquire);
+        if raw != 0 {
+            if let Ok(cs) = std::ffi::CString::new(message.text.as_str()) {
+                // SAFETY: caller registered a valid C callback via nmb_set_encoder_times_hook.
+                let cb: extern "C" fn(*const std::ffi::c_char) = unsafe { std::mem::transmute(raw) };
+                cb(cs.as_ptr());
+            }
+        }
+    }
     if message.id_name == "shadowed-texture" {
         note_shadow(&message.text);
     }
@@ -734,6 +753,34 @@ pub extern "C" fn nmb_device_pass_run_counts(out: *mut u64) -> bool {
         // SAFETY: the header's seventeen words.
         let out = unsafe { std::slice::from_raw_parts_mut(out, 17) };
         out.copy_from_slice(&metal2vulkan_runtime::pass_run_diagnostics());
+        Ok(true)
+    })
+}
+
+/// Rotated pass-run causal breakdown into the caller's twelve words.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_pass_run_cause_counts(out: *mut u64) -> bool {
+    guard(false, || {
+        if out.is_null() {
+            return Err("null counts".into());
+        }
+        // SAFETY: the header's twelve words.
+        let out = unsafe { std::slice::from_raw_parts_mut(out, 12) };
+        out.copy_from_slice(&metal2vulkan_runtime::pass_run_cause_diagnostics());
+        Ok(true)
+    })
+}
+
+/// Phase 3 3040x1904 renderArea crop diagnostics into the caller's six words.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_pta_crop_stats(out: *mut u64) -> bool {
+    guard(false, || {
+        if out.is_null() {
+            return Err("null counts".into());
+        }
+        // SAFETY: the header's six words.
+        let out = unsafe { std::slice::from_raw_parts_mut(out, 6) };
+        out.copy_from_slice(&metal2vulkan_runtime::pta_crop_stats());
         Ok(true)
     })
 }

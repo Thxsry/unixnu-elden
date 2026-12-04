@@ -1,0 +1,319 @@
+diff --git a/crates/metal2vulkan/src/lower/texture/emit.rs b/crates/metal2vulkan/src/lower/texture/emit.rs
+index 70ffdb6..62c4bc6 100644
+--- a/crates/metal2vulkan/src/lower/texture/emit.rs
++++ b/crates/metal2vulkan/src/lower/texture/emit.rs
+@@ -3468,6 +3468,12 @@ fn slice<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, s: &Slice) -> BR
+     let dims = coord_len(&decl);
+     let s = *s;
+     let mem = texel_memory(cx, fb, &s.image)?;
++    // Hoist loop-invariant image bounds query out of the imageblock slice write loop.
++    let guarded_size = if s.guard {
++        Some(fb.query(ImageQuery::Size, img)?)
++    } else {
++        None
++    };
+     let body: LoopFn<'_, EmitCx<'c>> = Box::new(move |fb, cx, lc| {
+         let k = fb.load(counter, MemAccess::default())?;
+         let done = fb.binary(BinOp::UGreaterThanEqual, k, n)?;
+@@ -3511,7 +3517,10 @@ fn slice<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, s: &Slice) -> BR
+             fb.if_(cx, within, then, None)?;
+             return Ok(());
+         }
+-        let size = fb.query(ImageQuery::Size, img)?;
++        let size = match guarded_size {
++            Some(sz) => sz,
++            None => fb.query(ImageQuery::Size, img)?,
++        };
+         let lt = fb.binary(BinOp::ULessThan, at, size)?;
+         let mut inb = fb.unary(UnOp::All, lt)?;
+         if let Some(within) = within {
+diff --git a/crates/metal2vulkan-runtime/src/device/functions.rs b/crates/metal2vulkan-runtime/src/device/functions.rs
+index b987222..2bcd1fb 100644
+--- a/crates/metal2vulkan-runtime/src/device/functions.rs
++++ b/crates/metal2vulkan-runtime/src/device/functions.rs
+@@ -85,6 +85,8 @@ pub(crate) struct Vk {
+     device: ash::Device,
+     reads: MemoryReads,
+     push_descriptor: Option<vk::PFN_vkCmdPushDescriptorSetKHR>,
++    pipeline_barrier2: Option<vk::PFN_vkCmdPipelineBarrier2>,
++    sync2_disabled_stages: vk::PipelineStageFlags2,
+     object_name: Option<vk::PFN_vkSetDebugUtilsObjectNameEXT>,
+     copies: Arc<CopySites>,
+     audit: Option<Arc<PendingAudit>>,
+@@ -100,6 +102,8 @@ impl Vk {
+         device: ash::Device,
+         reads: MemoryReads,
+         push_descriptor: Option<vk::PFN_vkCmdPushDescriptorSetKHR>,
++        pipeline_barrier2: Option<vk::PFN_vkCmdPipelineBarrier2>,
++        sync2_disabled_stages: vk::PipelineStageFlags2,
+         object_name: Option<vk::PFN_vkSetDebugUtilsObjectNameEXT>,
+         copies: Arc<CopySites>,
+         audit: Option<Arc<PendingAudit>>,
+@@ -108,6 +112,8 @@ impl Vk {
+             device,
+             reads,
+             push_descriptor,
++            pipeline_barrier2,
++            sync2_disabled_stages,
+             object_name,
+             copies,
+             audit,
+@@ -168,6 +174,19 @@ impl Vk {
+         self.push_descriptor
+     }
+ 
++    /// `vkCmdPipelineBarrier2`, where the device enabled `Synchronization2`, preserving 64-bit
++    /// `AccessFlags2` (such as `SHADER_SAMPLED_READ` / `SHADER_STORAGE_READ`) without collapsing
++    /// them to legacy `SHADER_READ`.
++    pub(crate) fn pipeline_barrier2(&self) -> Option<vk::PFN_vkCmdPipelineBarrier2> {
++        self.pipeline_barrier2
++    }
++
++    /// Optional shader stages disabled on this device, masked out before calling
++    /// `vkCmdPipelineBarrier2`.
++    pub(crate) fn sync2_disabled_stages(&self) -> vk::PipelineStageFlags2 {
++        self.sync2_disabled_stages
++    }
++
+     /// `vkSetDebugUtilsObjectNameEXT`, where the device's instance reports messages: what names
+     /// every pipeline for the layers' messages (`DeviceShared::name_pipeline`).
+     pub(crate) fn object_name(&self) -> Option<vk::PFN_vkSetDebugUtilsObjectNameEXT> {
+@@ -333,6 +352,8 @@ impl Functions {
+         all: ash::Device,
+         reads: MemoryReads,
+         push_descriptor: Option<vk::PFN_vkCmdPushDescriptorSetKHR>,
++        pipeline_barrier2: Option<vk::PFN_vkCmdPipelineBarrier2>,
++        sync2_disabled_stages: vk::PipelineStageFlags2,
+         object_name: Option<vk::PFN_vkSetDebugUtilsObjectNameEXT>,
+         recording: Option<&Slot>,
+         audit: Option<Arc<PendingAudit>>,
+@@ -379,6 +400,8 @@ impl Functions {
+                 all,
+                 reads,
+                 push_descriptor,
++                pipeline_barrier2,
++                sync2_disabled_stages,
+                 object_name,
+                 Arc::clone(&copies),
+                 audit.clone(),
+@@ -387,6 +410,8 @@ impl Functions {
+                 sectioned,
+                 reads,
+                 push_descriptor,
++                pipeline_barrier2,
++                sync2_disabled_stages,
+                 object_name,
+                 copies,
+                 audit,
+diff --git a/crates/metal2vulkan-runtime/src/device/mod.rs b/crates/metal2vulkan-runtime/src/device/mod.rs
+index 374510a..6cbef67 100644
+--- a/crates/metal2vulkan-runtime/src/device/mod.rs
++++ b/crates/metal2vulkan-runtime/src/device/mod.rs
+@@ -2727,6 +2727,67 @@ impl Device {
+                 crate::recorder::through(recording.as_ref(), Command::CmdPushDescriptorSet, push)
+             }
+         });
++        let pipeline_barrier2 = if enabled
++            .features
++            .contains(&metal2vulkan::device::VkFeature::Synchronization2)
++        {
++            let name = if description.api_version
++                >= (metal2vulkan::device::ApiVersion { major: 1, minor: 3 })
++            {
++                Some(c"vkCmdPipelineBarrier2")
++            } else if enabled
++                .extensions
++                .contains(&metal2vulkan::device::VkExtension::KhrSynchronization2)
++            {
++                Some(c"vkCmdPipelineBarrier2KHR")
++            } else {
++                None
++            };
++            name.and_then(|n| {
++                // SAFETY: the loader serves `vkGetDeviceProcAddr` once the word is put back.
++                unsafe {
++                    loader_word
++                        .restored(|| instance.raw.get_device_proc_addr(raw.handle(), n.as_ptr()))
++                }
++            })
++            .map(|function| {
++                // SAFETY: the device gave the function of this name, and both names share its signature.
++                unsafe {
++                    std::mem::transmute::<
++                        unsafe extern "system" fn(),
++                        vk::PFN_vkCmdPipelineBarrier2,
++                    >(function)
++                }
++            })
++        } else {
++            None
++        };
++        let mut sync2_disabled_stages = vk::PipelineStageFlags2::empty();
++        if !enabled
++            .features
++            .contains(&metal2vulkan::device::VkFeature::TessellationShader)
++        {
++            sync2_disabled_stages |= vk::PipelineStageFlags2::TESSELLATION_CONTROL_SHADER
++                | vk::PipelineStageFlags2::TESSELLATION_EVALUATION_SHADER;
++        }
++        if !enabled
++            .features
++            .contains(&metal2vulkan::device::VkFeature::GeometryShader)
++        {
++            sync2_disabled_stages |= vk::PipelineStageFlags2::GEOMETRY_SHADER;
++        }
++        if !enabled
++            .features
++            .contains(&metal2vulkan::device::VkFeature::TaskShader)
++        {
++            sync2_disabled_stages |= vk::PipelineStageFlags2::TASK_SHADER_EXT;
++        }
++        if !enabled
++            .features
++            .contains(&metal2vulkan::device::VkFeature::MeshShader)
++        {
++            sync2_disabled_stages |= vk::PipelineStageFlags2::MESH_SHADER_EXT;
++        }
+         // Its naming of an object, where its instance reports messages: every pipeline is named
+         // for the layers' messages (`DeviceShared::name_pipeline`).
+         let object_name = match instance.sink() {
+@@ -2819,6 +2880,8 @@ impl Device {
+                     raw.clone(),
+                     memory_reads,
+                     push_descriptor,
++                    pipeline_barrier2,
++                    sync2_disabled_stages,
+                     object_name,
+                     recording.as_ref(),
+                     PendingAudit::new(pending_audit, instance.sink()),
+@@ -2880,6 +2943,8 @@ impl Device {
+                         raw.clone(),
+                         memory_reads,
+                         push_descriptor,
++                        pipeline_barrier2,
++                        sync2_disabled_stages,
+                         object_name,
+                         Default::default(),
+                         None,
+diff --git a/crates/metal2vulkan-runtime/src/rotated.rs b/crates/metal2vulkan-runtime/src/rotated.rs
+index 5e98d37..3458a18 100644
+--- a/crates/metal2vulkan-runtime/src/rotated.rs
++++ b/crates/metal2vulkan-runtime/src/rotated.rs
+@@ -132,31 +132,48 @@ pub(super) fn stored_rect(
+ }
+ 
+ /// Widen pass-frame rectangle `[x0, y0, x1, y1)` outward along the axis that maps to stored-plane
+-/// X so `stored_rect(..., Turn::Store)` starts and ends on 4-texel boundaries (`RotateImageStoreVec4`),
+-/// when the stored width is a multiple of 4 and `rotation` supports cropped direct stores.
+-/// Callers must only widen when the extra 0..3 border texels in the shadow image are valid and
+-/// already match the plane bytes.
+-pub(super) fn align_store_vec4_rect(
++/// X so `stored_rect(..., Turn::Store)` starts and ends on `align`-texel boundaries (`align` is a
++/// power of two: 4 for 4 B/px formats, 2 for 8 B/px FP16), when the stored width is a multiple of
++/// `align` and `rotation` supports cropped direct stores.
++pub(super) fn align_store_vec4_rect_for(
+     rotation: u8,
+     [width, height]: [u32; 2],
+     [x0, y0, x1, y1]: [u32; 4],
++    align: u32,
+ ) -> Option<[u32; 4]> {
+     let (x0, y0, x1, y1) = (x0.min(width), y0.min(height), x1.min(width), y1.min(height));
+     if x0 >= x1 || y0 >= y1 {
+         return None;
+     }
++    if align <= 1 || !align.is_power_of_two() {
++        return Some([x0, y0, x1, y1]);
++    }
+     let [sw, _] = stored_extent(rotation, [width, height]);
+-    if !sw.is_multiple_of(4) || loads_apart(rotation, [width, height]) {
++    if !sw.is_multiple_of(align) || loads_apart(rotation, [width, height]) {
+         return Some([x0, y0, x1, y1]);
+     }
++    let mask = align - 1;
+     let aligned = match rotation {
+-        1 | 3 => [x0, y0 & !3, x1, ((y1 + 3) & !3).min(height)],
+-        0 | 2 => [x0 & !3, y0, ((x1 + 3) & !3).min(width), y1],
++        1 | 3 => [x0, y0 & !mask, x1, ((y1 + mask) & !mask).min(height)],
++        0 | 2 => [x0 & !mask, y0, ((x1 + mask) & !mask).min(width), y1],
+         _ => [x0, y0, x1, y1],
+     };
+     Some(aligned)
+ }
+ 
++/// Widen pass-frame rectangle `[x0, y0, x1, y1)` outward along the axis that maps to stored-plane
++/// X so `stored_rect(..., Turn::Store)` starts and ends on 4-texel boundaries (`RotateImageStoreVec4`),
++/// when the stored width is a multiple of 4 and `rotation` supports cropped direct stores.
++/// Callers must only widen when the extra 0..3 border texels in the shadow image are valid and
++/// already match the plane bytes.
++pub(super) fn align_store_vec4_rect(
++    rotation: u8,
++    extent: [u32; 2],
++    rect: [u32; 4],
++) -> Option<[u32; 4]> {
++    align_store_vec4_rect_for(rotation, extent, rect, 4)
++}
++
+ /// The affine map from a stored-plane texel `(sx, sy)` to the pass-frame texel `(px, py)` for a
+ /// `[width, height]` frame at `rotation` and `turn`, as [`RotateImageModule::shape`] takes it.
+ pub(super) fn pass_map(rotation: u8, [width, height]: [u32; 2], turn: Turn) -> [i32; 6] {
+@@ -513,8 +530,9 @@ impl RotatedCopies {
+                 extent,
+                 apart: false,
+                 store_vec4_kernel: Some(_),
++                vec4_words,
+                 ..
+-            } => align_store_vec4_rect(*rotation, *extent, area),
++            } => align_store_vec4_rect_for(*rotation, *extent, area, 4 / *vec4_words),
+             _ => Some(area),
+         }
+     }
+diff --git a/crates/metal2vulkan-runtime/src/tracker.rs b/crates/metal2vulkan-runtime/src/tracker.rs
+index 66f881b..1253476 100644
+--- a/crates/metal2vulkan-runtime/src/tracker.rs
++++ b/crates/metal2vulkan-runtime/src/tracker.rs
+@@ -697,6 +697,45 @@ impl Barrier {
+         command_buffer: vk::CommandBuffer,
+         reads: crate::image_barrier::MemoryReads,
+     ) {
++        // When VK_KHR_synchronization2 / Vulkan 1.3 is enabled on the main queue family and
++        // MEMORY_READ expansion is not required, emit vkCmdPipelineBarrier2 directly so 64-bit
++        // SHADER_SAMPLED_READ / SHADER_STORAGE_READ bits are preserved instead of collapsing to
++        // legacy SHADER_READ (which forces CCHE invalidation + WFI on Adreno A7xx/A8xx).
++        if let Some(barrier2) = device.pipeline_barrier2() {
++            if reads == device.reads()
++                && !self.dst.access.contains(vk::AccessFlags2::MEMORY_READ)
++                && (self.dst.access.intersects(
++                    vk::AccessFlags2::SHADER_SAMPLED_READ | vk::AccessFlags2::SHADER_STORAGE_READ,
++                ) || self.src.access.contains(vk::AccessFlags2::SHADER_STORAGE_WRITE))
++            {
++                let disabled = device.sync2_disabled_stages();
++                let src_stages = self.src.stages & !disabled;
++                let dst_stages = self.dst.stages & !disabled;
++                let (src_stage_mask, src_access_mask) = if src_stages.is_empty() {
++                    (vk::PipelineStageFlags2::TOP_OF_PIPE, vk::AccessFlags2::NONE)
++                } else {
++                    (src_stages, self.src.access)
++                };
++                let (dst_stage_mask, dst_access_mask) = if dst_stages.is_empty() {
++                    (
++                        vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
++                        vk::AccessFlags2::NONE,
++                    )
++                } else {
++                    (dst_stages, self.dst.access)
++                };
++                let mem = vk::MemoryBarrier2::default()
++                    .src_stage_mask(src_stage_mask)
++                    .src_access_mask(src_access_mask)
++                    .dst_stage_mask(dst_stage_mask)
++                    .dst_access_mask(dst_access_mask);
++                let dep =
++                    vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&mem));
++                // SAFETY: the caller's contract and enabled Synchronization2 feature.
++                unsafe { barrier2(command_buffer, &dep) };
++                return;
++            }
++        }
+         let masks = self.legacy();
+         let barrier = vk::MemoryBarrier::default()
+             .src_access_mask(masks.src_access)

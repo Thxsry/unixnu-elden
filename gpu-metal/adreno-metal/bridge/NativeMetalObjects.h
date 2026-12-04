@@ -89,7 +89,10 @@ bool nmb_device_texture_counts(const NmbDevice *, uint64_t out[8]);
 // Extended shadow diagnostics: refused rows, refused placement, exact shadows, lazy unmade/made, attachment passes, standing skipped/checked.
 bool nmb_device_texture_counts_ext(const NmbDevice *, uint64_t out[8]);
 // Rotated pass-run & host-image placement diagnostics: seen, joined, continued, compute passed/ended, reject mask, placed fail align/size.
-bool nmb_device_pass_run_counts(uint64_t out[16]);
+bool nmb_device_pass_run_counts(uint64_t out[17]);
+bool nmb_device_pass_run_cause_counts(uint64_t out[12]);
+bool nmb_device_pta_crop_stats(uint64_t out[6]);
+void nmb_set_encoder_times_hook(void (*hook)(const char *));
 // Records warmed, failed and unread, driver bytes the warm pass added; scheduler passes and batches submitted on the committing thread;
 // render log waits, and encoder ends the lowering thread lowered.
 bool nmb_device_flow_counts(const NmbDevice *, uint64_t out[8]);

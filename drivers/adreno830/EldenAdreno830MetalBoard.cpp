@@ -17,6 +17,15 @@ extern "C" void elden_a830_pwr_report(void);
 extern "C" void elden_a830_preempt_report(void);
 extern "C" void native_adreno_report_clients(void);
 extern "C" void native_adreno_report_rot_trace(void);
+extern "C" volatile uint64_t native_adreno_p3_stats[8];
+extern "C" volatile uint64_t native_adreno_p3_admit[8];
+extern "C" volatile uint64_t native_adreno_surf_stats[8];
+extern "C" volatile uint64_t native_adreno_l120_omit;
+extern "C" volatile uint64_t native_adreno_imp_stats[8];
+extern "C" volatile uint32_t native_adreno_quarantined_bos;
+extern "C" volatile uint64_t native_adreno_vm_kind_us[5][3];
+extern "C" void adreno830_dcvs_light120_report(uint32_t out[12]);
+extern "C" volatile uint32_t elden_a830_p3_adapt = 1u;
 static volatile uint32_t gEldenRotDiag;
 static volatile uint32_t gEldenMetalFlags;
 extern "C" uint32_t elden_rot_diag_enabled(void) {
@@ -202,6 +211,9 @@ void fillBoard(Adreno830Board &board, uint32_t soc)
     uint32_t rotDiag = readChosenU32("elden-rot-diag", 0u);
     PE_parse_boot_argn("rot-diag", &rotDiag, sizeof(rotDiag));
     __atomic_store_n(&gEldenRotDiag, rotDiag ? 1u : 0u, __ATOMIC_RELEASE);
+    uint32_t p3Adapt = readChosenU32("elden-a830-adapt", 1u);
+    PE_parse_boot_argn("a830-adapt", &p3Adapt, sizeof(p3Adapt));
+    __atomic_store_n(&elden_a830_p3_adapt, p3Adapt ? 1u : 0u, __ATOMIC_RELEASE);
     const uint32_t metalFlags =
         (readChosenU32("elden-scanout-seed-bump", 0u) ? 1u : 0u) |
         (readChosenU32("elden-pass-trace", 0u) ? 2u : 0u) |
@@ -400,6 +412,66 @@ extern "C" void elden_a830_perf_report(void)
         static_cast<unsigned long long>(native_adreno_prio_stats[8]),
         static_cast<unsigned long long>(native_adreno_prio_stats[5]),
         static_cast<unsigned long long>(native_adreno_prio_stats[6]));
+    printf("ELDEN-A830-P3: ndef=%llu/%lluus exp=%llu hvy_in=%llu ahead=%llu/%lluus rema=%llu hvy=%llu\n",
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_p3_stats[0], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_p3_stats[1], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_p3_stats[2], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_p3_stats[3], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_p3_stats[4], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_p3_stats[5], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_p3_stats[6], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_p3_stats[7], __ATOMIC_RELAXED)));
+    printf("ELDEN-A830-P3B: adapt=%u fits=%llu over=%llu shiv=%llu unp=%llu gexp=%llu hvy0=%llu oth=%llu off=%llu\n",
+        unsigned(__atomic_load_n(&elden_a830_p3_adapt, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_p3_admit[0], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_p3_admit[1], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_p3_admit[2], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_p3_admit[3], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_p3_admit[4], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_p3_admit[5], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_p3_admit[6], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_p3_admit[7], __ATOMIC_RELAXED)));
+    printf("ELDEN-A830-SURF: sub=%llu wr=%llu rd=%llu haz=%llu cap=%llu hwm=%llu rb0=%llu rb1=%llu\n",
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_surf_stats[0], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_surf_stats[1], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_surf_stats[2], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_surf_stats[3], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_surf_stats[4], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_surf_stats[5], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_surf_stats[6], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_surf_stats[7], __ATOMIC_RELAXED)));
+    {
+        uint32_t l120[12] = {};
+        adreno830_dcvs_light120_report(l120);
+        printf("ELDEN-A830-L120: en=%u allow=%u streak=%u win=%u exit=%u busy=%u rema=%u gap=%u rb=%u rs=%u ri=%u rk=%u om=%llu\n",
+            l120[0], l120[1], l120[2], l120[3], l120[4], l120[5], l120[6], l120[7],
+            l120[8], l120[9], l120[10], l120[11],
+            static_cast<unsigned long long>(__atomic_load_n(&native_adreno_l120_omit, __ATOMIC_RELAXED)));
+    }
+    printf("ELDEN-A830-IMP-US: task=%llu/%lluus surf=%llu/%lluus assoc=%llu/%lluus fail=%llu free=%lluus q=%u\n",
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_imp_stats[0], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_imp_stats[1], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_imp_stats[2], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_imp_stats[3], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_imp_stats[4], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_imp_stats[5], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_imp_stats[6], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_imp_stats[7], __ATOMIC_RELAXED)),
+        __atomic_load_n(&native_adreno_quarantined_bos, __ATOMIC_RELAXED));
+    printf("ELDEN-A830-VM-US: own=%llu/%lluus impEx=%llu/%lluus/%llu impSh=%llu/%lluus/%llu unmS=%llu/%lluus unmL=%llu/%lluus/%llu\n",
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_vm_kind_us[0][0], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_vm_kind_us[0][1], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_vm_kind_us[1][0], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_vm_kind_us[1][1], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_vm_kind_us[1][2], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_vm_kind_us[2][0], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_vm_kind_us[2][1], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_vm_kind_us[2][2], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_vm_kind_us[3][0], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_vm_kind_us[3][1], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_vm_kind_us[4][0], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_vm_kind_us[4][1], __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&native_adreno_vm_kind_us[4][2], __ATOMIC_RELAXED)));
     native_adreno_report_clients();
     native_adreno_report_rot_trace();
     if (gBoard && gBoard->knobs.irq)

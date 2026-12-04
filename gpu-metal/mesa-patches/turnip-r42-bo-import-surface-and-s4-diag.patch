@@ -1,0 +1,593 @@
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index e6492ef..f7b5acf 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -3622,6 +3622,8 @@ tu7_emit_concurrent_binning_gmem(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+    return true;
+ }
+ 
++static thread_local uint32_t tu_s4_last_use_cb;
++
+ template <chip CHIP>
+ static void
+ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+@@ -3643,6 +3645,7 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+       tu7_emit_tile_render_begin_regs<CHIP>(cs);
+       use_cb = tu7_emit_concurrent_binning_gmem(cmd, cs, use_binning);
+    }
++   tu_s4_last_use_cb = use_cb ? 1u : 0u;
+ 
+    if (!use_cb)
+       tu_trace_start_render_pass(cmd);
+@@ -4615,6 +4618,110 @@ tu_d9_isa_copy(char *dst, size_t cap)
+    return tu_d9_isa_len;
+ }
+ 
++static uint32_t tu_s4_diag_ready[8];
++static char tu_s4_diag_lines[8][64];
++
++extern "C" __attribute__((visibility("default"))) uint32_t tu_s4_diag_copy(uint32_t idx, char *dst, size_t cap);
++extern "C" __attribute__((visibility("default"))) uint32_t
++tu_s4_diag_copy(uint32_t idx, char *dst, size_t cap)
++{
++   if (idx >= 8u || !__atomic_load_n(&tu_s4_diag_ready[idx], __ATOMIC_ACQUIRE))
++      return 0u;
++   if (dst && cap) {
++      strncpy(dst, tu_s4_diag_lines[idx], cap - 1);
++      dst[cap - 1] = '\0';
++   }
++   return 1u;
++}
++
++static void
++tu_capture_s4_diag(struct tu_cmd_buffer *cmd, uint32_t use_cb)
++{
++   if (!cmd || !cmd->state.pass || cmd->state.pass->subpass_count == 0)
++      return;
++   const VkExtent2D extent = cmd->state.render_areas[0].extent;
++   if ((uint64_t)extent.width * extent.height < 1500000ull)
++      return;
++   const struct tu_subpass *subpass = &cmd->state.pass->subpasses[0];
++   uint32_t samples = 1u;
++   if (subpass->color_count > 0) {
++      const uint32_t ca = subpass->color_attachments[0].attachment;
++      if (ca != VK_ATTACHMENT_UNUSED)
++         samples = (uint32_t)cmd->state.pass->attachments[ca].samples;
++   }
++   if (samples < 4u)
++      return;
++   const uint32_t draws = MIN2(cmd->state.rp.drawcall_count, 0xffffu);
++   const bool heavy = (draws >= 200u);
++   static uint32_t s4_early_claim, s4_heavy_claim;
++   uint32_t pair_idx = 4u;
++   if (!heavy) {
++      const uint32_t c = __atomic_fetch_add(&s4_early_claim, 1u, __ATOMIC_ACQ_REL);
++      if (c < 2u) pair_idx = c;
++   } else {
++      const uint32_t c = __atomic_fetch_add(&s4_heavy_claim, 1u, __ATOMIC_ACQ_REL);
++      if (c < 2u) pair_idx = 2u + c;
++   }
++   if (pair_idx >= 4u)
++      return;
++   const struct tu_tiling_config *tiling = cmd->state.tiling;
++   const uint32_t tw = tiling ? tiling->tile0.width : 0u;
++   const uint32_t th = tiling ? tiling->tile0.height : 0u;
++   const uint32_t nx = tiling ? tiling->vsc.tile_count.width : 0u;
++   const uint32_t ny = tiling ? tiling->vsc.tile_count.height : 0u;
++   uint32_t s_ubwc = 0, s_tile = 0, s_mut = 0, s_ld = 0, s_st = 0;
++   uint32_t r_ubwc = 0, r_tile = 0, r_mut = 0, r_unpad = 0;
++   uint32_t d_fmt = 0, d_ld = 0, d_st = 0, d_sld = 0, d_sst = 0, d_cm = 0;
++   if (subpass->color_count > 0) {
++      const uint32_t ca = subpass->color_attachments[0].attachment;
++      if (ca != VK_ATTACHMENT_UNUSED && cmd->state.attachments[ca]) {
++         const auto *iv = cmd->state.attachments[ca];
++         const auto *att = &cmd->state.pass->attachments[ca];
++         s_ubwc = iv->view.ubwc_enabled ? 1u : 0u;
++         s_tile = (uint32_t)iv->image->layout[0].tile_mode;
++         s_mut = iv->view.is_mutable ? 1u : 0u;
++         s_ld = att->load ? 1u : 0u;
++         s_st = att->store ? 1u : 0u;
++      }
++   }
++   if (subpass->resolve_count > 0) {
++      const uint32_t ra = subpass->resolve_attachments[0].attachment;
++      if (ra != VK_ATTACHMENT_UNUSED && cmd->state.attachments[ra]) {
++         const auto *iv = cmd->state.attachments[ra];
++         r_ubwc = iv->view.ubwc_enabled ? 1u : 0u;
++         r_tile = (uint32_t)iv->image->layout[0].tile_mode;
++         r_mut = iv->view.is_mutable ? 1u : 0u;
++         r_unpad = tu_attachment_unpadded(cmd, iv) ? 1u : 0u;
++      }
++   }
++   const uint32_t da = subpass->depth_stencil_attachment.attachment;
++   if (da != VK_ATTACHMENT_UNUSED && cmd->state.attachments[da]) {
++      const auto *iv = cmd->state.attachments[da];
++      const auto *att = &cmd->state.pass->attachments[da];
++      d_fmt = (uint32_t)iv->vk.format;
++      d_ld = att->load ? 1u : 0u;
++      d_st = att->store ? 1u : 0u;
++      d_sld = att->load_stencil ? 1u : 0u;
++      d_sst = att->store_stencil ? 1u : 0u;
++      d_cm = att->clear_mask;
++   }
++   const uint32_t mm = (subpass->resolve_count > 0 && s_mut != r_mut) ? 1u : 0u;
++   const char cb_c = cmd->state.rp.cb_disable_reason ? cmd->state.rp.cb_disable_reason[0] : '-';
++   const char lz_c = cmd->state.rp.lrz_disable_reason ? cmd->state.rp.lrz_disable_reason[0] : '-';
++   snprintf(tu_s4_diag_lines[pair_idx * 2u], sizeof(tu_s4_diag_lines[0]),
++            "a d%u t%ux%u n%ux%u gl%u/%u cb%u/%c lz%u/%c",
++            draws, tw, th, nx, ny, (unsigned)cmd->state.gmem_layout,
++            (unsigned)cmd->state.gmem_layout_divisor, use_cb, cb_c,
++            cmd->state.lrz.valid ? 1u : 0u, lz_c);
++   snprintf(tu_s4_diag_lines[pair_idx * 2u + 1u], sizeof(tu_s4_diag_lines[0]),
++            "b s%u%u%u%u%u r%u%u%u mm%u un%u ds%u:%u%u/%u%u c%u",
++            s_ubwc, s_tile, s_mut, s_ld, s_st,
++            r_ubwc, r_tile, r_mut, mm, r_unpad,
++            d_fmt, d_ld, d_sld, d_st, d_sst, d_cm);
++   __atomic_store_n(&tu_s4_diag_ready[pair_idx * 2u], 1u, __ATOMIC_RELEASE);
++   __atomic_store_n(&tu_s4_diag_ready[pair_idx * 2u + 1u], 1u, __ATOMIC_RELEASE);
++}
++
+ static uint32_t
+ tu_note_pass(struct tu_cmd_buffer *cmd, bool sysmem, unsigned slot, uint64_t kpx)
+ {
+@@ -4898,8 +5005,12 @@ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
+       tu_pass_stamp<CHIP>(&cmd_buffer->cs, stamps);
+    if (sysmem)
+       tu_cmd_render_sysmem<CHIP>(cmd_buffer, rp_ctx);
+-   else
++   else {
++      tu_s4_last_use_cb = 0u;
+       tu_cmd_render_tiles<CHIP>(cmd_buffer, rp_ctx, fdm_offsets);
++      if (tu_pass_trace_on())
++         tu_capture_s4_diag(cmd_buffer, tu_s4_last_use_cb);
++   }
+    if (stamps)
+       tu_pass_stamp<CHIP>(&cmd_buffer->cs, stamps + 8);
+ }
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 9d62b2e..6fdcb4b 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -19,6 +19,20 @@
+ #include <mach/mach.h>
+ 
+ #include "NativeAdrenoABI.h"
++/* R42-cand3 ABI 28 (guarded so Mesa build directories pointing at an older ABI header still compile). */
++enum {
++   TuDarwinMethodBoImportSurface = 28,
++   TuDarwinParamsSurfaceImport = 256,
++};
++struct TuDarwinAbiBoImportSurface {
++   uint32_t surface_id;
++   uint32_t reserved;
++   uint64_t bytes;
++};
++static_assert(sizeof(TuDarwinAbiBoImportSurface) == 16, "TuDarwinAbiBoImportSurface wire size");
++static_assert(__builtin_offsetof(TuDarwinAbiBoImportSurface, surface_id) == 0, "surface_id offset");
++static_assert(__builtin_offsetof(TuDarwinAbiBoImportSurface, reserved) == 4, "reserved offset");
++static_assert(__builtin_offsetof(TuDarwinAbiBoImportSurface, bytes) == 8, "bytes offset");
+ 
+ #include "util/os_time.h"
+ #include "util/u_atomic.h"
+@@ -215,8 +229,13 @@ static bool dw_priority_known;
+ #define DW_TUNNEL_MAGIC 0x4e544e4cu
+ static bool dw_tunnel;
+ static uint32_t dw_tunnel_selector;
++static bool dw_tunnel_ready;
++static bool dw_tunnel_probed;
++static uint64_t dw_tunnel_methods;
++static pthread_mutex_t dw_tunnel_lock = PTHREAD_MUTEX_INITIALIZER;
+ 
+ static uint32_t surface_sync_flags;
++static uint32_t assoc_diag_words[6];
+ 
+ extern "C" __attribute__((visibility("default"))) bool
+ tu_darwin_surface_sync_enabled();
+@@ -229,14 +248,23 @@ tu_darwin_surface_sync_enabled()
+    return (p_atomic_read(&surface_sync_flags) & required) == required;
+ }
+ 
++extern "C" __attribute__((visibility("default"))) void
++tu_darwin_last_assoc_diag(uint32_t out[6]);
++void
++tu_darwin_last_assoc_diag(uint32_t out[6])
++{
++   if (!out)
++      return;
++   for (unsigned i = 0; i < 6; i++)
++      out[i] = __atomic_load_n(&assoc_diag_words[i], __ATOMIC_ACQUIRE);
++}
++
++static bool dw_probe_tunnel(void);
++
+ static kern_return_t
+-dw_call(uint32_t method, const void *in, size_t in_size, void *out,
+-        size_t out_size)
++dw_call_tunneled(uint32_t method, const void *in, size_t in_size, void *out,
++                 size_t out_size)
+ {
+-   size_t out_bytes = out_size;
+-   if (!dw_tunnel)
+-      return IOConnectCallStructMethod(dw.conn, method, in, in_size, out_size ? out : NULL,
+-                                       out_size ? &out_bytes : NULL);
+    /* The largest record is SubmitSurfaceBatch (3888 bytes); with the 8-byte header it stays in-band (<= 4096). */
+    uint8_t buffer[8 + sizeof(NativeAdrenoAbiSubmitSurfaceBatch)];
+    if (in_size > sizeof(NativeAdrenoAbiSubmitSurfaceBatch))
+@@ -245,10 +273,40 @@ dw_call(uint32_t method, const void *in, size_t in_size, void *out,
+    memcpy(buffer, header, sizeof(header));
+    if (in_size)
+       memcpy(buffer + sizeof(header), in, in_size);
++   size_t out_bytes = out_size;
+    return IOConnectCallStructMethod(dw.conn, dw_tunnel_selector, buffer, sizeof(header) + in_size, out_size ? out : NULL,
+                                     out_size ? &out_bytes : NULL);
+ }
+ 
++static kern_return_t
++dw_call(uint32_t method, const void *in, size_t in_size, void *out,
++        size_t out_size)
++{
++   const bool use_tunnel =
++      __atomic_load_n(&dw_tunnel, __ATOMIC_ACQUIRE) ||
++      (method < 64u && ((__atomic_load_n(&dw_tunnel_methods, __ATOMIC_ACQUIRE) >> method) & 1ull));
++   if (use_tunnel)
++      return dw_call_tunneled(method, in, in_size, out, out_size);
++   size_t out_bytes = out_size;
++   kern_return_t kr = IOConnectCallStructMethod(dw.conn, method, in, in_size, out_size ? out : NULL,
++                                                out_size ? &out_bytes : NULL);
++   if ((kr == kIOReturnNotPermitted || kr == kIOReturnUnsupported) &&
++       method != NativeAdrenoMethodQuery) {
++      pthread_mutex_lock(&dw_tunnel_lock);
++      if (!dw_tunnel_probed) {
++         dw_tunnel_ready = dw_probe_tunnel();
++         dw_tunnel_probed = true;
++      }
++      const bool ready = dw_tunnel_ready;
++      if (ready && method < 64u)
++         __atomic_fetch_or(&dw_tunnel_methods, 1ull << method, __ATOMIC_RELEASE);
++      pthread_mutex_unlock(&dw_tunnel_lock);
++      if (ready)
++         return dw_call_tunneled(method, in, in_size, out, out_size);
++   }
++   return kr;
++}
++
+ /* Finds an admitted selector: the driver answers a tunnel probe (method 0xffffffff) with success for every selector the sandbox lets through. */
+ static bool
+ dw_probe_tunnel(void)
+@@ -288,7 +346,12 @@ dw_open_connection(struct tu_instance *instance)
+                                "IOServiceOpen(%s, 0x%x) failed: 0x%x", service_name, open_type, kr);
+    }
+ 
+-   dw_tunnel = false;
++   __atomic_store_n(&dw_tunnel, false, __ATOMIC_RELEASE);
++   __atomic_store_n(&dw_tunnel_methods, 0ull, __ATOMIC_RELEASE);
++   pthread_mutex_lock(&dw_tunnel_lock);
++   dw_tunnel_ready = false;
++   dw_tunnel_probed = false;
++   pthread_mutex_unlock(&dw_tunnel_lock);
+    kr = dw_call(NativeAdrenoMethodQuery, NULL, 0, &dw.params, sizeof(dw.params));
+    if (kr != KERN_SUCCESS) {
+       /* Direct selector refused (the sandbox filter) or unknown: retry through the tunnel. */
+@@ -300,7 +363,11 @@ dw_open_connection(struct tu_instance *instance)
+                                   "selector %u refused (0x%x) and no tunnel selector is admitted",
+                                   NativeAdrenoMethodQuery, direct_kr);
+       }
+-      dw_tunnel = true;
++      pthread_mutex_lock(&dw_tunnel_lock);
++      dw_tunnel_ready = true;
++      dw_tunnel_probed = true;
++      pthread_mutex_unlock(&dw_tunnel_lock);
++      __atomic_store_n(&dw_tunnel, true, __ATOMIC_RELEASE);
+       kr = dw_call(NativeAdrenoMethodQuery, NULL, 0, &dw.params, sizeof(dw.params));
+    }
+    if (kr == KERN_SUCCESS && dw.params.abi_version != NativeAdrenoAbiVersion)
+@@ -371,16 +438,27 @@ extern const struct vk_sync_type vk_darwin_ktimeline_type;
+ struct vk_darwin_ktimeline {
+    struct vk_sync vk;
+    uint64_t handle;
+-   uint64_t local_promised; /* highest point signaled or submitted in this process after kernel acceptance */
+-   uint32_t last_fence;     /* newest kernel fence attached locally */
+-   uint32_t shared;         /* 1 once exported or imported via Mach port (cross-process) */
++   uint64_t local_promised;         /* highest point signaled or submitted in this process after kernel acceptance */
++   uint64_t local_surface_promised; /* highest point accepted via complete KMD SubmitSurface (zero dropped/NotFound) */
++   uint32_t last_fence;             /* newest kernel fence attached locally */
++   uint32_t shared;                 /* 1 once exported or imported via Mach port (cross-process) */
+ };
+ 
+ static inline void
+-ktimeline_note_promised(struct vk_darwin_ktimeline *ks, uint64_t value, uint32_t fence)
++ktimeline_note_promised(struct vk_darwin_ktimeline *ks, uint64_t value, uint32_t fence,
++                        bool surface_synced = false)
+ {
+    if (fence)
+       __atomic_store_n(&ks->last_fence, fence, __ATOMIC_RELEASE);
++   /* Raise local_surface_promised BEFORE local_promised so any reader that observes
++    * local_promised >= value sees the exact surface-sync result with zero race. */
++   if (surface_synced) {
++      uint64_t scur = __atomic_load_n(&ks->local_surface_promised, __ATOMIC_ACQUIRE);
++      while (value > scur &&
++             !__atomic_compare_exchange_n(&ks->local_surface_promised, &scur, value, false,
++                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++      }
++   }
+    uint64_t cur = __atomic_load_n(&ks->local_promised, __ATOMIC_ACQUIRE);
+    while (value > cur &&
+           !__atomic_compare_exchange_n(&ks->local_promised, &cur, value, false,
+@@ -388,6 +466,28 @@ ktimeline_note_promised(struct vk_darwin_ktimeline *ks, uint64_t value, uint32_t
+    }
+ }
+ 
++/* Strictly verifies that KMD accepted a complete SubmitSurface batch (zero dropped BOs, zero NotFound fallback). */
++extern "C" __attribute__((visibility("default"))) bool
++tu_darwin_surface_submission_pending(uint64_t raw_device, uint64_t raw_semaphore,
++                                     uint64_t value);
++bool
++tu_darwin_surface_submission_pending(uint64_t raw_device, uint64_t raw_semaphore,
++                                     uint64_t value)
++{
++   VK_FROM_HANDLE(vk_device, device, (VkDevice)(uintptr_t)raw_device);
++   VK_FROM_HANDLE(vk_semaphore, semaphore, (VkSemaphore)(uintptr_t)raw_semaphore);
++   if (!device || !semaphore || !value || semaphore->base.device != device ||
++       vk_device_is_lost_no_report(device))
++      return false;
++
++   struct vk_sync *sync = vk_semaphore_get_active_sync(semaphore);
++   if (!sync || sync->type != &vk_darwin_ktimeline_type)
++      return false;
++   struct vk_darwin_ktimeline *ks = container_of(sync, struct vk_darwin_ktimeline, vk);
++   return __atomic_load_n(&ks->local_surface_promised, __ATOMIC_ACQUIRE) >= value &&
++          !vk_device_is_lost_no_report(device);
++}
++
+ /* A private probe for the ordered scanout presenter. The runtime passes its
+  * own queue timeline and a value assigned to that command's final batch.
+  * The kernel timeline records this point only after SubmitSync succeeds.
+@@ -429,27 +529,97 @@ tu_darwin_surface_association_supported()
+    return dw.open && (dw.params.flags & NativeAdrenoParamsSurfaceAssociation);
+ }
+ 
++struct TuDarwinImportSurfaceHint {
++   const void *pointer;
++   uint64_t size;
++   uint32_t surface_id;
++   uint32_t reserved;
++};
++static_assert(sizeof(TuDarwinImportSurfaceHint) == 24, "TuDarwinImportSurfaceHint size");
++static_assert(__builtin_offsetof(TuDarwinImportSurfaceHint, pointer) == 0, "hint pointer offset");
++static_assert(__builtin_offsetof(TuDarwinImportSurfaceHint, size) == 8, "hint size offset");
++static_assert(__builtin_offsetof(TuDarwinImportSurfaceHint, surface_id) == 16, "hint surface_id offset");
++static_assert(__builtin_offsetof(TuDarwinImportSurfaceHint, reserved) == 20, "hint reserved offset");
++static thread_local TuDarwinImportSurfaceHint g_darwin_import_surface_hint;
++
++extern "C" __attribute__((visibility("default"))) void
++tu_darwin_push_import_surface_hint(const void *pointer, uint64_t size, uint32_t surface_id,
++                                   void *saved_out);
++void
++tu_darwin_push_import_surface_hint(const void *pointer, uint64_t size, uint32_t surface_id,
++                                   void *saved_out)
++{
++   if (saved_out)
++      memcpy(saved_out, &g_darwin_import_surface_hint, sizeof(g_darwin_import_surface_hint));
++   g_darwin_import_surface_hint = { pointer, size, surface_id, 0u };
++}
++
++extern "C" __attribute__((visibility("default"))) void
++tu_darwin_pop_import_surface_hint(const void *saved_in);
++void
++tu_darwin_pop_import_surface_hint(const void *saved_in)
++{
++   if (saved_in)
++      memcpy(&g_darwin_import_surface_hint, saved_in, sizeof(g_darwin_import_surface_hint));
++   else
++      g_darwin_import_surface_hint = {};
++}
++
+ extern "C" __attribute__((visibility("default"))) bool
+ tu_darwin_bo_associate_surface(uint64_t raw_memory, uint64_t bytes, uint32_t surface_id);
+ bool
+ tu_darwin_bo_associate_surface(uint64_t raw_memory, uint64_t bytes, uint32_t surface_id)
+ {
+    VK_FROM_HANDLE(tu_device_memory, mem, (VkDeviceMemory)(uintptr_t)raw_memory);
+-   if (!tu_darwin_surface_association_supported() || !surface_id || !mem ||
+-       mem->lazy || !mem->vk.host_ptr || mem->size != bytes ||
++   auto note_diag = [&](uint32_t stage, uint32_t kr) {
++      const uint32_t tun =
++         (__atomic_load_n(&dw_tunnel, __ATOMIC_ACQUIRE) ? 1u : 0u) |
++         (((__atomic_load_n(&dw_tunnel_methods, __ATOMIC_ACQUIRE) >> NativeAdrenoMethodBoAssociateSurface) & 1ull) ? 2u : 0u) |
++         ((dw_tunnel_selector & 0xffu) << 8);
++      __atomic_store_n(&assoc_diag_words[1], kr, __ATOMIC_RELAXED);
++      __atomic_store_n(&assoc_diag_words[2], p_atomic_read(&surface_sync_flags), __ATOMIC_RELAXED);
++      __atomic_store_n(&assoc_diag_words[3], tun, __ATOMIC_RELAXED);
++      __atomic_store_n(&assoc_diag_words[4], mem ? (uint32_t)mem->size : 0u, __ATOMIC_RELAXED);
++      __atomic_store_n(&assoc_diag_words[5], (mem && mem->bo) ? (uint32_t)mem->bo->size : 0u, __ATOMIC_RELAXED);
++      __atomic_store_n(&assoc_diag_words[0], stage, __ATOMIC_RELEASE);
++   };
++   if (!tu_darwin_surface_association_supported()) {
++      note_diag(1u, 0u);
++      return false;
++   }
++   if (!surface_id || !mem || mem->lazy || !mem->vk.host_ptr ||
+        mem->vk.import_handle_type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
+-       !mem->bo || mem->bo->size != bytes || !mem->bo->darwin_handle ||
+-       vk_device_is_lost_no_report(mem->vk.base.device))
++       !mem->bo || !mem->bo->darwin_handle ||
++       vk_device_is_lost_no_report(mem->vk.base.device)) {
++      note_diag(2u, 0u);
++      return false;
++   }
++   if (mem->size != bytes) {
++      note_diag(3u, 0u);
++      return false;
++   }
++   if (mem->bo->size != bytes) {
++      note_diag(4u, 0u);
+       return false;
++   }
++   /* Fast path: BoImportSurface already verified and associated surface_id atomically during import. */
++   if (p_atomic_read(&mem->bo->darwin_surface_id) == surface_id) {
++      note_diag(0u, 0u);
++      return true;
++   }
+ 
+    const struct NativeAdrenoAbiBoAssociateSurface req = {
+       .handle = mem->bo->darwin_handle,
+       .surface_id = surface_id,
+       .reserved = 0,
+    };
+-   if (dw_call(NativeAdrenoMethodBoAssociateSurface, &req, sizeof(req),
+-               NULL, 0) != KERN_SUCCESS)
++   const kern_return_t kr = dw_call(NativeAdrenoMethodBoAssociateSurface, &req, sizeof(req),
++                                    NULL, 0);
++   if (kr != KERN_SUCCESS) {
++      note_diag(5u, (uint32_t)kr);
+       return false;
++   }
++   note_diag(0u, 0u);
+    p_atomic_set(&mem->bo->darwin_surface_id, surface_id);
+    return true;
+ }
+@@ -575,6 +745,12 @@ static void
+ dw_close_connection(void)
+ {
+    p_atomic_set(&surface_sync_flags, 0u);
++   __atomic_store_n(&dw_tunnel, false, __ATOMIC_RELEASE);
++   __atomic_store_n(&dw_tunnel_methods, 0ull, __ATOMIC_RELEASE);
++   pthread_mutex_lock(&dw_tunnel_lock);
++   dw_tunnel_ready = false;
++   dw_tunnel_probed = false;
++   pthread_mutex_unlock(&dw_tunnel_lock);
+    __atomic_store_n(&dw.status_page, (const volatile NativeAdrenoAbiStatusPage *)NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&dw.status_synced, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&dw.suspend_synced, 0u, __ATOMIC_RELEASE);
+@@ -1658,9 +1834,30 @@ darwin_bo_init_host(struct tu_device *dev, struct tu_bo **out_bo, void *pointer,
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   NativeAdrenoAbiBoImport import = {.address = (uint64_t)(uintptr_t)pointer, .bytes = size};
++   uint32_t hint_surface_id = 0u;
++   if (g_darwin_import_surface_hint.surface_id != 0u &&
++       g_darwin_import_surface_hint.pointer == pointer &&
++       g_darwin_import_surface_hint.size == size) {
++      hint_surface_id = g_darwin_import_surface_hint.surface_id;
++      g_darwin_import_surface_hint = {};
++   }
+    NativeAdrenoAbiBoAllocReply reply = {};
+-   kern_return_t kr = dw_call(NativeAdrenoMethodBoImport, &import, sizeof(import), &reply, sizeof(reply));
++   kern_return_t kr = KERN_FAILURE;
++   bool surface_imported = false;
++   if (hint_surface_id && (dw.params.flags & TuDarwinParamsSurfaceImport)) {
++      TuDarwinAbiBoImportSurface sreq = {
++         .surface_id = hint_surface_id,
++         .reserved = 0u,
++         .bytes = size,
++      };
++      kr = dw_call(TuDarwinMethodBoImportSurface, &sreq, sizeof(sreq), &reply, sizeof(reply));
++      if (kr == KERN_SUCCESS)
++         surface_imported = true;
++   }
++   if (!surface_imported) {
++      NativeAdrenoAbiBoImport import = {.address = (uint64_t)(uintptr_t)pointer, .bytes = size};
++      kr = dw_call(NativeAdrenoMethodBoImport, &import, sizeof(import), &reply, sizeof(reply));
++   }
+    if (kr != KERN_SUCCESS) {
+       darwin_free_iova(dev, iova, size);
+       return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE, "BoImport failed: 0x%x", kr);
+@@ -1685,6 +1882,8 @@ darwin_bo_init_host(struct tu_device *dev, struct tu_bo **out_bo, void *pointer,
+    };
+    bo->darwin_handle = reply.handle;
+    bo->darwin_token = 0;
++   if (surface_imported)
++      p_atomic_set(&bo->darwin_surface_id, hint_surface_id);
+    bo->map = pointer;
+    bo->never_unmap = true;
+    tu_dump_bo_init(dev, bo);
+@@ -1871,6 +2070,7 @@ struct tu_darwin_queue_submit {
+    struct util_dynarray commands; /* NativeAdrenoAbiSubmitBuffer */
+    struct util_dynarray starts;   /* tu_darwin_cb_start: where a primary command buffer begins */
+    uint32_t surface_access_count;
++   bool surface_access_complete;
+    NativeAdrenoAbiSurfaceAccess surface_accesses[VK_ELDEN_SURFACE_ACCESS_MAX];
+ };
+ 
+@@ -1881,12 +2081,15 @@ tu_darwin_submit_set_surface_accesses(struct tu_device *dev, void *_submit,
+                                      const struct vk_elden_surface_access *accesses,
+                                      uint32_t count)
+ {
+-   if (!darwin_device_uses_native_bo(dev) || !accesses ||
++   auto *submit = static_cast<struct tu_darwin_queue_submit *>(_submit);
++   submit->surface_access_count = 0;
++   submit->surface_access_complete = false;
++   if (!darwin_device_uses_native_bo(dev) || !accesses || !count ||
+        count > ARRAY_SIZE(NativeAdrenoAbiSubmitSurfaceBatch{}.accesses))
+       return;
+ 
+-   auto *submit = static_cast<struct tu_darwin_queue_submit *>(_submit);
+    uint32_t accepted = 0;
++   bool dropped = false;
+    for (uint32_t i = 0; i < count; i++) {
+       const struct vk_elden_surface_access &entry = accesses[i];
+       if (!entry.memory || !entry.bytes || entry.reserved ||
+@@ -1898,8 +2101,10 @@ tu_darwin_submit_set_surface_accesses(struct tu_device *dev, void *_submit,
+          return;
+       struct tu_bo *bo = mem->bo;
+       if (!p_atomic_read(&bo->darwin_surface_id) || !bo->darwin_handle ||
+-          entry.offset > bo->size || entry.bytes > bo->size - entry.offset)
++          entry.offset > bo->size || entry.bytes > bo->size - entry.offset) {
++         dropped = true;
+          continue;
++      }
+       submit->surface_accesses[accepted++] = {
+          .handle = bo->darwin_handle,
+          .offset = entry.offset,
+@@ -1909,6 +2114,7 @@ tu_darwin_submit_set_surface_accesses(struct tu_device *dev, void *_submit,
+       };
+    }
+    submit->surface_access_count = accepted;
++   submit->surface_access_complete = (accepted > 0 && !dropped);
+ }
+ 
+ /* Submissions that took more than one kernel submission: [0] such submissions, [1] cuts made where a command buffer begins, [2] cuts
+@@ -2457,8 +2663,11 @@ darwin_submit_chunk(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *e
+                     unsigned count, const NativeAdrenoAbiSyncPoint *ksigs, uint32_t ksig_count,
+                     uint32_t ksig_flags, uint32_t *fence, struct tu_darwin_submit_rec *rec,
+                     const NativeAdrenoAbiSurfaceAccess *surfaces = nullptr,
+-                    uint32_t surface_count = 0, uint32_t wait_fence = 0)
++                    uint32_t surface_count = 0, uint32_t wait_fence = 0,
++                    bool *out_surface_synced = nullptr)
+ {
++   if (out_surface_synced)
++      *out_surface_synced = false;
+    struct tu_device *dev = queue->device;
+    NativeAdrenoAbiSubmitSurfaceBatch request = {};
+    request.access_count = surface_count;
+@@ -2499,6 +2708,8 @@ darwin_submit_chunk(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *e
+       rec->call_us += (uint32_t)MIN2((tu_trace_clock_ns() - began) / 1000, 0xffffffffull - rec->call_us);
+       if (kr == KERN_SUCCESS) {
+          *fence = (uint32_t)reply.fence;
++         if (out_surface_synced)
++            *out_surface_synced = (request.access_count > 0);
+          return VK_SUCCESS;
+       }
+       if (kr == kIOReturnBadArgument && sync_req.submit.wait_fence != 0) {
+@@ -2694,16 +2905,19 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
+          const uint32_t surface_count =
+             tu_darwin_surface_sync_enabled() ? submit->surface_access_count : 0u;
+          uint32_t chunk_fence = 0;
++         bool chunk_surface_synced = false;
+          const uint32_t chunk_wait_fence = (at == 0 && dep_fence && !dw_fence_passed_fast(dep_fence)) ? dep_fence : 0u;
+          VkResult result = darwin_submit_chunk(queue, all + at, count,
+                                                batch_ksigs ? ksigs : NULL, batch_ksigs, 0,
+                                                &chunk_fence, &rec,
+                                                surface_count ? submit->surface_accesses : nullptr,
+-                                               surface_count, chunk_wait_fence);
++                                               surface_count, chunk_wait_fence,
++                                               &chunk_surface_synced);
+          if (result != VK_SUCCESS)
+             return result;
++         const bool full_surface_synced = chunk_surface_synced && submit->surface_access_complete;
+          for (uint32_t k = 0; k < batch_ksigs; ++k)
+-            ktimeline_note_promised(ksig_objs[k], ksigs[k].value, chunk_fence);
++            ktimeline_note_promised(ksig_objs[k], ksigs[k].value, chunk_fence, full_surface_synced);
+          ksig_emitted += batch_ksigs;
+          rec.chunks++;
+          pthread_mutex_lock(&dw.lock);

@@ -71,13 +71,29 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     annibale_=adreno830_annibale();hot_=false;stopped_=false;
     gThermalLoop=!annibale_;
     gMinBus=1;
+    light120Enabled_=true;
+    __atomic_store_n(&light120State_.streak,uint8_t(0u),__ATOMIC_RELAXED);
+    light120State_.allowed=false;
+    __atomic_store_n(&light120Allowed_,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&light120UntilNs_,0ull,__ATOMIC_RELEASE);
+    __atomic_store_n(&light120RenderEmaUs_,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&light120HiGapUs_,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&light120Backlog_,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&light120SampleNs_,0ull,__ATOMIC_RELEASE);
+    __atomic_store_n(&light120EligibleWin_,0u,__ATOMIC_RELAXED);
+    __atomic_store_n(&light120Exits_,0u,__ATOMIC_RELAXED);
+    __atomic_store_n(&light120RejBusy_,0u,__ATOMIC_RELAXED);
+    __atomic_store_n(&light120RejStale_,0u,__ATOMIC_RELAXED);
+    __atomic_store_n(&light120RejInter_,0u,__ATOMIC_RELAXED);
+    __atomic_store_n(&light120RejBacklog_,0u,__ATOMIC_RELAXED);
 #if defined(KERNEL)
     /* gputherm=1 selects the closed-loop stepped thermalLoop (95 C target, 1-OPP step-down to 525 MHz, 105/100 C emergency -> 389 MHz)
      * while keeping annibale's proven GMU/HFI/SMMU vote encoding. Otherwise annibale's hold defaults to 90/80 C (overridable via gpuhot=60..100). */
     {
-        unsigned loopMode=0, xFlags=0;
+        unsigned loopMode=0, xFlags=0, l120=1;
         if(PE_parse_boot_argn("a830x",&xFlags,sizeof(xFlags)) && (xFlags&512u))gThermalLoop=true;
         if(PE_parse_boot_argn("gputherm",&loopMode,sizeof(loopMode)))gThermalLoop=(loopMode==1);
+        if(PE_parse_boot_argn("light120",&l120,sizeof(l120)))light120Enabled_=(l120!=0u);
         unsigned hot=90;
         if(PE_parse_boot_argn("gpuhot",&hot,sizeof(hot)) && hot>=60 && hot<=100) {
             config_.annibaleHotDeci=int32_t(hot)*10;config_.annibaleCoolDeci=int32_t(hot)*10-100;
@@ -133,8 +149,14 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     __atomic_store_n(&published_,0u,__ATOMIC_RELEASE);
     policy_=level_;
     haveSample_=false;down_=saturated_=0;raisedLast_=false;idle_=false;
-    wakeUntil_=touchUntil_=touchStart_=lastTouchNs_=lateUntil_=heavyUntil_=retryAt_=0;lateLevel_=0;lastBusyPermille_=0;
+    wakeUntil_=touchUntil_=touchStart_=lastTouchNs_=lateUntil_=heavyUntil_=retryAt_=0;lateLevel_=0;
+    __atomic_store_n(&lastBusyPermille_,0u,__ATOMIC_RELAXED);
     __atomic_store_n(&heavyFlag_,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&touchActiveNs_,0ull,__ATOMIC_RELEASE);
+    __atomic_store_n(&touchUntilAtomic_,0ull,__ATOMIC_RELEASE);
+    __atomic_store_n(&touchProtectUntil_,0ull,__ATOMIC_RELEASE);
+    __atomic_store_n(&touchActiveSeen_,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&touchBurstEvents_,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&orientUntilNs_,0ull,__ATOMIC_RELEASE);
     __atomic_store_n(&gestureUntilNs_,0ull,__ATOMIC_RELEASE);
     __atomic_store_n(&gestureKhz_,0u,__ATOMIC_RELEASE);
@@ -304,6 +326,8 @@ void A830Dcvs::noteHeavySubmit()
 
 void A830Dcvs::noteTouchWake()
 {
+    __atomic_store_n(&light120Allowed_,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&light120UntilNs_,0ull,__ATOMIC_RELEASE);
     __atomic_fetch_add(&touchHook_,1u,__ATOMIC_RELAXED);
     if(env_.nowNs)__atomic_store_n(&touchActiveNs_,env_.nowNs(env_.context),__ATOMIC_RELEASE);
     if(!initialized_ || !config_.governor || !env_.wake)return;
@@ -326,6 +350,8 @@ void A830Dcvs::noteGestureBoost(uint32_t kind,uint32_t holdMs)
 {
     if(!initialized_ || !env_.nowNs)return;
     if(power_ && power_->config().screenSlumber!=A830SlumberOff && power_->screenOff())return;
+    __atomic_store_n(&light120Allowed_,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&light120UntilNs_,0ull,__ATOMIC_RELEASE);
     const uint64_t now=env_.nowNs(env_.context);
     uint32_t defaultHold=config_.touchHoldMs?config_.touchHoldMs:260u;
     uint32_t targetKhz=config_.touchBoostKhz?config_.touchBoostKhz:525000u;
@@ -408,6 +434,8 @@ void A830Dcvs::noteVsync()
 
 void A830Dcvs::noteLateFrame(uint32_t lateUs)
 {
+    __atomic_store_n(&light120Allowed_,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&light120UntilNs_,0ull,__ATOMIC_RELEASE);
     __atomic_fetch_add(&late_,1u,__ATOMIC_RELAXED);
     uint32_t prev=__atomic_load_n(&lateMaxUs_,__ATOMIC_RELAXED);
     while(lateUs>prev && !__atomic_compare_exchange_n(&lateMaxUs_,&prev,lateUs,true,__ATOMIC_RELEASE,__ATOMIC_RELAXED)){}
@@ -487,6 +515,10 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         haveSample_=false;
         account(now);
         policy_=floor_;down_=saturated_=0;raisedLast_=false;
+        __atomic_store_n(&light120State_.streak,uint8_t(0u),__ATOMIC_RELAXED);
+        light120State_.allowed=false;
+        __atomic_store_n(&light120Allowed_,0u,__ATOMIC_RELEASE);
+        __atomic_store_n(&light120UntilNs_,0ull,__ATOMIC_RELEASE);
         publishThermal(false);   /* no sensor read while asleep: the CPU governor sees no GPU limit */
         __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
         const uint8_t level=wanted(now);
@@ -523,6 +555,8 @@ void A830Dcvs::sampleTouch(uint64_t now)
     touchHookSeen_=hooks;
     /* The screen rule: touches on the dark display neither boost nor pre-wake (A830PowerState::noteTouch ignores them too). */
     if(power_->config().screenSlumber!=A830SlumberOff && power_->screenOff())return;
+    __atomic_store_n(&light120Allowed_,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&light120UntilNs_,0ull,__ATOMIC_RELEASE);
     ++stats_.touches;
     if(now>=touchUntil_) {
         ++stats_.touchBoosts;
@@ -579,6 +613,8 @@ void A830Dcvs::noteOrientChange()
 {
     if(!initialized_ || !env_.nowNs)return;
     if(power_ && power_->screenOff())return;
+    __atomic_store_n(&light120Allowed_,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&light120UntilNs_,0ull,__ATOMIC_RELEASE);
     const uint64_t now=env_.nowNs(env_.context);
     __atomic_store_n(&orientUntilNs_,now+ms(2500),__ATOMIC_RELEASE);
     /* Pre-boost GPU on physical rotation before Frame 1 submits so cold gyro wakes never run at 389 MHz. */
@@ -593,6 +629,75 @@ bool A830Dcvs::orientActiveNow() const
     if(!initialized_ || !env_.nowNs)return false;
     const uint64_t until=__atomic_load_n(&orientUntilNs_,__ATOMIC_ACQUIRE);
     return until && env_.nowNs(env_.context)<until;
+}
+
+A830Dcvs::Light120State A830Dcvs::nextLight120State(Light120State prev,const Light120Sample &sample)
+{
+    if(!sample.valid || sample.backlog || sample.interactiveOrLate)return {0u,false};
+    if(prev.allowed) {
+        const bool keep=(sample.busyPermille<680u &&
+                         sample.renderHwEmaUs>0u && sample.renderHwEmaUs<3500u &&
+                         sample.hiGapUs>=6000u && sample.hiGapUs<=12500u);
+        return keep?Light120State{8u,true}:Light120State{0u,false};
+    }
+    const bool qualify=(sample.busyPermille<=450u &&
+                        sample.renderHwEmaUs>0u && sample.renderHwEmaUs<=2500u &&
+                        sample.hiGapUs>=6500u && sample.hiGapUs<=10500u);
+    if(!qualify)return {0u,false};
+    const uint8_t streak=prev.streak<8u?uint8_t(prev.streak+1u):8u;
+    return {streak,streak>=8u};
+}
+
+void A830Dcvs::noteRenderHw(uint32_t renderHwEmaUs,uint32_t hiGapUs,bool backlog)
+{
+    if(!initialized_ || !env_.nowNs)return;
+    if(backlog) {
+        __atomic_store_n(&light120Backlog_,1u,__ATOMIC_RELEASE);
+        __atomic_store_n(&light120Allowed_,0u,__ATOMIC_RELEASE);
+        __atomic_store_n(&light120UntilNs_,0ull,__ATOMIC_RELEASE);
+        return;
+    }
+    const uint64_t now=env_.nowNs(env_.context);
+    __atomic_store_n(&light120RenderEmaUs_,renderHwEmaUs,__ATOMIC_RELEASE);
+    __atomic_store_n(&light120HiGapUs_,hiGapUs,__ATOMIC_RELEASE);
+    __atomic_store_n(&light120SampleNs_,now,__ATOMIC_RELEASE);
+    if(renderHwEmaUs>=3500u) {
+        __atomic_store_n(&light120Allowed_,0u,__ATOMIC_RELEASE);
+        __atomic_store_n(&light120UntilNs_,0ull,__ATOMIC_RELEASE);
+    }
+}
+
+bool A830Dcvs::light120Allowed() const
+{
+    if(!initialized_ || !config_.governor || !light120Enabled_ || !env_.nowNs)return false;
+    if(!__atomic_load_n(&light120Allowed_,__ATOMIC_ACQUIRE))return false;
+    const uint64_t now=env_.nowNs(env_.context);
+    const uint64_t until=__atomic_load_n(&light120UntilNs_,__ATOMIC_ACQUIRE);
+    if(!until || now>=until)return false;
+    const uint64_t touchProt=__atomic_load_n(&touchProtectUntil_,__ATOMIC_ACQUIRE);
+    if(touchProt && now<touchProt)return false;
+    const uint64_t gest=__atomic_load_n(&gestureUntilNs_,__ATOMIC_ACQUIRE);
+    if(gest && now<gest)return false;
+    const uint64_t orient=__atomic_load_n(&orientUntilNs_,__ATOMIC_ACQUIRE);
+    if(orient && now<orient)return false;
+    return true;
+}
+
+void A830Dcvs::light120Report(uint32_t out[12]) const
+{
+    if(!out)return;
+    out[0]=light120Enabled_?1u:0u;
+    out[1]=__atomic_load_n(&light120Allowed_,__ATOMIC_ACQUIRE);
+    out[2]=__atomic_load_n(&light120State_.streak,__ATOMIC_RELAXED);
+    out[3]=__atomic_load_n(&light120EligibleWin_,__ATOMIC_RELAXED);
+    out[4]=__atomic_load_n(&light120Exits_,__ATOMIC_RELAXED);
+    out[5]=__atomic_load_n(&lastBusyPermille_,__ATOMIC_RELAXED);
+    out[6]=__atomic_load_n(&light120RenderEmaUs_,__ATOMIC_ACQUIRE);
+    out[7]=__atomic_load_n(&light120HiGapUs_,__ATOMIC_ACQUIRE);
+    out[8]=__atomic_load_n(&light120RejBusy_,__ATOMIC_RELAXED);
+    out[9]=__atomic_load_n(&light120RejStale_,__ATOMIC_RELAXED);
+    out[10]=__atomic_load_n(&light120RejInter_,__ATOMIC_RELAXED);
+    out[11]=__atomic_load_n(&light120RejBacklog_,__ATOMIC_RELAXED);
 }
 
 bool A830Dcvs::readBusy(uint64_t *ticks)
@@ -631,13 +736,14 @@ void A830Dcvs::window(uint64_t now)
     const uint32_t busy=uint32_t(busyNs*1000/span);
     lastTicks_=ticks;lastSample_=lastWindow_=now;windowVsyncs_=vsyncs;
     statusBusyNs_+=busyNs;statusNs_+=span;
-    lastBusyPermille_=busy;
+    __atomic_store_n(&lastBusyPermille_,busy,__ATOMIC_RELAXED);
     ++stats_.windows;
     account(now);
     sampleThermal(now);
     /* Late frame: use lateMaxUs_ severity (v31) so a missed 120 Hz frame (>=8ms) jumps straight to touchBoost/high OPP. */
     const uint32_t late=__atomic_load_n(&late_,__ATOMIC_RELAXED);
-    if(late!=seenLate_) {
+    const bool sawLate=(late!=seenLate_);
+    if(sawLate) {
         stats_.lateFrames+=late-seenLate_;
         seenLate_=late;
         const uint32_t lateUs=__atomic_exchange_n(&lateMaxUs_,0u,__ATOMIC_ACQ_REL);
@@ -672,6 +778,46 @@ void A830Dcvs::window(uint64_t now)
             const uint64_t nextProt=ext<protCap?ext:protCap;
             const uint64_t curProt=__atomic_load_n(&touchProtectUntil_,__ATOMIC_ACQUIRE);
             if(nextProt>curProt)__atomic_store_n(&touchProtectUntil_,nextProt,__ATOMIC_RELEASE);
+        }
+    }
+    if(config_.governor && light120Enabled_) {
+        const bool backlog=__atomic_exchange_n(&light120Backlog_,0u,__ATOMIC_ACQ_REL)!=0u;
+        const uint64_t sampleNs=__atomic_load_n(&light120SampleNs_,__ATOMIC_ACQUIRE);
+        const bool freshSample=sampleNs && now>=sampleNs && (now-sampleNs)<=ms(100);
+        const uint64_t touchProt=__atomic_load_n(&touchProtectUntil_,__ATOMIC_ACQUIRE);
+        const uint64_t gestUntil=__atomic_load_n(&gestureUntilNs_,__ATOMIC_ACQUIRE);
+        const uint64_t orientUntil=__atomic_load_n(&orientUntilNs_,__ATOMIC_ACQUIRE);
+        const bool interactiveOrLate=sawLate || (now<touchUntil_) || (now<lateUntil_) ||
+                                     (touchProt && now<touchProt) ||
+                                     (gestUntil && now<gestUntil) ||
+                                     (orientUntil && now<orientUntil);
+        const Light120Sample sample{
+            freshSample && (submitted || power_->inFlight()),
+            busy,
+            __atomic_load_n(&light120RenderEmaUs_,__ATOMIC_ACQUIRE),
+            __atomic_load_n(&light120HiGapUs_,__ATOMIC_ACQUIRE),
+            backlog,
+            interactiveOrLate
+        };
+        const bool wasAllowed=light120State_.allowed;
+        const Light120State nextL120=nextLight120State(light120State_,sample);
+        __atomic_store_n(&light120State_.streak,nextL120.streak,__ATOMIC_RELAXED);
+        light120State_.allowed=nextL120.allowed;
+        if(nextL120.allowed) {
+            __atomic_store_n(&light120EligibleWin_,light120EligibleWin_+1u,__ATOMIC_RELAXED);
+            __atomic_store_n(&light120UntilNs_,now+ms(120),__ATOMIC_RELEASE);
+            __atomic_store_n(&light120Allowed_,1u,__ATOMIC_RELEASE);
+        } else {
+            if(wasAllowed)__atomic_store_n(&light120Exits_,light120Exits_+1u,__ATOMIC_RELAXED);
+            if(sample.backlog)__atomic_store_n(&light120RejBacklog_,light120RejBacklog_+1u,__ATOMIC_RELAXED);
+            else if(sample.interactiveOrLate)__atomic_store_n(&light120RejInter_,light120RejInter_+1u,__ATOMIC_RELAXED);
+            else if(!sample.valid || !sample.renderHwEmaUs || sample.renderHwEmaUs>(wasAllowed?3499u:2500u) ||
+                    sample.hiGapUs<(wasAllowed?6000u:6500u) || sample.hiGapUs>(wasAllowed?12500u:10500u))
+                __atomic_store_n(&light120RejStale_,light120RejStale_+1u,__ATOMIC_RELAXED);
+            else if(sample.busyPermille>(wasAllowed?679u:450u))
+                __atomic_store_n(&light120RejBusy_,light120RejBusy_+1u,__ATOMIC_RELAXED);
+            __atomic_store_n(&light120Allowed_,0u,__ATOMIC_RELEASE);
+            __atomic_store_n(&light120UntilNs_,0ull,__ATOMIC_RELEASE);
         }
     }
     policy_=decide(now,busy,submitted || power_->inFlight());
@@ -1077,6 +1223,24 @@ extern "C" uint32_t adreno830_dcvs_orient_active(void)
 {
     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))return dcvs->orientActiveNow()?1u:0u;
     return 0u;
+}
+
+extern "C" void adreno830_dcvs_note_render_hw(uint32_t render_hw_ema_us,uint32_t hi_gap_us,uint32_t backlog)
+{
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteRenderHw(render_hw_ema_us,hi_gap_us,backlog!=0u);
+}
+
+extern "C" uint32_t adreno830_dcvs_light120_allowed(void)
+{
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))return dcvs->light120Allowed()?1u:0u;
+    return 0u;
+}
+
+extern "C" void adreno830_dcvs_light120_report(uint32_t out[12])
+{
+    if(!out)return;
+    for(unsigned i=0;i<12;++i)out[i]=0u;
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->light120Report(out);
 }
 
 extern "C" void adreno830_dcvs_park(void)

@@ -183,6 +183,22 @@ public:
     void setAcd(bool running);          /* ACD came up or went away (ceiling) */
 
     /* Pure helpers (tested directly). */
+    struct Light120Sample {
+        bool valid;
+        uint32_t busyPermille;
+        uint32_t renderHwEmaUs;
+        uint32_t hiGapUs;
+        bool backlog;
+        bool interactiveOrLate;
+    };
+    struct Light120State {
+        uint8_t streak;
+        bool allowed;
+    };
+    static Light120State nextLight120State(Light120State prev,const Light120Sample &sample);
+    void noteRenderHw(uint32_t renderHwEmaUs,uint32_t hiGapUs,bool backlog);
+    bool light120Allowed() const;
+    void light120Report(uint32_t out[12]) const;
     uint8_t levelAtLeast(uint32_t khz) const;   /* lowest level >= khz, the top when none */
     uint8_t levelAtMost(uint32_t khz) const;    /* highest level <= khz, 1 when none */
     uint32_t khz(uint8_t level) const {return level>=1 && level<=table_.count?table_.levels[level-1].khz:0;}
@@ -267,6 +283,17 @@ private:
     uint32_t underrunStreak_=0;
     uint64_t underrunAt_=0;
     bool busMax_=false,floorRaised_=false;
+    /* P5 light-120Hz steady OPP step-down (R42, boot-arg light120=0 to disable). */
+    bool light120Enabled_=true;
+    Light120State light120State_{};
+    volatile uint32_t light120Allowed_=0;
+    volatile uint64_t light120UntilNs_=0;
+    volatile uint32_t light120RenderEmaUs_=0;
+    volatile uint32_t light120HiGapUs_=0;
+    volatile uint32_t light120Backlog_=0;
+    volatile uint64_t light120SampleNs_=0;
+    uint32_t light120EligibleWin_=0,light120Exits_=0;
+    uint32_t light120RejBusy_=0,light120RejStale_=0,light120RejInter_=0,light120RejBacklog_=0;
 };
 
 extern "C" {
@@ -277,6 +304,8 @@ void adreno830_dcvs_late_frame(uint32_t late_us);  /* a swap that missed its tar
 void adreno830_dcvs_underruns(uint32_t total);     /* cumulative MDP INTF1 underruns (INTR_STATUS bit 26) */
 /* The submit path (NativeAdrenoUserClient/Submit): one call per submission, lock-free. */
 void adreno830_dcvs_submit(void);
+void adreno830_dcvs_note_render_hw(uint32_t render_hw_ema_us,uint32_t hi_gap_us,uint32_t backlog);
+uint32_t adreno830_dcvs_light120_allowed(void);
 void adreno830_dcvs_touch(void);
 enum : uint32_t {
     A830GestureTap   = 0u,

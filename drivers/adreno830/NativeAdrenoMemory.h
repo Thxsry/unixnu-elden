@@ -6,6 +6,7 @@
 #include <stdint.h>
 class IOBufferMemoryDescriptor;
 class IOMemoryDescriptor;
+class OSObject;
 struct NativeAdrenoPhysicalSpan {uint64_t offset,physical,bytes;};
 struct NativeAdrenoCpuState {
     uint64_t tcr,ttbr0,ttbr1,sctlr;
@@ -65,6 +66,7 @@ IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *,size
 class NativeAdrenoMemory final {
     IOBufferMemoryDescriptor *descriptor_=nullptr;
     IOMemoryDescriptor *imported_=nullptr;
+    OSObject *surface_owner_=nullptr; /* retained IOSurface owning imported_ (no useCount pin) */
     bool read_only_=false,device_=false,live_import_=false;
     void *mapping_=nullptr;
     NativeAdrenoPhysicalSpan *spans_=nullptr;
@@ -73,7 +75,9 @@ class NativeAdrenoMemory final {
     bool prepared_=false,quarantined_=false,write_combined_=false,pooled_=false;
     bool unzeroed_=false;   /* from the pool, still holding what its last owner left: no device reference until finishPooled succeeded */
     bool system_=false,owned_=false;
+    uint8_t prepared_dir_=0;   /* IODirection used for surface prepare()/complete() */
     size_t pool_offset_=0;
+    void *quarantine_node_=nullptr;   /* pre-reserved QuarantineNode so quarantineAbandoned() never allocates on failure */
     IOReturn maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation);
     IOReturn takePooled(size_t bytes,uint64_t limit);
 public:
@@ -150,6 +154,20 @@ public:
      * There is no kernel mapping: the owner keeps its CPU mapping and does its own cache maintenance around GPU use, so
      * publishForDevice/acquireDeviceWrites have nothing to do for this object. Spans and PA bounds are checked as for allocate. */
     IOReturn importTask(void *task,uint64_t address,size_t bytes,unsigned output_bits,size_t byte_budget);
+    /* Direct verified-IOSurface import: verifies thread-safe descriptor contract & access direction
+     * (preserving read-only semantics), prepares once under striped leaf serialization, walks physical
+     * spans once, and takes ownership of caller's retained OSObject* surface_owner (released after
+     * complete() in release()). On error where rollback complete() succeeded, surface_owner is NOT
+     * owned (caller releases it). If rollback complete() failed, quarantined() becomes true and this
+     * object owns surface_owner so caller must hand it to quarantineAbandoned(). */
+    IOReturn importSurface(OSObject *surface_owner,IOMemoryDescriptor *desc,size_t bytes,unsigned output_bits);
+    /* Transfers a quarantined/unreleasable stack-local backing onto a permanent kernel-lifetime
+     * quarantine list using its pre-reserved exclusive holder (never allocates on failure path).
+     * Returns true iff published onto the quarantine list and src was cleared. */
+    static bool quarantineAbandoned(NativeAdrenoMemory &src);
+    static uint32_t quarantinedCount();
+    static bool quarantinedContains(const OSObject *owner,const IOMemoryDescriptor *desc);
+    const void *quarantineHolder() const {return quarantine_node_;}
     /* M9 (ARCHITECTURE 4.14.1, IMPLEMENTATION_PLAN M9): the scanout buffer of the display hand-off as a BO, from the physical
      * segments of the presenter's IODeviceMemory at [offset, offset + bytes) (page aligned). Device memory is not wired and has no
      * kernel mapping here; the descriptor is not retained (the presenter's scanout memory lives for the boot) and must outlive the

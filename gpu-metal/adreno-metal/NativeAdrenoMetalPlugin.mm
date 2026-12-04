@@ -9,6 +9,8 @@
 // own GPU plugin.
 #import <Foundation/Foundation.h>
 #include <string>
+#include <atomic>
+#include <ctype.h>
 #include <sys/stat.h>
 #include <dirent.h>
 #include <sys/mount.h>
@@ -32,6 +34,7 @@
 #include "NativeTurnipSwapTest.h"
 #include "NativeGpuTrace.h"
 #include "NativeMetalBridgePhase.h"
+extern "C" void nmb_set_encoder_times_hook(void (*hook)(const char *));
 #include "CacheExport.h"
 #if !TARGET_OS_OSX
 #include "PrimeShaders.h"
@@ -178,8 +181,8 @@ static uint32_t chosenU32(const char *name) {
 static bool gTablePerfFirst;
 static void framesFirst(char *table, size_t size) {
     // In this order, each prefix's rows in the table's own order; the kernel keeps the first 64 rows, so the least needed go last.
-    static const char *const kFirst[] = {"SCV", "FG", "PT", "BK ", "PS ", "RM ", "ML ", "TH", "P0", "P1", "SR", "W ", "Wt ", "S c", "SA ", "G ", "H ", "J ", "K ", "Kb ",
-                                         "T ", "VP ", "V ", "SD", "SC", "PR", "CM ", "FL ", "N ", "L ", "Lb ", "Lr ", "Lrb "};
+    static const char *const kFirst[] = {"SCV", "CMa ", "CMb ", "FG", "PT", "CT", "L ", "Lb ", "Lr ", "Lrb ", "Lrc ", "Lrd ", "BK ", "PS ", "RM ", "ML ", "TH", "P0", "P1", "SR", "W ", "Wt ", "S c", "SA ", "G ", "H ", "J ", "K ", "Kb ",
+                                         "T ", "VP ", "V ", "SD", "SC", "PR", "FL ", "N "};
     constexpr size_t kGroups = sizeof kFirst / sizeof kFirst[0];
     std::string groups[kGroups + 1];
     for (const char *line = table; *line;) {
@@ -801,6 +804,11 @@ static id deviceForPort(unsigned port) {
         // The runtime's creation log reports each VkPipeline making's time to the device's sink, which the telemetry's V row sums
         // (diag=1).
         unsetenv("METAL2VULKAN_LOG_PIPELINES");
+        const bool encTraceOn = chosenU32("elden-enc-trace") != 0;
+        if (encTraceOn) {
+            setenv("METAL2VULKAN_ENCODER_TIMES", "1", 1);
+            setenv("NATIVE_METAL_ENC_TRACE", "1", 1);
+        }
         CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
         CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
         char candidates[7][512] = {};
@@ -882,7 +890,7 @@ static id deviceForPort(unsigned port) {
             return nil;
         }
         gpu->mark(0x6802);
-        if (getenv("NATIVE_METAL_ROT_DIAG") != nullptr) {
+        if (getenv("NATIVE_METAL_ROT_DIAG") != nullptr || encTraceOn) {
             static Gpu *gRsLineGpu = nullptr;
             gRsLineGpu = gpu;
             native_bridge_metal_kernel_line_hook = [](const char *line) {
@@ -891,6 +899,30 @@ static id deviceForPort(unsigned port) {
                 snprintf(text, sizeof text, "%.62s\n", line);
                 streamText(*gRsLineGpu, text);
             };
+            if (encTraceOn) {
+                nmb_set_encoder_times_hook([](const char *msg) {
+                    if (!gRsLineGpu || !msg) return;
+                    // Filter to slow CBs (>= 5.0 ms GPU span) and cap emitted CBs to keep serial overhead bounded.
+                    const char *p = strstr(msg, " ms");
+                    double msVal = 0.0;
+                    if (p) {
+                        const char *q = p;
+                        while (q > msg && (isdigit((unsigned char)q[-1]) || q[-1] == '.')) --q;
+                        msVal = strtod(q, nullptr);
+                    }
+                    if (msVal < 5.0) return;
+                    static std::atomic<uint32_t> gEncLines{0};
+                    const uint32_t seq = gEncLines.fetch_add(1, std::memory_order_relaxed);
+                    if (seq >= 64u) return;
+                    const size_t len = strlen(msg);
+                    unsigned part = 0;
+                    for (size_t off = 0; off < len && part < 12; off += 50, ++part) {
+                        char chunk[64];
+                        snprintf(chunk, sizeof chunk, "et#%u.%u %.50s\n", seq, part, msg + off);
+                        streamText(*gRsLineGpu, chunk);
+                    }
+                });
+            }
         }
         // The display hand-off client on its own thread: it only serves, not the discovery.
         pthread_t scanout;

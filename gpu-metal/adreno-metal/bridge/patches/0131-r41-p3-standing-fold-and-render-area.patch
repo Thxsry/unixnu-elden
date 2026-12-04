@@ -1,0 +1,232 @@
+--- a/crates/metal2vulkan-runtime/src/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/shadow.rs
+@@ -1069,6 +1069,16 @@
+             self.target(),
+             Some(ShadowTarget::Rotated { turn, .. }) if turn.cuts()
+         )
++    }
++
++    /// Whether this shadow is an externally-guarded direct rotated scanout target whose first
++    /// copy-in relies on standing across command buffers (`submit.rs`'s `stands`).
++    pub(super) fn is_guarded_direct_rotated(&self) -> bool {
++        self.standing.externally_guarded()
++            && matches!(
++                self.target(),
++                Some(ShadowTarget::Rotated { turn, .. }) if turn.is_direct()
++            )
+     }
+ 
+     /// Whether a command that writes every texel of the boxes `covered` writes every texel the
+@@ -4145,6 +4155,16 @@
+     /// framebuffers whose external writers are checked via IOSurface seed at submit).
+     pub(super) fn clear_unguarded(&mut self) {
+         self.drop_where(|carried| !carried.copies.standing.externally_guarded());
++    }
++
++    /// Whether `copies` is already carried whole with no stale rectangle, so the next encoder
++    /// opening in this command buffer will reuse its image without recording a `GatedCopyIn`.
++    pub(super) fn carries_whole(&self, copies: &ShadowCopies) -> bool {
++        self.entries.iter().any(|carried| {
++            carried.copies.shadow_key == copies.shadow_key
++                && carried.held.is_none()
++                && carried.stale.is_none()
++        })
+     }
+ 
+     /// Carry no further the images of `copies` (`texture/faces.rs`: a texture's turn to its other
+--- a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+@@ -2463,6 +2463,14 @@
+     /// (`shadow::ShadowSync::ended`).
+     pub(super) fn shadows_carried(&mut self, carry: ShadowCarry) {
+         self.shadow_carry = Some(carry);
++    }
++
++    /// Whether `copies` is already carried whole (no stale rect) by an earlier encoder in this
++    /// command buffer. Externally guarded shadows survive batch splits (`clear_unguarded`).
++    pub(super) fn carries_whole_shadow(&self, copies: &crate::shadow::ShadowCopies) -> bool {
++        self.shadow_carry
++            .as_ref()
++            .is_some_and(|carry| carry.carries_whole(copies))
+     }
+ 
+     /// Where an encoder ending now ends among its encoders and batches (`pass_runs.rs`).
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -3172,6 +3172,15 @@
+             let unstood = match copy.left_to_standing() {
+                 false => Some(Unskipped::Unstanding),
+                 true if self.uses.written(&uses) => Some(Unskipped::AfterEncoderWrites),
++                true if copy.copies.is_guarded_direct_rotated()
++                    && copy
++                        .copies
++                        .standing_keys()
++                        .into_iter()
++                        .any(|key| self.uses.written_ranges(key).next().is_some()) =>
++                {
++                    Some(Unskipped::AfterEncoderWrites)
++                }
+                 true if self.ended_encoders_wrote(copy) => Some(Unskipped::CommandBuffer),
+                 true => None,
+             };
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2393,13 +2393,25 @@
+         // into one single primary VkCommandBuffer and one kernel submission.
+         let split_heavy_client_pass = !crate::memory::is_render_server()
+             && (layout.extent[0] as u64).saturating_mul(layout.extent[1] as u64) >= 4_000_000;
++        // A render pass that loads a caller-guarded direct rotated scanout shadow not yet carried
++        // in this command buffer will emit a standing-gated `Deferred::GatedCopyIn`. Do not fold
++        // it into an earlier encoder's primary VkCommandBuffer: `join_leader` would otherwise copy
++        // the gated copy's own shadow write into the earlier leader's summary, making submit-time
++        // `stands()` (`recorded[..encoder].writes_any`) self-reject every time. Later passes on
++        // the same shadow already carry it whole and still fold cleanly.
++        let guarded_rotated_first_load = layout.colors.iter().flatten().any(|color| {
++            color.load == LoadAction::Load
++                && color.target.texture.shadow().is_some_and(|copies| {
++                    copies.is_guarded_direct_rotated() && !self.state().carries_whole_shadow(copies)
++                })
++        });
+         let joining = ((log.is_some() || device.shared().rebinds.is_refused())
+             && rate_map.is_none()
+             && groups == 1
+             && !held_attachment)
+             .then_some(super::encoder_fold::Joining::Render {
+-                joins: !inline && !split_heavy_client_pass,
+-                continues: inline,
++                joins: !inline && !split_heavy_client_pass && !guarded_rotated_first_load,
++                continues: inline && !guarded_rotated_first_load,
+             });
+         // A refusal past here leaves the secondary command buffer unused, freed with the pool. The
+         // core is made in a box of the device's spares (`EncoderCore::open_placed`).
+@@ -6442,10 +6454,97 @@
+             }
+         }
+         let [width, height] = layout.extent;
+-        let render_area = vk::Rect2D {
++        let full_area = vk::Rect2D {
+             offset: vk::Offset2D { x: 0, y: 0 },
+             extent: vk::Extent2D { width, height },
+         };
++        let render_area = if width == 3040 && height == 1904 {
++            use std::sync::atomic::Ordering::Relaxed;
++            PTA_CROP_STATS[0].fetch_add(1, Relaxed);
++            let mut rej = 0u64;
++            let safe_color = |c: &render_pass::ColorTarget| {
++                c.resolve.is_none()
++                    && c.copied_resolve.is_none()
++                    && !c.unresolved_across
++                    && c.planes.is_none()
++                    && c.stand_in.is_none()
++                    && !c.cleared_ahead
++                    && !c.late_store
++                    && if c.memoryless {
++                        matches!(c.load, LoadAction::DontCare | LoadAction::Clear)
++                            && c.store == StoreAction::DontCare
++                    } else {
++                        c.load == LoadAction::Load && c.store == StoreAction::Store
++                    }
++            };
++            let color_count = layout.colors.iter().flatten().count();
++            let memless_count = layout.colors.iter().flatten().filter(|c| c.memoryless).count();
++            let crop_bounds = if let [i] = instances.as_slice() {
++                if color_count != 3 || memless_count != 2 { rej |= 1 << 0; }
++                if !layout.colors.iter().flatten().all(safe_color) { rej |= 1 << 1; }
++                if layout.depth_stencil.is_some() || layout.layers != 1 || layout.samples != 1
++                    || layout.visibility.is_some() || !layout.sample_positions.is_empty()
++                { rej |= 1 << 2; }
++                if inline || i.inline || i.continues || i.planned || rate_mapped || records_later
++                    || grouped.is_some()
++                { rej |= 1 << 3; }
++                if reaches_unnamed_pass || reached_heaps || i.barriers || i.imageblock
++                    || i.tile_memory || i.feedback.0 != 0 || i.general_colors != 0
++                    || !i.shape.storage.is_empty()
++                { rej |= 1 << 4; }
++                if !i.reformats.is_empty() || !i.pieces.is_empty() || !i.before.is_empty()
++                    || i.leading.is_some() || i.routes.probes.is_some() || i.shape.view_mask != 0
++                { rej |= 1 << 5; }
++                if resolve_after || scratch_edges.is_some() || clears.is_some()
++                    || reach_clears.is_some() || imageblock_clear.is_some()
++                    || hidden_clear.is_some() || !extended_textures.is_empty()
++                    || !merged.is_empty()
++                { rej |= 1 << 6; }
++                if !i.shadows.touches_alone(&device, &layout) { rej |= 1 << 7; }
++                if rej == 0 {
++                    let b = i.drawn.bounds().filter(|b| Some(*b) == drawn.bounds());
++                    if b.is_none() { rej |= 1 << 8; }
++                    b
++                } else {
++                    None
++                }
++            } else {
++                rej |= 1 << 9;
++                None
++            };
++            if rej != 0 {
++                PTA_CROP_STATS[4].fetch_or(rej, Relaxed);
++                full_area
++            } else if let Some([x0, y0, x1, y1]) = crop_bounds {
++                let (x0, y0, x1, y1) = (x0.min(width), y0.min(height), x1.min(width), y1.min(height));
++                if x0 < x1 && y0 < y1 {
++                    // Outward align to A830 gmem_align_w=16, gmem_align_h=4 so Turnip stays in
++                    // TU_GMEM_LAYOUT_FULL with fast UBWC BLIT_EVENT_LOAD/STORE.
++                    let left = x0 & !15;
++                    let top = y0 & !3;
++                    let right = (x1.div_ceil(16) * 16).min(width);
++                    let bottom = (y1.div_ceil(4) * 4).min(height);
++                    let w = right - left;
++                    let h = bottom - top;
++                    PTA_CROP_STATS[1].fetch_add(1, Relaxed);
++                    if w < width || h < height {
++                        PTA_CROP_STATS[2].fetch_add(1, Relaxed);
++                        PTA_CROP_STATS[3].fetch_add(u64::from(w) * u64::from(h) / 1000, Relaxed);
++                        PTA_CROP_STATS[5].fetch_add(u64::from(width) * u64::from(height) / 1000, Relaxed);
++                    }
++                    vk::Rect2D {
++                        offset: vk::Offset2D { x: left as i32, y: top as i32 },
++                        extent: vk::Extent2D { width: w, height: h },
++                    }
++                } else {
++                    full_area
++                }
++            } else {
++                full_area
++            }
++        } else {
++            full_area
++        };
+         if let Some(first) = &first_texel_copies {
+             core.shadow_copies(first);
+         }
+@@ -15830,6 +15929,20 @@
+     Some([lo(x0, w), lo(y0, h), hi(x1, w), hi(y1, h)])
+ }
+ 
++static PTA_CROP_STATS: [std::sync::atomic::AtomicU64; 6] = [
++    std::sync::atomic::AtomicU64::new(0),
++    std::sync::atomic::AtomicU64::new(0),
++    std::sync::atomic::AtomicU64::new(0),
++    std::sync::atomic::AtomicU64::new(0),
++    std::sync::atomic::AtomicU64::new(0),
++    std::sync::atomic::AtomicU64::new(0),
++];
++
++/// Phase 3 diagnostics: 3040x1904 renderArea shrink [tot, elig, cropped, crop_kpx, rej_mask, full_kpx].
++pub fn pta_crop_stats() -> [u64; 6] {
++    std::array::from_fn(|i| PTA_CROP_STATS[i].load(std::sync::atomic::Ordering::Relaxed))
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::{
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -391,7 +391,7 @@
+ pub use rebind::RebindProblem;
+ #[doc(hidden)]
+ pub use recorder::CommandsRecorded;
+-pub use render::{DrawProblem, RenderCommandEncoder, ResolveTarget};
++pub use render::{pta_crop_stats, DrawProblem, RenderCommandEncoder, ResolveTarget};
+ pub use render_pass::{
+     Attachment, RenderPassColorAttachmentDescriptor, RenderPassDepthAttachmentDescriptor,
+     RenderPassDescriptor, RenderPassProblem, RenderPassStencilAttachmentDescriptor,

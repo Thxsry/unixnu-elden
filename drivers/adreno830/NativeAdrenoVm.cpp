@@ -682,9 +682,9 @@ IOReturn NativeAdrenoVm::mapLocked(NativeAdrenoMemory *memory,unsigned upper,uin
     clock.lap(0,4);clock.done(0,memory->bytes());
     {
         const unsigned kind=!memory->imported()?0:exclusive?1:2;
-        native_adreno_vm_kind_us[kind][0]=native_adreno_vm_kind_us[kind][0]+1;
-        native_adreno_vm_kind_us[kind][1]=native_adreno_vm_kind_us[kind][1]+clock.elapsed();
-        native_adreno_vm_kind_us[kind][2]=native_adreno_vm_kind_us[kind][2]+spans;
+        __atomic_fetch_add(&native_adreno_vm_kind_us[kind][0],1ull,__ATOMIC_RELAXED);
+        __atomic_fetch_add(&native_adreno_vm_kind_us[kind][1],clock.elapsed(),__ATOMIC_RELAXED);
+        __atomic_fetch_add(&native_adreno_vm_kind_us[kind][2],static_cast<uint64_t>(spans),__ATOMIC_RELAXED);
     }
     record->handle=next_handle_++;*handle=record->handle;index_.insert(record->handle,uint32_t(slot));
     result_.complete=true;return kIOReturnSuccess;
@@ -809,9 +809,9 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
     if(record->memory->imported())import_spans_[cls]-=spans;
     {
         const unsigned kind=record->memory->bytes()<=(size_t)ArmSmmu4KTlbPageLimit*4096?3:4;
-        native_adreno_vm_kind_us[kind][0]=native_adreno_vm_kind_us[kind][0]+1;
-        native_adreno_vm_kind_us[kind][1]=native_adreno_vm_kind_us[kind][1]+clock.elapsed();
-        native_adreno_vm_kind_us[kind][2]=native_adreno_vm_kind_us[kind][2]+spans;
+        __atomic_fetch_add(&native_adreno_vm_kind_us[kind][0],1ull,__ATOMIC_RELAXED);
+        __atomic_fetch_add(&native_adreno_vm_kind_us[kind][1],clock.elapsed(),__ATOMIC_RELAXED);
+        __atomic_fetch_add(&native_adreno_vm_kind_us[kind][2],static_cast<uint64_t>(spans),__ATOMIC_RELAXED);
     }
     unlinkMaintained(*record);
     index_.erase(record->handle);

@@ -1,0 +1,177 @@
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index c96bfda..7cd1bce 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -3485,14 +3485,14 @@ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
+    } else if (is_swapped_format<CHIP>(src_format,
+                                       src_image->layout[0].is_mutable) ||
+               is_swapped_format<CHIP>(dst_format,
+-                                      src_image->layout[0].is_mutable)) {
++                                      dst_image->layout[0].is_mutable)) {
+       /* If either format has a non-identity swap, then we can't copy
+        * to/from it.
+        */
+       use_staging_blit = true;
+    } else if (!src_image->layout[0].ubwc || src_image->layout[0].is_mutable) {
+       src_format = dst_format;
+-   } else if (!dst_image->layout[0].ubwc || src_image->layout[0].is_mutable) {
++   } else if (!dst_image->layout[0].ubwc || dst_image->layout[0].is_mutable) {
+       dst_format = src_format;
+    } else {
+       /* Both formats use UBWC and so neither can be reinterpreted.
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 491f0cf..22ca572 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4346,6 +4346,121 @@ tu_pass_ring_read(uint32_t from, struct tu_pass_rec *out, uint32_t max, uint32_t
+    return n;
+ }
+ 
++/* Opt-in compute dispatch hardware timestamp ring (tu_cs_ring_read), gated strictly by tu_pass_trace_on().
++ * Records three RB_DONE_TS always-on timestamps per dispatch: before pending cache flush, after cache flush
++ * (before CP_EXEC_CS), and after CP_EXEC_CS, together with IR3 shader stats (incl. pvtmem_size spill bytes)
++ * and pending flush_bits. Zero runtime overhead when elden-pass-trace=0. */
++struct tu_cs_rec {
++   uint32_t seq;
++   uint32_t cs_hash;
++   uint32_t gx, gy, gz;
++   uint32_t flush_bits;
++   uint32_t pvtmem_size;
++   uint16_t instrs, tex;
++   uint16_t systall, sstall;
++   uint16_t lx, ly;
++   uint16_t lz, pad0;
++   int8_t waves, regs;
++   uint8_t flags, pad1;
++   uint64_t gpu_pre_flush, gpu_pre_cs, gpu_post_cs;
++};
++static_assert(sizeof(struct tu_cs_rec) == 72, "cs record");
++static struct tu_cs_rec tu_cs_ring[1024];
++static uint32_t tu_cs_seq;
++static struct tu_device *tu_cs_ts_dev;
++static struct tu_bo *tu_cs_ts_bo;
++static simple_mtx_t tu_cs_ts_lock = SIMPLE_MTX_INITIALIZER;
++
++static uint64_t
++tu_cs_ts_slot(struct tu_cmd_buffer *cmd, uint32_t seq)
++{
++   struct tu_device *dev = cmd->device;
++   if (!p_atomic_read(&tu_cs_ts_bo)) {
++      simple_mtx_lock(&tu_cs_ts_lock);
++      if (!tu_cs_ts_bo && !tu_cs_ts_dev) {
++         tu_cs_ts_dev = dev;
++         struct tu_bo *bo = NULL;
++         if (tu_bo_init_new(dev, NULL, &bo, 1024 * 24, TU_BO_ALLOC_INTERNAL_RESOURCE, "cs timestamps") == VK_SUCCESS) {
++            if (tu_bo_map(dev, bo, NULL) == VK_SUCCESS) {
++               memset(bo->map, 0, 1024 * 24);
++               p_atomic_set(&tu_cs_ts_bo, bo);
++            } else {
++               tu_bo_finish(dev, bo);
++            }
++         }
++      }
++      simple_mtx_unlock(&tu_cs_ts_lock);
++   }
++   struct tu_bo *bo = p_atomic_read(&tu_cs_ts_bo);
++   if (!bo || tu_cs_ts_dev != dev)
++      return 0;
++   uint64_t *words = (uint64_t *) bo->map + (seq % 1024) * 3;
++   words[0] = words[1] = words[2] = 0;
++   return bo->iova + (seq % 1024) * 24;
++}
++
++static uint32_t
++tu_note_cs(struct tu_cmd_buffer *cmd, uint32_t gx, uint32_t gy, uint32_t gz, uint8_t flags, const struct tu_shader *shader)
++{
++   struct tu_cs_rec rec = {};
++   if (shader && shader->variant) {
++      const struct ir3_shader_variant *v = shader->variant;
++      const struct ir3_info *ir = &v->info;
++      rec.cs_hash = tu_hash32(v->blake3_str);
++      rec.pvtmem_size = v->pvtmem_size;
++      rec.instrs = MIN2(ir->instrs_count, 0xffff);
++      rec.tex = MIN2(ir->instrs_per_cat[5], 0xffff);
++      rec.systall = MIN2(ir->systall, 0xffff);
++      rec.sstall = MIN2(ir->sstall, 0xffff);
++      rec.lx = v->local_size[0];
++      rec.ly = v->local_size[1];
++      rec.lz = v->local_size[2];
++      rec.waves = ir->max_waves;
++      rec.regs = ir->max_reg;
++   }
++   rec.gx = gx;
++   rec.gy = gy;
++   rec.gz = gz;
++   rec.flush_bits = (uint32_t) cmd->state.cache.flush_bits;
++   rec.flags = flags;
++   const uint32_t seq = p_atomic_inc_return(&tu_cs_seq);
++   rec.seq = seq;
++   tu_cs_ring[seq % 1024] = rec;
++   return seq;
++}
++
++extern "C" __attribute__((visibility("default"))) uint32_t tu_cs_ring_read(uint32_t from, struct tu_cs_rec *out, uint32_t max,
++                                                                           uint32_t *newest);
++extern "C" __attribute__((visibility("default"))) uint32_t
++tu_cs_ring_read(uint32_t from, struct tu_cs_rec *out, uint32_t max, uint32_t *newest)
++{
++   const uint32_t last = p_atomic_read(&tu_cs_seq);
++   *newest = last;
++   uint32_t first = from ? from : 1;
++   if (first > last)
++      return 0;
++   if (last - first >= 1024)
++      first = last - 1023;
++   uint32_t n = 0;
++   for (uint32_t s = first; s <= last && n < max; s++) {
++      struct tu_cs_rec rec = tu_cs_ring[s % 1024];
++      if (rec.seq != s)
++         continue;
++      struct tu_bo *bo = p_atomic_read(&tu_cs_ts_bo);
++      if (bo) {
++         const volatile uint64_t *words = (const volatile uint64_t *) bo->map + (s % 1024) * 3;
++         const uint64_t t0 = words[0], t1 = words[1], t2 = words[2];
++         if (t0 && t1 && t2) {
++            rec.gpu_pre_flush = tu_device_ticks_to_ns(tu_cs_ts_dev, t0);
++            rec.gpu_pre_cs = tu_device_ticks_to_ns(tu_cs_ts_dev, t1);
++            rec.gpu_post_cs = tu_device_ticks_to_ns(tu_cs_ts_dev, t2);
++         }
++      }
++      out[n++] = rec;
++   }
++   return n;
++}
++
+ /* The render mode counts (tu_render_mode_stats) of a pass, kept whether or not passes are traced: two atomic adds a pass, so the
+  * telemetry's RM row says how passes rendered on every boot. Returns the counts' slot; *kpx_out the pass's thousands of pixels. */
+ static unsigned
+@@ -9990,7 +10105,19 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+    /* TODO: We could probably flush less if we add a compute_flush_bits
+     * bitfield.
+     */
++   uint64_t cs_stamps = 0;
++   if (tu_pass_trace_on()) {
++      const uint8_t cs_flags = (info->indirect ? 1u : 0u) | (info->unaligned ? 2u : 0u);
++      const uint32_t cs_seq = tu_note_cs(cmd, info->indirect ? 0 : info->blocks[0],
++                                         info->indirect ? 0 : info->blocks[1],
++                                         info->indirect ? 0 : info->blocks[2], cs_flags, shader);
++      cs_stamps = cs_seq ? tu_cs_ts_slot(cmd, cs_seq) : 0;
++      if (cs_stamps)
++         tu_pass_stamp<CHIP>(cs, cs_stamps);
++   }
+    tu_emit_cache_flush<CHIP>(cmd);
++   if (cs_stamps)
++      tu_pass_stamp<CHIP>(cs, cs_stamps + 8);
+ 
+    /* note: no reason to have this in a separate IB */
+    tu_cs_emit_state_ib(cs, tu_emit_consts<CHIP>(cmd, true));
+@@ -10221,6 +10348,9 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+       trace_end_compute(&cmd->trace, cs);
+    }
+ 
++   if (cs_stamps)
++      tu_pass_stamp<CHIP>(cs, cs_stamps + 16);
++
+    /* For the workaround above, because it's using the "wrong" context for
+     * SP_PS_INSTR_SIZE we should emit another dummy event write to avoid a
+     * potential race between writing the register and the CP_EXEC_CS we just

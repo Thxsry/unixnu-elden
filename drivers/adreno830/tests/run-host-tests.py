@@ -145,7 +145,9 @@ class Runner:
                         'volatile uint32_t native_adreno_table_switches[8];\n'
                         'uint32_t host_orient_active;\n'
                         'uint32_t adreno830_dcvs_orient_active(void) {return host_orient_active;}\n'
-                        'void adreno830_dcvs_heavy_submit(void) {}\n')
+                        'void adreno830_dcvs_heavy_submit(void) {}\n'
+                        'void adreno830_dcvs_note_render_hw(uint32_t a,uint32_t b,uint32_t c){(void)a;(void)b;(void)c;}\n'
+                        'uint32_t adreno830_dcvs_light120_allowed(void){return 0u;}\n')
                     obj = self.out / 'submit-hooks.o'
                     result_ = run(['xcrun', 'clang', '-std=c11', *FLAGS, '-c', source, '-o', obj])
                     if result_.returncode:

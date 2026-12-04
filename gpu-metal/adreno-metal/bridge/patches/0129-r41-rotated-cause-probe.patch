@@ -1,0 +1,366 @@
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+index 53713a8..25edc42 100644
+--- a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+@@ -2084,6 +2084,9 @@ impl CommandBufferShared {
+             // A run's merge a later pass took over records nothing (`pass_runs.rs`).
+             if let Deferred::RunMerge(merge) = &work {
+                 if merge.taken() {
++                    if merge.shadow().is_some_and(|c| c.is_direct_rotated_back()) {
++                        crate::pass_runs::note_rot_store_taken();
++                    }
+                     state.recorded[encoder].segments[at].recorded =
+                         Some(RecordedSegment::submitted(Vec::new()));
+                     continue;
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index b5ec78e..ab28b27 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -4191,17 +4191,31 @@ impl EncoderCore {
+                     };
+                     let bytes_in_heap = !shared.heap_keys.among([bytes]).is_empty();
+                     let quiet = quiet_non_heap && (!bytes_in_heap || heaps.is_empty());
+-                    !quiet
+-                        || keys.contains(&bytes)
+-                        || keys.contains(&shadow)
+-                        || host_overlap(bytes)
+-                        || shadows.used_copies().any(|copies| {
+-                            let (truth, _) = copies.truth();
+-                            copies.shadow_key == shadow
+-                                || truth == bytes
+-                                || copies.alias() == Some(bytes)
+-                                || pages_meet(truth, bytes)
+-                        })
++                    let hit_keys = keys.contains(&bytes) || keys.contains(&shadow);
++                    let hit_host = host_overlap(bytes);
++                    let hit_shadow = shadows.used_copies().any(|copies| {
++                        let (truth, _) = copies.truth();
++                        copies.shadow_key == shadow
++                            || truth == bytes
++                            || copies.alias() == Some(bytes)
++                            || pages_meet(truth, bytes)
++                    });
++                    let touched = !quiet || hit_keys || hit_host || hit_shadow;
++                    if touched {
++                        let mut m = 0u64;
++                        if reaches_unnamed { m |= 1 << 0; }
++                        if uses.fenced() { m |= 1 << 1; }
++                        if used_resident_heaps { m |= 1 << 2; }
++                        if residency.as_ref().is_some_and(|r| !r.is_empty()) { m |= 1 << 3; }
++                        if !segments.is_empty() { m |= 1 << 4; }
++                        if hit_keys { m |= 1 << 5; }
++                        if hit_host { m |= 1 << 6; }
++                        if hit_shadow { m |= 1 << 7; }
++                        if bytes_in_heap && !heaps.is_empty() { m |= 1 << 8; }
++                        if fails || left_out != 0 { m |= 1 << 9; }
++                        crate::pass_runs::note_cmp_end_cause(!quiet, hit_keys || hit_host || hit_shadow, m);
++                    }
++                    touched
+                 })
+             } else {
+                 Vec::new()
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 5cc07c4..49e9e91 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -308,6 +308,7 @@ pub use copy_plan::{BlitOption, CopyProblem};
+ pub use degradation::{Degradation, DegradationCategory, DegradeNotice};
+ pub use degradation::{MisplacedNotice, NoticePlace};
+ pub use depth_stencil::DepthStencilState;
++pub use pass_runs::pass_run_cause_diagnostics;
+ pub use pass_runs::pass_run_diagnostics;
+ pub use device::{
+     DebugMessage, Device, DeviceHandles, DeviceKind, DeviceOptions, ExtraQueue, LayerSetting,
+diff --git a/crates/metal2vulkan-runtime/src/pass_runs.rs b/crates/metal2vulkan-runtime/src/pass_runs.rs
+index 4c52a6c..1cd25cc 100644
+--- a/crates/metal2vulkan-runtime/src/pass_runs.rs
++++ b/crates/metal2vulkan-runtime/src/pass_runs.rs
+@@ -150,6 +150,18 @@ static ROTATED_STRIP_FILLS: AtomicU64 = AtomicU64::new(0);
+ static ROTATED_UNTOUCHED_PASSED: AtomicU64 = AtomicU64::new(0);
+ static ROTATED_INTO_COPIES: AtomicU64 = AtomicU64::new(0);
+ static ROTATED_READ_REDIRECTED: AtomicU64 = AtomicU64::new(0);
++static ROT_STORE_TOTAL: AtomicU64 = AtomicU64::new(0);
++static ROT_STORE_DEF_MID: AtomicU64 = AtomicU64::new(0);
++static ROT_STORE_DEF_END: AtomicU64 = AtomicU64::new(0);
++static ROT_STORE_TAKEN: AtomicU64 = AtomicU64::new(0);
++static ROT_NO_RUN_POINT: AtomicU64 = AtomicU64::new(0);
++static CMP_END_QUIET: AtomicU64 = AtomicU64::new(0);
++static CMP_END_BYTES: AtomicU64 = AtomicU64::new(0);
++static CMP_END_MASK: AtomicU64 = AtomicU64::new(0);
++static RR_MISS_MASK: AtomicU64 = AtomicU64::new(0);
++static RR_BIG_MISS: AtomicU64 = AtomicU64::new(0);
++static ROT_SAME_REOPEN: AtomicU64 = AtomicU64::new(0);
++static ROT_MULTI_TARGET: AtomicU64 = AtomicU64::new(0);
+ 
+ pub(crate) fn note_rotated_seen() {
+     ROTATED_SEEN.fetch_add(1, Ordering::Relaxed);
+@@ -187,6 +199,48 @@ pub(crate) fn note_rotated_read_redirected() {
+ pub fn rotated_read_redirected_count() -> u64 {
+     ROTATED_READ_REDIRECTED.load(Ordering::Relaxed)
+ }
++pub(crate) fn note_rot_store_total() {
++    ROT_STORE_TOTAL.fetch_add(1, Ordering::Relaxed);
++}
++pub(crate) fn note_rot_store_taken() {
++    ROT_STORE_TAKEN.fetch_add(1, Ordering::Relaxed);
++}
++pub(crate) fn note_rot_no_run_point() {
++    ROT_NO_RUN_POINT.fetch_add(1, Ordering::Relaxed);
++}
++pub(crate) fn note_cmp_end_cause(quiet_fail: bool, bytes_hit: bool, mask: u64) {
++    if quiet_fail {
++        CMP_END_QUIET.fetch_add(1, Ordering::Relaxed);
++    }
++    if bytes_hit {
++        CMP_END_BYTES.fetch_add(1, Ordering::Relaxed);
++    }
++    if mask != 0 {
++        CMP_END_MASK.fetch_or(mask, Ordering::Relaxed);
++    }
++}
++pub(crate) fn note_rr_big_miss(mask: u64) {
++    RR_BIG_MISS.fetch_add(1, Ordering::Relaxed);
++    if mask != 0 {
++        RR_MISS_MASK.fetch_or(mask, Ordering::Relaxed);
++    }
++}
++pub fn pass_run_cause_diagnostics() -> [u64; 12] {
++    [
++        ROT_STORE_TOTAL.load(Ordering::Relaxed),
++        ROT_STORE_DEF_MID.load(Ordering::Relaxed),
++        ROT_STORE_DEF_END.load(Ordering::Relaxed),
++        ROT_STORE_TAKEN.load(Ordering::Relaxed),
++        ROT_NO_RUN_POINT.load(Ordering::Relaxed),
++        CMP_END_QUIET.load(Ordering::Relaxed),
++        CMP_END_BYTES.load(Ordering::Relaxed),
++        CMP_END_MASK.load(Ordering::Relaxed),
++        RR_MISS_MASK.load(Ordering::Relaxed),
++        RR_BIG_MISS.load(Ordering::Relaxed),
++        ROT_SAME_REOPEN.load(Ordering::Relaxed),
++        ROT_MULTI_TARGET.load(Ordering::Relaxed),
++    ]
++}
+ 
+ /// Process-wide diagnostics for rotated pass runs and host-image placement checks.
+ pub fn pass_run_diagnostics() -> [u64; 17] {
+@@ -324,8 +378,10 @@ impl RunMerge {
+                     Barrier::before_rotated_back().record(device, command_buffer);
+                     copy.record(device, command_buffer, None);
+                     if self.commit_end.load(Ordering::Acquire) {
++                        ROT_STORE_DEF_END.fetch_add(1, Ordering::Relaxed);
+                         Barrier::after_rotated_back_host().record(device, command_buffer);
+                     } else {
++                        ROT_STORE_DEF_MID.fetch_add(1, Ordering::Relaxed);
+                         Barrier::after_rotated_back().record(device, command_buffer);
+                     }
+                 }
+@@ -484,9 +540,23 @@ fn within(inner: [u32; 4], outer: [u32; 4]) -> bool {
+ #[derive(Default)]
+ pub(super) struct PassRuns {
+     open: Vec<Open>,
++    seen_rot_keys: Vec<ResourceKey>,
+ }
+ 
+ impl PassRuns {
++    pub(super) fn note_rot_open(&mut self, shadow_key: ResourceKey, continued: bool) {
++        if continued {
++            return;
++        }
++        if self.seen_rot_keys.contains(&shadow_key) {
++            ROT_SAME_REOPEN.fetch_add(1, Ordering::Relaxed);
++        } else {
++            self.seen_rot_keys.push(shadow_key);
++            if self.seen_rot_keys.len() > 1 {
++                ROT_MULTI_TARGET.fetch_add(1, Ordering::Relaxed);
++            }
++        }
++    }
+     /// For a render encoder ending at `now`, whose colors `joining` may join a run: what each
+     /// takes, and what the runs it ends hold, to let go of ([`RunHeld::end`]). A run goes on
+     /// with the color of its key and bytes where the pass follows its last (`Open::follows`) and
+@@ -614,6 +684,9 @@ impl PassRuns {
+                 COMPUTE_PASSED.fetch_add(1, Ordering::Relaxed);
+                 open.push(run);
+             } else {
++                if !run.follows(now) && matches!(run.joining.key, RunKey::Shadow(_)) {
++                    CMP_END_MASK.fetch_or(1 << 10, Ordering::Relaxed);
++                }
+                 COMPUTE_ENDED.fetch_add(1, Ordering::Relaxed);
+                 ended.extend(run.left.map(|(held, _)| held));
+             }
+@@ -649,6 +722,7 @@ impl PassRuns {
+     /// End every open run as the command buffer commits, after which none goes on: what each
+     /// holds, to let go of ([`RunHeld::end`]).
+     pub(super) fn close(&mut self) -> Vec<RunHeld> {
++        self.seen_rot_keys.clear();
+         self.open
+             .drain(..)
+             .filter_map(|run| {
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 7d8161e..cef8def 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -5917,6 +5917,12 @@ impl RenderLowering {
+                     Joined::Outgrew | Joined::Opens => {}
+                 }
+             }
++        } else {
++            for c in layout.colors.iter().flatten() {
++                if c.target.texture.shadow().is_some_and(|s| matches!(s.target(), Some(ShadowTarget::Rotated { .. }))) {
++                    crate::pass_runs::note_rot_no_run_point();
++                }
++            }
+         }
+         // Each color's box: a run's where it joins one, else the one its draws write in.
+         let area_of = |index: usize, c: &render_pass::ColorTarget, own: &StandIn| match runs
+@@ -7252,21 +7258,26 @@ impl RenderLowering {
+                     || whole_valid
+                     || area.is_none()
+                     || area == Some([0, 0, layout.extent[0], layout.extent[1]]);
+-                (core.command_buffer().state().pass_runs()).open(
+-                    joining,
+-                    RunHeld::Rotated(crate::pass_runs::RotatedRunInfo {
+-                        area,
+-                        bytes: joining.bytes,
+-                        shadow_key: copies.shadow_key,
+-                        pass_texture: Some(pass_texture),
+-                        rotation,
+-                        stored_extent,
+-                        pixel_format,
+-                        whole_held: full_held,
+-                    }),
+-                    left,
+-                    now,
+-                );
++                {
++                    let mut pr = core.command_buffer().state();
++                    let pr = pr.pass_runs();
++                    pr.note_rot_open(copies.shadow_key, on_rotated.is_some());
++                    pr.open(
++                        joining,
++                        RunHeld::Rotated(crate::pass_runs::RotatedRunInfo {
++                            area,
++                            bytes: joining.bytes,
++                            shadow_key: copies.shadow_key,
++                            pass_texture: Some(pass_texture),
++                            rotation,
++                            stored_extent,
++                            pixel_format,
++                            whole_held: full_held,
++                        }),
++                        left,
++                        now,
++                    );
++                }
+                 continue;
+             }
+             if on.is_none() && !opens {
+@@ -7383,6 +7394,8 @@ impl RenderLowering {
+             return None;
+         }
+         let rec = texture.record();
++        let [w, h, _] = rec.extent();
++        let is_big = u64::from(w) * u64::from(h) >= 1_000_000;
+         if rec.texture_type != metal2vulkan::metal::TextureType::Type2D
+             || !rotated_read_consumer(rec.presented.rotation)
+             || rec.base_level != 0
+@@ -7393,17 +7406,32 @@ impl RenderLowering {
+             || rec.swizzle != metal2vulkan::metal::TextureSwizzleChannels::DEFAULT
+             || rec.read_as.is_some()
+         {
++            if is_big {
++                let mut m = 0u64;
++                if !rotated_read_consumer(rec.presented.rotation) { m |= 1 << 1; } else { m |= 1 << 0; }
++                crate::pass_runs::note_rr_big_miss(m);
++            }
+             return None;
+         }
+-        let [w, h, _] = rec.extent();
+         let read = texture.bound_use(Access::NONE, Access::NONE);
+         let tracker::UseRange::Bytes(read_bytes) = &read.range else {
++            if is_big { crate::pass_runs::note_rr_big_miss(1 << 2); }
+             return None;
+         };
+-        let read_layout = texture.buffer_texels()?.layout;
++        let Some(read_texels) = texture.buffer_texels() else {
++            if is_big { crate::pass_runs::note_rr_big_miss(1 << 2); }
++            return None;
++        };
++        let read_layout = read_texels.layout;
+         let rebinds = &self.core.device().shared().rebinds;
++        let mut big_miss = 0u64;
+         let run = self.open_rotated.iter().find(|r| {
+-            if r.pixel_format != rec.pixel_format || r.stored_extent != [w, h] {
++            if r.pixel_format != rec.pixel_format {
++                if is_big { big_miss |= 1 << 3; }
++                return false;
++            }
++            if r.stored_extent != [w, h] {
++                if is_big { big_miss |= 1 << 4; }
+                 return false;
+             }
+             let Some(pass_tex) = &r.pass_texture else {
+@@ -7418,13 +7446,26 @@ impl RenderLowering {
+                 return false;
+             };
+             let write_layout = write_texels.layout;
+-            rotated_read_same_layout(read_layout, write_layout)
+-                && rotated_read_same_bytes(
+-                    (read.key, read_bytes),
+-                    (write_key, &write_bytes),
+-                    |key| rebinds.host_range(key),
+-                )
+-        })?;
++            if !rotated_read_same_layout(read_layout, write_layout) {
++                if is_big { big_miss |= 1 << 5; }
++                return false;
++            }
++            if !rotated_read_same_bytes(
++                (read.key, read_bytes),
++                (write_key, &write_bytes),
++                |key| rebinds.host_range(key),
++            ) {
++                if is_big { big_miss |= 1 << 6; }
++                return false;
++            }
++            true
++        });
++        let Some(run) = run else {
++            if is_big && big_miss != 0 {
++                crate::pass_runs::note_rr_big_miss(big_miss);
++            }
++            return None;
++        };
+         // For quarter-turns, require any bound runtime sampler in this stage to have symmetric
+         // S/T address modes (constexpr samplers swap S/T inside the shader variant).
+         if matches!(run.rotation, 1 | 3) {
+@@ -7433,6 +7474,7 @@ impl RenderLowering {
+                 d.s_address_mode != d.t_address_mode
+             });
+             if asym {
++                if is_big { crate::pass_runs::note_rr_big_miss(1 << 7); }
+                 return None;
+             }
+         }
+diff --git a/crates/metal2vulkan-runtime/src/rotated.rs b/crates/metal2vulkan-runtime/src/rotated.rs
+index 3458a18..f29a2d9 100644
+--- a/crates/metal2vulkan-runtime/src/rotated.rs
++++ b/crates/metal2vulkan-runtime/src/rotated.rs
+@@ -695,6 +695,8 @@ impl RotatedCopies {
+                 }
+                 if turn != Turn::Store {
+                     crate::pass_runs::note_rotated_into(1);
++                } else {
++                    crate::pass_runs::note_rot_store_total();
+                 }
+                 true
+             }
+@@ -770,6 +772,8 @@ impl RotatedCopies {
+                 }
+                 if into {
+                     crate::pass_runs::note_rotated_into(1);
++                } else {
++                    crate::pass_runs::note_rot_store_total();
+                 }
+                 true
+             }

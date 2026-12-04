@@ -1200,6 +1200,84 @@ static void testR40Wave3GestureBoost()
     pagani_screen_state=0;
 }
 
+static void testR42Light120()
+{
+    /* 1. Pure state machine: 8 consecutive valid light windows to enter (up to 450 permille), hysteresis retention up to
+     *    busy < 680 permille / renderHw < 3500 us / hiGap in [6000, 12500] us, instant exit on spike/backlog/touch. */
+    A830Dcvs::Light120State st{};
+    /* 451 permille fails entry, while 364 and 450 permille qualify (R42-cand3). */
+    CHECK(!A830Dcvs::nextLight120State(st,{true,451u,1350u,8333u,false,false}).streak);
+    const A830Dcvs::Light120Sample light364{true,364u,1350u,8333u,false,false};
+    const A830Dcvs::Light120Sample light450{true,450u,1350u,8333u,false,false};
+    for(unsigned i=1;i<=7;++i) {
+        st=A830Dcvs::nextLight120State(st,(i&1u)?light364:light450);
+        CHECK(st.streak==i && !st.allowed);
+    }
+    st=A830Dcvs::nextLight120State(st,light450);
+    CHECK(st.streak==8u && st.allowed);
+    /* Retained at lower OPP when busy rises to 560 permille and renderHw scales to 2700 us. */
+    const A830Dcvs::Light120Sample downshifted{true,560u,2700u,8333u,false,false};
+    st=A830Dcvs::nextLight120State(st,downshifted);
+    CHECK(st.allowed && st.streak==8u);
+    /* Exits on busy >= 680, renderHw >= 3500, backlog, interactiveOrLate, or invalid. */
+    CHECK(!A830Dcvs::nextLight120State(st,{true,680u,2700u,8333u,false,false}).allowed);
+    CHECK(!A830Dcvs::nextLight120State(st,{true,400u,3500u,8333u,false,false}).allowed);
+    CHECK(!A830Dcvs::nextLight120State(st,{true,250u,1350u,8333u,true,false}).allowed);
+    CHECK(!A830Dcvs::nextLight120State(st,{true,250u,1350u,8333u,false,true}).allowed);
+    CHECK(!A830Dcvs::nextLight120State(st,{false,250u,1350u,8333u,false,false}).allowed);
+
+    /* 2. End-to-end fake-clock P5 steady 120 Hz: heavy submit starts at top OPP, 8 light windows enable
+     *    Light120, omitting heavy_submit lets OPP step down cleanly without oscillation, and touch/late/backlog exit immediately. */
+    A830DcvsConfig c;
+    c.windowMs=8u;
+    c.teWindowVsyncs=1u;
+    c.targetBusyPermille=550u;
+    c.upBusyPermille=720u;
+    c.downMarginPermille=850u;
+    c.downWindows=10u;
+    c.downWindowsAfterUp=14u;
+    c.idleMs=200u;
+    c.acd=true;
+    boot(c);
+    steps(100,0,false);
+    CHECK(gDcvs.level()==1 && gDcvs.ceiling()==11);
+    /* Start 120 Hz stream with heavy_submit active -> climbs to level 11. */
+    for(unsigned i=0;i<10;++i) {
+        gDcvs.noteHeavySubmit();
+        adreno830_dcvs_note_render_hw(1350u,8333u,0u);
+        step(240u,true,8333333ull);
+    }
+    CHECK(gDcvs.level()==11 && adreno830_dcvs_light120_allowed()==1u);
+    /* Now omit heavy_submit while workload stays constant (220 MHz of GPU work = ~24% at 900 MHz, ~42% at 525 MHz). */
+    for(unsigned i=0;i<90;++i) {
+        const uint32_t busyNow=busyOf(220u);
+        const uint32_t scaledRender=uint32_t(1350ull*gDcvs.khz(11)/gDcvs.khz(gDcvs.level()));
+        adreno830_dcvs_note_render_hw(scaledRender,8333u,0u);
+        step(busyNow,true,8333333ull);
+    }
+    CHECK(adreno830_dcvs_light120_allowed()==1u);
+    CHECK(gDcvs.level()<=7 && gDcvs.level()>=4); /* downshifted from level 11 (900 MHz) to ~389-607 MHz, never 160 MHz cliff */
+    /* Instant exit on backlog. */
+    adreno830_dcvs_note_render_hw(0u,0u,1u);
+    CHECK(adreno830_dcvs_light120_allowed()==0u);
+    /* Re-enter after 8 light windows, then instant exit on late frame. */
+    for(unsigned i=0;i<10;++i) {
+        adreno830_dcvs_note_render_hw(1350u,8333u,0u);
+        step(240u,true,8333333ull);
+    }
+    CHECK(adreno830_dcvs_light120_allowed()==1u);
+    adreno830_dcvs_late_frame(2000u);
+    CHECK(adreno830_dcvs_light120_allowed()==0u);
+    /* Re-enter after late hold expires, then instant exit on touch. */
+    for(unsigned i=0;i<24;++i) {
+        adreno830_dcvs_note_render_hw(1350u,8333u,0u);
+        step(240u,true,8333333ull);
+    }
+    CHECK(adreno830_dcvs_light120_allowed()==1u);
+    adreno830_dcvs_touch();
+    CHECK(adreno830_dcvs_light120_allowed()==0u);
+}
+
 static void testPark()
 {
     boot();
@@ -1242,6 +1320,7 @@ int main()
     testScreen();
     testR39Smoothness();
     testR40Wave3GestureBoost();
+    testR42Light120();
     testPark();
     std::printf("PASS: A830 DCVS on busy and temperature traces: up 90 %%/x1.25 and x1.1, down 4/6 windows, idle 64 ms, "
                 "wake/touch/late boosts, ACD ceiling; %u composited-load cases (steady desktops at 75 %% or less, a burst stops at 734 "

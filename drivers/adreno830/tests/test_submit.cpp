@@ -948,6 +948,78 @@ int main()
         CHECK(p.submit.submit(&buffer,1,0,&f_w0_99,&retry,1,NativeAdrenoRingSourceRender,true,2000,true,nullptr,true,0,&sw99,1)==kIOReturnSuccess);
         complete(NativeAdrenoFenceSeq(f_w0_99),cp.regs[0x0807]);
         CHECK(p.submit.retireCompleted()==kIOReturnSuccess);
+        /* 5. R42 128-slot surface fence pre-reservation: filling all 128 slots with active fences forces
+         *    the 129th distinct surface to return NativeAdrenoSubmitRetry with the oldest active blocking
+         *    fence rather than silently evicting a live write fence; retiring one fence immediately frees a slot. */
+        constexpr uint32_t kSurfTableCap=128u;
+        constexpr uint32_t kMaxSurfPerSubmit=uint32_t(NativeAdrenoSubmitMaxSurfaces);
+        NativeAdrenoSubmitSurface batch[NativeAdrenoSubmitMaxSurfaces];
+        uint32_t first_batch_fence=0,last_batch_fence=0;
+        uint64_t t_cap=3000;
+        for(uint32_t b=0;b<kSurfTableCap/kMaxSurfPerSubmit;++b) {
+            for(uint32_t j=0;j<kMaxSurfPerSubmit;++j) {
+                const uint32_t sid=1000u+b*kMaxSurfPerSubmit+j;
+                batch[j]={sid,NativeAdrenoSubmitSurfaceWrite,p.handle,uint64_t(sid)<<12};
+            }
+            uint32_t f_b=0;
+            const uint32_t q=(1u+b)*NativeAdrenoSubmitRangeQueues;
+            CHECK(p.submit.submit(&buffer,1,q,&f_b,&retry,10u+b,NativeAdrenoRingSourceExternal,false,t_cap,true,nullptr,true,0,batch,NativeAdrenoSubmitMaxSurfaces)==kIOReturnSuccess);
+            if(b==0)first_batch_fence=f_b;
+            last_batch_fence=f_b;
+            t_cap+=100;
+        }
+        CHECK(first_batch_fence && NativeAdrenoFenceRing(first_batch_fence)==1u);
+        NativeAdrenoSubmitSurface s_over{9999u,NativeAdrenoSubmitSurfaceWrite,p.handle,0x9999000ull};
+        uint32_t f_over=0;
+        retry=0;
+        CHECK(p.submit.submit(&buffer,1,0,&f_over,&retry,1,NativeAdrenoRingSourceRender,true,t_cap,true,nullptr,true,0,&s_over,1)==NativeAdrenoSubmitRetry);
+        CHECK(f_over==0u && retry==first_batch_fence);
+        /* Every original live surface fence is still intact (zero silent eviction). */
+        CHECK(p.submit.surfaceWriteFence(1000u,&wf) && wf==first_batch_fence);
+        CHECK(p.submit.surfaceWriteFence(1000u+kSurfTableCap-1u,&wf) && wf==last_batch_fence);
+        /* Retire only the first batch -> 16 slots freed -> test mixed [S, N] and [N, S] where S is the ONLY
+         * retired slot in a 127-active + 1-retired table: MUST retry without double-counting S as reusable! */
+        fencemem1[1]=NativeAdrenoFenceSeq(first_batch_fence);
+        /* Re-fill 15 of the 16 freed slots with active RB0 writes so exactly 1 retired slot (sid=1000) remains. */
+        NativeAdrenoSubmitSurface refill15[15];
+        for(uint32_t j=0;j<15;++j)refill15[j]={2000u+j,NativeAdrenoSubmitSurfaceWrite,p.handle,uint64_t(2000u+j)<<12};
+        uint32_t f_refill=0;
+        CHECK(p.submit.submit(&buffer,1,0,&f_refill,&retry,1,NativeAdrenoRingSourceRender,true,t_cap+50,true,nullptr,true,0,refill15,15)==kIOReturnSuccess);
+        /* Now 127 slots are active and ONLY sid=1000 (or another 1000..1015 slot) is retired.
+         * Find which of 1000..1015 is still present and retired, and submit [S, N] and [N, S]! */
+        uint32_t retired_sid=0;
+        for(uint32_t sid=1000u;sid<1016u;++sid) {
+            if(p.submit.surfaceWriteFence(sid,&wf) && wf==first_batch_fence) {retired_sid=sid;break;}
+        }
+        CHECK(retired_sid!=0u);
+        NativeAdrenoSubmitSurface mix_sn[2]={{retired_sid,NativeAdrenoSubmitSurfaceWrite,p.handle,uint64_t(retired_sid)<<12},
+                                             {9998u,NativeAdrenoSubmitSurfaceWrite,p.handle,0x9998000ull}};
+        NativeAdrenoSubmitSurface mix_ns[2]={{9998u,NativeAdrenoSubmitSurfaceWrite,p.handle,0x9998000ull},
+                                             {retired_sid,NativeAdrenoSubmitSurfaceWrite,p.handle,uint64_t(retired_sid)<<12}};
+        retry=0;f_over=0;
+        CHECK(p.submit.submit(&buffer,1,0,&f_over,&retry,1,NativeAdrenoRingSourceRender,true,t_cap+60,true,nullptr,true,0,mix_sn,2)==NativeAdrenoSubmitRetry);
+        CHECK(f_over==0u && retry!=0u);
+        retry=0;f_over=0;
+        CHECK(p.submit.submit(&buffer,1,0,&f_over,&retry,1,NativeAdrenoRingSourceRender,true,t_cap+70,true,nullptr,true,0,mix_ns,2)==NativeAdrenoSubmitRetry);
+        CHECK(f_over==0u && retry!=0u);
+        /* Updating ONLY retired_sid (plus duplicate entry) succeeds cleanly because missing_count==0! */
+        NativeAdrenoSubmitSurface dup_s[2]={{retired_sid,NativeAdrenoSubmitSurfaceRead,p.handle,uint64_t(retired_sid)<<12},
+                                            {retired_sid,NativeAdrenoSubmitSurfaceWrite,p.handle,uint64_t(retired_sid)<<12}};
+        CHECK(p.submit.submit(&buffer,1,0,&f_over,&retry,1,NativeAdrenoRingSourceRender,true,t_cap+80,true,nullptr,true,0,dup_s,2)==kIOReturnSuccess);
+        CHECK(p.submit.surfaceWriteFence(retired_sid,&wf) && wf==f_over);
+        /* Verify all 127 other live fences (e.g. 2000..2014 and 1000+127) remained 100% intact! */
+        CHECK(p.submit.surfaceWriteFence(2000u,&wf) && wf==f_refill);
+        CHECK(p.submit.surfaceWriteFence(1000u+kSurfTableCap-1u,&wf) && wf==last_batch_fence);
+        /* Retire RB0 f_refill -> frees 15 slots -> 9999 now admitted cleanly! */
+        complete(NativeAdrenoFenceSeq(f_over),cp.regs[0x0807]);
+        CHECK(p.submit.submit(&buffer,1,0,&f_over,&retry,1,NativeAdrenoRingSourceRender,true,t_cap+100,true,nullptr,true,0,&s_over,1)==kIOReturnSuccess);
+        CHECK(p.submit.surfaceWriteFence(9999u,&wf) && wf==f_over);
+        CHECK(p.submit.surfaceWriteFence(1000u+kSurfTableCap-1u,&wf) && wf==last_batch_fence);
+        fencemem1[0]=ring1.writeIndex();fencemem1[1]=NativeAdrenoFenceSeq(last_batch_fence);
+        CHECK(ring1.wait(last_batch_fence,nullptr,0,nullptr)==NativeAdrenoRingFenceComplete);
+        complete(NativeAdrenoFenceSeq(f_over),cp.regs[0x0807]);
+        CHECK(p.submit.retireCompleted()==kIOReturnSuccess);
+
         CHECK(p.submit.detach()==kIOReturnSuccess);
         CHECK(ring1.detach()==kIOReturnSuccess);
         host_preempt_active=false;
