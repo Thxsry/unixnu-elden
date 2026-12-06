@@ -203,7 +203,7 @@ static void testWriteGate(uint64_t winFirst, uint64_t winBlocks) {
   const uint64_t winEnd = winFirst + winBlocks;
   uint8_t cdb[10] = {};
 
-  // First block in window: accepted only when open, LUN 0, FUA 0x08, direction 1, exact byte length.
+  // First-block FUA write requires an open window, LUN 0, direction 1 and an exact byte length.
   write10(cdb, static_cast<uint32_t>(winFirst), 1);
   assert(eldenDataWriteCommand(true, winFirst, winBlocks, 0, cdb, 10, 1, 4096));
   assert(!eldenDataWriteCommand(false, winFirst, winBlocks, 0, cdb, 10, 1, 4096));
@@ -237,10 +237,10 @@ static void testWriteGate(uint64_t winFirst, uint64_t winBlocks) {
   write10(cdb, static_cast<uint32_t>(winFirst), 0);
   assert(!eldenDataWriteCommand(true, winFirst, winBlocks, 0, cdb, 10, 1, 0));
 
-  // Non-FUA flags (0x00, DPO 0x10, DPO+FUA 0x18), non-zero cdb[6]/cdb[9], disallowed opcodes: rejected.
-  for (uint8_t badFlags : {uint8_t(0x00), uint8_t(0x10), uint8_t(0x18), uint8_t(0x04)}) {
-    write10(cdb, static_cast<uint32_t>(winFirst), 1, badFlags);
-    assert(!eldenDataWriteCommand(true, winFirst, winBlocks, 0, cdb, 10, 1, 4096));
+  // WRITE(10) allows only write-back (0x00) and FUA (0x08).
+  for (unsigned flags = 0; flags <= 0xff; ++flags) {
+    write10(cdb, static_cast<uint32_t>(winFirst), 1, static_cast<uint8_t>(flags));
+    assert(eldenDataWriteCommand(true, winFirst, winBlocks, 0, cdb, 10, 1, 4096) == (flags == 0x00 || flags == 0x08));
   }
   write10(cdb, static_cast<uint32_t>(winFirst), 1);
   cdb[6] = 1;
